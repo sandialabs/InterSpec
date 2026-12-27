@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
 #include <cmath>
 #include <deque>
 #include <limits>
@@ -379,6 +380,67 @@ namespace
       answer(i,i) = 1.0 / std::sqrt( std::max( cov_row_major[i*n + i], 1.0E-12 ) );
     return answer;
   }//whitening_matrix(...)
+
+
+  /** The covariance of the coefficients of a fit to fewer different energies than the equation has terms,
+   as for one source at several distances.  The points then do not determine all of the coefficients, and
+   the fit gives the smallest ones that match the points.  Their uncertainty is the same at the points as
+   for any other choice, but away from them another choice can give a hundred times as much.
+
+   @param cov Row-major covariance of the coefficients for some other choice.
+   @param covUnits The energy units `cov` is for.
+   @param energies The different energies, in the units of the equation.
+   @param units The energy units to give the covariance for; see #EffFitResult::covEnergy.
+   */
+  vector<double> covariance_of_smallest_coefs( const vector<double> &cov, const double covUnits,
+                                               const std::set<double> &energies, const double units )
+  {
+    const size_t nenergy = energies.size();
+    const size_t ncoef = static_cast<size_t>( std::lround( std::sqrt( static_cast<double>(cov.size()) ) ) );
+    assert( (ncoef*ncoef) == cov.size() );
+    assert( nenergy < ncoef );
+
+    // `A*c` is ln(efficiency) at the energies, for the coefficients `c`
+    Eigen::MatrixXd A( nenergy, ncoef ), A_cov( nenergy, ncoef ), cov_matrix( ncoef, ncoef );
+    size_t row = 0;
+    for( const double energy : energies )
+    {
+      for( size_t k = 0; k < ncoef; ++k )
+      {
+        A(row,k) = std::pow( std::log( energy ), static_cast<double>(k) );
+        A_cov(row,k) = std::pow( std::log( energy / covUnits ), static_cast<double>(k) );
+      }
+      ++row;
+    }
+
+    for( size_t i = 0; i < ncoef; ++i )
+      for( size_t j = 0; j < ncoef; ++j )
+        cov_matrix(i,j) = cov[i*ncoef + j];
+
+    // A matrix that times its transpose is the covariance of ln(efficiency) at the energies
+    const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver( A_cov * cov_matrix * A_cov.transpose() );
+    const Eigen::MatrixXd values = solver.eigenvectors()
+                                   * solver.eigenvalues().cwiseMax( 0.0 ).cwiseSqrt().asDiagonal();
+
+    // With A^T = Q*R, the smallest coefficients that give the values y are A^T*(A*A^T)^-1*y = Q*R^-T*y.
+    //  Only the end result is squared, as in keV the covariance would lose too much to rounding.
+    const Eigen::HouseholderQR<Eigen::MatrixXd> qr( A.transpose() );
+    const Eigen::MatrixXd Q = qr.householderQ() * Eigen::MatrixXd::Identity( ncoef, nenergy );
+    const Eigen::MatrixXd R = qr.matrixQR().topRows( nenergy ).triangularView<Eigen::Upper>();
+    Eigen::MatrixXd coefs = Q * R.transpose().triangularView<Eigen::Lower>().solve( values );
+
+    const double shift = std::log( units );
+    for( size_t i = 0; (i + 1) < ncoef; ++i )
+      for( size_t k = ncoef - 1; k > i; --k )
+        coefs.row(k-1) += shift * coefs.row(k);
+
+    const Eigen::MatrixXd answer_matrix = coefs * coefs.transpose();
+    vector<double> answer( ncoef*ncoef );
+    for( size_t i = 0; i < ncoef; ++i )
+      for( size_t j = 0; j < ncoef; ++j )
+        answer[i*ncoef + j] = answer_matrix(i,j);
+    return answer;
+  }//covariance_of_smallest_coefs(...)
 }//namespace
 
 
@@ -1099,7 +1161,8 @@ double fit_intrinsic_eff_least_linear_squares( const std::vector<EffFitPoint> &d
 }//double fit_intrinsic_eff_least_linear_squares(...)
   
   
-EffFitResult performEfficiencyFit( const std::vector<EffFitPoint> &data, const int fcnOrder )
+EffFitResult performEfficiencyFit( const std::vector<EffFitPoint> &data, const int fcnOrder,
+                                   const double covEnergy )
 {
   if( data.empty() )
     throw runtime_error( "MakeDrfFit::performEfficiencyFit(...): no input peaks" );
@@ -1200,7 +1263,6 @@ EffFitResult performEfficiencyFit( const std::vector<EffFitPoint> &data, const i
   double chi2 = functor.chi2_of_coefs( coefs );
   
   // Keep the closed-form answer if the nonlinear refinement didnt improve on it
-  vector<double> cov;
   if( have_seed )
   {
     const vector<double> seed_dbl( begin(seed_coefs), end(seed_coefs) );
@@ -1209,8 +1271,6 @@ EffFitResult performEfficiencyFit( const std::vector<EffFitPoint> &data, const i
     {
       coefs = seed_dbl;
       chi2 = seed_chi2;
-      for( size_t k = 0; k < ncoef; ++k )
-        pars[k] = coefs[k] / functor.m_par_scales[k];
     }
   }//if( have_seed )
   
@@ -1218,20 +1278,56 @@ EffFitResult performEfficiencyFit( const std::vector<EffFitPoint> &data, const i
     throw runtime_error( "Efficiency function fit did not find a valid solution" );
   
   // Coefficient covariance at the solution.  The residuals are whitened, so the SVD based
-  //  estimate is the covariance of the (scaled) parameters directly.
+  //  estimate is the covariance of the parameters directly.  It is computed for the same curve with
+  //  the energies divided by `fit_cov_energy`, their geometric mean, and ln(E) scaled to go up to 1:
+  //  otherwise the columns of the Jacobian can be nearly the same, or of very different size, and the
+  //  SVD would drop the direction with the largest variance.
+  const std::set<double> diff_energies( begin(functor.m_energies), end(functor.m_energies) );
+  vector<double> cov;
+  double fit_cov_energy = 1.0;
   {
-    const vector<double> scaled_cov = problem_covariance( problem, pars.data(), ncoef );
-    if( scaled_cov.size() == ncoef*ncoef )
+    double shift = 0.0;
+    for( const double energy : functor.m_energies )
+      shift += std::log( energy ) / static_cast<double>( n );
+    fit_cov_energy = std::exp( shift );
+
+    vector<double> cov_pars = coefs;
+    for( size_t i = 0; (i + 1) < ncoef; ++i )
+      for( size_t k = ncoef - 1; k > i; --k )
+        cov_pars[k-1] += shift * cov_pars[k];
+
+    EffCostFunctor cov_functor = functor;
+    double max_lnx = 0.0;
+    for( double &energy : cov_functor.m_energies )
     {
-      cov.resize( ncoef*ncoef );
-      for( size_t i = 0; i < ncoef; ++i )
-        for( size_t j = 0; j < ncoef; ++j )
-          cov[i*ncoef + j] = functor.m_par_scales[i] * functor.m_par_scales[j] * scaled_cov[i*ncoef + j];
-    }else if( seed_cov.size() == ncoef*ncoef )
+      energy /= fit_cov_energy;
+      max_lnx = std::max( max_lnx, fabs( std::log(energy) ) );
+    }
+
+    vector<double> &scales = cov_functor.m_par_scales;
+    for( size_t k = 0; k < ncoef; ++k )
+    {
+      scales[k] = (diff_energies.size() > 1) ? std::pow( max_lnx, -static_cast<double>(k) ) : 1.0;
+      cov_pars[k] /= scales[k];
+    }
+
+    auto cov_cost_function = new ceres::DynamicAutoDiffCostFunction<EffCostFunctor,4>(
+                                &cov_functor, ceres::Ownership::DO_NOT_TAKE_OWNERSHIP );
+    cov_cost_function->AddParameterBlock( static_cast<int>(ncoef) );
+    cov_cost_function->SetNumResiduals( static_cast<int>(n) );
+
+    ceres::Problem cov_problem;
+    cov_problem.AddResidualBlock( cov_cost_function, nullptr, cov_pars.data() );  //owns cov_cost_function
+    cov = problem_covariance( cov_problem, cov_pars.data(), ncoef );
+    for( size_t i = 0; i < cov.size(); ++i )
+      cov[i] *= scales[i / ncoef] * scales[i % ncoef];
+
+    if( cov.empty() && (seed_cov.size() == ncoef*ncoef) )
     {
       cov = seed_cov;
+      fit_cov_energy = 1.0;
       result.warnings += "Coefficient covariance taken from the linear seed. ";
-    }else
+    }else if( cov.empty() )
     {
       result.warnings += "Coefficient uncertainties could not be computed. ";
     }
@@ -1251,18 +1347,55 @@ EffFitResult performEfficiencyFit( const std::vector<EffFitPoint> &data, const i
   result.uncerts.assign( ncoef, 0.0f );
   if( cov.size() == ncoef*ncoef )
   {
-    result.covRowMajor.resize( ncoef*ncoef );
-    for( size_t i = 0; i < ncoef*ncoef; ++i )
-      result.covRowMajor[i] = static_cast<float>( result.birgeScale * cov[i] );
+    for( double &val : cov )
+      val *= result.birgeScale;
+
+    result.covEnergy = covEnergy;
+    result.covRowMajor = DetectorEfficiencyUncert::coefCovarianceInUnits( cov, fit_cov_energy, covEnergy );
+
+    vector<double> coefs_cov = DetectorEfficiencyUncert::coefCovarianceInUnits( cov, fit_cov_energy, 1.0 );
+    if( diff_energies.size() < ncoef )
+    {
+      result.covRowMajor = covariance_of_smallest_coefs( cov, fit_cov_energy, diff_energies, covEnergy );
+      coefs_cov = covariance_of_smallest_coefs( cov, fit_cov_energy, diff_energies, 1.0 );
+    }
+
     for( size_t k = 0; k < ncoef; ++k )
-      result.uncerts[k] = static_cast<float>( std::sqrt( std::max( 0.0, result.birgeScale * cov[k*ncoef + k] ) ) );
+      result.uncerts[k] = static_cast<float>( std::sqrt( std::max( 0.0, coefs_cov[k*ncoef + k] ) ) );
 
     // Decide here, where the one warning channel is, whether the covariance can actually be stored -
     //  DetectorEfficiencyUncert refuses one that describes no possible set of errors, and downstream
     //  (MakeDrfCalc::assembleDrf) that refusal would drop it with nothing said to the user.
-    const vector<double> cov_dbl( begin(result.covRowMajor), end(result.covRowMajor) );
     string why;
-    if( !DetectorEfficiencyUncert::covarianceIsUsable( cov_dbl, &why ) )
+    bool usable = DetectorEfficiencyUncert::covarianceIsUsable( result.covRowMajor, &why );
+
+    // For many terms over a narrow range of low energies, even a double does not have enough digits
+    //  for the covariance with `covEnergy`
+    for( size_t i = 0; usable && (i < n); ++i )
+    {
+      const double expected = DetectorPeakResponse::expOfLogPowerSeriesEfficiencyUncert( data[i].energy,
+                                                                   result.coefs, cov, fit_cov_energy );
+      const double restated = DetectorPeakResponse::expOfLogPowerSeriesEfficiencyUncert( data[i].energy,
+                                                                   result.coefs, result.covRowMajor, covEnergy );
+      if( fabs(restated - expected) > 0.25*fabs(expected) )
+      {
+        usable = false;
+        why = "too much of it is lost to rounding - use fewer terms";
+      }
+    }//for( loop over the points )
+
+    // Then it would also be left out when the detector is saved and read again.  It is for MeV, except if `covEnergy` was not
+    //  given for energies in keV.
+    const bool cov_in_keV = ((covEnergy == 1.0) && (*diff_energies.rbegin() > 30.0));
+    vector<double> saved_cov = result.covRowMajor;
+    if( usable && !DetectorEfficiencyUncert::checkCoefCovarianceRounding( saved_cov,
+                                                    cov_in_keV ? PhysicalUnits::keV : PhysicalUnits::MeV ) )
+    {
+      usable = false;
+      why = "too much of it is lost to rounding - use fewer terms";
+    }
+
+    if( !usable )
     {
       result.covRowMajor.clear();
       result.warnings += "The efficiency fit's coefficient covariance could not be used (" + why

@@ -1222,6 +1222,30 @@ bool DecayBatchCalcWidget::minActivityCut( double &cut ) const
 }//minActivityCut(...)
 
 
+bool DecayBatchCalcWidget::numSteps( int &steps ) const
+{
+  steps = 1;
+
+  // WSpinBox::value() is the last number it could read, whatever the text is now, and may be out of range.
+  string steps_str = m_stepsSpin->text().toUTF8();
+  SpecUtils::trim( steps_str );
+
+  try
+  {
+    size_t used = 0;
+    const int value = std::stoi( steps_str, &used );
+    if( (used != steps_str.size()) || (value < m_stepsSpin->minimum()) || (value > m_stepsSpin->maximum()) )
+      return false;
+    steps = value;
+  }catch( std::exception & )
+  {
+    return false;
+  }
+
+  return true;
+}//numSteps(...)
+
+
 DecayBatchCalc::BatchDecayOptions DecayBatchCalcWidget::gatherOptions() const
 {
   DecayBatchCalc::BatchDecayOptions opts;
@@ -1243,7 +1267,8 @@ DecayBatchCalc::BatchDecayOptions DecayBatchCalcWidget::gatherOptions() const
   double cut = 0.0;
   opts.min_activity = minActivityCut( cut ) ? cut : 0.0;
 
-  opts.num_steps = static_cast<size_t>( std::max( 1, m_stepsSpin->value() ) );
+  int steps = 1;
+  opts.num_steps = numSteps( steps ) ? static_cast<size_t>( steps ) : size_t(1);
   opts.use_curie = (m_actUnitsCombo->currentIndex() == 0);
   opts.mix_input = m_mixInput->isChecked();
   opts.show_progeny = m_showProgeny->isChecked();
@@ -1313,6 +1338,15 @@ void DecayBatchCalcWidget::updateResult()
   if( !minActivityCut( cut ) )
   {
     m_resultContainer->addNew<WText>( WString::tr("dbc-invalid-min-activity") );
+    m_csvDownload->hide();
+    m_copyBtn->hide();
+    return;
+  }
+
+  int steps = 1;
+  if( !numSteps( steps ) )
+  {
+    m_resultContainer->addNew<WText>( WString::tr("dbc-invalid-steps").arg( m_stepsSpin->maximum() ) );
     m_csvDownload->hide();
     m_copyBtn->hide();
     return;
@@ -1535,7 +1569,7 @@ void DecayBatchCalcWidget::loadCsvContents( const string &contents )
 std::string DecayBatchCalcWidget::encodeStateToUrl() const
 {
   string query = "time=" + m_timeEdit->text().toUTF8();
-  query += "&steps=" + std::to_string( m_stepsSpin->value() );
+  query += "&steps=" + Wt::Utils::urlEncode( m_stepsSpin->text().toUTF8() );
   query += "&actunits=" + string( (m_actUnitsCombo->currentIndex() == 0) ? "ci" : "bq" );
   query += "&mix=" + string( m_mixInput->isChecked() ? "1" : "0" );
   query += "&progeny=" + string( m_showProgeny->isChecked() ? "1" : "0" );
@@ -1665,7 +1699,11 @@ void DecayBatchCalcWidget::handleAppUrl( std::string /*path*/, std::string query
       m_timeEdit->setText( value );
     }else if( key == "steps" )
     {
-      try{ m_stepsSpin->setValue( std::max(1, std::stoi(value)) ); }catch(...){}
+      // The spin box would put its previous number back in place of text it can not read, so set the text itself as well;
+      //  #numSteps checks it.
+      const WString steps = WString::fromUTF8( Wt::Utils::urlDecode(value) );
+      m_stepsSpin->setText( steps );
+      m_stepsSpin->WLineEdit::setText( steps );
     }else if( key == "actunits" )
     {
       SpecUtils::to_lower_ascii( value );
@@ -1795,10 +1833,12 @@ void DecayBatchCalcWidget::handleAppUrl( std::string /*path*/, std::string query
 
   // Pad blank rows so each group's row count - and the total - match the encoded state (see
   // encodeStateToUrl); keeps undo/redo of "add a blank row" solid.
+  const int max_blank_rows = 1000;  // Each row takes some time and memory, so dont trust the URL.
+  int num_blank_rows = 0;
   const vector<DecayBatchCalcLocation *> groups = locationGroups();
   for( size_t i = 0; (i < groups.size()) && (i < groupRowCounts.size()); ++i )
   {
-    while( groups[i]->numRows() < groupRowCounts[i] )
+    for( ; (groups[i]->numRows() < groupRowCounts[i]) && (num_blank_rows < max_blank_rows); ++num_blank_rows )
       addRowToGroup( groups[i] );
   }
 
@@ -1807,7 +1847,7 @@ void DecayBatchCalcWidget::handleAppUrl( std::string /*path*/, std::string query
   //  that disagrees would append the difference to the last group, silently moving rows between
   //  locations if the URI was truncated or hand-edited.
   const int minRows = any_group_counts ? 1 : std::max( 1, desiredRows );
-  while( static_cast<int>(allRows().size()) < minRows )
+  for( ; (static_cast<int>(allRows().size()) < minRows) && (num_blank_rows < max_blank_rows); ++num_blank_rows )
     addEmptyNuclideRow();
 
   updateMixInputState();

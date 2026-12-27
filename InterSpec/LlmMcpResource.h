@@ -25,6 +25,7 @@
 
 #include "InterSpec_config.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <optional>
@@ -80,6 +81,12 @@ public:
   LlmMcpResource( const std::shared_ptr<const LlmConfig> &config );
 
   virtual ~LlmMcpResource();
+
+  /** Answers the calls that are still waited on, with an error saying that InterSpec is closing; from then on no call is
+   waited on.  To be called ahead of stopping the server, as Wt crashes if a waiting request is woken after its connection
+   was closed.
+   */
+  void endWaiting();
 
 protected:
   void handleRequest( const Wt::Http::Request &request, Wt::Http::Response &response ) override;
@@ -140,6 +147,9 @@ private:
    */
   void suspend( Wt::Http::Response &response, const std::shared_ptr<LlmMcpDispatcher::PendingReply> &call,
                 const uint64_t seen_version );
+
+  /** Set by `endWaiting()`. */
+  std::atomic<bool> closing_{ false };
 
   const std::shared_ptr<const LlmConfig> llm_config_;
 

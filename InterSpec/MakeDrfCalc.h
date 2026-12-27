@@ -36,6 +36,7 @@
 #include <vector>
 #include <utility>
 #include <optional>
+#include <functional>
 
 #include "SpecUtils/SpecFile.h"
 
@@ -268,6 +269,12 @@ namespace MakeDrfCalc
    fewer than the points (one, with three points), so chi2/dof says something about the curve; at
    least min(npoints,2), and at most `maxTerms`.  Zero with no points. */
   int defaultEquationTerms( const int npoints, const int maxTerms );
+
+
+  /** Same, for the efficiency equation: but points at the same energy, from the same source at other distances, do not say more
+   about the shape of the curve between the energies.  So it is also at most two fewer than the different energies, or one
+   fewer, with three or four of them (with one or two, as many). */
+  int defaultEfficiencyTerms( const std::vector<MakeDrfFit::EffFitPoint> &points, const int maxTerms );
 
 
   /** The far-field intrinsic efficiency each absolute measured point corresponds to, ready to be
@@ -599,6 +606,38 @@ namespace MakeDrfCalc
   double distanceFromSpectrumTitle( const std::string &title );
 
 
+  /** The value of a "key=value" that is within other text - e.g., the 50 cm of "West Rad Lab, Distance = 50 cm, 3 mm Al".
+
+   \param keys The spellings of the key, in lower case; the text may have any case, but the key must be a whole word.
+   \param convert Converts text that is only the value, and throws an exception for anything else (e.g.,
+          #distanceInText).  Other text may follow the value, but the value does not end within a word or
+          number: the "2 m" of "2 months" is not a value.
+   \param separators The characters that may be between the key and the value.
+   \returns Nothing if the text does not have the key, or there is no value at the first ten places the key is at.
+   */
+  std::optional<double> keyedValue( const std::string &text, const std::vector<std::string> &keys,
+                                    const std::function<double(const std::string &)> &convert,
+                                    const std::string &separators = "=" );
+
+
+  /** As PhysicalUnits::stringToActivity, but for a number that is within other text, so may have something else than its unit
+   after it: with a space between them, only the name of a unit is accepted - e.g., "5 uCi" or "5 kBq", but not "5 Cu backing",
+   "5 Cubicles", or "5 C", which PhysicalUnits::stringToActivity takes as curie.
+
+   Throws exception if the text is not an activity.
+   */
+  double activityInText( const std::string &text );
+
+
+  /** As PhysicalUnits::stringToDistance, but for a distance that is within other text, so may have another length after it - e.g.,
+   the "5 mm" of "50 cm 5 mm Pb".  So a second length is only accepted in the unit usually used for the rest of the first one:
+   centimeters after meters, or inches after feet.
+
+   Throws exception if the text is not a distance.
+   */
+  double distanceInText( const std::string &text );
+
+
   /** What a GADRAS-style source string says about a calibration source. */
   struct SourceRemarkInput
   {
@@ -622,6 +661,11 @@ namespace MakeDrfCalc
     double distanceUncert = 0.0;
   };//struct SourceRemarkInput
 
+  /** The nuclide with the given name, or nullptr if there is none.  Also reads a metastable state that is written with its "m"
+   after the element, as GADRAS and #gadrasLikeSourceString do (e.g., "166Hom", or "242Amm2"), which SandiaDecay does not. */
+  const SandiaDecay::Nuclide *nuclideWithName( const std::string &name );
+
+
   /** A source in the form GADRAS puts in spectrum titles/remarks, plus the distance - e.g.
    "137Cs,10.0 uCi{26.000000,10.000000} Age=2.5 y Distance=25 cm DistanceUncert=1 mm".  What a
    "Source: ..." remark of a calibration file holds, and Make Detector Response reads back.
@@ -634,6 +678,35 @@ namespace MakeDrfCalc
    distance and its uncertainty - each as far as it is there.  Nothing when no nuclide and activity
    can be made of it. */
   std::optional<SourceSpec> sourceFromGadrasLikeString( const std::string &text );
+
+
+  /** What the title of a spectrum, or a "Source: ..." remark, says of a source; see #sourceFromTitle. */
+  struct TitleSource
+  {
+    /** The nuclide, its activity and age at the measurement, generic shielding, and the distance if given as "Distance=..." -
+     each as far as it is there. */
+    SourceSpec spec;
+
+    /** The text with the name the source may have in a Source.lib file (e.g., "137CS_A12"); empty if there is none. */
+    std::string libraryName;
+
+    /** The parts of the text that should be one of the above, but could not be read. */
+    std::vector<std::string> unread;
+  };//struct TitleSource
+
+  /** Reads what a person, or another program, wrote about a source of `nuclide` - e.g., "137Cs,100uC{26,10} Age=2 y, on the
+   bench", or "137CS_A12 @ 25 cm".  So less strict than #sourceFromGadrasLikeString, which is for text InterSpec wrote.
+   If the text names several nuclides together (e.g., "Cs137 and Co60, 10 uCi, Age=2 y"), only the age and distance are read, as
+   it is not known which of them the rest is of.  An activity after another nuclide (e.g., "137Cs, Co60, 5 uCi") is put in
+   TitleSource::unread for the same reason.
+
+   \param isRemark If the text is what follows "Source:" in a remark; a number after the comma is then an activity, while in
+          a title it may be something else (e.g., "137Cs, 25 cm, 300 s"), so is not put in TitleSource::unread, unless only
+          the separators of the number keep it from being an activity (e.g., "137Cs, 1,500 uCi").
+   \returns Nothing if the text is not of `nuclide`.
+   */
+  std::optional<TitleSource> sourceFromTitle( const std::string &text, const SandiaDecay::Nuclide *nuclide,
+                                              const bool isRemark );
 
 
   /** A source of a spectrum of a characterization file. */

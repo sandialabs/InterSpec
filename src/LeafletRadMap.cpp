@@ -465,24 +465,25 @@ void LeafletRadMap::defineJavaScript()
   if( key.length() < 6 )
     key = LEAFLET_MAPS_KEY;
   
-  const string options = "{apiKey: '" + key + "'"
-    ", foregroundTxt: '" + WString::tr("Foreground").toUTF8() + "'"
-    ", backgroundTxt: '" + WString::tr("Background").toUTF8() + "'"
-    ", secondaryTxt: '" + WString::tr("Secondary").toUTF8() + "'"
-    ", gammaTxt: '" + WString::tr("Gamma").toUTF8() + "'"
-    ", displayedAsTxt: '" + WString::tr("lrm-displayed-as").toUTF8() + "'"
-    ", cpsText: '" + WString::tr("CPS").toUTF8() + "'"
-    ", loadTxt: '" + WString::tr("Load").toUTF8() + "'"
-    ", measurementsAsTxt: '" + WString::tr("lrm-measurements-as").toUTF8() + "'"
-    ", loadTxtShort: '" + WString::tr("lrm-load-meas-as-short").toUTF8() + "'"
-    ", realTimeTxt: '" + WString::tr("Real Time").toUTF8() + "'"
-    ", liveTimeTxt: '" + WString::tr("Live Time").toUTF8() + "'"
+  // The translations may have quotes in them (e.g., "Copier l'URL" in French)
+  const string options = "{apiKey: " + WString::fromUTF8(key).jsStringLiteral() +
+    ", foregroundTxt: " + WString::tr("Foreground").jsStringLiteral() +
+    ", backgroundTxt: " + WString::tr("Background").jsStringLiteral() +
+    ", secondaryTxt: " + WString::tr("Secondary").jsStringLiteral() +
+    ", gammaTxt: " + WString::tr("Gamma").jsStringLiteral() +
+    ", displayedAsTxt: " + WString::tr("lrm-displayed-as").jsStringLiteral() +
+    ", cpsText: " + WString::tr("CPS").jsStringLiteral() +
+    ", loadTxt: " + WString::tr("Load").jsStringLiteral() +
+    ", measurementsAsTxt: " + WString::tr("lrm-measurements-as").jsStringLiteral() +
+    ", loadTxtShort: " + WString::tr("lrm-load-meas-as-short").jsStringLiteral() +
+    ", realTimeTxt: " + WString::tr("Real Time").jsStringLiteral() +
+    ", liveTimeTxt: " + WString::tr("Live Time").jsStringLiteral() +
     ", speedTxt: " + WString::tr("Speed").jsStringLiteral() +
-    ", copyGoogleMapsTxt: '" + WString::tr("lrm-copy-google-maps").toUTF8() + "'"
-    ", copyBingMapsTxt: '" + WString::tr("lrm-copy-bing-maps").toUTF8() + "'"
-    ", copyUrlSuccessTxt: '" + WString::tr("lrm-copy-url-success").toUTF8() + "'"
-    ", copyUrlFailTxt: '" + WString::tr("lrm-copy-url-fail").toUTF8() + "'"
-    ", copyUrlNoGpsTxt: '" + WString::tr("lrm-copy-url-no-gps").toUTF8() + "'"
+    ", copyGoogleMapsTxt: " + WString::tr("lrm-copy-google-maps").jsStringLiteral() +
+    ", copyBingMapsTxt: " + WString::tr("lrm-copy-bing-maps").jsStringLiteral() +
+    ", copyUrlSuccessTxt: " + WString::tr("lrm-copy-url-success").jsStringLiteral() +
+    ", copyUrlFailTxt: " + WString::tr("lrm-copy-url-fail").jsStringLiteral() +
+    ", copyUrlNoGpsTxt: " + WString::tr("lrm-copy-url-no-gps").jsStringLiteral() +
   "}";
   
   setJavaScriptMember( "map", "new LeafletRadMap(" + m_map_holder->jsRef() + "," + options + ");");
@@ -700,7 +701,7 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
         {
           const double peak_energy = peak->mean();
           if( (peak_energy < effective_lower_energy.value()) || (peak_energy > effective_upper_energy.value()) )
-            break;
+            continue;
 
           if( peak->gausPeak() )
           {
@@ -913,7 +914,8 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
       sample_json["spd"] = std::round( 100.0 * speed_sum / speed_weight ) / 100.0;
     
     // For single sample, use the sample number directly
-    // For multiple samples, use the first sample number as representative and add samples array
+    // For multiple samples, use the first sample number as representative, and add the samples both as text to display, and
+    //  as an array of all their numbers
     if( sample_set.size() == 1 )
     {
       sample_json["sample"] = *sample_set.begin();
@@ -922,6 +924,10 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
     {
       sample_json["sample"] = *sample_set.begin(); // Use first sample as representative
       sample_json["samples"] = WString::fromUTF8( SpecUtils::sequencesToBriefString(sample_set) );
+      Wt::Json::Array all_samples;
+      for( const int sample : sample_set )
+        all_samples.push_back( sample );
+      sample_json["allSamples"] = all_samples;
     }
     
     samplesData.push_back( sample_json );

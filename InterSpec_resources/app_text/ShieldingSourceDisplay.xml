@@ -351,6 +351,7 @@
   <message id="ssd-err-opening-import-model">Error opening uploaded Source Shielding Fit Model: {1}</message>
   <message id="ssd-import-model-window-title">Import Source Shielding XML Model</message>
   <message id="ssd-err-opening-db-model">Error opening Source Shielding Fit Model from database: {1}</message>
+  <message id="ssd-warn-fractions-scaled">The {1} nuclide fractions saved for the shielding '{2}' add up to {3}% of its {1}, because earlier versions of InterSpec used them as fractions of the whole material. They have been scaled to add up to 100%, so activities will be lower than when this was saved.</message>
   <message id="ssd-err-loading-model">Unable to load selected model - sorry :(</message>
   <message id="ssd-prev-saved-window-title">Previously Saved Models</message>
   <message id="ssd-models-prev-for-fore">Models Previously used with this foreground:</message>

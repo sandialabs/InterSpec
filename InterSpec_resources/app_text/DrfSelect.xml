@@ -106,6 +106,7 @@
   <message id="dsi-building">Building the detector response...</message>
   <message id="dsi-need-diameter">Enter the detector diameter.</message>
   <message id="dsi-need-distance">Enter the source-to-detector-face distance the efficiencies are for.</message>
+  <message id="dsi-bad-setback">The setback is not a valid distance (e.g. 0.5 cm); correct it, or leave it blank.</message>
   <message id="dsi-geometry-only">This file describes the detector, but not its efficiency; characterize it with Monte Carlo to use it.</message>
   <message id="dsi-parse-error">Could not use '{1}' as a detector efficiency file: {2}</message>
   <message id="dsi-build-error">Could not create the detector response: {1}</message>
@@ -263,6 +264,10 @@
   <message id="dsl-f-err-coefs">These are not a list of numbers.</message>
   <message id="dsl-f-err-eval">The efficiency at 662 keV is not a positive number; check the formula and the energy units.</message>
   <message id="dsl-f-err-energy">The energy range must be numbers in keV.</message>
+  <message id="dsl-f-err-range">The highest valid energy must be given, and be above the lowest.</message>
+  <message id="dsl-f-err-cell">The pasted text has “{1}” where a positive number (the size of the detector, a distance, or an energy) is expected.</message>
+  <message id="dsl-f-err-row">The numbers before the energy unit (keV or MeV) do not match the cells for the size of the detector, the distances, and the energies.  Paste the complete row with its blank cells, or only the unit and the coefficients.</message>
+  <message id="dsl-f-err-several">The text is for more than one detector.  Paste only one row, or one column, at a time.</message>
   <message id="dsl-f-err-setback">The setback must be a distance, like “0.5 cm”.</message>
   <message id="dsl-f-units">Energy x is in</message>
   <message id="dsl-f-diam">Crystal diameter</message>

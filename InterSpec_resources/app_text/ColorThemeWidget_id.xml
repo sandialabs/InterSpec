@@ -76,7 +76,7 @@
   <message id="ctwidget-time-background">Latar Belakang Grafik Waktu</message>
   <message id="ctwidget-time-background-desc">Warna latar belakang untuk grafik waktu</message>
   <message id="ctwidget-time-margins">Margin Grafik Waktu</message>
-  <message id="ctwidget-time-margins-desc">Warna untuk margin grafik spektrum</message>
+  <message id="ctwidget-time-margins-desc">Warna untuk margin grafik waktu</message>
   <message id="ctwidget-same-as-background">Sama dengan latar belakang</message>
   <message id="ctwidget-time-text">Teks Grafik Waktu</message>
   <message id="ctwidget-time-text-desc">Warna teks untuk grafik waktu (label sumbu x dan y)</message>

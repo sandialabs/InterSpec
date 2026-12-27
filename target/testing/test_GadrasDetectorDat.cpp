@@ -206,6 +206,41 @@ BOOST_AUTO_TEST_CASE( test_parse_xml_czt_scientific )
 }
 
 
+/** "NaN" is zero, as in the text format, and so is a number too small for a float; other text that is not a usable
+ number is refused, rather than guessed at.
+ */
+BOOST_AUTO_TEST_CASE( test_parse_xml_nan )
+{
+  ifstream input( dat_path( "Detective_X_xml" ).c_str(), ios::in | ios::binary );
+  BOOST_REQUIRE( input.is_open() );
+  stringstream original;
+  original << input.rdbuf();
+
+  // Reads the file with another value for the clutter
+  const auto with_clutter = [&original]( const string &value ) -> GadrasDetectorDat {
+    string xml = original.str();
+    const size_t pos = xml.find( "<value>", xml.find( "<clutter>" ) ) + 7;
+    xml.replace( pos, xml.find( "</value>", pos ) - pos, value );
+    stringstream strm( xml );
+    return GadrasDetectorDat::fromStream( strm );
+  };
+
+  const GadrasDetectorDat expected = load( "Detective_X_xml" );
+  BOOST_CHECK_CLOSE( with_clutter( "1.25" ).value( 22 ), 1.25, 1.0e-6 );
+  for( const char * const zero : { "NaN", "nan", "1.0E-42", "0" } )
+  {
+    GadrasDetectorDat dat;
+    BOOST_REQUIRE_NO_THROW( dat = with_clutter( zero ) );
+    BOOST_CHECK_SMALL( dat.value( 22 ), 1.0e-37f );
+    BOOST_CHECK_EQUAL( dat.length(), expected.length() );
+    BOOST_CHECK_EQUAL( dat.resFWHM661(), expected.resFWHM661() );
+  }
+
+  for( const char * const bad : { "Infinity", "1e39", "none" } )
+    BOOST_CHECK_THROW( with_clutter( bad ), std::exception );
+}
+
+
 BOOST_AUTO_TEST_CASE( test_equivalent_diameter )
 {
   const GadrasDetectorDat dat = load( "NaI_3x3_text" );
@@ -1444,6 +1479,29 @@ BOOST_AUTO_TEST_CASE( test_generic_attenuator_name_round_trip )
   BOOST_CHECK_CLOSE( an, 13.0, 0.1 );
   BOOST_CHECK( CeeLoUtils::parseGenericAttenuatorName( "AN = 26  AD = 2.5 g/cm2", an, ad ) );
   BOOST_CHECK_CLOSE( ad, 2.5, 0.1 );
+  BOOST_CHECK( CeeLoUtils::parseGenericAttenuatorName( " Titanium window an=22,ad=1.5e-1G/CM^2 ", an, ad ) );
+  BOOST_CHECK_CLOSE( an, 22.0, 1.0E-9 );
+  BOOST_CHECK_CLOSE( ad, 0.15, 1.0E-9 );
+
+  // A unit other than g/cm2 is converted
+  for( const char *text : { "AN=13, AD=270 mg/cm2", "AN=13, AD=270mg / cm^2", "AN=13, AD=2.7 kg/m2",
+                            "AN=13, AD=0.27 g/cm\xC2\xB2" } )
+  {
+    BOOST_CHECK_MESSAGE( CeeLoUtils::parseGenericAttenuatorName( text, an, ad ), text );
+    BOOST_CHECK_CLOSE( an, 13.0, 1.0E-9 );
+    BOOST_CHECK_CLOSE( ad, 0.27, 1.0E-9 );
+  }
+
+  // ...or, like anything else after the number, refused, rather than ignored
+  an = ad = -1.0;
+  for( const char *text : { "AN=13, AD=270 lb/ft2", "AN=13, AD=0.27 g/cm3", "AN=13, AD=0.27 cm", "AN=13, AD=1,5 g/cm2",
+                            "AN=13,5, AD=2", "AN=13, AD=1 5 g/cm2", "AN=13, AD=1.2.3", "AN=13, AD=", "AN 13, AD=2", "AN=13, AD 2", "AN=13" } )
+  {
+    BOOST_CHECK_MESSAGE( !CeeLoUtils::parseGenericAttenuatorName( text, an, ad ),
+                         "'" << text << "' was read as AN=" << an << ", AD=" << ad );
+  }
+  BOOST_CHECK_EQUAL( an, -1.0 );
+  BOOST_CHECK_EQUAL( ad, -1.0 );
 
   // ...and must NOT swallow ordinary material names, which fall through to the
   //  MaterialDB lookup.

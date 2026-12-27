@@ -28,14 +28,18 @@
 #include <memory>
 #include <variant>
 #include <iostream>
+#include <algorithm>
 
 #define BOOST_TEST_MODULE LlmApiProtocol_suite
 #include <boost/test/included/unit_test.hpp>
 
 #include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
+#include "SpecUtils/StringAlgo.h"
+
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/LlmApiProtocol.h"
+#include "InterSpec/LlmConversationHistory.h"
 
 using namespace std;
 using json = nlohmann::json;
@@ -635,3 +639,404 @@ BOOST_AUTO_TEST_CASE( ParseResponseCost )
     BOOST_CHECK_CLOSE( parsed.cost.value(), 0.5, 1.0E-9 );
   }
 }//ParseResponseCost
+
+
+// If a reply was ended by a length limit, its last tool call may be missing part of its arguments.
+BOOST_AUTO_TEST_CASE( CutOffReplies )
+{
+  struct Example{ ApiFormat format; bool cutOff; vector<bool> callsCutOff; const char *response; };
+  const vector<Example> examples{
+    { ApiFormat::OpenAiChat, false, {false, false},
+      R"({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+           {"id":"a","function":{"name":"x","arguments":"{\"energy\": 14"}},{"id":"b","function":{"name":"x","arguments":""}}]}}]})" },
+    { ApiFormat::OpenAiChat, true, {false, true},
+      R"({"choices":[{"finish_reason":"length","message":{"tool_calls":[
+           {"id":"a","function":{"name":"x","arguments":""}},{"id":"b","function":{"name":"x","arguments":"{\"energy\": 14"}}]}}]})" },
+    { ApiFormat::OpenAiChat, true, {false},
+      R"({"choices":[{"finish_reason":"length","message":{"tool_calls":[{"id":"a","function":{"name":"x","arguments":"{\"energy\": 14}"}}]}}]})" },
+    { ApiFormat::OpenAiChat, true, {}, R"({"choices":[{"finish_reason":"length","message":{"content":"The peaks are"}}]})" },
+    { ApiFormat::OpenAiChat, false, {}, R"({"choices":[{"finish_reason":null,"message":{"content":"The peaks are"}}]})" },
+    { ApiFormat::Anthropic, false, {false},
+      R"({"stop_reason":"tool_use","content":[{"type":"tool_use","id":"a","name":"x","input":{"energy":14}}]})" },
+    { ApiFormat::Anthropic, true, {false, true},
+      R"({"stop_reason":"max_tokens","content":[{"type":"tool_use","id":"a","name":"x","input":{}},{"type":"tool_use","id":"b","name":"x","input":{"energy":14}}]})" },
+    { ApiFormat::Anthropic, true, {false},
+      R"({"stop_reason":"max_tokens","content":[{"type":"tool_use","id":"a","name":"x","input":{"energy":14}},{"type":"text","text":"Now"}]})" },
+    { ApiFormat::OpenAiResponses, false, {false},
+      R"({"status":"completed","output":[{"type":"function_call","call_id":"a","name":"x","arguments":"{\"energy\": 14}"}]})" },
+    { ApiFormat::OpenAiResponses, true, {true},
+      R"({"status":"incomplete","output":[{"type":"function_call","call_id":"a","name":"x","arguments":"{\"energy\": 14"}]})" }
+  };
+  for( const Example &example : examples )
+  {
+    BOOST_TEST_CONTEXT( example.response )
+    {
+      const ParsedLlmResponse parsed = LlmApiProtocol::create( example.format )->parseResponse( json::parse( example.response ) );
+      BOOST_CHECK_EQUAL( parsed.cutOff, example.cutOff );
+      BOOST_REQUIRE_EQUAL( parsed.toolCalls.size(), example.callsCutOff.size() );
+      for( size_t i = 0; i < parsed.toolCalls.size(); ++i )
+        BOOST_CHECK_EQUAL( parsed.toolCalls[i].cutOff, example.callsCutOff[i] );
+    }
+  }//for( const Example &example : examples )
+}//CutOffReplies
+
+
+// What the LLM wrote along with a tool call goes back to it ahead of the call, in each format.
+BOOST_AUTO_TEST_CASE( TextAlongWithToolCall )
+{
+  for( const bool with_thinking : { false, true } )
+  {
+    for( const string text : { "Cs137 is confirmed; checking K40.", "" } )
+    {
+      LlmConversationHistory history;
+      const shared_ptr<LlmInteraction> convo = history.addUserMessageToMainConversation( "Identify it" );
+      const shared_ptr<LlmToolRequest> request = history.addToolCalls( { LlmToolCall( "get_peaks", "call_1", json::object() ) },
+                                                                       "", convo, nullopt, text );
+      BOOST_REQUIRE( request );
+      if( with_thinking )
+      {
+        request->setThinkingContent( "Hmm." );
+        request->setThinkingSignature( "sig" );
+      }
+      history.addToolResults( { LlmToolCall( "get_peaks", "call_1", json::object() ) }, "", convo );
+
+      const auto serialized = [&convo]( const ApiFormat format ) -> json {
+        return LlmApiProtocol::create( format )->serializeConversations( { convo } );
+      };
+      const json text_block = { {"type", "text"}, {"text", text} };
+      const auto check_blocks = [&]( const json &blocks ){
+        vector<string> types, expected;
+        for( const json &block : blocks )
+          types.push_back( block.value( "type", "" ) );
+        if( with_thinking )
+          expected.push_back( "thinking" );
+        if( !text.empty() )
+          expected.push_back( "text" );
+        expected.push_back( "tool_use" );
+        BOOST_CHECK( types == expected );
+        BOOST_CHECK_EQUAL( std::count( begin(blocks), end(blocks), text_block ), text.empty() ? 0 : 1 );
+      };
+
+      // The signature is from Anthropic's API, so the thinking is not sent to the others.
+      const json chat = serialized( ApiFormat::OpenAiChat );
+      BOOST_REQUIRE_EQUAL( chat.size(), 3 );
+      BOOST_CHECK_EQUAL( chat[1]["content"], text.empty() ? json() : json( text ) );
+      BOOST_CHECK_EQUAL( chat[1]["tool_calls"].size(), 1 );
+
+      const json anthropic = serialized( ApiFormat::Anthropic );
+      BOOST_REQUIRE_EQUAL( anthropic.size(), 3 );
+      check_blocks( anthropic[1]["content"] );
+
+      const json responses = serialized( ApiFormat::OpenAiResponses );
+      BOOST_REQUIRE_EQUAL( responses.size(), text.empty() ? 3 : 4 );
+      if( !text.empty() )
+        BOOST_CHECK_EQUAL( responses[1], json({ {"role", "assistant"}, {"content", text} }) );
+      BOOST_CHECK_EQUAL( responses[responses.size() - 2].value( "type", "" ), "function_call" );
+    }//for( const string text : ... )
+  }//for( const bool with_thinking : { false, true } )
+}//TextAlongWithToolCall
+
+
+// A null, or anything else that is not a string, where there should be a string must not lose the rest of the reply.
+BOOST_AUTO_TEST_CASE( NullsInResponse )
+{
+  const pair<ApiFormat,const char *> examples[] = {
+    { ApiFormat::OpenAiChat,
+      R"({"choices":[{"message":{"content":"hi","tool_calls":[{"id":null,"type":null,"function":{"name":"get_peaks","arguments":"{}"}}]}}]})" },
+    { ApiFormat::OpenAiChat,
+      R"({"choices":[{"message":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"Hmm"}]},{"type":"text","text":"hi"},
+          {"type":"text","text":null}],"reasoning_details":[{"type":null}],"tool_calls":[{"function":{"name":"get_peaks","arguments":"{}"}}]}}]})" },
+    { ApiFormat::Anthropic,
+      R"({"model":null,"stop_reason":null,"content":[{"type":"thinking","thinking":null,"signature":null},{"type":"text","text":"hi"},{"type":"text","text":null},
+          {"type":"tool_use","id":null,"name":"get_peaks","input":{}}]})" },
+    { ApiFormat::OpenAiResponses,
+      R"({"status":null,"output":[{"type":null},{"type":"message","content":[{"type":"output_text","text":"hi"},{"type":"output_text","text":null}]},
+          {"type":"function_call","call_id":null,"name":"get_peaks","arguments":"{}"}]})" }
+  };
+  for( const auto &[format, response] : examples )
+  {
+    BOOST_TEST_CONTEXT( response )
+    {
+      ParsedLlmResponse parsed;
+      BOOST_REQUIRE_NO_THROW( parsed = LlmApiProtocol::create( format )->parseResponse( json::parse( response ) ) );
+      BOOST_CHECK_EQUAL( parsed.content, "hi" );
+      BOOST_CHECK_EQUAL( parsed.stopReason, "" );
+      BOOST_REQUIRE_EQUAL( parsed.toolCalls.size(), 1 );
+      BOOST_CHECK_EQUAL( parsed.toolCalls[0].id, "" );
+      BOOST_CHECK_EQUAL( parsed.toolCalls[0].name, "get_peaks" );
+      BOOST_CHECK_EQUAL( parsed.toolCalls[0].argsRaw, "{}" );
+    }
+  }//for( loop over examples )
+}//NullsInResponse
+
+
+// The arguments of a tool call should be a string of JSON, but some servers give the JSON itself.
+BOOST_AUTO_TEST_CASE( ToolArgumentsNotString )
+{
+  const json args = { {"specType", "Background"} };
+  for( const bool as_string : { true, false } )
+  {
+    for( const ApiFormat format : { ApiFormat::OpenAiChat, ApiFormat::OpenAiResponses } )
+    {
+      json call = { {"name", "get_peaks"} };
+      call["arguments"] = as_string ? json( args.dump() ) : args;
+
+      json response;
+      if( format == ApiFormat::OpenAiChat )
+      {
+        response["choices"][0]["message"]["tool_calls"][0] = { {"id", "a"}, {"function", call} };
+      }else
+      {
+        call["type"] = "function_call";
+        response["output"][0] = call;
+      }
+
+      const ParsedLlmResponse parsed = LlmApiProtocol::create( format )->parseResponse( response );
+      BOOST_REQUIRE_EQUAL( parsed.toolCalls.size(), 1 );
+      BOOST_CHECK_EQUAL( parsed.toolCalls[0].argsRaw, args.dump() );
+    }//for( loop over formats )
+  }//for( const bool as_string : { true, false } )
+
+  // Null is the same as no arguments
+  const ParsedLlmResponse parsed = LlmApiProtocol::create( ApiFormat::OpenAiChat )->parseResponse( json::parse(
+    R"({"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"get_peaks","arguments":null}}]}}]})" ) );
+  BOOST_REQUIRE_EQUAL( parsed.toolCalls.size(), 1 );
+  BOOST_CHECK_EQUAL( parsed.toolCalls[0].argsRaw, "" );
+}//ToolArgumentsNotString
+
+
+BOOST_AUTO_TEST_CASE( TokenCountRange )
+{
+  const vector<pair<string,optional<size_t>>> examples{ {"0", 0}, {"1234", 1234}, {"1234.0", 1234}, {"1e30", nullopt},
+                    {"-1e30", nullopt}, {"-5", nullopt}, {"18446744073709551615", nullopt}, {"null", nullopt}, {"\"12\"", nullopt} };
+  for( const auto &[text, expected] : examples )
+  {
+    const ParsedLlmResponse parsed = LlmApiProtocol::create( ApiFormat::OpenAiChat )->parseResponse(
+                                                  json::parse( "{\"usage\":{\"prompt_tokens\":" + text + "}}" ) );
+    BOOST_CHECK_MESSAGE( parsed.promptTokens == expected, text );
+  }
+}//TokenCountRange
+
+
+// All the thinking of a turn has to be sent back to Claude with the results of its tool calls, unchanged.
+BOOST_AUTO_TEST_CASE( AnthropicThinkingSentBack )
+{
+  const unique_ptr<const LlmApiProtocol> anthropic = LlmApiProtocol::create( ApiFormat::Anthropic );
+
+  const json text = json::parse( R"({"type":"thinking","thinking":"Hmm.","signature":"SIG1"})" );
+  const json text2 = json::parse( R"({"type":"thinking","thinking":"Aha.","signature":"SIG2"})" );
+  const json no_text = json::parse( R"({"type":"thinking","thinking":"","signature":"SIG3"})" );
+  const json redacted = json::parse( R"({"type":"redacted_thinking","data":"abc"})" );
+  const json cut_off = json::parse( R"({"type":"thinking","thinking":"Hm","signature":""})" );
+
+  struct Example{ string model; json thinking, sent; string shown; };
+  const vector<Example> examples{
+    { "claude-opus-4-6",            json::array({ text }),                    json::array({ text }),                    "Hmm." },
+    { "claude-opus-4-8",            json::array({ no_text }),                 json::array({ no_text }),                 "" },
+    { "claude-sonnet-4-6",          json::array({ redacted }),                json::array({ redacted }),                "" },
+    { "claude-haiku-4-5-20251001",  json::array({ text, text2 }),             json::array({ text, text2 }),             "Hmm.\n\nAha." },
+    { "claude-opus-5",              json::array({ text, redacted, no_text }), json::array({ text, redacted, no_text }), "Hmm." },
+    { "claude-opus-4-6",            json::array({ text, cut_off }),           json::array({ text }),                    "Hmm.\n\nHm" },
+    { "claude-opus-4-6",            json::array({ cut_off }),                 json::array(),                            "Hm" },
+    { "",                           json::array({ no_text }),                 json::array({ no_text }),                 "" },
+
+    // These reject their thinking if anything before it changed, which it can have, so none is sent back.
+    { "claude-opus-5-5",            json::array({ no_text }),                 json::array(),                            "" },
+    { "anthropic/claude-opus-5.6",  json::array({ no_text, text }),           json::array(),                            "Hmm." },
+    { "claude-haiku-5-5",           json::array({ text }),                    json::array(),                            "Hmm." },
+    { "claude-fable-5-1",           json::array({ no_text }),                 json::array(),                            "" },
+    { "claude-fable-5",             json::array({ no_text }),                 json::array({ no_text }),                 "" }
+  };
+
+  for( const Example &example : examples )
+  {
+    BOOST_TEST_CONTEXT( example.model << ": " << example.thinking )
+    {
+      json response = { {"model", example.model}, {"stop_reason", "tool_use"}, {"content", example.thinking} };
+      response["content"].push_back( { {"type", "tool_use"}, {"id", "a"}, {"name", "get_peaks"}, {"input", json::object()} } );
+      const ParsedLlmResponse parsed = anthropic->parseResponse( response );
+      BOOST_CHECK_EQUAL( parsed.thinkingContent, example.shown );
+
+      const auto set_thinking = [&parsed]( LlmInteractionTurn &turn ){
+        turn.setThinkingContent( parsed.thinkingContent );
+        turn.setThinkingSignature( parsed.thinkingSignature );
+        turn.setReasoningDetails( parsed.reasoningDetails );
+      };
+
+      LlmConversationHistory history;
+      const shared_ptr<LlmInteraction> convo = history.addUserMessageToMainConversation( "Identify it" );
+      const LlmToolCall call( "get_peaks", "a", json::object() );
+      const shared_ptr<LlmToolRequest> request = history.addToolCalls( { call }, "", convo );
+      BOOST_REQUIRE( request );
+      set_thinking( *request );
+      history.addToolResults( { call }, "", convo );
+
+      const json messages = anthropic->serializeConversations( { convo } );
+      BOOST_REQUIRE_EQUAL( messages.size(), 3 );
+      json sent = messages[1]["content"];
+      BOOST_REQUIRE( sent.is_array() && !sent.empty() );
+      BOOST_CHECK_EQUAL( sent.back()["type"], "tool_use" );
+      sent.erase( sent.size() - 1 );
+      BOOST_CHECK_EQUAL( sent, example.sent );
+
+      // And the same for an answer
+      const shared_ptr<LlmInteractionTurn> answer = history.addAssistantMessageWithThinking( "Cs137", parsed.thinkingContent, "", convo );
+      BOOST_REQUIRE( answer );
+      set_thinking( *answer );
+      json expected = example.sent;
+      expected.push_back( { {"type", "text"}, {"text", "Cs137"} } );
+      const json answer_sent = anthropic->serializeConversations( { convo } ).back()["content"];
+      BOOST_CHECK_EQUAL( answer_sent, (example.sent.empty() ? json( "Cs137" ) : expected) );
+    }
+  }//for( const Example &example : examples )
+}//AnthropicThinkingSentBack
+
+
+// A saved conversation can be continued with another API, which would reject the reasoning of the first one.
+BOOST_AUTO_TEST_CASE( ReasoningOfOtherApiNotSent )
+{
+  const string thinking = R"([{"type":"thinking","thinking":"","signature":"SIG"}])";
+  const string details = R"([{"type":"reasoning.text","text":"Hmm."}])";
+  const string items = R"([{"type":"reasoning","id":"rs_1","encrypted_content":"abc"}])";
+
+  const auto sent = []( const ApiFormat format, const string &reasoning ) -> string {
+    LlmConversationHistory history;
+    const shared_ptr<LlmInteraction> convo = history.addUserMessageToMainConversation( "Identify it" );
+    const LlmToolCall call( "get_peaks", "a", json::object() );
+    history.addToolCalls( { call }, "", convo )->setReasoningDetails( reasoning );
+    history.addToolResults( { call }, "", convo );
+    return LlmApiProtocol::create( format )->serializeConversations( { convo } ).dump();
+  };
+
+  for( const ApiFormat format : { ApiFormat::OpenAiChat, ApiFormat::OpenAiResponses, ApiFormat::Anthropic } )
+  {
+    const string none = sent( format, "" );
+    BOOST_CHECK_EQUAL( sent( format, thinking ) != none, format == ApiFormat::Anthropic );
+    BOOST_CHECK_EQUAL( sent( format, items ) != none, format != ApiFormat::Anthropic );
+    BOOST_CHECK_EQUAL( sent( format, details ) != none, format == ApiFormat::OpenAiChat );
+  }
+}//ReasoningOfOtherApiNotSent
+
+
+// Mistral gives the thinking of its reasoning models as a list of texts.
+BOOST_AUTO_TEST_CASE( ThinkingGivenAsList )
+{
+  const ParsedLlmResponse parsed = LlmApiProtocol::create( ApiFormat::OpenAiChat )->parseResponse( json::parse(
+    R"({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[
+         {"type":"thinking","thinking":[{"type":"text","text":"661.7 keV is "},{"type":"text","text":"a Cs137 line."}]},
+         {"type":"text","text":"It is Cs137."}]}}]})" ) );
+  BOOST_CHECK_EQUAL( parsed.content, "It is Cs137." );
+  BOOST_CHECK_EQUAL( parsed.thinkingContent, "661.7 keV is a Cs137 line." );
+}//ThinkingGivenAsList
+
+
+// Thinking that an API of the OpenAI chat format gives with a signature goes back to it, unchanged, and not to another API.
+BOOST_AUTO_TEST_CASE( ChatThinkingSentBack )
+{
+  const json hmm = json::parse( R"({"type":"thinking","thinking":"Hmm.","signature":"SIG1"})" );
+  const json aha = json::parse( R"({"type":"thinking","thinking":"Aha.","signature":"SIG2"})" );
+  const json unsigned_block = json::parse( R"({"type":"thinking","thinking":"Hmm."})" );
+  const json text = { {"type", "text"}, {"text", "Let me look."} };
+  const json call = json::parse( R"({"id":"a","type":"function","function":{"name":"get_peaks","arguments":"{}"}})" );
+
+  struct Example{ json thinking, sent; string shown, signature; };
+  const vector<Example> examples{
+    { json::array( { hmm } ),            json::array( { hmm, text } ),      "Hmm.",         "SIG1" },
+    { json::array( { hmm, aha } ),       json::array( { hmm, aha, text } ), "Hmm.\n\nAha.", "" },
+    { json::array( { unsigned_block } ), json( "Let me look." ),            "Hmm.",         "" }
+  };
+  for( const Example &example : examples )
+  {
+    BOOST_TEST_CONTEXT( example.thinking )
+    {
+      json message = { {"content", example.thinking}, {"tool_calls", json::array( { call } )} };
+      message["content"].push_back( text );
+      const ParsedLlmResponse parsed = LlmApiProtocol::create( ApiFormat::OpenAiChat )->parseResponse(
+                                                json{ {"choices", json::array( { json{ {"message", message} } } )} } );
+      BOOST_CHECK_EQUAL( parsed.thinkingContent, example.shown );
+      BOOST_CHECK_EQUAL( parsed.thinkingSignature, example.signature );
+
+      LlmConversationHistory history;
+      const shared_ptr<LlmInteraction> convo = history.addUserMessageToMainConversation( "Identify it" );
+      const LlmToolCall tool_call( "get_peaks", "a", json::object() );
+      const shared_ptr<LlmToolRequest> request = history.addToolCalls( { tool_call }, "", convo, nullopt, parsed.content );
+      BOOST_REQUIRE( request );
+      request->setReasoningDetails( parsed.reasoningDetails );
+      history.addToolResults( { tool_call }, "", convo );
+
+      const auto sent = [&convo]( const ApiFormat format ) -> json {
+        return LlmApiProtocol::create( format )->serializeConversations( { convo } );
+      };
+      const json messages = sent( ApiFormat::OpenAiChat );
+      BOOST_REQUIRE_EQUAL( messages.size(), 3 );
+      BOOST_CHECK_EQUAL( messages[1]["content"], example.sent );
+      BOOST_CHECK_EQUAL( messages[1]["tool_calls"], json::array( { call } ) );
+      BOOST_CHECK( !messages[1].contains( "reasoning_details" ) );
+      BOOST_CHECK( !SpecUtils::contains( sent( ApiFormat::Anthropic ).dump(), "thinking" ) );
+      BOOST_CHECK( !SpecUtils::contains( sent( ApiFormat::OpenAiResponses ).dump(), "thinking" ) );
+    }
+  }//for( const Example &example : examples )
+}//ChatThinkingSentBack
+
+
+// An entry of a list that is not an object must not lose the rest of the reply.
+BOOST_AUTO_TEST_CASE( ListEntriesNotObjects )
+{
+  const pair<ApiFormat,const char *> examples[] = {
+    { ApiFormat::OpenAiChat, R"({"choices":[{"message":{"content":"hi","tool_calls":[null]}}]})" },
+    { ApiFormat::OpenAiChat, R"({"choices":[{"message":{"content":[null,{"type":"text","text":"hi"}]}}]})" },
+    { ApiFormat::OpenAiChat, R"({"choices":[{"message":{"content":["hi"]}}]})" },
+    { ApiFormat::OpenAiChat, R"({"message":"hi","tool_calls":[null]})" },
+    { ApiFormat::Anthropic, R"({"content":[null,{"type":"text","text":"hi"}]})" },
+    { ApiFormat::Anthropic, R"({"content":["hi"]})" },
+    { ApiFormat::Anthropic, R"({"stop_reason":"max_tokens","content":[{"type":"text","text":"hi"},null]})" },
+    { ApiFormat::OpenAiResponses, R"({"output":[null,{"type":"message","content":[null,{"type":"output_text","text":"hi"}]}]})" }
+  };
+  for( const auto &[format, response] : examples )
+  {
+    BOOST_TEST_CONTEXT( response )
+    {
+      ParsedLlmResponse parsed;
+      BOOST_CHECK_NO_THROW( parsed = LlmApiProtocol::create( format )->parseResponse( json::parse( response ) ) );
+      BOOST_CHECK_EQUAL( parsed.content, "hi" );
+      BOOST_CHECK( parsed.toolCalls.empty() );
+    }
+  }//for( loop over examples )
+}//ListEntriesNotObjects
+
+
+// A conversation that Claude thought in, saved, and continued with an OpenAI-compatible API: a result of a tool (role
+//  "tool") has to follow an assistant message with that call in its "tool_calls", and content can only be of known types.
+BOOST_AUTO_TEST_CASE( ClaudeConversationSentToOpenAiChat )
+{
+  const ParsedLlmResponse parsed = LlmApiProtocol::create( ApiFormat::Anthropic )->parseResponse( json::parse(
+    R"({"model":"claude-opus-4-6","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"Hmm.","signature":"SIG"},
+         {"type":"text","text":"Let me look."},{"type":"tool_use","id":"toolu_1","name":"get_peaks","input":{"specType":"Foreground"}}]})" ) );
+  BOOST_REQUIRE_EQUAL( parsed.toolCalls.size(), 1 );
+
+  LlmConversationHistory history;
+  const shared_ptr<LlmInteraction> convo = history.addUserMessageToMainConversation( "Identify it" );
+  const LlmToolCall call( parsed.toolCalls[0].name, parsed.toolCalls[0].id, json::parse( parsed.toolCalls[0].argsRaw ) );
+  const shared_ptr<LlmToolRequest> request = history.addToolCalls( { call }, "", convo, nullopt, parsed.content );
+  BOOST_REQUIRE( request );
+  request->setThinkingContent( parsed.thinkingContent );
+  request->setThinkingSignature( parsed.thinkingSignature );
+  request->setReasoningDetails( parsed.reasoningDetails );
+  history.addToolResults( { call }, "", convo );
+  const shared_ptr<LlmInteractionTurn> answer = history.addAssistantMessageWithThinking( "Cs137", "Aha.", "", convo );
+  BOOST_REQUIRE( answer );
+  answer->setThinkingSignature( "SIG2" );
+
+  const json messages = LlmApiProtocol::create( ApiFormat::OpenAiChat )->serializeConversations( { convo } );
+  BOOST_TEST_MESSAGE( messages.dump( 2 ) );
+  BOOST_REQUIRE_EQUAL( messages.size(), 4 );
+  BOOST_CHECK( messages[1].contains( "tool_calls" ) && (messages[1]["tool_calls"].size() == 1)
+               && (messages[1]["tool_calls"][0]["id"] == messages[2]["tool_call_id"]) );
+  for( const json &message : messages )
+  {
+    if( !message["content"].is_array() )
+      continue;
+    for( const json &block : message["content"] )
+      BOOST_CHECK_MESSAGE( block["type"] == "text", block.dump() );
+  }
+}//ClaudeConversationSentToOpenAiChat

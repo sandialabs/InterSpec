@@ -95,6 +95,9 @@ public:
   
   static const char *to_str( const AddUncert val );
   
+  /** The fractional uncertainty a choice stands for (e.g., 0.01 for `OnePercent`). */
+  static double add_uncert_value( const AddUncert val );
+  
 public:
   RelActAutoGui( InterSpec *viewer );
   
@@ -247,6 +250,8 @@ public:
   void handleFreePeakChange();
   
   void handleAdditionalUncertChanged();
+  /** Removes the choice for the value in #m_other_add_uncert, if there is one. */
+  void removeOtherAddUncert();
   void handleAutoSimplifyChanged();
 
   /** The coarse resolution type of the foreground's detector (from its peak-fit preferences, or
@@ -342,6 +347,11 @@ public:
   void setChartEnergyRange( const double lower_energy, const double upper_energy );
 
   void setCalcOptionsGui( const RelActCalcAuto::Options &options );
+
+  /** Copies the options that there are no inputs for in this GUI; does not include the ones that belong to a nuclide, shield,
+   or curve, as the widgets for these keep them.
+   */
+  static void copyOptionsWithoutInput( const RelActCalcAuto::Options &from, RelActCalcAuto::Options &to );
   
 
   RelActCalcAuto::Options getCalcOptions() const;
@@ -629,7 +639,10 @@ protected:
   
   
   Wt::WComboBox *m_skew_type;
+  /** Has the `AddUncert` choices, and after them, while it is used, one more if the configuration has another value. */
   Wt::WComboBox *m_add_uncert;
+  /** The value of the choice at index `AddUncert::NumAddUncert` of #m_add_uncert, if it has it. */
+  double m_other_add_uncert;
 
   /** Tracks whether m_lorentzian_xrays checkbox should be visible/valid.
    * Similar pattern to m_same_z_age_enabled - needed because isVisible() returns
@@ -638,9 +651,13 @@ protected:
   bool m_lorentzian_xrays_enabled;
   Wt::WCheckBox *m_lorentzian_xrays;
 
-  /** The `RelActCalcAuto::Options::roi_settings` of the loaded options, kept so they are not lost
-   (they are not editable in this GUI). */
-  RelActCalcAuto::Options::RoiSettings m_roi_settings;
+  /** The options that were loaded, for the ones there are no inputs for in this GUI (all else in it is not set); they are
+   kept so the fit uses them, and they are not lost when saving.  \sa copyOptionsWithoutInput
+   */
+  RelActCalcAuto::Options m_options_without_input;
+
+  /** The `RelActCalcAuto::RelActAutoGuiState::description` that was loaded; not shown in this GUI. */
+  std::string m_description;
 
   /** Whether the skew comes from the peak-fit preferences (index 0), or is custom (index 1). */
   Wt::WComboBox *m_skew_source;

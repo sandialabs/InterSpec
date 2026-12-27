@@ -293,10 +293,11 @@
       //  URL argument (that uses an intermediate database to store file location).
       NSLog( @"Will mark the file to open once a session is created" );
       
-      // Use copy to ensure we have a strong reference that outlives this method
-      _fileNeedsOpening = [[NSString alloc] initWithUTF8String:urlcontent.c_str()];
+      if( !_urlsNeedOpening )
+        _urlsNeedOpening = [[NSMutableArray alloc] init];
+      [_urlsNeedOpening addObject: url];
       
-      NSLog( @"Initially fileNeedsOpening %@", _fileNeedsOpening );
+      NSLog( @"urlsNeedOpening %@", _urlsNeedOpening );
     }//if( !app_lock )
     
   }//for( NSURL *url in urls )
@@ -326,7 +327,7 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
 - (void)applicationWillFinishLaunching:(NSNotification *)aNotification
 {
   NSLog(@"applicationWillFinishLaunching");
-  _fileNeedsOpening = nil;
+  _urlsNeedOpening = nil;
   _isServing = NO;
   _UrlServingOn = @"";
   _UrlUniqueId = nil;
@@ -602,8 +603,8 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
   static const std::string argv0 = [[[NSBundle mainBundle] executablePath] UTF8String];
   const char *xml_config_path = "data/config/wt_config_desktop.xml";
 
-  InterSpecServer::start_server( argv0.c_str(), user_data_dir.c_str(),
-                                base_dir.c_str(), xml_config_path, server_port );
+  const int port = InterSpecServer::start_server( argv0.c_str(), user_data_dir.c_str(),
+                                                  base_dir.c_str(), xml_config_path, server_port );
   
   //now we'll wait for the server to start
   std::string url = InterSpecServer::urlBeingServedOn();
@@ -612,6 +613,16 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
   {
     _isServing = NO;
      std::cerr << "Unable to start server!" << std::endl;
+    
+    const std::string msg = InterSpecServer::start_server_error( port ) + "\n\nError code: " + std::to_string( port )
+                            + "\nFolder for your data: " + user_data_dir;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"InterSpec could not start";
+    alert.informativeText = [NSString stringWithUTF8String: msg.c_str()];
+    alert.alertStyle = NSAlertStyleCritical;
+    [alert addButtonWithTitle:@"Quit"];
+    [alert runModal];
+    [NSApp terminate: self];
   }else
   {
     _isServing = YES;
@@ -629,21 +640,24 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
     NSString *actualURL = [NSString stringWithFormat:@"%@?apptoken=%@&primary=yes", _UrlServingOn, _UrlUniqueId];
     
     
-    if( _fileNeedsOpening )
+    // The session opens the first file as it starts; we open the others once it has, see `didFinishNavigation`
+    NSURL *firstUrl = [_urlsNeedOpening firstObject];
+    if( firstUrl )
     {
       NSLog( @"There isa  file that needs opening" );
       NSLog( @"UrlUniqueId %@", _UrlUniqueId );
-      NSLog( @"fileNeedsOpening %@", _fileNeedsOpening );
+      NSLog( @"urlsNeedOpening %@", _urlsNeedOpening );
       
       const std::string session_token = [_UrlUniqueId UTF8String];
-      const std::string file_path = [_fileNeedsOpening UTF8String];
+      const std::string file_path = [firstUrl isFileURL] ? [firstUrl fileSystemRepresentation]
+                                                         : [[firstUrl absoluteString] UTF8String];
       
       InterSpecServer::set_file_to_open_on_load( session_token.c_str(), file_path );
       
       NSLog( @"Have called InterSpecServer::set_file_to_open_on_load" );
       
-      _fileNeedsOpening = nil;
-    }//if( fileNeedsOpening )
+      [_urlsNeedOpening removeObjectAtIndex: 0];
+    }//if( firstUrl )
     
     //Note: this bit of code does not seem to work from the themeChanged notification.
 #ifdef AVAILABLE_MAC_OS_X_VERSION_10_14_AND_LATER   //preproccessor to compile on older macOS
@@ -710,6 +724,13 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
   {
     _sessionRecoveryAttempts = 0; // Reset on successful load
     NSLog(@"Session validated successfully after navigation");
+    
+    if( [_urlsNeedOpening count] )
+    {
+      NSArray<NSURL *> *urls = [NSArray arrayWithArray: _urlsNeedOpening];
+      [_urlsNeedOpening removeAllObjects];
+      [self application: NSApp openURLs: urls];
+    }
   }
   else
   {

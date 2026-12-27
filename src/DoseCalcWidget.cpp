@@ -536,12 +536,10 @@ void DoseCalcWidget::init()
           const unsigned char utf8mu[] = { 0xCE, 0xBC, 0 };
           SpecUtils::ireplace_all( val, "&mu;", (const char *)utf8mu /*"\u03BC"*/ );
           m_activityEnterUnits->addItem( WString::fromUTF8(val) );
+          
+          if( u.second == (useBq ? PhysicalUnits::MBq : PhysicalUnits::microCi) )
+            m_activityEnterUnits->setCurrentIndex( m_activityEnterUnits->count() - 1 );
         }
-        
-        if( useBq )
-          m_activityEnterUnits->setCurrentIndex( 2 ); //MBq
-        else
-          m_activityEnterUnits->setCurrentIndex( 6 ); //uci
         
         m_activityAnswerUnits->addItem( "curies" );
         m_activityAnswerUnits->addItem( "becquerels" );
@@ -771,13 +769,21 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
     if( act_unit_iter == end(parts) )
       return -1;
     
+    // The case matters for "mBq" and "MBq", so only ignore it if that leaves no doubt which unit is meant.
+    int index = -1, num_match = 0;
     for( int i = 0; i < combo->count(); ++i )
     {
-      if( SpecUtils::iequals_ascii( combo->itemText(i).toUTF8(), act_unit_iter->second ) )
+      const string item_txt = combo->itemText(i).toUTF8();
+      if( item_txt == act_unit_iter->second )
         return i;
+      
+      if( SpecUtils::iequals_ascii( item_txt, act_unit_iter->second ) )
+      {
+        index = i;
+        num_match += 1;
+      }
     }
-    assert( 0 );
-    return -1;
+    return (num_match == 1) ? index : -1;
   };//findUnitIndex
   
   const int act_in_unit_index = findUnitIndex( "ACTINUNIT", m_activityEnterUnits );
@@ -1139,16 +1145,12 @@ double DoseCalcWidget::enteredActivity()
     activity *= PhysicalUnits::sm_activityUnitHtmlNameValues.at(unitsInd).second;
   }else
   {
-    const bool hasb = SpecUtils::icontains( activitystr, "b" );
-    const bool hasc = SpecUtils::icontains( activitystr, "c" );
+    activity = PhysicalUnits::stringToActivity( activitystr );  //throws if not exactly one of becquerel or curie
     
-    if( hasb && hasc )
-      throw runtime_error( "Invalid activity string, couldnt determine units" );
-    
-    activity = PhysicalUnits::stringToActivity( activitystr );
-    
+    // Both "becquerel" and "micro" have a 'c' in them
+    const bool is_curie = (SpecUtils::icontains( activitystr, "ci" ) || SpecUtils::icontains( activitystr, "cu" ));
     const PhysicalUnits::UnitNameValuePair &bestunit
-                          = PhysicalUnits::bestActivityUnitHtml( activity, hasc );
+                          = PhysicalUnits::bestActivityUnitHtml( activity, is_curie );
     
     PhysicalUnits::UnitNameValuePairV::const_iterator pos =
          std::find( PhysicalUnits::sm_activityUnitHtmlNameValues.begin(), PhysicalUnits::sm_activityUnitHtmlNameValues.end(), bestunit );

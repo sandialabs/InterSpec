@@ -16,7 +16,7 @@
  To build v1.0.12 with a current toolchain (Xcode 26, CMake 4, Wt 3.7.1 at <prefix>):
    - configure with -DCMAKE_POLICY_VERSION_MINIMUM=3.5 (its pugixml asks for an old CMake), and
      -DCMAKE_CXX_FLAGS="-D_LIBCPP_ENABLE_CXX17_REMOVED_BINARY_FUNCTION -D_LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION"
-     (muparserx uses std::binary_function);
+     (its formula parser uses std::binary_function);
    - in src/ZipArchive.cpp, `ios::streampos` -> `std::streampos`;
    - in the top-level CMakeLists.txt, link InterSpecLib to <prefix>/lib/libwttest.a instead of ${Wt_HTTP_LIBRARY},
      and drop wthttp from ${Wt_LIBRARIES} (`list(FILTER Wt_LIBRARIES EXCLUDE REGEX "wthttp")`), as v1.0.12 always

@@ -177,7 +177,7 @@ protected:
   std::string m_thinkingContent;  // Raw thinking content from LLM (e.g., <think>...</think>)
   std::string m_thinkingSignature;  // Encrypted signature for Claude thinking blocks (must be passed back unmodified)
   std::string m_reasoningContent;   // reasoning_content field (must be passed back during tool calls) - untested with models that require it
-  std::string m_reasoningDetails;   // OpenRouter reasoning_details JSON array (must be passed back unmodified)
+  std::string m_reasoningDetails;   // JSON array of reasoning that must be passed back unmodified; see ParsedLlmResponse::reasoningDetails
   /** For a turn sent to the LLM (InitialRequest, ToolResult, AutoReply): the round-trip time of the
    API request that carried it.  For a ToolCall turn: the wall-clock time to run its tools.  Unset
    for other turns, or until the request/tools have finished.
@@ -196,6 +196,7 @@ public:
 
   Type type() const { return m_type; }
   const std::chrono::system_clock::time_point& timestamp() const { return m_timestamp; }
+  void setTimestamp( const std::chrono::system_clock::time_point &time ) { m_timestamp = time; }
   std::weak_ptr<LlmInteraction> conversation() const { return m_conversation; }
   const std::string& thinkingContent() const { return m_thinkingContent; }
   void setThinkingContent( const std::string &thinking ) { m_thinkingContent = thinking; }
@@ -219,6 +220,7 @@ class LlmInteractionFinalResponse : public LlmInteractionTurn
 {
 protected:
   std::string m_content;
+  bool m_cutOff = false;
 
 public:
   LlmInteractionFinalResponse( const std::string &content, const std::shared_ptr<LlmInteraction> &convo )
@@ -228,6 +230,13 @@ public:
 
   const std::string& content() const { return m_content; }
   void setContent( const std::string &content ) { m_content = content; }
+
+  /** If the response was ended by a limit on its length, so #content may stop part way through. */
+  bool cutOff() const { return m_cutOff; }
+  void setCutOff( const bool cutOff ) { m_cutOff = cutOff; }
+
+  /** What to tell an LLM that is given #content, if it was #cutOff. */
+  static constexpr const char *sm_cut_off_note = "The text was cut off at the limit on the length of a reply, so it is not complete.";
 };//class LlmInteractionFinalResponse
 
 
@@ -236,6 +245,7 @@ class LlmToolRequest : public LlmInteractionTurn
 {
 protected:
   std::vector<LlmToolCall> m_toolCalls;
+  std::string m_content;
 
 public:
   LlmToolRequest( const std::shared_ptr<LlmInteraction> &convo )
@@ -246,6 +256,10 @@ public:
   const std::vector<LlmToolCall>& toolCalls() const { return m_toolCalls; }
   std::vector<LlmToolCall>& toolCalls() { return m_toolCalls; }
   void setToolCalls( std::vector<LlmToolCall> &&calls ) { m_toolCalls = std::move(calls); }
+
+  /** What the LLM wrote along with the calls (e.g., what it found so far); usually empty. */
+  const std::string& content() const { return m_content; }
+  void setContent( const std::string &content ) { m_content = content; }
 };//class LlmToolRequest
 
 
@@ -726,11 +740,14 @@ public:
   std::shared_ptr<LlmInteraction> addUserMessageToMainConversation( const std::string &message,
                                                                      std::vector<LlmToolCall::ImageContent> images );
 
-  /** Add an assistant response with thinking content as a follow-up to the last message */
+  /** Add an assistant response with thinking content as a follow-up to the last message.
+   `cutOff` is if a length limit ended the response; see LlmInteractionFinalResponse::cutOff().
+   */
   std::shared_ptr<LlmInteractionFinalResponse> addAssistantMessageWithThinking(const std::string &message,
                                        const std::string &thinkingContent,
                                        const std::string &rawContent,
-                                       std::shared_ptr<LlmInteraction> conversation );
+                                       std::shared_ptr<LlmInteraction> conversation,
+                                       const bool cutOff = false );
   
   /** Add a system message */
   std::shared_ptr<LlmInteraction> addSystemMessageToMainConversation( const std::string &message );
@@ -739,11 +756,13 @@ public:
 
    This creates a single LlmToolRequest containing all the tool calls.
    `callDuration`, if given (the tools have all run already), is set before the turn is announced.
+   `content` is what the LLM wrote along with the calls.
    */
   std::shared_ptr<LlmToolRequest> addToolCalls( std::vector<LlmToolCall> &&toolCalls,
                                                const std::string &rawResponseContent,
                      const std::shared_ptr<LlmInteraction> &convo,
-                     const std::optional<std::chrono::milliseconds> &callDuration = std::nullopt );
+                     const std::optional<std::chrono::milliseconds> &callDuration = std::nullopt,
+                     const std::string &content = "" );
 
   /** Add tool call results (potentially multiple) as a follow-up to the last message.
 

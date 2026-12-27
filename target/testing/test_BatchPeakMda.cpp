@@ -23,10 +23,14 @@
 
 #include <cmath>
 #include <deque>
+#include <algorithm>
+#include <fstream>
+#include <filesystem>
 #include <memory>
 #include <random>
 #include <string>
 #include <vector>
+#include <filesystem>
 
 #define BOOST_TEST_MODULE BatchPeakMda_suite
 #include <boost/test/included/unit_test.hpp>
@@ -44,9 +48,11 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/BatchPeak.h"
+#include "InterSpec/BatchActivity.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/BatchInfoLog.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/ReactionGamma.h"
 #include "InterSpec/DetectionLimitCalc.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -187,7 +193,9 @@ vector<string> split_csv_line( const string &line )
     // RFC 4180: a quote only opens a quoted field when it immediately follows the delimiter.
     //  A quote preceded by anything else (e.g. a space) is a literal character, and the field is
     //  NOT quoted - which is exactly the mistake this helper exists to catch.
-    if( (c == '"') && (in_quote || current.empty()) )
+    if( in_quote && (c == '"') && ((i + 1) < line.size()) && (line[i + 1] == '"') )
+      current += line[++i];  //two quotes, in a quoted field, are for one
+    else if( (c == '"') && (in_quote || current.empty()) )
       in_quote = !in_quote;
     else if( (c == ',') && !in_quote )
     {
@@ -203,6 +211,73 @@ vector<string> split_csv_line( const string &line )
 
   return fields;
 }//vector<string> split_csv_line( const string & )
+
+
+/** The lines of `text` that are not blank, without spaces at their ends. */
+vector<string> filled_lines( const string &text )
+{
+  vector<string> lines, answer;
+  SpecUtils::split( lines, text, "\n" );
+  for( string &line : lines )
+  {
+    SpecUtils::trim( line );
+    if( !line.empty() )
+      answer.push_back( line );
+  }
+  return answer;
+}//filled_lines(...)
+
+
+/** A copy of a supplied text or CSV template, in an include directory or the calculation log, is rendered with trim_blocks on,
+ while the batch tools render the supplied ones with it off; both must give the same lines. */
+void check_same_lines_with_trimming( const string &filename, const string &batch_text, const nlohmann::json &data )
+{
+  string trimmed;
+  try
+  {
+    inja::Environment env = BatchInfoLog::get_default_inja_env( BatchInfoLog::default_template_dir() );
+    trimmed = env.render_file( filename, data );
+  }catch( std::exception &e )
+  {
+    BOOST_ERROR( "Failed to render '" << filename << "': " << e.what() );
+  }
+
+  const vector<string> expected = filled_lines( batch_text ), lines = filled_lines( trimmed );
+  BOOST_CHECK( expected.size() > 5 );
+  BOOST_TEST_CONTEXT( filename )
+    BOOST_CHECK_EQUAL_COLLECTIONS( begin(lines), end(lines), begin(expected), end(expected) );
+}//check_same_lines_with_trimming(...)
+
+
+/** The template of the README that is in the code block after "Filename: `name`". */
+string readme_template( const string &name )
+{
+  vector<char> contents;
+  SpecUtils::load_file_data( SpecUtils::append_path( BatchInfoLog::default_template_dir(), "README.md" ).c_str(), contents );
+  const string readme( begin(contents), end(contents) );
+  const string start = "```jinja\n";
+  const size_t name_pos = readme.find( "Filename: `" + name + "`" );
+  const size_t start_pos = readme.find( start, name_pos );
+  const size_t end_pos = readme.find( "\n```\n", start_pos );
+  BOOST_REQUIRE_MESSAGE( (name_pos != string::npos) && (start_pos != string::npos) && (end_pos != string::npos), name );
+  return readme.substr( start_pos + start.size(), end_pos + 1 - start_pos - start.size() );
+}//readme_template(...)
+
+
+/** Renders a template of the README like the calculation log does (`trim` is true), or as the batch tools do when given its path. */
+string render_readme_template( const string &name, const nlohmann::json &data, const bool trim )
+{
+  try
+  {
+    inja::Environment env = BatchInfoLog::get_default_inja_env( "" );
+    env.set_trim_blocks( trim );
+    return env.render( readme_template( name ), data );
+  }catch( std::exception &e )
+  {
+    BOOST_ERROR( "Failed to render '" << name << "' of the README: " << e.what() );
+  }
+  return "";
+}//render_readme_template(...)
 
 
 BatchPeak::BatchPeakFitOptions default_options()
@@ -276,7 +351,296 @@ shared_ptr<SpecMeas> sparse_spec_meas( const double area, const double continuum
   answer->cleanup_after_load();
   return answer;
 }//sparse_spec_meas(...)
+
+
+/** Returns an energy calibration with `gain` keV per channel. */
+shared_ptr<const SpecUtils::EnergyCalibration> linear_cal( const size_t num_channels, const float gain,
+                                                           const bool as_lower_channel_energies = false )
+{
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  if( as_lower_channel_energies )
+  {
+    vector<float> energies( num_channels + 1 );
+    for( size_t i = 0; i < energies.size(); ++i )
+      energies[i] = gain * i;
+    cal->set_lower_channel_energy( num_channels, energies );
+  }else
+  {
+    cal->set_polynomial( num_channels, { 0.0f, gain }, {} );
+  }
+  return cal;
+}//linear_cal(...)
+
+
+// The areas of the 661 keV peak in the tests of the background subtraction
+const double sm_foreground_area = 20000.0, sm_background_area = 5000.0;
+
+/** Returns the counts in the region of the 661 keV peak, after the background subtraction. */
+double background_subtracted_area( const BatchPeak::BatchPeakFitResult &result )
+{
+  BOOST_REQUIRE( result.spectrum );
+  return result.spectrum->gamma_integral( 641.0f, 681.0f );
+}
 }//namespace
+
+
+/** Applying an energy calibration also moves the peaks of the file, once, however many samples are used. */
+BOOST_AUTO_TEST_CASE( PropagateEnergyCal )
+{
+  for( const int num_samples : { 1, 2 } )
+  {
+    shared_ptr<SpecMeas> file = make_exemplar( { 661.0 } );
+    const deque<shared_ptr<const PeakDef>> orig_peaks = *file->peaks( { 1 } );
+    set<int> samples = { 1 };
+    vector<set<int>> samples_with_peaks = { { 1 } };
+    if( num_samples == 2 )
+    {
+      auto second = make_shared<SpecUtils::Measurement>( *file->measurements().front() );
+      second->set_sample_number( 2 );
+      file->add_measurement( second, true );
+      samples.insert( 2 );
+      samples_with_peaks = { { 1 }, { 2 }, { 1, 2 } };
+      file->setPeaks( orig_peaks, { 2 } );
+      file->setPeaks( orig_peaks, samples );
+    }//if( num_samples == 2 )
+
+    shared_ptr<SpecUtils::Measurement> spec = file->sum_measurements( samples, file->detector_names(), nullptr );
+    BatchPeak::propagate_energy_cal( linear_cal( sm_num_channels, 1.5f*sm_channel_width ), spec, file, samples );
+
+    BOOST_CHECK_CLOSE( spec->gamma_energy_max(), 1.5*sm_channel_width*sm_num_channels, 0.001 );
+    for( const shared_ptr<const SpecUtils::Measurement> &m : file->measurements() )
+      BOOST_CHECK_CLOSE( m->gamma_energy_max(), 1.5*sm_channel_width*sm_num_channels, 0.001 );
+    for( const set<int> &peak_samples : samples_with_peaks )
+    {
+      BOOST_REQUIRE_EQUAL( file->peaks( peak_samples )->size(), 1 );
+      BOOST_CHECK_CLOSE( file->peaks( peak_samples )->front()->mean(), 1.5*661.0, 0.01 );
+    }
+  }//for( const int num_samples : { 1, 2 } )
+}//BOOST_AUTO_TEST_CASE( PropagateEnergyCal )
+
+
+/** Lower channel energies can be used for a spectrum with fewer channels, but not for one with more. */
+BOOST_AUTO_TEST_CASE( PropagateLowerChannelEnergies )
+{
+  shared_ptr<SpecMeas> file = make_spec_meas( {} );
+  auto spec = make_shared<SpecUtils::Measurement>( *file->measurements().front() );
+  BOOST_CHECK_THROW( BatchPeak::propagate_energy_cal( linear_cal( sm_num_channels/2, 3.0f, true ), spec, file, { 1 } ), std::exception );
+
+  BatchPeak::propagate_energy_cal( linear_cal( 2*sm_num_channels, 3.0f, true ), spec, file, { 1 } );
+  for( const shared_ptr<const SpecUtils::Measurement> m : { shared_ptr<const SpecUtils::Measurement>(spec), file->measurements().front() } )
+  {
+    BOOST_CHECK( m->energy_calibration_model() == SpecUtils::EnergyCalType::LowerChannelEdge );
+    BOOST_CHECK_EQUAL( m->num_gamma_channels(), sm_num_channels );
+    BOOST_CHECK_CLOSE( m->gamma_energy_max(), 3.0f*sm_num_channels, 0.001f );
+  }
+}//BOOST_AUTO_TEST_CASE( PropagateLowerChannelEnergies )
+
+
+/** The energy calibration of the exemplar is used for the background, if asked for. */
+BOOST_AUTO_TEST_CASE( BackgroundUsesExemplarEnergyCal )
+{
+  set_data_dir();
+  const shared_ptr<SpecMeas> exemplar = make_exemplar( { 661.0 } );
+
+  for( const bool fit_all_peaks : { false, true } )
+  {
+    for( const int num_records : { 1, 2 } )
+    {
+      // The background has the same peak, but its file gives half of the energy for each channel
+      auto background = make_spec_meas( { { 661.0, sm_background_area } } );
+      background->set_energy_calibration( linear_cal( sm_num_channels, 0.5f*sm_channel_width ), background->measurements().front() );
+      if( num_records == 2 )
+      {
+        auto second = make_shared<SpecUtils::Measurement>( *background->measurements().front() );
+        second->set_sample_number( 2 );
+        background->add_measurement( second, true );
+      }
+
+      BatchPeak::BatchPeakFitOptions options = default_options();
+      options.fit_all_peaks = fit_all_peaks;
+      options.use_exemplar_energy_cal_for_background = true;
+      options.cached_background_subtract_spec = background;
+      options.background_subtract_samples = { 1 };
+
+      if( fit_all_peaks ) //There is no calibration to use, which has to be an error, and not a crash
+        BOOST_CHECK_THROW( BatchPeak::fit_peaks_in_file( "", {}, nullptr, "input.n42", make_spec_meas( {} ), {}, options ), std::exception );
+
+      const BatchPeak::BatchPeakFitResult result
+        = BatchPeak::fit_peaks_in_file( "exemplar.n42", {}, exemplar, "input.n42", make_spec_meas( { { 661.0, sm_foreground_area } } ), {}, options );
+      BOOST_REQUIRE( result.success );
+      BOOST_REQUIRE( result.background );
+      BOOST_CHECK_CLOSE( result.background->gamma_energy_max(), sm_channel_width*sm_num_channels, 0.001f );
+      BOOST_CHECK_CLOSE( background_subtracted_area( result ), sm_foreground_area - sm_background_area, 0.1 );
+    }//for( const int num_records : { 1, 2 } )
+  }//for( const bool fit_all_peaks : { false, true } )
+}//BOOST_AUTO_TEST_CASE( BackgroundUsesExemplarEnergyCal )
+
+
+/** A background that can not be used gives a warning, for a file with a single record too. */
+BOOST_AUTO_TEST_CASE( UnusableBackground )
+{
+  set_data_dir();
+  const shared_ptr<SpecMeas> exemplar = make_exemplar( { 661.0 } );
+  const shared_ptr<const vector<float>> counts = make_spec_meas( { { 661.0, sm_background_area } } )->measurements().front()->gamma_counts();
+
+  const auto fit_with_background = [&]( const shared_ptr<SpecUtils::Measurement> &m, const bool use_exemplar_cal ) {
+    m->set_sample_number( 1 );
+    BatchPeak::BatchPeakFitOptions options = default_options();
+    options.use_exemplar_energy_cal_for_background = use_exemplar_cal;
+    options.cached_background_subtract_spec = make_shared<SpecMeas>();
+    options.cached_background_subtract_spec->add_measurement( m, false );
+    return BatchPeak::fit_peaks_in_file( "exemplar.n42", {}, exemplar, "input.n42",
+                                         make_spec_meas( { { 661.0, sm_foreground_area } } ), {}, options );
+  };//fit_with_background
+
+  for( const bool use_exemplar_cal : { false, true } )
+  {
+    auto neutron_only = make_shared<SpecUtils::Measurement>();
+    neutron_only->set_neutron_counts( { 5.0f }, sm_live_time );
+    const BatchPeak::BatchPeakFitResult neutron_result = fit_with_background( neutron_only, use_exemplar_cal );
+    BOOST_CHECK( !neutron_result.success );
+    BOOST_CHECK( !neutron_result.warnings.empty() );
+
+    // Without an energy calibration, the background can only be used with the one of the exemplar
+    auto no_cal = make_shared<SpecUtils::Measurement>();
+    no_cal->set_gamma_counts( counts, sm_live_time, sm_live_time );
+    const BatchPeak::BatchPeakFitResult no_cal_result = fit_with_background( no_cal, use_exemplar_cal );
+    BOOST_CHECK_EQUAL( no_cal_result.success, use_exemplar_cal );
+    BOOST_CHECK_EQUAL( no_cal_result.warnings.empty(), use_exemplar_cal );
+    if( use_exemplar_cal )
+      BOOST_CHECK_CLOSE( background_subtracted_area( no_cal_result ), sm_foreground_area - sm_background_area, 0.1 );
+  }//for( const bool use_exemplar_cal : { false, true } )
+
+  // Without a live time, the background is not scaled
+  auto no_time = make_shared<SpecUtils::Measurement>();
+  no_time->set_gamma_counts( counts, 0.0f, 0.0f );
+  no_time->set_energy_calibration( linear_cal( sm_num_channels, sm_channel_width ) );
+  const BatchPeak::BatchPeakFitResult no_time_result = fit_with_background( no_time, false );
+  BOOST_CHECK( no_time_result.success );
+  BOOST_CHECK_EQUAL( no_time_result.warnings.size(), 1 );
+  BOOST_CHECK_CLOSE( background_subtracted_area( no_time_result ), sm_foreground_area - sm_background_area, 0.1 );
+}//BOOST_AUTO_TEST_CASE( UnusableBackground )
+
+
+/** Without a live time of the foreground, the background can not be scaled; this must not leave it out without a warning. */
+BOOST_AUTO_TEST_CASE( ForegroundWithoutLiveTime )
+{
+  set_data_dir();
+  const shared_ptr<SpecMeas> exemplar = make_exemplar( { 661.0 } );
+
+  for( const float background_live_time : { 0.0f, sm_live_time } )
+  {
+    const auto without_time = make_spec_meas( { { 661.0, sm_foreground_area } } );
+    const auto background = make_spec_meas( { { 661.0, sm_background_area } } );
+    without_time->set_live_time( 0.0f, without_time->measurements().front() );
+    background->set_live_time( background_live_time, background->measurements().front() );
+
+    BatchPeak::BatchPeakFitOptions options = default_options();
+    options.cached_background_subtract_spec = background;
+    const BatchPeak::BatchPeakFitResult result
+      = BatchPeak::fit_peaks_in_file( "exemplar.n42", {}, exemplar, "input.n42", without_time, {}, options );
+    BOOST_CHECK_MESSAGE( !result.warnings.empty(), "No warning, for a background with a live time of " << background_live_time << " s" );
+    if( result.success )
+    {
+      const double area = background_subtracted_area( result );
+      BOOST_CHECK_MESSAGE( fabs( area - (sm_foreground_area - sm_background_area) ) < 0.01*sm_background_area,
+                           "The region of the peak has " << area << " counts, instead of " << (sm_foreground_area - sm_background_area)
+                           << ", with a background with a live time of " << background_live_time << " s" );
+    }
+  }//for( const float background_live_time : { 0.0f, sm_live_time } )
+}//BOOST_AUTO_TEST_CASE( ForegroundWithoutLiveTime )
+
+
+/** The N42 file that is written has the peaks that were fit, also when fitting all peaks, and not ones from before. */
+BOOST_AUTO_TEST_CASE( WrittenN42HasFitPeaks )
+{
+  set_data_dir();
+  const string dir = SpecUtils::temp_file_name( "batch_peaks_n42", SpecUtils::temp_dir() );
+  std::filesystem::create_directories( dir );
+
+  for( const bool fit_all_peaks : { false, true } )
+  {
+    for( const bool subtract_background : { false, true } )
+    {
+      for( const bool has_previous_peak : { false, true } )
+      {
+        const shared_ptr<SpecMeas> input = make_spec_meas( { { 661.0, 20000.0 }, { 1173.0, 10000.0 } } );
+        if( has_previous_peak ) //of a region without a peak in the data
+          input->setPeaks( *make_exemplar( { 900.0 } )->peaks( { 1 } ), input->sample_numbers() );
+
+        BatchPeak::BatchPeakFitOptions options = default_options();
+        options.fit_all_peaks = fit_all_peaks;
+        options.write_n42_with_results = options.overwrite_output_files = true;
+        options.output_dir = dir;
+        if( subtract_background )
+          options.cached_background_subtract_spec = make_spec_meas( {} );
+
+        BatchPeak::BatchPeakFitSummary results;
+        BatchPeak::fit_peaks_in_files( "exemplar.n42", make_exemplar( { 661.0, 1173.0 } ), {}, { "input.n42" }, { input }, options, &results );
+        BOOST_REQUIRE_EQUAL( results.file_results.size(), 1 );
+        const deque<shared_ptr<const PeakDef>> &fit_peaks = results.file_results.front().fit_peaks;
+        BOOST_REQUIRE_GE( fit_peaks.size(), 2 );
+
+        SpecMeas written;
+        BOOST_REQUIRE( written.load_N42_file( SpecUtils::append_path( dir, "input.n42" ) ) );
+        const auto written_peaks = written.peaks( written.sample_numbers() );
+        string energies;
+        for( const auto &p : (written_peaks ? *written_peaks : deque<shared_ptr<const PeakDef>>{}) )
+          energies += " " + std::to_string( p->mean() );
+        BOOST_CHECK_MESSAGE( written_peaks && (written_peaks->size() == fit_peaks.size())
+                             && (fabs( written_peaks->front()->mean() - fit_peaks.front()->mean() ) < 0.1),
+                             (fit_all_peaks ? "Fit all peaks" : "Exemplar peaks") << (subtract_background ? ", background subtracted" : "")
+                             << (has_previous_peak ? ", input has a peak at 900 keV" : "") << ": fit " << fit_peaks.size()
+                             << " peaks, but the file has the peaks:" << (energies.empty() ? string(" none") : energies) );
+      }//for( const bool has_previous_peak : { false, true } )
+    }//for( const bool subtract_background : { false, true } )
+  }//for( const bool fit_all_peaks : { false, true } )
+
+  std::error_code ec;
+  std::filesystem::remove_all( dir, ec );
+}//BOOST_AUTO_TEST_CASE( WrittenN42HasFitPeaks )
+
+
+/** Text in a spectrum file that is not UTF-8 must not stop the analysis of the files. */
+BOOST_AUTO_TEST_CASE( TextThatIsNotUtf8 )
+{
+  set_data_dir();
+
+  const shared_ptr<SpecMeas> input = make_spec_meas( { { 661.0, 5000.0 } } );
+  input->set_remarks( { "M\xFCnchen Boden 0.12 \xB5Sv/h" }, input->measurements().front() );
+  input->set_remarks( { "Stra\xDF" "e" } );
+
+  const string dir = SpecUtils::temp_file_name( "batch_not_utf8", SpecUtils::temp_dir() );
+  BOOST_REQUIRE_EQUAL( SpecUtils::create_directory( dir ), 1 );
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  options.output_dir = dir;
+  options.create_json_output = true;
+  options.template_include_dir = "default";
+  options.report_templates = { "html" };
+  options.summary_report_templates = { "html" };
+
+  BatchPeak::BatchPeakFitSummary summary;
+  BOOST_CHECK_NO_THROW( BatchPeak::fit_peaks_in_files( "Vergleich_f\xFCr_Cs137.n42", make_exemplar( { 661.0 } ), {}, { "a.n42", "b.n42" },
+                                                       { input, make_spec_meas( { { 661.0, 5000.0 } } ) }, options, &summary ) );
+  BOOST_CHECK_MESSAGE( summary.warnings.empty(), "Warning: " << (summary.warnings.empty() ? string() : summary.warnings.front()) );
+  BOOST_REQUIRE_EQUAL( summary.file_json.size(), 2 );
+  BOOST_CHECK( nlohmann::json::accept( summary.summary_json ) );
+
+  vector<char> written_json;
+  BOOST_CHECK_NO_THROW( SpecUtils::load_file_data( SpecUtils::append_path( dir, "a_results.json" ).c_str(), written_json ) );
+  for( const string &json : { summary.file_json[0], string( begin(written_json), end(written_json) ) } )
+  {
+    nlohmann::json data;
+    BOOST_REQUIRE_NO_THROW( data = nlohmann::json::parse( json.c_str() ) );
+    BOOST_CHECK_EQUAL( data["foreground"]["SpectrumRemarks"].at( 0 ).get<string>(), "M\xC3\xBCnchen Boden 0.12 \xC2\xB5Sv/h" );
+    BOOST_CHECK_EQUAL( data["foreground"]["RemarksInFile"].at( 0 ).get<string>(), "Stra\xC3\x9F" "e" );
+  }
+
+  for( const string &file : SpecUtils::ls_files_in_directory( dir ) )
+    SpecUtils::remove_file( file );
+  std::error_code ec;
+  std::filesystem::remove( dir, ec );
+}//BOOST_AUTO_TEST_CASE( TextThatIsNotUtf8 )
 
 
 BOOST_AUTO_TEST_CASE( UnfitExemplarPeaksAreReported )
@@ -303,6 +667,84 @@ BOOST_AUTO_TEST_CASE( UnfitExemplarPeaksAreReported )
   // Limits were turned off for this case
   BOOST_CHECK( result.not_fit_peak_mdas.empty() );
 }//BOOST_AUTO_TEST_CASE( UnfitExemplarPeaksAreReported )
+
+
+// A region ("data defined") peak of the exemplar has no FWHM, which made the analysis of every file fail
+BOOST_AUTO_TEST_CASE( RegionPeakInExemplar )
+{
+  set_data_dir();
+
+  const shared_ptr<SpecMeas> exemplar = make_exemplar( {661.0, 1173.0} );
+  deque<shared_ptr<const PeakDef>> peaks = *exemplar->peaks( exemplar->sample_numbers() );
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( *peaks[1] );
+  region->m_type = PeakDef::DataDefined;
+  region->continuum()->setRange( 1150.0, 1196.0 );
+  region->continuum()->setParameters( 1173.0, vector<double>{ sm_continuum_cps*sm_live_time/sm_channel_width, 0.0 }, vector<double>{} );
+  peaks[1] = region;
+  exemplar->setPeaks( peaks, exemplar->sample_numbers() );
+
+  // The areas of the exemplar are 5000
+  const shared_ptr<SpecMeas> measurement = make_spec_meas( {{661.0, 2000.0}, {1173.0, 3000.0}} );
+  BatchPeak::BatchPeakFitResult result;
+  BOOST_REQUIRE_NO_THROW( result = BatchPeak::fit_peaks_in_file( "exemplar.n42", {}, exemplar, "input.n42", measurement, {}, default_options() ) );
+  BOOST_REQUIRE( result.success );
+  BOOST_REQUIRE_EQUAL( result.fit_peaks.size(), 2 );
+  BOOST_CHECK_CLOSE( result.fit_peaks[0]->peakArea(), 2000.0, 5.0 );
+  BOOST_CHECK( result.fit_peaks[1]->type() == PeakDef::DataDefined );
+  BOOST_CHECK_CLOSE( result.fit_peaks[1]->peakArea(), 3000.0, 5.0 );
+
+  // An exemplar with only a region peak, and with detection limits, which also go in the report
+  exemplar->setPeaks( {region}, exemplar->sample_numbers() );
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  options.not_fit_peak_mda = BatchPeak::NotFitPeakMdaMethod::Currie;
+  BOOST_REQUIRE_NO_THROW( result = BatchPeak::fit_peaks_in_file( "exemplar.n42", {}, exemplar, "input.n42", measurement, {}, options ) );
+  BOOST_REQUIRE_EQUAL( result.fit_peaks.size(), 1 );
+  BOOST_CHECK_CLOSE( result.fit_peaks[0]->peakArea(), 3000.0, 5.0 );
+  BOOST_REQUIRE_EQUAL( result.exemplar_peak_mdas.size(), 1 );
+  BOOST_CHECK( result.exemplar_peak_mdas[0].peak_was_fit );
+  nlohmann::json report;  //the width of the peak is in it too
+  BOOST_CHECK_NO_THROW( BatchInfoLog::add_peak_fit_results_to_json( report, result ) );
+}//BOOST_AUTO_TEST_CASE( RegionPeakInExemplar )
+
+
+// A peak whose ROI goes to the end of the spectrum, or past it, is fit, and can be reported, also when the energy calibration
+//  is given by channel edges
+BOOST_AUTO_TEST_CASE( RoiToEndOfSpectrum )
+{
+  set_data_dir();
+
+  const double end_energy = sm_num_channels*sm_channel_width, mean = end_energy - 6.0;
+  const shared_ptr<SpecMeas> exemplar = make_exemplar( {661.0, mean} );
+  const shared_ptr<PeakDef> last_peak = make_shared<PeakDef>( *exemplar->peaks( exemplar->sample_numbers() )->back() );
+
+  for( const double roi_upper : { end_energy, end_energy + 5.0 } )
+  {
+    last_peak->continuum()->setRange( mean - 15.0, roi_upper );
+    exemplar->setPeaks( { exemplar->peaks( exemplar->sample_numbers() )->front(), last_peak }, exemplar->sample_numbers() );
+
+    for( const bool channel_edges : { false, true } )
+    {
+      const shared_ptr<SpecMeas> measurement = make_spec_meas( {{661.0, 2000.0}, {mean, 3000.0}} );
+      if( channel_edges )
+      {
+        const shared_ptr<const SpecUtils::Measurement> m = measurement->measurements().at( 0 );
+        const auto cal = make_shared<SpecUtils::EnergyCalibration>();
+        cal->set_lower_channel_energy( m->num_gamma_channels(), *m->channel_energies() );
+        measurement->set_energy_calibration( cal, m );
+      }
+
+      BOOST_TEST_CONTEXT( "ROI to " << roi_upper << " keV" << (channel_edges ? ", channel edges" : ", polynomial") )
+      {
+        BatchPeak::BatchPeakFitResult result;
+        BOOST_REQUIRE_NO_THROW( result = BatchPeak::fit_peaks_in_file( "exemplar.n42", {}, exemplar, "input.n42", measurement, {}, default_options() ) );
+        BOOST_REQUIRE_EQUAL( result.fit_peaks.size(), 2 );
+        BOOST_CHECK_CLOSE( result.fit_peaks[1]->amplitude(), 3000.0, 5.0 );
+        nlohmann::json report;
+        BOOST_CHECK_NO_THROW( BatchInfoLog::add_peak_fit_results_to_json( report, result ) );
+      }//BOOST_TEST_CONTEXT
+    }//for( const bool channel_edges : { false, true } )
+  }//for( const double roi_upper : ... )
+}//BOOST_AUTO_TEST_CASE( RoiToEndOfSpectrum )
 
 
 BOOST_AUTO_TEST_CASE( AllPeaksFitLeavesNoLimits )
@@ -924,6 +1366,13 @@ BOOST_AUTO_TEST_CASE( DefaultTemplatesRender )
     for( const char *type : { "csv", "html" } )
       render( type, BatchInfoLog::TemplateRenderType::ActShieldSummary, act_summary );
 
+    check_same_lines_with_trimming( "std_peak_fit_log.tmplt.txt",
+                                    render( "txt", BatchInfoLog::TemplateRenderType::PeakFitIndividual, data ), data );
+    check_same_lines_with_trimming( "std_peak_fit_summary.tmplt.csv",
+                                    render( "csv", BatchInfoLog::TemplateRenderType::PeakFitSummary, summary ), summary );
+    check_same_lines_with_trimming( "std_summary.tmplt.csv",
+                                    render( "csv", BatchInfoLog::TemplateRenderType::ActShieldSummary, act_summary ), act_summary );
+
     // The limit information should actually make it into the rendered reports
     if( options.not_fit_peak_mda != BatchPeak::NotFitPeakMdaMethod::None )
     {
@@ -1036,6 +1485,376 @@ BOOST_AUTO_TEST_CASE( SummaryCsvIsWellFormed )
                       "Expected " << result.not_fit_peak_mdas.size() << " CSV rows, got " << num_rows
                       << " - rows may have run together onto one line." );
 }//BOOST_AUTO_TEST_CASE( SummaryCsvIsWellFormed )
+
+
+// Names of reactions, peak labels, and file names may have commas or quotes in them
+BOOST_AUTO_TEST_CASE( CsvTextFieldsAreQuoted )
+{
+  set_data_dir();
+
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  options.not_fit_peak_mda = BatchPeak::NotFitPeakMdaMethod::Currie;
+  options.template_include_dir = "default";
+
+  vector<ReactionGamma::ReactionPhotopeak> photopeaks;
+  BOOST_REQUIRE_NO_THROW( ReactionGammaServer::database()->gammas( "H(n,g)", photopeaks ) );
+  BOOST_REQUIRE( !photopeaks.empty() );
+  const string label = "5\" pipe, \"wet\"";
+
+  BatchPeak::BatchPeakFitResult result = run_fit( {661.0, 1173.0, 1500.0}, {{661.0, 5000.0}, {1173.0, 5000.0}}, options );
+  BOOST_REQUIRE_EQUAL( result.fit_peaks.size(), 2 );
+  BOOST_REQUIRE_EQUAL( result.unfit_exemplar_peaks.size(), 1 );
+  const auto with_source = [&]( const shared_ptr<const PeakDef> &peak ) -> shared_ptr<const PeakDef> {
+    auto answer = make_shared<PeakDef>( *peak );
+    answer->setReaction( photopeaks[0].reaction, photopeaks[0].energy, PeakDef::SourceGammaType::NormalGamma );
+    answer->setUserLabel( label );
+    return answer;
+  };//with_source
+  result.fit_peaks[1] = with_source( result.fit_peaks[1] );
+  result.unfit_exemplar_peaks[0] = with_source( result.unfit_exemplar_peaks[0] );
+  result.warnings = { "First warning.", "Second warning, with a comma." };
+
+  nlohmann::json data;
+  BatchInfoLog::add_peak_fit_results_to_json( data, result );
+  BatchInfoLog::add_peak_fit_options_to_json( data, options );
+  BatchInfoLog::add_exe_info_to_json( data );
+  data["Filename"] = "lot 5, bay 2.n42";
+
+  nlohmann::json summary = data;
+  summary["Files"] = nlohmann::json::array( { data } );
+  summary["ExemplarFile"] = "exemplar.n42";
+
+  inja::Environment env = BatchInfoLog::get_default_inja_env( BatchInfoLog::template_include_dir(options) );
+
+  // Returns the fields of each row that follows the header line starting with `header_start`
+  const auto rows_after = []( const string &csv, const string &header_start ) -> vector<vector<string>> {
+    vector<string> lines;
+    SpecUtils::split( lines, csv, "\n" );
+    vector<vector<string>> answer;
+    bool in_table = false;
+    for( const string &line : lines )
+    {
+      if( in_table && (line.find(',') == string::npos) )
+        break;
+      if( in_table )
+        answer.push_back( split_csv_line( line ) );
+      in_table |= SpecUtils::starts_with( line, header_start.c_str() );
+    }
+    return answer;
+  };//rows_after
+
+  const string csv = BatchInfoLog::render_template( "csv", env, BatchInfoLog::TemplateRenderType::PeakFitSummary,
+                                                    options, summary );
+
+  // The rows, after the end-of-line comma of the header, have 22 fields; the peak without a source is as before.
+  const vector<vector<string>> fit_rows = rows_after( csv, "Filename, Mean, Amplitude" );
+  BOOST_REQUIRE_EQUAL( fit_rows.size(), 2 );
+  for( const vector<string> &row : fit_rows )
+  {
+    BOOST_REQUIRE_EQUAL( row.size(), 22 );
+    BOOST_CHECK_EQUAL( row[0], "lot 5, bay 2.n42" );
+    BOOST_CHECK_EQUAL( row[9], " Linear" );
+  }
+  BOOST_CHECK_EQUAL( fit_rows[0][10], " " );
+  BOOST_CHECK_EQUAL( fit_rows[1][10], "H(n,g)" );
+  BOOST_CHECK_EQUAL( fit_rows[1][11], " Reaction" );
+  BOOST_CHECK_EQUAL( fit_rows[1][14], label );
+
+  const vector<vector<string>> unfit_rows = rows_after( csv, "Filename, Mean, FWHM" );
+  BOOST_REQUIRE_EQUAL( unfit_rows.size(), 1 );
+  BOOST_CHECK_EQUAL( unfit_rows[0].size(), 11 );
+  BOOST_CHECK_EQUAL( unfit_rows[0][3], "H(n,g)" );
+
+  // Each warning is given once
+  BOOST_CHECK( csv.find( "Warning (lot 5, bay 2.n42), First warning.\n" ) != string::npos );
+  BOOST_CHECK( csv.find( "Warning (lot 5, bay 2.n42),\"Second warning, with a comma.\"\n" ) != string::npos );
+  BOOST_CHECK( csv.find( "[\"First" ) == string::npos );
+
+  const string txt = BatchInfoLog::render_template( "txt", env, BatchInfoLog::TemplateRenderType::PeakFitIndividual,
+                                                    options, data );
+  const size_t txt_header_pos = txt.find( "Mean, Amplitude" );
+  BOOST_REQUIRE( txt_header_pos != string::npos );
+  const vector<string> txt_header = split_csv_line( txt.substr( txt_header_pos, txt.find( '\n', txt_header_pos ) - txt_header_pos ) );
+  BOOST_REQUIRE_EQUAL( txt_header.size(), 18 );
+  BOOST_CHECK_EQUAL( txt_header[8], " ContinuumType" );
+  BOOST_CHECK_EQUAL( txt_header[9], " SourceName" );
+  BOOST_CHECK_EQUAL( txt_header[13], " UserLabel" );
+  const vector<vector<string>> txt_rows = rows_after( txt, "Mean, Amplitude" );
+  BOOST_REQUIRE_EQUAL( txt_rows.size(), 2 );
+  BOOST_CHECK_EQUAL( txt_rows[0].size(), 18 );
+  BOOST_CHECK_EQUAL( txt_rows[1].size(), 18 );
+  BOOST_CHECK_EQUAL( txt_rows[1][9], "H(n,g)" );
+  BOOST_CHECK_EQUAL( txt_rows[1][13], label );
+
+  // The activity summary has the same peaks
+  nlohmann::json act_data = data;
+  act_data.erase( "NotFitPeaks" );
+  BatchInfoLog::add_not_fit_peaks_to_act_shield_json( act_data, result );
+  act_data["HasErrorMessage"] = false;
+  nlohmann::json act_summary = act_data;
+  act_summary["Files"] = nlohmann::json::array( { act_data } );
+  act_summary["ExemplarFile"] = "exemplar.n42";
+  const string act_csv = BatchInfoLog::render_template( "csv", env, BatchInfoLog::TemplateRenderType::ActShieldSummary,
+                                                        options, act_summary );
+  const vector<vector<string>> act_rows = rows_after( act_csv, "Filename, Energy (keV), Nuclide, Result" );
+  BOOST_REQUIRE_EQUAL( act_rows.size(), 1 );
+  BOOST_CHECK_EQUAL( act_rows[0].size(), 10 );
+  BOOST_CHECK_EQUAL( act_rows[0][0], "lot 5, bay 2.n42" );
+  BOOST_CHECK_EQUAL( act_rows[0][2], "H(n,g)" );
+}//BOOST_AUTO_TEST_CASE( CsvTextFieldsAreQuoted )
+
+
+// `PeakSortIndex_*` are the indexes of the peaks, in the order named
+BOOST_AUTO_TEST_CASE( PeakSortIndexesGiveOrderOfPeaks )
+{
+  set_data_dir();
+
+  const BatchPeak::BatchPeakFitOptions options = default_options();
+  const BatchPeak::BatchPeakFitResult result = run_fit( {400.0, 661.0, 1173.0, 1500.0},
+                          {{400.0, 5000.0}, {661.0, 8000.0}, {1173.0, 3000.0}, {1500.0, 12000.0}}, options );
+  BOOST_REQUIRE_EQUAL( result.fit_peaks.size(), 4 );
+
+  nlohmann::json data;
+  BatchInfoLog::add_peak_fit_results_to_json( data, result );
+  const nlohmann::json &fit_peaks = data["FitPeaks"];
+  BOOST_CHECK( fit_peaks["PeakSortIndex_Amp_Ascend"] == nlohmann::json::array( {2, 0, 1, 3} ) );
+  BOOST_CHECK( fit_peaks["PeakSortIndex_Amp_Descend"] == nlohmann::json::array( {3, 1, 0, 2} ) );
+  BOOST_CHECK( fit_peaks["PeakSortIndex_Energy_Ascend"] == nlohmann::json::array( {0, 1, 2, 3} ) );
+  BOOST_CHECK( fit_peaks["PeakSortIndex_Energy_Descend"] == nlohmann::json::array( {3, 2, 1, 0} ) );
+
+  // As in the README
+  inja::Environment env = BatchInfoLog::get_default_inja_env( "" );
+  const string energies = env.render( "{% for i in FitPeaks.PeakSortIndex_Amp_Descend %}{% set peak = at(FitPeaks.Peaks, i) %}"
+                                      "{{ printFixed(peak.PeakMean, 0) }} {% endfor %}", data );
+  BOOST_CHECK_EQUAL( energies, "1500 661 400 1173 " );
+}//BOOST_AUTO_TEST_CASE( PeakSortIndexesGiveOrderOfPeaks )
+
+
+// A template given by its path can include the default reports, and files beside it or in the include directory
+BOOST_AUTO_TEST_CASE( TemplateGivenByPathCanInclude )
+{
+  set_data_dir();
+
+  const string dir = SpecUtils::temp_file_name( "batch_tmplt", SpecUtils::temp_dir() );
+  const string parts_dir = SpecUtils::append_path( dir, "parts" );
+  BOOST_REQUIRE_EQUAL( SpecUtils::create_directory( dir ), 1 );
+  BOOST_REQUIRE_EQUAL( SpecUtils::create_directory( parts_dir ), 1 );
+
+  const auto write_file = [&dir]( const string &name, const string &contents ) -> string {
+    const string path = SpecUtils::append_path( dir, name );
+    std::ofstream( path.c_str(), ios::binary ) << contents;
+    return path;
+  };//write_file
+
+  const string with_default = write_file( "with_default.tmplt.txt", "Mine\n{% include \"default-peak-fit-txt-results\" %}" );
+  const string with_sibling = write_file( "with_sibling.tmplt.txt", "Mine, {% include \"sibling.txt\" %}" );
+  const string with_part = write_file( "with_part.tmplt.txt", "Mine, {% include \"part.txt\" %}" );
+  const string with_missing = write_file( "with_missing.tmplt.txt", "Mine, {% include \"not_there.txt\" %}" );
+  const string row_end = write_file( "row_end.tmplt.txt", "{{ Filename }}{% if Success %}, yes{% endif %}\nlast row\n" );
+  write_file( "sibling.txt", "the sibling {{ printFixed(Value, 1) }}" );
+  write_file( "parts/part.txt", "a part {% include \"sub_part.txt\" %}" );
+  write_file( "parts/sub_part.txt", "of {{ Filename }}" );
+
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  const BatchPeak::BatchPeakFitResult result = run_fit( {661.0}, {{661.0, 5000.0}}, options );
+  nlohmann::json data;
+  BatchInfoLog::add_peak_fit_results_to_json( data, result );
+  BatchInfoLog::add_peak_fit_options_to_json( data, options );
+  data["Filename"] = "input.n42";
+  data["Success"] = true;
+  data["Value"] = 1.25;
+
+  // `include_dir` is what the user gives for "--report-template-include-dir"
+  const auto render = [&options,&data]( const string &tmplt, const string &include_dir ) -> string {
+    options.template_include_dir = include_dir;
+    try
+    {
+      inja::Environment env = BatchInfoLog::get_default_inja_env( BatchInfoLog::template_include_dir( options ) );
+      const BatchInfoLog::TemplateRenderType type = BatchInfoLog::TemplateRenderType::PeakFitIndividual;
+      const string answer = BatchInfoLog::render_template( tmplt, env, type, options, data );
+      BOOST_CHECK_EQUAL( answer, BatchInfoLog::render_template( tmplt, env, type, options, data ) ); //e.g., for the next file
+      return answer;
+    }catch( std::exception &e )
+    {
+      return string("Error: ") + e.what();
+    }
+  };//render
+
+  const string default_txt = render( "txt", "default" );
+  BOOST_REQUIRE( default_txt.find( "Mean, Amplitude" ) != string::npos );
+  for( const string include_dir : { "default", parts_dir.c_str() } )
+  {
+    BOOST_CHECK_EQUAL( render( with_default, include_dir ), "Mine\n" + default_txt );
+    BOOST_CHECK_EQUAL( render( with_sibling, include_dir ), "Mine, the sibling 1.2" );
+
+    // Lines that end with a "{% %}" stay separate lines, so existing templates for tables keep working
+    BOOST_CHECK_EQUAL( render( row_end, include_dir ), "input.n42, yes\nlast row\n" );
+  }
+
+  // The GUI does not give an include directory
+  BOOST_CHECK_EQUAL( render( with_default, "" ), "Mine\n" + default_txt );
+  BOOST_CHECK_EQUAL( render( with_sibling, "" ), "Mine, the sibling 1.2" );
+  BOOST_CHECK_EQUAL( render( with_part, parts_dir ), "Mine, a part of input.n42" );
+
+  // "none" is for no files at all
+  BOOST_CHECK_EQUAL( render( with_default, "none" ), "Mine\n" + default_txt );
+  for( const string &rendered : { render( with_sibling, "none" ), render( with_part, "default" ),
+                                  render( with_missing, "default" ), render( with_missing, parts_dir ) } )
+    BOOST_CHECK_MESSAGE( SpecUtils::starts_with( rendered, "Error: " ), "Rendered '" << rendered << "'" );
+  BOOST_CHECK( render( with_missing, "default" ).find( "not_there.txt" ) != string::npos );
+
+  // By name, from the include directory, or by a path relative to the working directory
+  BOOST_CHECK_EQUAL( render( "with_sibling.tmplt.txt", dir ), "Mine, the sibling 1.2" );
+  std::error_code ec;
+  const string relative = std::filesystem::relative( with_sibling, ec ).string();
+  if( !ec && !relative.empty() )
+    BOOST_CHECK_EQUAL( render( relative, "default" ), "Mine, the sibling 1.2" );
+
+  std::filesystem::remove_all( dir, ec );
+}//BOOST_AUTO_TEST_CASE( TemplateGivenByPathCanInclude )
+
+
+// A file that can not be read is skipped, but the reports of it, and the summaries of all files, are still made
+BOOST_AUTO_TEST_CASE( ReportsWithSkippedFile )
+{
+  set_data_dir();
+
+  const string bad_file = SpecUtils::temp_file_name( "not_a_spectrum", SpecUtils::temp_dir() );
+  std::ofstream( bad_file.c_str() ) << "This is not a spectrum";
+  const vector<string> files = { "input.n42", bad_file };
+  const vector<shared_ptr<SpecMeas>> cached_files = { make_spec_meas( {{661.0, 5000.0}} ), nullptr };
+  const shared_ptr<SpecMeas> exemplar = make_exemplar( {661.0} );
+
+  BatchActivity::BatchActivityFitOptions options;
+  static_cast<BatchPeak::BatchPeakFitOptions &>( options ) = default_options();
+  options.hard_background_sub = false;
+  options.template_include_dir = "default";
+  options.report_templates = { "txt", "html" };
+  options.summary_report_templates = { "csv", "html" };
+
+  const auto check = [&]( const vector<vector<string>> &file_reports, const vector<string> &summaries, const vector<string> &warnings ){
+    for( const string &warning : warnings )
+      BOOST_CHECK_MESSAGE( warning.find( "templating" ) == string::npos, warning );
+    BOOST_REQUIRE_EQUAL( file_reports.size(), 2 );
+    for( const vector<string> &reports : file_reports )
+    {
+      BOOST_REQUIRE_EQUAL( reports.size(), 2 );
+      BOOST_CHECK( !reports[0].empty() && !reports[1].empty() );
+    }
+    BOOST_REQUIRE_EQUAL( summaries.size(), 2 );
+    for( const string &name : files )
+      BOOST_CHECK( summaries[1].find( "for " + SpecUtils::filename( name ) ) != string::npos );
+  };//check
+
+  BatchPeak::BatchPeakFitSummary peak_summary;
+  BOOST_REQUIRE_NO_THROW( BatchPeak::fit_peaks_in_files( "exemplar.n42", exemplar, {}, files, cached_files, options, &peak_summary ) );
+  BOOST_REQUIRE_EQUAL( peak_summary.file_results.size(), 2 );
+  BOOST_CHECK( peak_summary.file_results[0].success && !peak_summary.file_results[1].success );
+  BOOST_TEST_CONTEXT( "Peak fits" )
+    check( peak_summary.file_reports, peak_summary.summary_reports, peak_summary.warnings );
+
+  // The exemplar has no shielding and sources to fit, so there are no activities for the first file either
+  BatchActivity::BatchActivityFitSummary act_summary;
+  BOOST_REQUIRE_NO_THROW( BatchActivity::fit_activities_in_files( "exemplar.n42", exemplar, {}, files, cached_files, options, &act_summary ) );
+  BOOST_REQUIRE_EQUAL( act_summary.file_results.size(), 2 );
+  BOOST_CHECK( act_summary.file_results[1].m_result_code == BatchActivity::BatchActivityFitResult::ResultCode::CouldntOpenInputFile );
+  BOOST_TEST_CONTEXT( "Activity fits" )
+    check( act_summary.file_reports, act_summary.summary_reports, act_summary.warnings );
+
+  SpecUtils::remove_file( bad_file );
+}//BOOST_AUTO_TEST_CASE( ReportsWithSkippedFile )
+
+
+// Text from the files, or the user, must be shown as it is
+BOOST_AUTO_TEST_CASE( HtmlReportsShowTextAsIs )
+{
+  set_data_dir();
+
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  options.template_include_dir = "default";
+
+  BatchPeak::BatchPeakFitResult result = run_fit( {661.0}, {{661.0, 5000.0}}, options );
+  BOOST_REQUIRE_EQUAL( result.fit_peaks.size(), 1 );
+  auto peak = make_shared<PeakDef>( *result.fit_peaks[0] );
+  peak->setUserLabel( "<script>alert(1)</script> a < b" );
+  peak->setLineColor( Wt::WColor( Wt::WString::fromUTF8( "red\"><b>" ) ) );
+  result.fit_peaks[0] = peak;
+  BOOST_REQUIRE( result.spectrum );
+  result.spectrum->set_position( -78.7654321, 35.1234567, {} );
+
+  nlohmann::json data;
+  BatchInfoLog::add_peak_fit_results_to_json( data, result );
+  BatchInfoLog::add_peak_fit_options_to_json( data, options );
+  BatchInfoLog::add_exe_info_to_json( data );
+  data["Filename"] = "input.n42";
+  data["ExemplarFile"] = "<b>A & B</b>.n42";
+  data["HasFitResults"] = false;
+  data["HasErrorMessage"] = true;
+  data["ErrorMessage"] = "No <b>good</b> peaks";
+  for( const char *asset : { "D3_JS", "SpectrumChart_JS", "SpectrumChart_CSS", "ShieldingSourceFitPlot_JS", "ShieldingSourceFitPlot_CSS" } )
+    data[asset] = "";
+
+  nlohmann::json summary = data;
+  summary["Files"] = nlohmann::json::array( { data } );
+
+  inja::Environment env = BatchInfoLog::get_default_inja_env( BatchInfoLog::template_include_dir( options ) );
+  const auto html_report = [&]( const BatchInfoLog::TemplateRenderType type, const nlohmann::json &json ) -> string {
+    const string html = BatchInfoLog::render_template( "html", env, type, options, json );
+    for( const string bad : { "<script>alert", "red\"><b>", "<b>good", "<b>A" } )
+      BOOST_CHECK_MESSAGE( html.find( bad ) == string::npos, "Report type " << static_cast<int>(type) << " has '" << bad << "'" );
+    BOOST_CHECK( html.find( "&lt;b&gt;A &amp; B&lt;/b&gt;.n42" ) != string::npos );
+    BOOST_CHECK( html.find( ">35.1234567,-78.7654321</a>" ) != string::npos );
+    return html;
+  };//html_report
+
+  const string label_cell = "<td>&lt;script&gt;alert(1)&lt;/script&gt; a &lt; b</td>";
+  const string error_text = "No &lt;b&gt;good&lt;/b&gt; peaks";
+
+  BOOST_CHECK( html_report( BatchInfoLog::TemplateRenderType::PeakFitIndividual, data ).find( label_cell ) != string::npos );
+  BOOST_CHECK( html_report( BatchInfoLog::TemplateRenderType::PeakFitSummary, summary ).find( label_cell ) != string::npos );
+  BOOST_CHECK( html_report( BatchInfoLog::TemplateRenderType::ActShieldIndividual, data ).find( error_text ) != string::npos );
+  BOOST_CHECK( html_report( BatchInfoLog::TemplateRenderType::ActShieldSummary, summary ).find( error_text ) != string::npos );
+}//BOOST_AUTO_TEST_CASE( HtmlReportsShowTextAsIs )
+
+
+// The peak fit template of the README, for files where all, some, and none, of the peaks were fit
+BOOST_AUTO_TEST_CASE( ReadmePeakFitTemplate )
+{
+  set_data_dir();
+
+  const BatchPeak::BatchPeakFitOptions options = default_options();
+  for( const vector<double> &energies : { vector<double>{661.0, 1173.0}, vector<double>{661.0}, vector<double>{} } )
+  {
+    vector<pair<double,double>> present;
+    for( const double energy : energies )
+      present.push_back( { energy, 5000.0 } );
+    const BatchPeak::BatchPeakFitResult result = run_fit( {661.0, 1173.0}, present, options );
+    BOOST_REQUIRE_EQUAL( result.fit_peaks.size(), energies.size() );
+
+    nlohmann::json data;
+    BatchInfoLog::add_peak_fit_results_to_json( data, result );
+    BatchInfoLog::add_exe_info_to_json( data );
+    data["Filename"] = "input.n42";
+    data["ExemplarFile"] = "exemplar.n42";
+
+    for( const bool trim : { false, true } )
+    {
+      const string text = render_readme_template( "peak_fit_summary.tmplt.md", data, trim );
+      BOOST_CHECK_MESSAGE( text.find( "- Exemplar: `exemplar.n42`\n- Spectrum: " ) != string::npos, text );
+
+      // The rows of the table must be right after its two heading lines
+      const size_t table_start = text.find( "| Energy (keV) |" );
+      const string table = (table_start == string::npos) ? "" : text.substr( table_start, text.find( "\n\n", table_start ) - table_start );
+      const size_t num_line_ends = std::count( begin(table), end(table), '\n' );
+      BOOST_CHECK_MESSAGE( num_line_ends == (energies.empty() ? 0 : (1 + energies.size())), text );
+
+      size_t num_unfit = 0;
+      for( const string &line : filled_lines( text ) )
+        num_unfit += (line.find( " keV (exemplar)" ) != string::npos);
+      BOOST_CHECK_MESSAGE( num_unfit == (2 - energies.size()), text );
+    }//for( const bool trim : { false, true } )
+  }//for( loop over which peaks are in the spectrum )
+}//BOOST_AUTO_TEST_CASE( ReadmePeakFitTemplate )
 
 
 BOOST_AUTO_TEST_CASE( CsvSplitterMatchesRfc4180 )
@@ -1351,8 +2170,10 @@ struct NominalActivityFixture
 
   /** @param extra_unused_cs137_peak Adds a 661 keV peak assigned to Cs137, which is not one of the
              fitted sources - it must be reported, but excluded from the evaluation.
+      @param background_1332 If positive, a background peak at 1332 keV, with this many times the counts of the foreground one, is
+             subtracted.
    */
-  void run( const bool extra_unused_cs137_peak )
+  void run( const bool extra_unused_cs137_peak, const double background_1332 = 0.0 )
   {
     db = DecayDataBaseServer::database();
     BOOST_REQUIRE_MESSAGE( db, "Error initing SandiaDecayDataBase" );
@@ -1420,6 +2241,14 @@ struct NominalActivityFixture
     options.drf_uncert_method = ShieldingSourceFitCalc::DrfUncertaintyMethod::None;
 
     GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput chi_input;
+    if( background_1332 > 0.0 )
+    {
+      options.background_peak_subtract = true;
+      auto peak = make_shared<PeakDef>( 1332.492, 10.0, background_1332*area_1332 );
+      peak->setPeakAreaUncert( sqrt(background_1332*area_1332) );
+      chi_input.background = foreground;
+      chi_input.background_peaks = make_shared<deque<shared_ptr<const PeakDef>>>( 1, peak );
+    }//if( background_1332 > 0.0 )
     chi_input.config.distance = distance;
     chi_input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
     chi_input.config.sources = { co60_src };
@@ -1610,6 +2439,391 @@ BOOST_AUTO_TEST_CASE( SupplementalPeakInfoJson )
                                                     fixture.detector, false );
   BOOST_CHECK( !empty_data.contains("SupplementalPeakInfo") );
 }//BOOST_AUTO_TEST_CASE( SupplementalPeakInfoJson )
+
+
+// A peak two nuclides contribute to, a generic shielding with no areal density, and warnings of the batch
+BOOST_AUTO_TEST_CASE( ActivityReportDetails )
+{
+  set_data_dir();
+
+  NominalActivityFixture fixture;
+  fixture.run( false );
+  BOOST_REQUIRE( fixture.results->source_calc_details && fixture.results->peak_calc_details );
+
+  ShieldingSourceFitCalc::ModelFitResults &results = *fixture.results;
+  results.warnings = { "A warning of the fit." };
+
+  // Give the 1173 keV peak of Co60 a contribution from Cs137
+  vector<GammaInteractionCalc::SourceDetails> sources = *results.source_calc_details;
+  BOOST_REQUIRE_EQUAL( sources.size(), 1 );
+  GammaInteractionCalc::SourceDetails cs137_src = sources[0];
+  cs137_src.nuclide = fixture.cs137;
+  cs137_src.activity = 5.0*PhysicalUnits::bq;
+  cs137_src.activityUncertainty = 1.0*PhysicalUnits::bq;
+  sources.push_back( cs137_src );
+  results.source_calc_details.reset( new vector<GammaInteractionCalc::SourceDetails>( sources ) );
+
+  vector<GammaInteractionCalc::PeakDetail> peaks = *results.peak_calc_details;
+  BOOST_REQUIRE_EQUAL( peaks.size(), 1 );
+  BOOST_REQUIRE_EQUAL( peaks[0].m_sources.size(), 1 );
+  GammaInteractionCalc::PeakDetailSrc cs137_line = peaks[0].m_sources[0];
+  cs137_line.nuclide = fixture.cs137;
+  cs137_line.energy = 1174.0;
+  peaks[0].m_sources.push_back( cs137_line );
+  results.peak_calc_details.reset( new vector<GammaInteractionCalc::PeakDetail>( peaks ) );
+
+  GammaInteractionCalc::ShieldingDetails shield;
+  shield.m_name = "Generic";
+  shield.m_is_generic = true;
+  shield.m_an = 26.0;
+  shield.m_ad = 0.0;
+  shield.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+  results.shield_calc_details.reset( new vector<GammaInteractionCalc::ShieldingDetails>( 1, shield ) );
+
+  // The batch puts in all the warnings of a file, which include those of the fit, before the fit results
+  nlohmann::json data;
+  data["Warnings"] = vector<string>{ "Not fitting for a nuclide.", "A warning of the fit." };
+  data["HasWarnings"] = true;
+  BatchInfoLog::shield_src_fit_results_to_json( results, fixture.detector, true, data );
+  BOOST_CHECK( data["HasWarnings"].get<bool>() );
+  BOOST_CHECK( data["Warnings"] == nlohmann::json::array( {"Not fitting for a nuclide.", "A warning of the fit."} ) );
+
+  // The calculation log only has the warnings of the fit
+  nlohmann::json gui_data;
+  BatchInfoLog::shield_src_fit_results_to_json( results, fixture.detector, true, gui_data );
+  BOOST_CHECK( gui_data["HasWarnings"].get<bool>() );
+  BOOST_CHECK( gui_data["Warnings"] == nlohmann::json::array( {"A warning of the fit."} ) );
+  results.warnings.clear();
+  gui_data = nlohmann::json();
+  BatchInfoLog::shield_src_fit_results_to_json( results, fixture.detector, true, gui_data );
+  BOOST_CHECK( !gui_data["HasWarnings"].get<bool>() );
+  BOOST_CHECK( gui_data["Warnings"] == nlohmann::json::array() );
+
+  // Each source of the peak has its own name and activity
+  const nlohmann::json &peak_srcs = data["PeaksUsedForActivityFitting"]["Peaks"][0]["Sources"];
+  BOOST_REQUIRE_EQUAL( peak_srcs.size(), 2 );
+  BOOST_CHECK_EQUAL( peak_srcs[0]["Nuclide"].get<string>(), "Co60" );
+  BOOST_CHECK_CLOSE( peak_srcs[0]["Activity_bq"].get<double>(), sources[0].activity/PhysicalUnits::bq, 1.0E-6 );
+  BOOST_CHECK_CLOSE( peak_srcs[1]["Energy_keV"].get<double>(), 1174.0, 1.0E-6 );
+  BOOST_CHECK_EQUAL( peak_srcs[1]["Nuclide"].get<string>(), "Cs137" );
+  BOOST_CHECK_CLOSE( peak_srcs[1]["Activity_bq"].get<double>(), 5.0, 1.0E-6 );
+
+  const nlohmann::json &shield_json = data["Shieldings"]["Shields"][0];
+  BOOST_CHECK_EQUAL( shield_json.value( "AN", string() ), "26" );
+  BOOST_CHECK_EQUAL( shield_json.value( "AD", string() ), "0" );
+
+  // The reports are made
+  BatchInfoLog::add_exe_info_to_json( data );
+  data["Filename"] = "input.n42";
+  data["HasFitResults"] = true;
+  data["HasErrorMessage"] = false;
+  data["Success"] = true;
+  for( const pair<string,string> &key_val : BatchInfoLog::load_spectrum_chart_js_and_css() )
+    data[key_val.first] = key_val.second;
+  for( const pair<string,string> &key_val : BatchInfoLog::load_shielding_fit_plot_js_and_css() )
+    data[key_val.first] = key_val.second;
+
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  options.template_include_dir = "default";
+  inja::Environment env = BatchInfoLog::get_default_inja_env( BatchInfoLog::template_include_dir(options) );
+  for( const string type : { "txt", "html" } )
+  {
+    string rpt;
+    try
+    {
+      rpt = BatchInfoLog::render_template( type, env, BatchInfoLog::TemplateRenderType::ActShieldIndividual, options, data );
+    }catch( std::exception &e )
+    {
+      BOOST_ERROR( "Failed to make the " << type << " report: " << e.what() );
+    }
+    BOOST_CHECK( rpt.find( "Not fitting for a nuclide." ) != string::npos );
+    if( type == "txt" )
+      BOOST_CHECK_MESSAGE( rpt.find( "Generic: AN=26, AD=0 g/cm2." ) != string::npos, "Shielding not in:\n" << rpt );
+  }//for( loop over reports )
+}//BOOST_AUTO_TEST_CASE( ActivityReportDetails )
+
+
+namespace
+{
+/** The JSON of the results of the fit, with what the batch tools add to it. */
+nlohmann::json act_report_json( const NominalActivityFixture &fixture )
+{
+  nlohmann::json data;
+  BatchInfoLog::shield_src_fit_results_to_json( *fixture.results, fixture.detector, false, data );
+  BatchInfoLog::add_exe_info_to_json( data );
+  data["Filename"] = "input.n42";
+  data["HasFitResults"] = true;
+  data["HasErrorMessage"] = false;
+  data["Success"] = true;
+  for( const char *asset : { "D3_JS", "SpectrumChart_JS", "SpectrumChart_CSS", "ShieldingSourceFitPlot_JS", "ShieldingSourceFitPlot_CSS" } )
+    data[asset] = "";
+
+  // Any spectrum will do, as it is only shown
+  nlohmann::json peak_fit;
+  BatchInfoLog::add_peak_fit_results_to_json( peak_fit, run_fit( {661.0}, {{661.0, 5000.0}}, default_options() ) );
+  data["foreground"] = peak_fit["foreground"];
+  return data;
+}//act_report_json(...)
+}//namespace
+
+
+// If the background has more counts than the foreground, the activity a peak implies is negative
+BOOST_AUTO_TEST_CASE( NegativeImpliedActivity )
+{
+  set_data_dir();
+
+  NominalActivityFixture fixture;
+  fixture.run( false, 1.5 );
+
+  const ShieldingSourceFitCalc::SupplementalPeakInfo * const unused = fixture.entry_for( 1332.492 );
+  BOOST_REQUIRE( unused && unused->has_implied_activity );
+  BOOST_CHECK_CLOSE( unused->implied_activity, -0.5*fixture.true_activity, 1.0 );
+  BOOST_CHECK_MESSAGE( unused->result_summary.find( "implies a Co60 activity of -2.500 uCi +- " ) != string::npos, unused->result_summary );
+
+  const nlohmann::json data = act_report_json( fixture );
+  const nlohmann::json &peak = data["SupplementalPeakInfo"]["PeaksNotUsedForFit"]["Peaks"][0];
+  BOOST_CHECK_EQUAL( peak.value( "ImpliedActivity", string() ), "-2.5000 uCi" );
+  BOOST_CHECK_CLOSE( peak.value( "ImpliedActivity_uCi", 0.0 ), -2.5, 1.0 );
+
+  nlohmann::json summary = data;
+  summary["Files"] = nlohmann::json::array( { data } );
+  summary["ExemplarFile"] = "exemplar.n42";
+
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  options.template_include_dir = "default";
+  inja::Environment env = BatchInfoLog::get_default_inja_env( BatchInfoLog::template_include_dir( options ) );
+  const auto check_report = [&]( const string &type, const BatchInfoLog::TemplateRenderType render_type, const nlohmann::json &json ){
+    string rpt;
+    try
+    {
+      rpt = BatchInfoLog::render_template( type, env, render_type, options, json );
+    }catch( std::exception &e )
+    {
+      BOOST_ERROR( "Failed to make the " << type << " report: " << e.what() );
+    }
+    BOOST_CHECK_MESSAGE( rpt.find( "-2.5000 uCi" ) != string::npos, "No activity in the " << type << " report." );
+  };//check_report
+  check_report( "html", BatchInfoLog::TemplateRenderType::ActShieldIndividual, data );
+  check_report( "html", BatchInfoLog::TemplateRenderType::ActShieldSummary, summary );
+  check_report( "csv", BatchInfoLog::TemplateRenderType::ActShieldSummary, summary );
+}//BOOST_AUTO_TEST_CASE( NegativeImpliedActivity )
+
+
+// The number of parameters fit, the rows of the CSV with more than one file, and the activity templates of the README
+BOOST_AUTO_TEST_CASE( ActivitySummaryReports )
+{
+  set_data_dir();
+
+  NominalActivityFixture fixture;
+  fixture.run( false );
+  nlohmann::json data = act_report_json( fixture );
+  BOOST_REQUIRE_EQUAL( data["NumFitParameters"].get<int>(), 1 );
+  BOOST_REQUIRE_EQUAL( data["NumDof"].get<int>(), 0 );
+
+  nlohmann::json summary = data;
+  summary["Files"] = nlohmann::json::array( { data, data } );
+  summary["Files"][1]["Filename"] = "other.n42";
+  summary["ExemplarFile"] = "exemplar.n42";
+
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  options.template_include_dir = "default";
+  inja::Environment env = BatchInfoLog::get_default_inja_env( BatchInfoLog::template_include_dir( options ) );
+  const BatchInfoLog::TemplateRenderType type = BatchInfoLog::TemplateRenderType::ActShieldSummary;
+  const string html = BatchInfoLog::render_template( "html", env, type, options, summary );
+  BOOST_CHECK( html.find( "<li>1 parameter&#32;fit, with 0 degrees of freedom</li>" ) != string::npos );
+
+  const string csv = BatchInfoLog::render_template( "csv", env, type, options, summary );
+  BOOST_CHECK( csv.find( "\nother.n42, Co60, " ) != string::npos );
+  check_same_lines_with_trimming( "std_summary.tmplt.csv", csv, summary );
+
+  // Without, and with, shielding
+  for( const bool shielded : { false, true } )
+  {
+    if( shielded )
+    {
+      GammaInteractionCalc::ShieldingDetails shield;
+      shield.m_name = "Generic";
+      shield.m_is_generic = true;
+      shield.m_an = 26.0;
+      shield.m_ad = 0.0;
+      shield.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+      fixture.results->shield_calc_details.reset( new vector<GammaInteractionCalc::ShieldingDetails>( 2, shield ) );
+      data = act_report_json( fixture );
+    }//if( shielded )
+
+    for( const string name : { "act_summary.tmplt.csv", "act_onepager.tmplt.txt" } )
+    {
+      const string text = render_readme_template( name, data, false );
+      const vector<string> lines = filled_lines( text ), trimmed_lines = filled_lines( render_readme_template( name, data, true ) );
+      BOOST_CHECK( lines.size() > 1 );
+      BOOST_TEST_CONTEXT( name )
+        BOOST_CHECK_EQUAL_COLLECTIONS( begin(trimmed_lines), end(trimmed_lines), begin(lines), end(lines) );
+      if( shielded && (name == "act_onepager.tmplt.txt") )
+        BOOST_CHECK_MESSAGE( text.find( "[2] Generic: AN = 26, AD = 0 g/cm2\n" ) != string::npos, text );
+    }
+  }//for( const bool shielded : { false, true } )
+}//BOOST_AUTO_TEST_CASE( ActivitySummaryReports )
+
+
+// If another source also contributes to a peak, the activity the peak implies, and the ratio said to be of this activity, must agree
+BOOST_AUTO_TEST_CASE( ImpliedActivityOfSharedPeak )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE( db );
+  const SandiaDecay::Nuclide * const cs134 = db->nuclide( "Cs134" );
+  const SandiaDecay::Nuclide * const bi207 = db->nuclide( "Bi207" );
+  BOOST_REQUIRE( cs134 && bi207 );
+
+  // Fits the activities of Cs134 and Bi207 to a peak of each.  The peak of Cs134 at 569.3 keV isnt used; most of it is the 569.7 keV of Bi207.
+  const auto fit_with_unused_area = [&]( const double unused_area ) -> shared_ptr<ShieldingSourceFitCalc::ModelFitResults> {
+    const double distance = 100*PhysicalUnits::cm, live_time = 100*PhysicalUnits::second;
+    auto detector = make_shared<DetectorPeakResponse>();
+    detector->fromExpOfLogPowerSeries( {0.0f, 0.0f}, {}, distance, 5*PhysicalUnits::cm, PhysicalUnits::keV, 0, 3000*PhysicalUnits::keV,
+                                       DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+    auto foreground = make_shared<SpecUtils::Measurement>();
+    foreground->set_gamma_counts( make_shared<vector<float>>( 128, 1.0f ), live_time, live_time );
+
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput input;
+    const auto add_peak = [&]( const SandiaDecay::Nuclide * const nuc, const double energy, const double area, const bool use ){
+      const SandiaDecay::Transition *transition = nullptr;
+      size_t index = 0;
+      PeakDef::SourceGammaType type = PeakDef::NormalGamma;
+      PeakDef::findNearestPhotopeak( nuc, energy, 0.2, false, -1.0, transition, index, type );
+      BOOST_REQUIRE( transition );
+      auto peak = make_shared<PeakDef>( energy, 1.0, area );
+      peak->setPeakAreaUncert( sqrt(area) );
+      peak->setNuclearTransition( nuc, transition, static_cast<int>(index), type );
+      peak->useForShieldingSourceFit( use );
+      input.foreground_peaks.push_back( peak );
+    };//add_peak
+    add_peak( cs134, 569.33, unused_area, false );
+    add_peak( cs134, 795.86, 10000.0, true );
+    add_peak( bi207, 1063.66, 8000.0, true );
+
+    for( const SandiaDecay::Nuclide * const nuc : { cs134, bi207 } )
+    {
+      ShieldingSourceFitCalc::SourceFitDef src;
+      src.nuclide = nuc;
+      src.activity = 5.0*PhysicalUnits::microCi;
+      src.fitActivity = true;
+      src.age = 1.0*PhysicalUnits::year;
+      src.fitAge = false;
+      src.ageDefiningNuc = nullptr;
+      src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
+      input.config.sources.push_back( src );
+    }//for( loop over the two sources )
+
+    ShieldingSourceFitCalc::ShieldingSourceFitOptions options;
+    options.attenuate_for_air = false;
+    options.drf_uncert_method = ShieldingSourceFitCalc::DrfUncertaintyMethod::None;
+    input.config.distance = distance;
+    input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+    input.config.options = options;
+    input.detector = detector;
+    input.foreground = foreground;
+
+    pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars
+                                                                  = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( input );
+    const auto params = make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second );
+    auto progress = make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+    auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+    ShieldingSourceFitCalc::fit_model( "", fcn_pars.first, params, progress, [](){}, results, [](){} );
+    BOOST_REQUIRE( results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final );
+    return results;
+  };//fit_with_unused_area
+
+  const auto unused_info = []( const ShieldingSourceFitCalc::ModelFitResults &results ) -> ShieldingSourceFitCalc::SupplementalPeakInfo {
+    for( const ShieldingSourceFitCalc::SupplementalPeakInfo &info : results.supplemental_peak_info )
+    {
+      if( !info.used_for_fit )
+        return info;
+    }
+    BOOST_REQUIRE( false );
+    return {};
+  };//unused_info
+
+  const ShieldingSourceFitCalc::SupplementalPeakInfo expected = unused_info( *fit_with_unused_area( 10000.0 ) );
+  BOOST_REQUIRE( expected.has_implied_activity && expected.shared_with_other_sources );
+  BOOST_REQUIRE( expected.other_srcs_expected_counts > 3.0*expected.nuclide_expected_counts );
+
+  // Now with only half of the counts that are expected from Cs134
+  const double area = expected.other_srcs_expected_counts + 0.5*expected.nuclide_expected_counts;
+  const ShieldingSourceFitCalc::SupplementalPeakInfo info = unused_info( *fit_with_unused_area( area ) );
+  BOOST_REQUIRE( info.has_implied_activity );
+  BOOST_CHECK_CLOSE( info.implied_activity, 0.5*info.fit_activity, 0.1 );
+  BOOST_CHECK_MESSAGE( info.result_summary.find( "which is 0.50 times the fitted activity" ) != string::npos, info.result_summary );
+}//BOOST_AUTO_TEST_CASE( ImpliedActivityOfSharedPeak )
+
+
+// The example of the README for templates that are used for single files, as well as for the summary of a batch
+BOOST_AUTO_TEST_CASE( ReadmeSingleFileOrBatchExample )
+{
+  set_data_dir();
+
+  vector<char> contents;
+  SpecUtils::load_file_data( SpecUtils::append_path( BatchInfoLog::default_template_dir(), "README.md" ).c_str(), contents );
+  const string readme( begin(contents), end(contents) ), start = "```jinja\n";
+  const size_t start_pos = readme.find( start, readme.find( "\n### 10.6 " ) );
+  BOOST_REQUIRE( start_pos != string::npos );
+  const string tmplt = readme.substr( start_pos + start.size(), readme.find( "\n```\n", start_pos ) + 1 - start_pos - start.size() );
+  BOOST_REQUIRE( tmplt.find( "exists(\"Files\")" ) != string::npos );
+
+  const nlohmann::json single = nlohmann::json::parse( R"({"Filename": "a.n42", "Success": true})" );
+  const nlohmann::json batch = nlohmann::json::parse( R"({"Files": [ {"Filename": "a.n42", "Success": true}, {"Filename": "b.n42", "Success": false} ]})" );
+
+  for( const bool trim : { false, true } )
+  {
+    inja::Environment env = BatchInfoLog::get_default_inja_env( "" );
+    env.set_trim_blocks( trim );
+    const auto lines = [&]( const nlohmann::json &data ) -> vector<string> {
+      try
+      {
+        return filled_lines( env.render( tmplt, data ) );
+      }catch( std::exception &e )
+      {
+        BOOST_ERROR( "Failed to render the example: " << e.what() );
+      }
+      return {};
+    };//lines
+    const vector<string> single_lines = lines( single ), batch_lines = lines( batch );
+    BOOST_REQUIRE_EQUAL( single_lines.size(), 1 );
+    BOOST_CHECK( single_lines[0].find( "Single file: a.n42" ) != string::npos );
+    BOOST_CHECK_EQUAL( batch_lines.size(), 3 );
+    if( batch_lines.size() == 3 )
+    {
+      BOOST_CHECK( batch_lines[0].find( "Batch run: 2 files" ) != string::npos );
+      BOOST_CHECK( batch_lines[1].find( "- a.n42: true" ) != string::npos );
+      BOOST_CHECK( batch_lines[2].find( "- b.n42: false" ) != string::npos );
+    }
+  }//for( const bool trim : { false, true } )
+}//BOOST_AUTO_TEST_CASE( ReadmeSingleFileOrBatchExample )
+
+
+// The calculation log window makes the supplied text report with trim_blocks on, and the batch tools with it off
+BOOST_AUTO_TEST_CASE( TextLogOfAgeLowerLimit )
+{
+  set_data_dir();
+
+  NominalActivityFixture fixture;
+  fixture.run( false );
+  BOOST_REQUIRE_EQUAL( fixture.results->fit_src_info.size(), 1 );
+  nlohmann::json data = act_report_json( fixture );
+  BOOST_REQUIRE_EQUAL( data["Sources"].size(), 1 );
+  data["Sources"][0]["AgeIsLowerLimit"] = true;
+  data["Sources"][0]["AgeDisplay"] = "60+ y";
+  data["Sources"][0]["AgeNote"] = "The peaks used can't determine the age past about 60 y.";
+
+  BatchPeak::BatchPeakFitOptions options = default_options();
+  options.template_include_dir = "default";
+  inja::Environment env = BatchInfoLog::get_default_inja_env( BatchInfoLog::template_include_dir( options ) );
+  const string batch = BatchInfoLog::render_template( "txt", env, BatchInfoLog::TemplateRenderType::ActShieldIndividual, options, data );
+  const string window = env.render_file( "std_fit_log.tmplt.txt", data );
+  BOOST_CHECK( batch.find( "at fit age 60+ y (The peaks used can't determine" ) != string::npos );
+  BOOST_CHECK_MESSAGE( window.find( "at fit age 60+ y (The peaks used can't determine" ) != string::npos,
+                       window.substr( (std::min)( window.find( "fit activity" ), window.size() ), 250 ) );
+}//BOOST_AUTO_TEST_CASE( TextLogOfAgeLowerLimit )
 
 
 BOOST_AUTO_TEST_CASE( InjaStringCallbacks )

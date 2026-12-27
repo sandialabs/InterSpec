@@ -171,7 +171,11 @@ BatchGuiInputSpectrumFile::BatchGuiInputSpectrumFile( const std::string display_
         // We will just check the first line of the file to see if it is a peaks CSV file.
         //  The full parsing function, `PeakModel::csv_to_candidate_fit_peaks(...)` requires
         //  a SpecUtils::Measurement, that we dont have here.
-        ifstream in_file( path_to_file );
+#ifdef _WIN32
+        ifstream in_file( SpecUtils::convert_from_utf8_to_utf16( path_to_file ).c_str() );
+#else
+        ifstream in_file( path_to_file.c_str() );
+#endif
         if( in_file )
         {
           string line;

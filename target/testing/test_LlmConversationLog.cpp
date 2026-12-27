@@ -24,6 +24,7 @@
 #include "InterSpec_config.h"
 
 #include <regex>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +38,8 @@
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/RapidXmlUtils.hpp"
+
+#include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/LlmConversationHistory.h"
@@ -147,7 +150,9 @@ BOOST_AUTO_TEST_CASE( WriteLogFileRoundTrip )
   BOOST_CHECK_CLOSE( first->cost.value(), 0.0012412, 1.0E-6 );
 
   const shared_ptr<LlmInteraction> second = history.addUserMessageToMainConversation( "Thanks" );
-  history.addAssistantMessageWithThinking( "You're welcome.", "", "", second );
+  history.addToolCalls( { LlmToolCall( "get_peaks", "call_1", nlohmann::json::object() ) }, "", second, nullopt,
+                        "Let me check <all> of the peaks." );
+  history.addAssistantMessageWithThinking( "You're welcome.", "", "", second, true );
 
   const string path = SpecUtils::temp_file_name( "llm_log_test", SpecUtils::temp_dir() ) + ".xml";
   history.writeLogFile( path, { {"model", "test-model"}, {"started", "2026-10-08T12:32:00-0700"} } );
@@ -174,10 +179,25 @@ BOOST_AUTO_TEST_CASE( WriteLogFileRoundTrip )
   BOOST_CHECK_EQUAL( loaded[1]->conversationId, second->conversationId );
   BOOST_REQUIRE_EQUAL( loaded[0]->responses.size(), 2 );
 
+  for( const shared_ptr<LlmInteraction> &convo : loaded )
+  {
+    const shared_ptr<const LlmInteractionFinalResponse> answer
+                    = dynamic_pointer_cast<const LlmInteractionFinalResponse>( convo->responses.back() );
+    BOOST_REQUIRE( answer );
+    BOOST_CHECK_EQUAL( answer->cutOff(), (convo == loaded[1]) );
+  }
+
   const shared_ptr<const LlmInteractionFinalResponse> reply
                 = dynamic_pointer_cast<const LlmInteractionFinalResponse>( loaded[0]->responses[1] );
   BOOST_REQUIRE( reply );
   BOOST_CHECK_EQUAL( reply->content(), "Looks like Cs-137 & <Co-60>." );
+
+  // What the LLM wrote along with a tool call
+  BOOST_REQUIRE_EQUAL( loaded[1]->responses.size(), 3 );
+  const shared_ptr<const LlmToolRequest> request = dynamic_pointer_cast<const LlmToolRequest>( loaded[1]->responses[1] );
+  BOOST_REQUIRE( request );
+  BOOST_CHECK_EQUAL( request->content(), "Let me check <all> of the peaks." );
+  BOOST_CHECK_EQUAL( request->toolCalls().size(), 1 );
 
   // Token counts are now serialized too.
   BOOST_CHECK( loaded[0]->promptTokens == first->promptTokens );
@@ -447,3 +467,264 @@ BOOST_AUTO_TEST_CASE( ProviderBannerConfig )
   BOOST_CHECK( plain.llmApi.activeProvider().banner.empty() );
   BOOST_CHECK( LlmConfig::toXmlString( plain ).find( "</Banner>" ) == string::npos );  // "<Banner>" is in the docs comment
 }//ProviderBannerConfig
+
+
+namespace
+{
+  /** A config with `attribs` and `children` in its <Model>, and `api_children` in its <LlmApi>. */
+  LlmConfig::LlmApi load_api_config( const string &attribs, const string &children, const string &api_children = "" )
+  {
+    string xml = sm_minimal_config;
+    SpecUtils::ireplace_all( xml, "<Model active=\"true\">", ("<Model " + attribs + ">" + children).c_str() );
+    SpecUtils::ireplace_all( xml, "</LlmApi>", (api_children + "</LlmApi>").c_str() );
+    const string path = write_temp_file( xml );
+    try
+    {
+      const LlmConfig::LlmApi answer = LlmConfig::loadApiAndMcpConfigs( path ).first;
+      SpecUtils::remove_file( path );
+      return answer;
+    }catch( std::exception & )
+    {
+      SpecUtils::remove_file( path );
+      throw;
+    }
+  }//load_api_config(...)
+
+
+  /** The conversations of the XML that is within a <LlmHistory>. */
+  vector<shared_ptr<LlmInteraction>> conversations_from_xml( const string &conversations )
+  {
+    string xml = "<Parent><LlmHistory>" + conversations + "</LlmHistory></Parent>";
+    rapidxml::xml_document<char> doc;
+    doc.parse<rapidxml::parse_trim_whitespace>( &xml[0] );
+    vector<shared_ptr<LlmInteraction>> answer;
+    LlmConversationHistory::fromXml( doc.first_node(), answer );
+    return answer;
+  }//conversations_from_xml(...)
+}//namespace
+
+
+// In a config file written by hand, true and false may be written in other ways; anything else is an error.
+BOOST_AUTO_TEST_CASE( ConfigBooleans )
+{
+  for( const string yes : { "true", "True", "TRUE", "1", "yes", " Yes " } )
+  {
+    BOOST_TEST_CONTEXT( "Value '" << yes << "'" )
+    {
+      const string value = "=\"" + yes + "\"";
+      const LlmConfig::LlmApi api = load_api_config( "supportsImages" + value + " requireToolInStateMachine" + value + " judge" + value,
+                                                     "", "<LogConversations>" + yes + "</LogConversations>" );
+      BOOST_CHECK( api.supportsImages() );
+      BOOST_CHECK( api.activeModel().requireToolInStateMachine );
+      BOOST_CHECK( api.providers.at(0).judgeModelIndex.has_value() );
+      BOOST_CHECK( api.logConversations );
+    }
+  }//for( const string yes : ... )
+
+  for( const string no : { "false", "False", "0", "no", "" } )
+  {
+    const LlmConfig::LlmApi api = load_api_config( "supportsImages=\"" + no + "\"", "", "<LogConversations>" + no + "</LogConversations>" );
+    BOOST_CHECK( !api.supportsImages() );
+    BOOST_CHECK( !api.logConversations );
+  }
+
+  BOOST_CHECK_THROW( load_api_config( "supportsImages=\"ture\"", "" ), std::exception );
+  BOOST_CHECK_THROW( load_api_config( "", "", "<LogConversations>on?</LogConversations>" ), std::exception );
+
+  // The model that is used
+  string xml = sm_minimal_config;
+  SpecUtils::ireplace_all( xml, "<Model active=\"true\">", "<Model active=\"false\"><Name>first</Name></Model><Model active=\"True\">" );
+  const string path = write_temp_file( xml );
+  const LlmConfig::LlmApi api = LlmConfig::loadApiAndMcpConfigs( path ).first;
+  SpecUtils::remove_file( path );
+  BOOST_CHECK_EQUAL( api.model(), "test-model" );
+}//ConfigBooleans
+
+
+// "32,000" used to be read as 32 tokens, and "200k" as 200.
+BOOST_AUTO_TEST_CASE( ConfigNumbers )
+{
+  const LlmConfig::LlmApi api = load_api_config( "", "<MaxTokens> 32000 </MaxTokens><ContextLengthLimit>200000</ContextLengthLimit>"
+                                                     "<ModelTemperature>0.5</ModelTemperature>" );
+  BOOST_CHECK_EQUAL( api.maxTokens(), 32000 );
+  BOOST_CHECK_EQUAL( api.contextLengthLimit(), 200000 );
+  BOOST_REQUIRE( api.temperature().has_value() );
+  BOOST_CHECK_EQUAL( api.temperature().value(), 0.5 );
+
+  const LlmConfig::LlmApi blank = load_api_config( "", "<MaxTokens></MaxTokens>" );
+  BOOST_CHECK_EQUAL( blank.maxTokens(), 0 );
+  BOOST_CHECK_EQUAL( blank.contextLengthLimit(), 0 );
+
+  for( const string bad : { "32,000", "200k", "32 000", "1e5", "lots", "99999999999" } )
+  {
+    BOOST_CHECK_THROW( load_api_config( "", "<MaxTokens>" + bad + "</MaxTokens>" ), std::exception );
+    BOOST_CHECK_THROW( load_api_config( "", "<ContextLengthLimit>" + bad + "</ContextLengthLimit>" ), std::exception );
+  }
+
+  // An invalid temperature is ignored, with a warning; "0,5" used to be a temperature of 0.
+  BOOST_CHECK( !load_api_config( "", "<ModelTemperature>0,5</ModelTemperature>" ).temperature().has_value() );
+}//ConfigNumbers
+
+
+// CDATA is an easy way to write text with "&" and "<" in it, and the agent files InterSpec comes with use it.
+BOOST_AUTO_TEST_CASE( ConfigTextInCData )
+{
+  const LlmConfig::LlmApi api = load_api_config( "active=\"true\"", "",
+                            "<CompactionSystemPrompt>\n<![CDATA[Keep <all> of the peaks & sources]]>\n</CompactionSystemPrompt>" );
+  BOOST_CHECK_EQUAL( api.compactionSystemPrompt, "Keep <all> of the peaks & sources" );
+
+  const string tools_path = write_temp_file(
+    "<ToolDefinitions version=\"0\">"
+    "<Tool name=\"plain\"><Description>A &lt;plain&gt; tool</Description></Tool>"
+    "<Tool name=\"cdata\"><Description><![CDATA[A <CDATA> tool]]></Description>"
+    "<Description role=\"NuclideId\"><![CDATA[For ids]]></Description>"
+    "<ParametersSchema><![CDATA[{\"type\": \"object\", \"required\": [\"a\"]}]]></ParametersSchema></Tool>"
+    "</ToolDefinitions>" );
+  const vector<LlmConfig::ToolConfig> tools = LlmConfig::loadToolConfigsFromFile( tools_path );
+  SpecUtils::remove_file( tools_path );
+  BOOST_REQUIRE_EQUAL( tools.size(), 2 );
+  BOOST_CHECK_EQUAL( tools[0].defaultDescription, "A <plain> tool" );
+  BOOST_CHECK_EQUAL( tools[1].defaultDescription, "A <CDATA> tool" );
+  BOOST_REQUIRE_EQUAL( tools[1].roleDescriptions.count( AgentType::NuclideId ), 1 );
+  BOOST_CHECK_EQUAL( tools[1].roleDescriptions.at( AgentType::NuclideId ), "For ids" );
+  BOOST_CHECK_EQUAL( tools[1].parametersSchema.value( "type", "" ), "object" );
+
+  const string agent_path = write_temp_file(
+    "<AgentDefinitions version=\"0\"><Agent name=\"NuclideId\" RequiresForeground=\"Yes\">"
+    "<Description><![CDATA[Finds <nuclides>]]></Description><SystemPrompt><![CDATA[Find them]]></SystemPrompt>"
+    "<StateMachine><InitialState>LOOK</InitialState><State name=\"LOOK\" final=\"True\"><Description><![CDATA[Look & see]]></Description>"
+    "<PromptGuidance><![CDATA[Look at energies < 3 MeV]]></PromptGuidance>"
+    "<EphemeralMessageTxt><![CDATA[Keep <looking>]]></EphemeralMessageTxt></State></StateMachine>"
+    "</Agent></AgentDefinitions>" );
+  const vector<LlmConfig::AgentConfig> agents = LlmConfig::loadAgentsFromFile( agent_path );
+  SpecUtils::remove_file( agent_path );
+  BOOST_REQUIRE_EQUAL( agents.size(), 1 );
+  BOOST_CHECK( agents[0].requiresForeground );
+  BOOST_CHECK_EQUAL( agents[0].description, "Finds <nuclides>" );
+  BOOST_CHECK_EQUAL( agents[0].systemPrompt, "Find them" );
+  BOOST_REQUIRE( agents[0].state_machine );
+  const AgentStateMachine::StateDefinition &state = agents[0].state_machine->getStateDefinition( "LOOK" );
+  BOOST_CHECK( state.is_final );
+  BOOST_CHECK_EQUAL( state.description, "Look & see" );
+  BOOST_CHECK_EQUAL( state.prompt_guidance, "Look at energies < 3 MeV" );
+  BOOST_CHECK_EQUAL( state.ephemeral_message_txt, "Keep <looking>" );
+}//ConfigTextInCData
+
+
+// Text with "]]>" in it can only be written as two CDATA sections, or with text next to one.
+BOOST_AUTO_TEST_CASE( AgentPromptInTwoCData )
+{
+  for( const pair<string,string> &prompt : vector<pair<string,string>>{
+         { "<![CDATA[Use a[b[0]]]]><![CDATA[> 5 as the cut.]]>", "Use a[b[0]]> 5 as the cut." },
+         { "<![CDATA[Find them]]>, then report them", "Find them, then report them" } } )
+  {
+    BOOST_TEST_CONTEXT( prompt.first )
+    {
+      const string path = write_temp_file( "<AgentDefinitions version=\"0\"><Agent name=\"NuclideId\"><Description>Ids</Description>"
+                                           "<SystemPrompt>" + prompt.first + "</SystemPrompt></Agent></AgentDefinitions>" );
+      const vector<LlmConfig::AgentConfig> agents = LlmConfig::loadAgentsFromFile( path );
+      SpecUtils::remove_file( path );
+      BOOST_REQUIRE_EQUAL( agents.size(), 1 );
+      BOOST_CHECK_EQUAL( agents[0].systemPrompt, prompt.second );
+    }
+  }//for( loop over prompts )
+}//AgentPromptInTwoCData
+
+
+// One agent whose name is not known must not lose all of the conversations.
+BOOST_AUTO_TEST_CASE( AgentsOfOtherVersions )
+{
+  const auto with_sub_agent = []( const string &agent ) -> string {
+    return "<Conversation type=\"user\" agentType=\"MainAgent\" timestamp=\"1790000000\"><Responses>"
+           "<Response type=\"initial_request\"><Content>What is normal?</Content></Response>"
+           "<Response type=\"tool_result\"><ToolCalls><ToolCall status=\"success\"><ToolName>invoke_" + agent + "</ToolName><LlmHistory>"
+           "<Conversation type=\"user\" agentType=\"" + agent + "\" timestamp=\"1790000001\"><Responses>"
+           "<Response type=\"final_response\"><Content>Potassium</Content></Response>"
+           "</Responses></Conversation></LlmHistory></ToolCall></ToolCalls></Response></Responses></Conversation>"
+           "<Conversation type=\"user\" agentType=\"MainAgent\" timestamp=\"1790000002\"/>";
+  };
+
+  // The KnowledgeBase agent was called DeepResearch for some time.
+  for( const pair<string,AgentType> &name_type : vector<pair<string,AgentType>>{ {"KnowledgeBase", AgentType::KnowledgeBase},
+                                        {"DeepResearch", AgentType::KnowledgeBase}, {"FutureAgent", AgentType::McpServer} } )
+  {
+    BOOST_TEST_CONTEXT( name_type.first )
+    {
+      vector<shared_ptr<LlmInteraction>> loaded;
+      BOOST_REQUIRE_NO_THROW( loaded = conversations_from_xml( with_sub_agent( name_type.first ) ) );
+      BOOST_REQUIRE_EQUAL( loaded.size(), 2 );
+      BOOST_REQUIRE_EQUAL( loaded[0]->responses.size(), 2 );
+      const shared_ptr<const LlmToolResults> results = dynamic_pointer_cast<const LlmToolResults>( loaded[0]->responses[1] );
+      BOOST_REQUIRE( results && (results->toolCalls().size() == 1) );
+      const shared_ptr<const LlmInteraction> sub_agent = results->toolCalls()[0].sub_agent_conversation;
+      BOOST_REQUIRE( sub_agent );
+      BOOST_CHECK( sub_agent->agent_type == name_type.second );
+      BOOST_CHECK_EQUAL( sub_agent->responses.size(), 1 );
+    }
+  }//for( loop over agent names )
+}//AgentsOfOtherVersions
+
+
+// Each turn keeps its time when saved and read back.
+BOOST_AUTO_TEST_CASE( TurnTimes )
+{
+  const vector<shared_ptr<LlmInteraction>> first = conversations_from_xml(
+    "<Conversation type=\"user\" agentType=\"MainAgent\" timestamp=\"1735000000\"><Responses>"
+    "<Response type=\"initial_request\" timestamp=\"1735000001\"><Content>Hi</Content></Response>"
+    "<Response type=\"final_response\" timestamp=\"1735000300\"><Content>Hi</Content></Response>"
+    "<Response type=\"final_response\"><Content>No time</Content></Response>"
+    "</Responses></Conversation>" );
+
+  rapidxml::xml_document<char> doc;
+  rapidxml::xml_node<char> * const root = doc.allocate_node( rapidxml::node_element, "Parent" );
+  doc.append_node( root );
+  LlmConversationHistory::toXml( first, root, &doc );
+  vector<shared_ptr<LlmInteraction>> second;
+  LlmConversationHistory::fromXml( root, second );
+
+  for( const vector<shared_ptr<LlmInteraction>> &convos : { first, second } )
+  {
+    BOOST_REQUIRE_EQUAL( convos.size(), 1 );
+    BOOST_REQUIRE_EQUAL( convos[0]->responses.size(), 3 );
+    const auto turn_time = [&convos]( const size_t i ) -> long long {
+      return chrono::system_clock::to_time_t( convos[0]->responses[i]->timestamp() );
+    };
+    BOOST_CHECK_EQUAL( turn_time(0), 1735000001 );
+    BOOST_CHECK_EQUAL( turn_time(1), 1735000300 );
+    BOOST_CHECK_EQUAL( turn_time(2), 1735000000 );  // that of the conversation
+  }
+}//TurnTimes
+
+
+// The arguments of a tool call are always a JSON object, which is what LLM providers expect to be sent.
+BOOST_AUTO_TEST_CASE( ToolCallArgumentsRoundTrip )
+{
+  LlmConversationHistory history;
+  const shared_ptr<LlmInteraction> convo = history.addUserMessageToMainConversation( "What is loaded?" );
+  history.addToolCalls( { LlmToolCall( "get_loaded_spectra", "call_1", nlohmann::json::object() ),
+                          LlmToolCall( "get_peaks", "call_2", { {"specType", "Background"} } ) }, "", convo );
+
+  rapidxml::xml_document<char> doc;
+  rapidxml::xml_node<char> * const root = doc.allocate_node( rapidxml::node_element, "Parent" );
+  doc.append_node( root );
+  history.toXml( root, &doc );
+  LlmConversationHistory loaded;
+  loaded.fromXml( root );
+
+  const nlohmann::json messages = loaded.toApiFormat();
+  BOOST_REQUIRE_EQUAL( messages.size(), 2 );
+  BOOST_REQUIRE_EQUAL( messages[1]["tool_calls"].size(), 2 );
+  BOOST_CHECK_EQUAL( messages[1]["tool_calls"][0]["function"]["arguments"], "{}" );
+  BOOST_CHECK_EQUAL( messages[1]["tool_calls"][1]["function"]["arguments"], "{\"specType\":\"Background\"}" );
+
+  // Arguments nested so deep that copying them could overflow the stack are not used.
+  const string deep = "{\"a\":" + string( 200000, '[' ) + string( 200000, ']' ) + "}";
+  const vector<shared_ptr<LlmInteraction>> nested = conversations_from_xml(
+    "<Conversation type=\"user\" agentType=\"MainAgent\"><Responses><Response type=\"tool_call\"><ToolCalls>"
+    "<ToolCall><ToolName>get_peaks</ToolName><ToolParameters>" + deep + "</ToolParameters></ToolCall>"
+    "</ToolCalls></Response></Responses></Conversation>" );
+  BOOST_REQUIRE_EQUAL( nested.size(), 1 );
+  const shared_ptr<const LlmToolRequest> request = dynamic_pointer_cast<const LlmToolRequest>( nested[0]->responses.at(0) );
+  BOOST_REQUIRE( request && (request->toolCalls().size() == 1) );
+  BOOST_CHECK( request->toolCalls()[0].toolParameters == nlohmann::json::object() );
+}//ToolCallArgumentsRoundTrip

@@ -29,7 +29,6 @@
 
 #include "InterSpec_config.h"
 
-#include <regex>
 #include <memory>
 #include <string>
 #include <iostream>
@@ -47,6 +46,8 @@
 #include <Wt/WContainerWidget.h>
 #include <Wt/WStackedWidget.h>
 
+#include "SpecUtils/StringAlgo.h"
+
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
@@ -58,14 +59,6 @@
 #include "InterSpec/UserPreferences.h"
 
 #include "src/js_inline/TerminalWidget.js"
-
-
-// The regex in GCC 4.8.x does not have working regex
-#if( defined(__GLIBCXX__) && (__cplusplus < 201402L) )
-static_assert( defined(_GLIBCXX_REGEX_DFS_QUANTIFIERS_LIMIT) \
-              || defined(_GLIBCXX_REGEX_STATE_LIMIT) \
-              || (defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE > 4), "GCC 4.8 is not supported due to buggy regex implementation" );
-#endif
 
 
 using namespace std;
@@ -96,6 +89,7 @@ TerminalWidget::TerminalWidget( InterSpec *viewer )
   {
     auto enteredtxt_owner = std::make_unique<WTextArea>();
     m_enteredtxt = enteredtxt_owner.get();
+    m_enteredtxt->setObjectName( "m_enteredtxt" );
     m_enteredtxt->addStyleClass( "historytxtdiv" );
     m_enteredtxt->setReadOnly( true );
     layout->addWidget( std::move(enteredtxt_owner), 0, 0, 1, 3 );
@@ -132,6 +126,7 @@ TerminalWidget::TerminalWidget( InterSpec *viewer )
     
   auto commandsearch_owner = std::make_unique<Wt::WLineEdit>();
   m_commandsearch = commandsearch_owner.get();                                             // search bar inside pop-up menu for list of commands
+  m_commandsearch->setObjectName( "m_commandsearch" );
   m_commandsearch->setPlaceholderText( "Search for a command/function here." );
   m_commandsearch->setStyleClass("TerminalSearchBox");
   m_commandsearch->setMinimumSize(Wt::WLength::Auto, WLength(1.5,Wt::WLength::Unit::FontEm));
@@ -248,18 +243,6 @@ void TerminalWidget::chartClicked( float energy, float counts, int pageX, int pa
     doJavaScript("Wt.WT.TerminalWidgetChartClicked(" + m_edit->jsRef() + ", " + std::to_string(energy) + "," + std::to_string(counts) + "," + std::to_string(pageX) + "," + std::to_string(pageY) + ");");
 }
 
-std::string TerminalWidget::searchToRegexLiteral( const std::string& search )
-{
-    std::string result;
-    for ( const char c : search ) {
-        if ( c == '^' || c == '$' || c == '.' || c == '*' || c == '+' || c == '?' ||c == '(' || c == ')' ||
-             c == '[' || c == ']' || c == '{' || c == '}' || c == '|')
-             result.append( std::string("\\") + c );
-        else result.push_back(c);
-    }
-    return result;
-}
-
 void TerminalWidget::addHeaderToCommandSearchList( Wt::WMenuItem* header )
 {
     // Wt4_TODO: The remove/re-add pattern in commandMenuSearchInput no longer works with Wt4
@@ -296,76 +279,39 @@ std::string TerminalWidget::lightenState()
 
 void TerminalWidget::handleEnterKey()
 {
-    // If m_enteredtxt is a WContainerWidget
-    const std::string& input = m_edit->text().narrow();
-    
-    doJavaScript(m_enteredtxt->jsRef() + ".value += " + "(" + m_enteredtxt->jsRef() + ".value.length == 0 ? '' : '\\n') + '" + ">>> ' + " + Wt::WString( input ).jsStringLiteral() + "+ '" + (input.empty() ? "" : "\\n") + "';");
-
-    std::string output = m_model->evaluate(input);
-    if ( output == "[:darken:]" )
-        output = darkenState();
-    else if ( output == "[:lighten:]" )
-        output = lightenState();
-
-    else if ( output.find_first_of("[:saveFile:") == 0 ) {
-        // do something to save file here
-    }
-    
-    doJavaScript(m_enteredtxt->jsRef() + ".value += " + "'  ' + " + Wt::WString( output ).jsStringLiteral() + ";");
-  
-    m_edit->setText( "" );
-
-    // Re-focus the input after a command so the user can chain keystrokes -- but only on
-    // desktop.  On touch the focus would re-summon the on-screen keyboard each time, even
-    // if the user just wants to read output.
-    InterSpecApp * const interspec_app = dynamic_cast<InterSpecApp *>( wApp );
-    const bool is_mobile = (interspec_app && interspec_app->isMobile());
-    if( !is_mobile )
-      m_edit->setFocus( true );
-
-    // Scroll down to bottom of text
-    wApp->doJavaScript(m_enteredtxt->jsRef() + ".scrollTop += " + m_enteredtxt->jsRef() + ".scrollHeight;");
-
-    m_edit->setText( "" );
-    if( !is_mobile )
-      m_edit->setFocus( true );
-
+  handleInput( m_edit->text().toUTF8() );
 }//void handleEnterKey()
 
 
 //Example function called whenever you emit the 'lineentered' signal client side
 void TerminalWidget::handleButtonClickedSignal( std::string argument )
 {
-  cout << "Received signal txt of: " << argument << endl;
-    
-    // If m_enteredtxt is a WContainerWidget
-    const std::string& input = m_edit->text().narrow();
-    
-    doJavaScript(m_enteredtxt->jsRef() + ".value += " + "(" + m_enteredtxt->jsRef() + ".value.length == 0 ? '' : '\\n') + '" + ">>> ' + " + Wt::WString( input ).jsStringLiteral() + "+ '" + (input.empty() ? "" : "\\n") + "';");
-
-    std::string output = m_model->evaluate(argument);
-    if ( output == "[:darken:]" )
-        output = darkenState();
-    else if ( output == "[:lighten:]" )
-        output = lightenState();
-        
-    else if ( output.find_first_of("[:saveFile:") == 0 ) {
-        // do something to save file here
-    }
-    
-    doJavaScript(m_enteredtxt->jsRef() + ".value += " + "'  ' + " + Wt::WString( output ).jsStringLiteral() + ";");
-    
-    m_edit->setText( "" );
-    // Skip re-focus on touch devices -- see handleEnterKey() for rationale.
-    {
-      InterSpecApp * const interspec_app = dynamic_cast<InterSpecApp *>( wApp );
-      if( !interspec_app || !interspec_app->isMobile() )
-        m_edit->setFocus( true );
-    }
-
-    // Scroll down to bottom of text
-    wApp->doJavaScript(m_enteredtxt->jsRef() + ".scrollTop += " + m_enteredtxt->jsRef() + ".scrollHeight;");
+  handleInput( argument );
 }//void handleButtonClickedSignal( std::string argument )
+
+
+void TerminalWidget::handleInput( const std::string &input )
+{
+  string output = m_model->evaluate( input );
+  if( output == "[:darken:]" )
+    output = darkenState();
+  else if( output == "[:lighten:]" )
+    output = lightenState();
+
+  string history = m_enteredtxt->text().toUTF8();
+  history += (history.empty() ? "" : "\n") + (">>> " + input) + (input.empty() ? "" : "\n") + "  " + output;
+  m_enteredtxt->setText( WString::fromUTF8(history) );
+
+  m_edit->setText( "" );
+
+  // Re-focus the input after a command so the user can chain keystrokes -- but only on
+  // desktop.  On touch the focus would re-summon the on-screen keyboard each time, even
+  // if the user just wants to read output.
+  focusText();
+
+  // Scroll down to bottom of text
+  wApp->doJavaScript( m_enteredtxt->jsRef() + ".scrollTop += " + m_enteredtxt->jsRef() + ".scrollHeight;" );
+}//void handleInput( const std::string &input )
 
 void TerminalWidget::commandMenuSearchInput()
 {
@@ -378,18 +324,6 @@ void TerminalWidget::commandMenuSearchInput()
       std::get<0>( item )->setHidden( false );
     return;
   }
-
-  // Build a case-insensitive regex from the search text
-  string pattern;
-  try
-  {
-    pattern = searchToRegexLiteral( searchText );
-  }catch( ... )
-  {
-    return;
-  }
-
-  const regex searchRegex( pattern, regex_constants::icase );
 
   for( const MenuItemTuple &item : m_commandMenuItems )
   {
@@ -405,8 +339,8 @@ void TerminalWidget::commandMenuSearchInput()
     }
 
     const string itemName = menuItem->text().toUTF8();
-    const bool matches = regex_search( itemName, searchRegex )
-                         || regex_search( tags, searchRegex );
+    const bool matches = SpecUtils::icontains( itemName, searchText )
+                         || SpecUtils::icontains( tags, searchText );
     menuItem->setHidden( !matches );
   }
 }

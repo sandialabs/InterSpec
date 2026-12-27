@@ -7828,6 +7828,10 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
   string line;
   while( std::getline( csv, line ) )
   {
+    // Spreadsheet "CSV UTF-8" exports start with a byte-order mark
+    if( SpecUtils::starts_with( line, "\xEF\xBB\xBF" ) )
+      line.erase( 0, 3 );
+    
     SpecUtils::trim( line );
     if( line.empty() || line[0] == '#' )
       continue;
@@ -7914,7 +7918,8 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
   while( std::getline(csv, line) )
   {
     SpecUtils::trim(line);
-    if( line.empty() || line[0]=='#' || (!isdigit(line[0]) && line[0]!='+' && line[0]!='-') )
+    if( line.empty() || line[0]=='#'
+       || (!isdigit( static_cast<unsigned char>(line[0]) ) && line[0]!='+' && line[0]!='-') )
       continue;
     
     vector<string> fields;
@@ -7947,19 +7952,23 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
       //     << ", with Amp=" << info.m_counts << " +- " << info.m_counts_uncert
       //     << endl;
       
+      // The source may also be an element ("Pb-xray"), a reaction ("Fe(n g)"), or an escape peak ("Th232 (S.E.)"), or
+      //  x-ray ("Th232 (x-ray)"), of a nuclide; those peaks are left without a source.
+      const SandiaDecay::Nuclide *nuc = nullptr;
       if( nuclide_index
          && nuclide_energy_index
          && (fields.size() > nuclide_energy_index)
          && !fields[nuclide_index].empty()
+         && (fields[nuclide_index].find( '(' ) == string::npos) //the database would ignore the text in parentheses
          && !fields[nuclide_energy_index].empty() )
       {
-        contained_nuc_ids = true;
-        
         const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-        
-        const SandiaDecay::Nuclide *nuc = db->nuclide( fields[nuclide_index] );
-        if( !nuc )
-          throw runtime_error( "Invalid Nuclide ID: " + fields[nuclide_index] );
+        nuc = db->nuclide( fields[nuclide_index] );
+      }
+      
+      if( nuc )
+      {
+        contained_nuc_ids = true;
         
         double nuc_energy = 0.0;
         if( !SpecUtils::parse_double( fields[nuclide_energy_index].c_str(),

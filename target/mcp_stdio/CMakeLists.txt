@@ -61,13 +61,6 @@ if( MSVC )
   set( CMAKE_POLICY_DEFAULT_CMP0091 NEW )
 endif()
 
-if( UNIX AND NOT APPLE )
-  # glibc stays dynamic (see below), and so must its libm: the static libm.a needs glibc's static
-  #  libc.  TRY_TO_STATIC_LINK makes find_library() prefer `.a` files, so name libm up front for
-  #  muparserx's find_library( M_LIBRARY m ).
-  set( M_LIBRARY "m" CACHE STRING "The C math library; linked dynamically, as glibc is" FORCE )
-endif()
-
 # Raster images of the charts (PNG/JPEG, for the image tools) are drawn by InterSpecLib with the
 #  backend INTERSPEC_RASTER_BACKEND selects - by default plutovg (cmake/Plutovg.cmake), on every
 #  platform, so this server draws the same images wherever it runs; `Native` (CoreGraphics on macOS,
@@ -173,7 +166,6 @@ install( FILES "${INTERSPEC_SRC_DIR}/external_libs/SandiaDecay/LICENSE.txt" DEST
 install( FILES "${INTERSPEC_SRC_DIR}/external_libs/SpecUtils/LICENSE.txt" DESTINATION "${LICENSE_DEST}" RENAME SpecUtils-LICENSE.txt )
 install( FILES "${INTERSPEC_SRC_DIR}/external_libs/CeeLo/LICENSE.txt" DESTINATION "${LICENSE_DEST}" RENAME CeeLo-LICENSE.txt )
 install( FILES "${INTERSPEC_SRC_DIR}/external_libs/CeeLo/THIRD-PARTY-NOTICES.md" DESTINATION "${LICENSE_DEST}" RENAME CeeLo-THIRD-PARTY-NOTICES.md )
-install( FILES "${INTERSPEC_SRC_DIR}/external_libs/muparserx-4.0.7/License.txt" DESTINATION "${LICENSE_DEST}" RENAME muparserx-LICENSE.txt )
 set( SPECUTILS_3RDPARTY "${INTERSPEC_SRC_DIR}/external_libs/SpecUtils/3rdparty" )
 install( FILES "${SPECUTILS_3RDPARTY}/nlohmann/LICENSE.MIT" DESTINATION "${LICENSE_DEST}" RENAME nlohmann_json-LICENSE.txt )
 install( FILES "${SPECUTILS_3RDPARTY}/inja/LICENSE.txt" DESTINATION "${LICENSE_DEST}" RENAME inja-LICENSE.txt )

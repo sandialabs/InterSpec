@@ -161,6 +161,25 @@ namespace BatchInfoLog
                               const nlohmann::json &data );
   
   
+  /** Gives the name of a user supplied template, leaving out "tmplt" or "template"; so "some.tmplt.html", "some.html.tmplt",
+   "template_some.html", and "some.html" all give "some.html", but "template.html" stays as it is.  The extension is ".txt" if the
+   template has none.
+   
+   @param template_filename The file name, without path, of the template.
+   */
+  std::string report_name_from_template( const std::string &template_filename );
+  
+  /** Gives the file name for a report made with a user supplied template; so for spectrum "spec", the template "some.tmplt.html" gives
+   "spec_some.html"; see `report_name_from_template(...)`.
+   
+   If this would be the template's own file name, "_report" is added, so the report can not take the place of the template;
+   this happens for summary reports, so "some.html" gives "some_report.html".
+   
+   @param spectrum_name The file name of the spectrum, without extension; empty for summary reports.
+   @param template_filename The file name, without path, of the template.
+   */
+  std::string custom_report_filename( const std::string &spectrum_name, const std::string &template_filename );
+  
   /** Combines the data filename, with report template name, and appends to report output directory, to return
    the suggested name and path for the output report file.
    */
@@ -202,8 +221,15 @@ namespace BatchInfoLog
    */
   std::string htmlEscape( std::vector<const nlohmann::json *> &args );
 
+  /** Callback from inja templating to write text as a field of a CSV file: text with a comma, quote, or line break is
+   put in quotes, with the quotes in it doubled; e.g., "H(n,g)" with the quotes included.
+   Takes one or two arguments: the text, and optionally what to put before text that is not quoted.  A quote only works
+   right after the comma, so a file with a space after each comma should use `,{{ csvField(txt, " ") }}`.
+   */
+  std::string csvField( std::vector<const nlohmann::json *> &args );
+
   /** Registers the callbacks above (printFixed, printCompact, printExp, nuclideUpper,
-   removeExtension, htmlEscape) to `env`.
+   removeExtension, htmlEscape, csvField) to `env`.
    */
   void add_inja_callbacks( inja::Environment &env );
 

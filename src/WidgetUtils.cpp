@@ -36,6 +36,7 @@
 #include <Wt/WServer.h>
 #include <Wt/WWidget.h>
 #include <Wt/WDateEdit.h>
+#include <Wt/WLineEdit.h>
 #include <Wt/WFormWidget.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
@@ -44,7 +45,9 @@
 
 #include "SpecUtils/StringAlgo.h"
 
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WidgetUtils.h"
 
 
@@ -72,29 +75,39 @@ void destroy_on_session_thread( std::unique_ptr<Wt::WWidget> doomed )
   if( !doomed )
     return;
 
-  Wt::WApplication * const app = Wt::WApplication::instance();
+  InterSpecApp * const app = dynamic_cast<InterSpecApp *>( Wt::WApplication::instance() );
   Wt::WServer * const server = Wt::WServer::instance();
 
-  // No session/server to post to - destroy now, on this (session) thread, rather than leak.
+  // No session/server to post to, or the session is already past ~InterSpecApp - destroy now, on this
+  //  (session) thread, rather than leak.
   if( !app || !server )
     return;
 
-  // Park ownership on wApp rather than inside the posted task.  If the task is never delivered -
-  //  the session dies between the post and its pickup, so WebController::handleApplicationEvent
-  //  returns without running it - asio destroys the undelivered task on an io-service thread, and
-  //  a widget owned by that task would be destroyed there.  Parked on wApp instead, the worst case
-  //  is that it lives until ~WApplication destroys it, on the session thread.
+  // Park ownership on the application rather than inside the posted task.  If the task is never
+  //  delivered - the session dies between the post and its pickup, so
+  //  WebController::handleApplicationEvent returns without running it - asio destroys the undelivered
+  //  task on an io-service thread, and a widget owned by that task would be destroyed there.  Parked on
+  //  the application instead, the worst case is that it lives until ~InterSpecApp destroys it, on the
+  //  session thread.  (`WObject::addChild` will not do: ~WApplication destroys such children only after
+  //  the page is gone and `WApplication::instance()` is null, which crashes.)
   Wt::WWidget * const raw = doomed.get();
-  app->addChild( std::move(doomed) );
+  app->widgetsToDestroy().push_back( std::move(doomed) );
 
   server->post( app->sessionId(), [raw](){
-    Wt::WApplication * const a = Wt::WApplication::instance();
-    if( a )
-    {
-      // Dropping the returned unique_ptr destroys `raw` here, on the session thread, under the
-      //  update lock.
-      const std::unique_ptr<Wt::WObject> owned = a->removeChild( raw );
-    }
+    InterSpecApp * const a = dynamic_cast<InterSpecApp *>( Wt::WApplication::instance() );
+    if( !a )
+      return;
+
+    std::vector<std::unique_ptr<Wt::WWidget>> &waiting = a->widgetsToDestroy();
+    const auto pos = std::find_if( begin(waiting), end(waiting), [raw]( const std::unique_ptr<Wt::WWidget> &w ){
+      return (w.get() == raw);
+    } );
+    if( pos == end(waiting) )
+      return;
+
+    // `raw` is destroyed when `owned` goes out of scope, on the session thread, under the update lock.
+    const std::unique_ptr<Wt::WWidget> owned = std::move( *pos );
+    waiting.erase( pos );
   } );
 }//void destroy_on_session_thread( std::unique_ptr<Wt::WWidget> )
 }//namespace
@@ -225,6 +238,20 @@ void revealAndFocus( Wt::WFormWidget *w )
                      "if(e&&e.scrollIntoView)e.scrollIntoView({block:'center',inline:'nearest'});"
                    "},0);" );
 }//void revealAndFocus( Wt::WFormWidget *w )
+
+
+void addMissingDistanceUnit( Wt::WLineEdit *edit )
+{
+  const auto add_unit = [edit](){
+    const std::string txt = SpecUtils::trim_copy( edit->text().toUTF8() );
+    double number = 0.0;
+    if( XmlUtils::parse_number( txt, number ) )
+      edit->setText( Wt::WString::fromUTF8( txt + " cm" ) );
+  };
+
+  edit->changed().connect( edit, add_unit );
+  edit->enterPressed().connect( edit, add_unit );
+}//void addMissingDistanceUnit( Wt::WLineEdit *edit )
 
 
 void compensateRowHandleLeak( Wt::WContainerWidget *layoutOwner )

@@ -141,6 +141,11 @@ std::string trim_copy( std::string value )
 }
 
 
+/** Reads a file of the KnowledgeBase, without any byte order mark it starts with; returns whether it could be read.
+
+ The contents are always valid UTF-8, as otherwise they could not be put in the JSON given to the LLM; a file that is not
+ UTF-8 is taken to be Windows-1252, which is what some editors on Windows save (e.g., the micro and degree signs) in.
+ */
 bool read_text_file( const std::string &path, std::string &contents )
 {
 #ifdef _WIN32
@@ -156,6 +161,22 @@ bool read_text_file( const std::string &path, std::string &contents )
   std::stringstream buffer;
   buffer << input.rdbuf();
   contents = buffer.str();
+
+  if( SpecUtils::starts_with( contents, "\xFF\xFE" ) || SpecUtils::starts_with( contents, "\xFE\xFF" ) )
+  {
+    cerr << "Warning: KnowledgeBase file '" << path << "' is UTF-16; please save it as UTF-8" << endl;
+    return false;
+  }
+
+  if( SpecUtils::starts_with( contents, "\xEF\xBB\xBF" ) )
+    contents.erase( 0, 3 );
+
+  if( !SpecUtils::valid_utf8( contents.data(), contents.size() ) )
+  {
+    cerr << "Warning: KnowledgeBase file '" << path << "' is not UTF-8, so reading it as Windows-1252" << endl;
+    contents = SpecUtils::cp1252_to_utf8( contents );
+  }
+
   return true;
 }//bool read_text_file(...)
 
@@ -191,6 +212,162 @@ std::string canonicalize_skill_name( std::string value )
 }//std::string canonicalize_skill_name(...)
 
 
+/** Splits text into lines, without their line endings. */
+std::vector<std::string> split_lines( const std::string &text )
+{
+  std::vector<std::string> lines;
+  std::istringstream input( text );
+  std::string line;
+  while( std::getline( input, line ) )
+  {
+    if( !line.empty() && (line.back() == '\r') )
+      line.pop_back();
+    lines.push_back( line );
+  }
+
+  return lines;
+}//split_lines(...)
+
+
+/** Returns if a YAML value starts with a quote. */
+bool is_quoted( const std::string &value )
+{
+  return !value.empty() && ((value[0] == '"') || (value[0] == '\''));
+}//is_quoted(...)
+
+
+/** Returns where the quote that a YAML value starts with is closed; npos if it is not (yet). */
+size_t closing_quote_pos( const std::string &value )
+{
+  const char quote = value.empty() ? '\0' : value[0];
+  for( size_t pos = 1; pos < value.size(); ++pos )
+  {
+    const char next = ((pos + 1) < value.size()) ? value[pos + 1] : '\0';
+    if( (quote == '"') ? (value[pos] == '\\') : ((value[pos] == quote) && (next == quote)) )
+      ++pos; // An escaped character: `\"` within double quotes, or `''` within single quotes
+    else if( value[pos] == quote )
+      return pos;
+  }
+
+  return std::string::npos;
+}//closing_quote_pos(...)
+
+
+/** Returns if a YAML value starts with a quote that has not been closed yet. */
+bool is_open_quote( const std::string &value )
+{
+  return is_quoted( value ) && (closing_quote_pos( value ) == std::string::npos);
+}//is_open_quote(...)
+
+
+/** Removes the comment that a YAML value (that is not a block) may end with: from a '#' with a space ahead of it, that is not
+ within the quotes the value starts with.
+ */
+void remove_comment( std::string &value )
+{
+  if( is_open_quote( value ) )
+    return;
+
+  size_t pos = value.find( '#', is_quoted( value ) ? closing_quote_pos( value ) : size_t(0) );
+  while( (pos != std::string::npos) && (pos > 0) && (value[pos - 1] != ' ') && (value[pos - 1] != '\t') )
+    pos = value.find( '#', pos + 1 );
+
+  if( pos != std::string::npos )
+    value.erase( pos );
+  SpecUtils::trim( value );
+}//remove_comment(...)
+
+
+/** Replaces the escaped characters in the text that was within `quote`s: `''` in single quotes, and in double quotes the most
+ used ones of those that start with a backslash.
+ */
+std::string unescape_quoted( const std::string &text, const char quote )
+{
+  std::string answer;
+  for( size_t pos = 0; pos < text.size(); ++pos )
+  {
+    const char next = ((pos + 1) < text.size()) ? text[pos + 1] : '\0';
+    if( (quote == '\'') && (text[pos] == '\'') && (next == '\'') )
+    {
+      ++pos;
+    }else if( (quote == '"') && (text[pos] == '\\') )
+    {
+      const std::string escapes = "\"\\/nt", values = "\"\\/\n\t";
+      const size_t index = (next == '\0') ? std::string::npos : escapes.find( next );
+      if( index != std::string::npos )
+      {
+        answer += values[index];
+        ++pos;
+        continue;
+      }
+    }
+    answer += text[pos];
+  }//for( loop over text )
+
+  return answer;
+}//unescape_quoted(...)
+
+
+/** Reads the "key: value" pairs of YAML front matter, given its lines without the "---" delimiters.  The keys are lower-cased.
+
+ A value may continue over the lines after it that are indented more than its key, either simply, or as a YAML "block"
+ (i.e., `key: >-` or `key: |`); this includes any keys nested within the value, which are not given on their own.
+ Comments are skipped, except within a block or quotes, where they are text.
+ */
+std::map<std::string,std::string> parse_front_matter( const std::vector<std::string> &lines )
+{
+  const auto indent = []( const std::string &line ) -> size_t { return line.find_first_not_of( " \t" ); };
+
+  std::map<std::string,std::string> answer;
+  for( size_t i = 0; i < lines.size(); ++i )
+  {
+    const std::string line = trim_copy( lines[i] );
+    const size_t colon_pos = line.find( ':' );
+    if( line.empty() || (line[0] == '#') || (colon_pos == std::string::npos) )
+      continue;
+
+    std::string key = trim_copy( line.substr( 0, colon_pos ) );
+    std::string value = trim_copy( line.substr( colon_pos + 1 ) );
+    SpecUtils::to_lower_ascii( key );
+    remove_comment( value );
+
+    // Nothing else may follow the characters that start a block
+    const bool is_block = !value.empty() && ((value[0] == '>') || (value[0] == '|'))
+                          && (value.find_first_not_of( "+-123456789", 1 ) == std::string::npos);
+    const char * const separator = (is_block && (value[0] == '|')) ? "\n" : " ";
+    if( is_block )
+      value.clear();
+
+    // YAML does not allow "key: " in an unquoted value that continues simply, so that is a badly indented key.
+    const bool allow_keys = value.empty() || (value[0] == '{') || (value[0] == '[');
+
+    const size_t key_indent = indent( lines[i] );
+    for( ; (i + 1) < lines.size(); ++i )
+    {
+      const std::string more = trim_copy( lines[i + 1] );
+      const bool is_text = is_block || is_open_quote( value ); // If so, '#' and "key: " have no special meaning
+      if( !more.empty() && (is_text || (more[0] != '#')) )
+      {
+        const size_t space_pos = std::min( more.find_first_of( " \t" ), more.size() );
+        const bool is_key = (more.find( ':' ) == (space_pos - 1));
+        if( (indent( lines[i + 1] ) <= key_indent) || (is_key && !allow_keys && !is_text) )
+          break;
+        value += (value.empty() ? "" : separator) + more;
+        if( !is_block )
+          remove_comment( value );
+      }
+    }//for( loop over lines the value continues on )
+
+    if( !is_block && (value.size() >= 2) && ((value.front() == '"') || (value.front() == '\'')) && (value.back() == value.front()) )
+      value = unescape_quoted( value.substr( 1, value.size() - 2 ), value.front() );
+
+    answer[key] = value;
+  }//for( loop over lines )
+
+  return answer;
+}//parse_front_matter(...)
+
+
 bool parse_skill_markdown( const std::string &content,
                            const std::string &path,
                            LlmKnowledgeBase::SkillInfo &skill,
@@ -198,31 +375,12 @@ bool parse_skill_markdown( const std::string &content,
 {
   warning.clear();
 
-  std::string text = content;
-  if( (text.size() >= 3)
-     && (static_cast<unsigned char>(text[0]) == 0xEF)
-     && (static_cast<unsigned char>(text[1]) == 0xBB)
-     && (static_cast<unsigned char>(text[2]) == 0xBF) )
-  {
-    text.erase( 0, 3 );
-  }
-
-  std::vector<std::string> lines;
-  {
-    std::istringstream input( text );
-    std::string line;
-    while( std::getline( input, line ) )
-    {
-      if( !line.empty() && (line.back() == '\r') )
-        line.pop_back();
-      lines.push_back( line );
-    }
-  }
+  const std::vector<std::string> lines = split_lines( content );
 
   const std::string parent_dir_name = SpecUtils::filename( SpecUtils::parent_path(path) );
   std::string skill_name = parent_dir_name.empty() ? "unnamed-skill" : parent_dir_name;
   std::string description;
-  std::string body = text;
+  std::string body = content;
 
   if( !lines.empty() && (trim_copy(lines[0]) == "---") )
   {
@@ -241,36 +399,11 @@ bool parse_skill_markdown( const std::string &content,
       warning = "frontmatter starts with '---' but missing closing delimiter";
     }else
     {
-      for( size_t i = 1; i < frontmatter_end; ++i )
-      {
-        std::string line = trim_copy( lines[i] );
-        if( line.empty() || (line[0] == '#') )
-          continue;
-
-        const size_t colon_pos = line.find( ':' );
-        if( colon_pos == std::string::npos )
-          continue;
-
-        std::string key = trim_copy( line.substr(0, colon_pos) );
-        std::string value = trim_copy( line.substr(colon_pos + 1) );
-        SpecUtils::to_lower_ascii( key );
-
-        if( (value.size() >= 2)
-           && (((value.front() == '"') && (value.back() == '"'))
-               || ((value.front() == '\'') && (value.back() == '\''))) )
-        {
-          value = value.substr( 1, value.size() - 2 );
-        }
-
-        if( key == "name" )
-        {
-          if( !value.empty() )
-            skill_name = value;
-        }else if( key == "description" )
-        {
-          description = value;
-        }
-      }//for( lines in frontmatter )
+      std::map<std::string,std::string> front_matter
+                             = parse_front_matter( { begin(lines) + 1, begin(lines) + frontmatter_end } );
+      if( !front_matter["name"].empty() )
+        skill_name = front_matter["name"];
+      description = front_matter["description"];
 
       std::ostringstream body_stream;
       for( size_t i = frontmatter_end + 1; i < lines.size(); ++i )
@@ -314,43 +447,29 @@ bool parse_skill_markdown( const std::string &content,
  */
 std::string reference_summary( const std::string &content )
 {
-  std::istringstream input( content );
-  std::string line;
-  bool in_frontmatter = false, first_line = true;
-  while( std::getline( input, line ) )
+  const std::vector<std::string> lines = split_lines( content );
+  auto pos = begin(lines);
+
+  if( !lines.empty() && (trim_copy( lines[0] ) == "---") )
   {
-    line = trim_copy( line );
-    if( first_line && ((line == "---") || (line == "\xEF\xBB\xBF---")) ) //allow for UTF-8 BOM
-    {
-      in_frontmatter = true;
-      first_line = false;
-      continue;
-    }
-    first_line = false;
+    const auto front_matter_end = std::find_if( pos + 1, end(lines), []( const std::string &line ){
+      return (trim_copy( line ) == "---");
+    } );
 
-    if( in_frontmatter )
-    {
-      if( line == "---" )
-      {
-        in_frontmatter = false;
-        continue;
-      }
+    const std::string description = parse_front_matter( { pos + 1, front_matter_end } )["description"];
+    if( !description.empty() )
+      return description;
 
-      if( SpecUtils::istarts_with( line, "description:" ) )
-      {
-        std::string value = trim_copy( line.substr( 12 ) );
-        if( (value.size() >= 2) && ((value.front() == '"') || (value.front() == '\''))
-           && (value.back() == value.front()) )
-          value = value.substr( 1, value.size() - 2 );
-        if( !value.empty() )
-          return value;
-      }
-      continue;
-    }//if( in_frontmatter )
+    pos = front_matter_end;
+  }//if( there is front matter )
 
-    if( !line.empty() && (line[0] == '#') )
-      return trim_copy( line.substr( line.find_first_not_of( '#' ) ) );
-  }//while( std::getline( input, line ) )
+  for( ; pos != end(lines); ++pos )
+  {
+    const std::string line = trim_copy( *pos );
+    const size_t text_pos = line.find_first_not_of( '#' );
+    if( (text_pos != 0) && (text_pos != std::string::npos) ) // A line of only '#' is a divider, or a heading without text
+      return trim_copy( line.substr( text_pos ) );
+  }
 
   return "";
 }//std::string reference_summary(...)
@@ -692,7 +811,6 @@ nlohmann::json executeSkillTool( const SkillInfo &skill, const nlohmann::json &p
 
   if( content.size() > max_reference_chars )
   {
-    content = content.substr( 0, max_reference_chars );
     SpecUtils::utf8_limit_str_size( content, max_reference_chars );
     content += "\n\n[... reference truncated ...]";
   }

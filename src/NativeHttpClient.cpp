@@ -367,6 +367,19 @@ std::unique_ptr<Call> start( const Request &req, StreamHandler handler,
     return call;
   }//if( not an http(s) URL )
 
+  // Reject rather than sanitize: a CR or LF in a name or value would splice extra headers into the
+  //  request, and these come from user-editable configuration.  Silently stripping would hide a
+  //  broken config; failing names it.
+  for( const std::pair<std::string,std::string> &header : req.headers )
+  {
+    if( (header.first.find_first_of("\r\n") != std::string::npos)
+       || (header.second.find_first_of("\r\n") != std::string::npos) )
+    {
+      state->deliverComplete( Error::Unknown, "Request header '" + header.first + "' contains a line break" );
+      return call;
+    }
+  }//for( loop over headers )
+
   if( !req.proxyUrl.empty() && !supportsProxyOverride() )
   {
     state->deliverComplete( Error::OptionUnsupported,

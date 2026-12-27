@@ -481,6 +481,19 @@ namespace
   /** The deliveries not yet finished, so they can be cancelled at shutdown. */
   std::mutex ns_deliveries_mutex;
   std::vector<std::weak_ptr<Delivery>> ns_deliveries;
+
+
+  /** The calls run in a session, by its Wt session id, so they can be finished if it ends. */
+  std::mutex ns_session_calls_mutex;
+  std::multimap<std::string,std::weak_ptr<PendingCall>> ns_session_calls;
+
+  void add_session_call( const std::string &wt_session_id, const std::shared_ptr<PendingCall> &call )
+  {
+    std::lock_guard<std::mutex> lock( ns_session_calls_mutex );
+    for( auto iter = begin(ns_session_calls); iter != end(ns_session_calls); )
+      iter = iter->second.expired() ? ns_session_calls.erase( iter ) : std::next( iter );
+    ns_session_calls.emplace( wt_session_id, call );
+  }//add_session_call(...)
 }//namespace
 
 
@@ -675,6 +688,25 @@ void LlmMcpDispatcher::cancelDeliveries()
 }//cancelDeliveries()
 
 
+void LlmMcpDispatcher::sessionEnded( const std::string &wt_session_id )
+{
+  std::vector<std::shared_ptr<PendingCall>> calls;
+  {
+    std::lock_guard<std::mutex> lock( ns_session_calls_mutex );
+    const auto range = ns_session_calls.equal_range( wt_session_id );
+    for( auto iter = range.first; iter != range.second; ++iter )
+    {
+      if( const std::shared_ptr<PendingCall> call = iter->second.lock() )
+        calls.push_back( call );
+    }
+    ns_session_calls.erase( range.first, range.second );
+  }
+
+  for( const std::shared_ptr<PendingCall> &call : calls )
+    call->finish( std::string( "The session ended before the call was finished." ) );
+}//sessionEnded(...)
+
+
 LlmMcpDispatcher::LlmMcpDispatcher( const std::shared_ptr<const LlmConfig> &config, Options options,
                               SessionResolver resolver )
   : m_config( config ),
@@ -716,6 +748,9 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle( const json &message, const R
 
   try
   {
+    if( message.is_array() )
+      return handle_batch( message, context );
+
     if( !message.is_object() || !message.contains( "method" ) || !message["method"].is_string() )
     {
       outcome.reply = rpcError( nullptr, -32600, "Invalid Request: missing 'method' field" );
@@ -801,8 +836,21 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle( const json &message, const R
       }
       const std::string tool_name = call_params["name"].get<std::string>();
       json arguments = call_params.value( "arguments", json::object() );
-      if( !arguments.is_object() )
+
+      // Some clients give a string holding the JSON, and some null, "", or [] if there are no arguments.
+      if( arguments.is_string() )
+      {
+        const std::string text = SpecUtils::trim_copy( arguments.get<std::string>() );
+        arguments = text.empty() ? json() : LlmTools::parse_json( text, false );
+      }
+      if( arguments.is_null() || (arguments.is_array() && arguments.empty()) )
         arguments = json::object();
+
+      if( !arguments.is_object() )
+      {
+        outcome.reply = rpcError( id, -32602, "Invalid 'arguments' for tools/call: they must be an object" );
+        return outcome;
+      }
 
       json progress_token;
       if( call_params.contains( "_meta" ) && call_params["_meta"].is_object()
@@ -839,6 +887,134 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle( const json &message, const R
 }//handle(...)
 
 
+LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_batch( const json &messages, const RequestContext &context )
+{
+  Outcome outcome;
+  if( messages.empty() )
+  {
+    outcome.reply = rpcError( nullptr, -32600, "Invalid Request: empty batch" );
+    return outcome;
+  }
+
+  // `listen` and `poll`, below, share these; they may be called from different threads.
+  struct BatchCall
+  {
+    std::shared_ptr<PendingReply> reply;
+    std::atomic<bool> done{ false };  // `poll` has got its reply
+  };//struct BatchCall
+
+  json replies = json::array();
+  std::vector<std::shared_ptr<BatchCall>> calls;
+  for( const json &message : messages )
+  {
+    Outcome single;
+    if( message.is_array() )
+      single.reply = rpcError( nullptr, -32600, "Invalid Request: a batch can not be in another batch" );
+    else
+      single = handle( message, context );
+
+    if( single.reply )
+      replies.push_back( std::move(*single.reply) );
+    else if( single.pending )
+    {
+      calls.push_back( std::make_shared<BatchCall>() );
+      calls.back()->reply = single.pending;
+    }
+  }//for( const json &message : messages )
+
+  if( calls.empty() )
+  {
+    if( !replies.empty() )  // If there were only notifications, there is no reply
+      outcome.reply = std::move( replies );
+    return outcome;
+  }
+
+  // The transport waits on all the calls through this one reply.  The calls have no timers of their own,
+  //  as those would keep the Wt server from stopping until the calls are done.
+  const std::shared_ptr<PendingReply> reply = std::make_shared<PendingReply>();
+  for( const std::shared_ptr<BatchCall> &call : calls )
+  {
+    reply->deadline = std::max( reply->deadline, call->reply->deadline );
+    reply->streaming = (reply->streaming || call->reply->streaming);  // Only heartbeats; progress is not reported
+  }
+
+  // The versions only increase, so their sum changes whenever one of them does.  Calls that are done stay in the
+  //  sum: without them it could go back to an earlier value, and a change be missed.
+  reply->version = [calls](){
+    uint64_t sum = 0;
+    for( const std::shared_ptr<BatchCall> &call : calls )
+      sum += call->reply->version();
+    return sum;
+  };
+
+  // May call `fcn` once for each call, which at worst has the transport poll again for nothing.  Calls that are done
+  //  are left out, as they may call `fcn` right away, every time: the transport would then poll without pause until
+  //  the other calls are done.
+  reply->listen = [calls]( const void *key, const uint64_t seen_version, std::function<void()> fcn ){
+    uint64_t sum = 0;
+    std::vector<uint64_t> versions;
+    for( const std::shared_ptr<BatchCall> &call : calls )
+    {
+      versions.push_back( call->reply->version() );
+      sum += versions.back();
+    }
+
+    if( sum != seen_version )
+    {
+      fcn();
+      return;
+    }
+
+    for( size_t i = 0; i < calls.size(); ++i )
+    {
+      if( !calls[i]->done )
+        calls[i]->reply->listen( key, versions[i], fcn );
+    }
+  };//reply->listen
+
+  PendingReply * const reply_ptr = reply.get();  // It owns `poll`, so a shared pointer would keep it alive forever
+  reply->poll = [calls, replies, reply_ptr]( const bool deadline_passed ) mutable -> std::optional<json> {
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point deadline;
+    bool all_done = true;
+    for( const std::shared_ptr<BatchCall> &call : calls )
+    {
+      if( call->done )
+        continue;
+
+      std::optional<json> message;
+      try
+      {
+        message = call->reply->poll( deadline_passed || (now >= call->reply->deadline) );
+      }catch( const std::exception &e )
+      {
+        message = rpcError( call->reply->request_id, -32603, std::string("Internal error: ") + e.what() );
+      }
+
+      if( message )
+      {
+        replies.push_back( std::move(*message) );
+        call->done = true;
+      }else
+      {
+        all_done = false;
+        deadline = std::max( deadline, call->reply->deadline );
+      }
+    }//for( const std::shared_ptr<BatchCall> &call : calls )
+
+    if( all_done )
+      return std::optional<json>( replies );
+
+    // The calls still waited for may have to be given up on sooner than one that is done.
+    reply_ptr->deadline = deadline;
+    return std::nullopt;
+  };//reply->poll
+
+  outcome.pending = reply;
+  return outcome;
+}//handle_batch(...)
+
+
 LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, const std::string &tool_name,
                                                         json arguments, const json &progress_token,
                                                         const RequestContext &context )
@@ -853,8 +1029,13 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
 
   // Extract and remove userSession from arguments before passing to tool
   std::string user_session;
-  if( m_options.session_argument && arguments.contains( "userSession" ) && arguments["userSession"].is_string() )
+  if( m_options.session_argument && arguments.contains( "userSession" ) && !arguments["userSession"].is_null() )
+  {
+    // If this was ignored, the call could go to a different session
+    if( !arguments["userSession"].is_string() )
+      throw std::runtime_error( "'userSession' must be a string." );
     user_session = arguments["userSession"].get<std::string>();
+  }
   arguments.erase( "userSession" );
 
   // Set by us for turns; never taken from a client.
@@ -940,6 +1121,7 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
 #endif
 
   // Run it in the session.
+  add_session_call( wt_session_id, pending );
   const std::shared_ptr<const LlmTools::ToolRegistry> registry = m_registry;
   const std::shared_ptr<HistoryStore> histories = m_histories;
 

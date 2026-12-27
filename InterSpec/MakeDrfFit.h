@@ -188,8 +188,14 @@ namespace MakeDrfFit
     std::vector<float> uncerts;
 
     /** Row-major coefs.size() x coefs.size() coefficient covariance, already scaled by
-     #birgeScale.  Empty if it could not be computed. */
-    std::vector<float> covRowMajor;
+     #birgeScale.  Empty if it could not be computed.
+
+     It is the covariance of the coefficients the curve has when the energies are divided by
+     #covEnergy; see #DetectorEfficiencyUncert::setCoefficientCovariance for why. */
+    std::vector<double> covRowMajor;
+
+    /** See #covRowMajor; in the energy units of the input points. */
+    double covEnergy = 1.0;
 
     /** Sum of squared whitened residuals at the solution (not divided by dof). */
     double chi2 = 0.0;
@@ -234,9 +240,16 @@ namespace MakeDrfFit
 
    The returned coefficients are in the same energy units as EffFitPoint::energy.
 
+   If the points have fewer different energies than there are coefficients, the result is the curve with
+   the smallest coefficients, and its uncertainty; both then depend on the energy units, away from the points.
+
+   @param covEnergy See EffFitResult::covEnergy.  Give 1000 when the energies are in keV, or else the
+          covariance of an equation with many terms is not accurate.
+
    Throws std::runtime_error on invalid input or when the minimization fails.
    */
-  EffFitResult performEfficiencyFit( const std::vector<EffFitPoint> &data, const int fcnOrder );
+  EffFitResult performEfficiencyFit( const std::vector<EffFitPoint> &data, const int fcnOrder,
+                                     const double covEnergy = 1.0 );
 
 
   /** Legacy efficiency point: `efficiency_uncert` is absolute, treated as independent. */

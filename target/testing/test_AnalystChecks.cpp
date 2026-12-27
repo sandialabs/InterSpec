@@ -25,13 +25,19 @@
 
 #include <map>
 #include <tuple>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <fstream>
 #include <variant>
 #include <iostream>
 #include <algorithm>
 
 #include <Wt/Utils.h>
+#include <Wt/WText.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WResource.h>
+#include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/Test/WTestEnvironment.h>
 
@@ -58,7 +64,11 @@
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/MoreNuclideInfo.h"
+#include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/ReferencePhotopeakDisplay.h"
@@ -156,7 +166,7 @@ public:
   std::unique_ptr<Wt::WApplication::UpdateLock> m_update_lock;
   InterSpec *m_interspec;
 
-  InterSpecTestFixture()
+  InterSpecTestFixture( const bool phone = false )
   : m_env( nullptr ),
     m_app( nullptr ),
     m_interspec( nullptr )
@@ -171,6 +181,8 @@ public:
     const std::string configurationFile = "";
     m_env.reset( new Wt::Test::WTestEnvironment( applicationPath, configurationFile, Wt::EntryPointType::Application ) );
     m_env->setAppRoot( wt_app_root );
+    if( phone )
+      m_env->setParameterMap( { {"isphone", {"1"}} } );
 
     // Create the app
     m_app = new InterSpecApp( *m_env );
@@ -1610,6 +1622,175 @@ BOOST_FIXTURE_TEST_CASE( test_sum_check_real_line_at_twice_energy, InterSpecTest
 }//test_sum_check_real_line_at_twice_energy
 
 
+// Reference lines come back from a saved state as they were: with their shielding (which may be a chemical formula), and
+//  their color; and a set of lines that can not be restored doesnt take the others with it.
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_state_round_trip, InterSpecTestFixture )
+{
+  ReferencePhotopeakDisplay * const ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  ref_lines->clearAllLines();
+  ref_lines->setNuclideAndAge( "Eu152", "" );
+  ref_lines->persistCurentLines();
+  ref_lines->setNuclideAndAge( "Co60", "" );
+  ref_lines->persistCurentLines();
+  ref_lines->setNuclideAndAge( "Cs137", "" );
+  ref_lines->setShieldingMaterialAndThickness( "C0.5H0.2Ni0.6 d=1.2", "1 cm" );
+  Wt::WColor session_color( "#123456" );
+  ref_lines->setCurrentColor( session_color );
+  BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+  const double trans = ref_lines->currentlyShowingNuclide().m_input.m_shielding_att( 661.7f );
+  BOOST_REQUIRE( (trans > 0.0) && (trans < 0.99) );
+
+  string xml;
+  ref_lines->serialize( xml );
+  ref_lines->clearAllLines();
+
+  // As if saved in another session, with a color not seen in this one, and a persisted source this version doesnt know
+  const Wt::WColor saved_color( 1, 200, 30 );
+  BOOST_REQUIRE( SpecUtils::icontains( xml, session_color.cssText(false) ) && SpecUtils::icontains( xml, "Eu152" ) );
+  SpecUtils::ireplace_all( xml, session_color.cssText(false).c_str(), saved_color.cssText(false).c_str() );
+  string removed_material_xml = xml;
+  SpecUtils::ireplace_all( xml, "Eu152", "NotASource" );
+  ref_lines->deSerialize( xml );
+
+  const RefLineInput &restored = ref_lines->currentlyShowingNuclide().m_input;
+  BOOST_CHECK( ref_lines->currentlyShowingNuclide().m_validity == ReferenceLineInfo::InputValidity::Valid );
+  BOOST_CHECK_EQUAL( restored.m_input_txt, "Cs137" );
+  BOOST_CHECK_EQUAL( restored.m_shielding_name, "C0.5H0.2Ni0.6 d=1.2" );
+  BOOST_REQUIRE( restored.m_shielding_att );
+  BOOST_CHECK_CLOSE( restored.m_shielding_att( 661.7f ), trans, 1.0E-3 );
+  BOOST_CHECK_EQUAL( restored.m_color.cssText(false), saved_color.cssText(false) );
+  BOOST_REQUIRE_EQUAL( ref_lines->persistedNuclides().size(), 1u );
+  BOOST_CHECK_EQUAL( ref_lines->persistedNuclides()[0].m_input.m_input_txt, "Co60" );
+
+  // The shielding of the current source is a material that has since been removed.  Released versions only wrote its name
+  //  to the state, so then neither the source, nor the shielding, can be restored, but the other sources are still shown.
+  SpecUtils::ireplace_all( removed_material_xml, "C0.5H0.2Ni0.6 d=1.2", "My removed steel" );
+  const string def_close_tag = "</MaterialDefinition>";
+  const size_t def_start = removed_material_xml.find( "<MaterialDefinition" );
+  const size_t def_end = removed_material_xml.find( def_close_tag );
+  BOOST_REQUIRE( (def_start != string::npos) && (def_end != string::npos) );
+  removed_material_xml.erase( def_start, def_end + def_close_tag.size() - def_start );
+
+  Wt::WPushButton *clear_btn = nullptr;
+  const std::function<void(Wt::WWidget *)> find_clear = [&]( Wt::WWidget *w ){
+    Wt::WPushButton * const button = dynamic_cast<Wt::WPushButton *>( w );
+    if( button && ((button->text().key() == "Clear") || (button->text().key() == "ClearAll")) )
+      clear_btn = button;
+    for( Wt::WWidget * const child : w->children() )
+      find_clear( child );
+  };
+  find_clear( ref_lines );
+  BOOST_REQUIRE( clear_btn );
+
+  const shared_ptr<size_t> num_displayed = make_shared<size_t>( 0 );  //signal is emitted after the lines are drawn
+  ref_lines->displayingNuclide().connect( ref_lines, [num_displayed](){ ++(*num_displayed); } );
+
+  for( const char *prev_material : { "", "Fe (iron)" } )
+  {
+    ref_lines->clearAllLines();
+    ref_lines->setShieldingMaterialAndThickness( prev_material, "1 cm" );
+    *num_displayed = 0;
+    string state = removed_material_xml;
+    ref_lines->deSerialize( state );
+    BOOST_CHECK_EQUAL( *num_displayed, 1u );
+    BOOST_REQUIRE_EQUAL( ref_lines->persistedNuclides().size(), 2u );
+    BOOST_CHECK_EQUAL( ref_lines->persistedNuclides()[0].m_input.m_input_txt, "Eu152" );
+    BOOST_CHECK_EQUAL( ref_lines->persistedNuclides()[1].m_input.m_input_txt, "Co60" );
+    BOOST_CHECK( ref_lines->currentlyShowingNuclide().m_validity != ReferenceLineInfo::InputValidity::Valid );
+    BOOST_CHECK( !ref_lines->shieldingSelect()->currentMaterial() );
+    BOOST_CHECK( clear_btn->isEnabled() );
+  }//for( shielding before loading the state )
+}//test_ref_lines_state_round_trip
+
+
+// The CSV file of fission-product lines: their name has a comma in it.
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_csv_of_fission_source, InterSpecTestFixture )
+{
+  ReferencePhotopeakDisplay * const ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+
+  Wt::WResource *csv = nullptr;
+  const std::function<void(Wt::WWidget *)> find_csv = [&]( Wt::WWidget *w ){
+    const Wt::WPushButton * const button = dynamic_cast<const Wt::WPushButton *>( w );
+    if( button && button->link().resource() )
+      csv = button->link().resource().get();
+    for( Wt::WWidget * const child : w->children() )
+      find_csv( child );
+  };
+  find_csv( ref_lines );
+  BOOST_REQUIRE( csv );
+
+  ref_lines->clearAllLines();
+  ref_lines->setNuclideAndAge( "Fission U235 Thermal, 1d buildup", "" );
+  BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_source_type == ReferenceLineInfo::SourceType::FissionRefLines );
+
+  std::stringstream strm;
+  csv->write( strm );
+  const string contents = strm.str();
+  BOOST_CHECK_MESSAGE( SpecUtils::istarts_with( contents, "FissionProductLines,\"Fission U235 Thermal, 1d buildup\"\r\nTimeAfterFission," ),
+                       "CSV starts with '" << contents.substr( 0, 120 ) << "'" );
+  BOOST_CHECK( SpecUtils::icontains( contents, "\r\nEnergy (keV),Rel. Yield,Parent" ) );
+}//test_ref_lines_csv_of_fission_source
+
+
+// The associated nuclides are read in another thread the first time, and shown once that is done; the lines may have
+//  changed, or the tool been closed, by then (loading a state does this, when the tool tabs are hidden).
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_change_before_nuc_info_loaded, InterSpecTestFixture )
+{
+  // Lets the session run what other threads post to it, until the nuclide information is loaded.
+  const auto let_nuc_info_load = [this](){
+    for( size_t i = 0, nloaded = 0; (i < 600) && (nloaded < 10); ++i )
+    {
+      m_update_lock.reset();
+      m_env->endRequest();
+      std::this_thread::sleep_for( std::chrono::milliseconds(50) );
+      m_env->startRequest();
+      m_update_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+      nloaded += (MoreNuclideInfo::more_nuc_info_db_status() == MoreNuclideInfo::InfoStatus::Inited);
+    }
+    BOOST_REQUIRE( MoreNuclideInfo::more_nuc_info_db_status() == MoreNuclideInfo::InfoStatus::Inited );
+  };//let_nuc_info_load(...)
+
+  const std::function<size_t(Wt::WWidget *)> num_assoc_lists = [&num_assoc_lists]( Wt::WWidget *w ) -> size_t {
+    const Wt::WText * const text = dynamic_cast<const Wt::WText *>( w );
+    size_t answer = (text && (text->text().key() == "rpd-assoc-nucs")) ? 1 : 0;
+    for( Wt::WWidget * const child : w->children() )
+      answer += num_assoc_lists( child );
+    return answer;
+  };//num_assoc_lists(...)
+
+  ReferencePhotopeakDisplay *ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  BOOST_REQUIRE( MoreNuclideInfo::MoreNucInfoDb::instance() );
+  let_nuc_info_load();
+
+  MoreNuclideInfo::MoreNucInfoDb::remove_global_instance();  //as when InterSpec starts
+  ref_lines->setNuclideAndAge( "Co60", "" );
+  ref_lines->setNuclideAndAge( "U235", "" );
+  string xml;
+  ref_lines->serialize( xml );
+  let_nuc_info_load();
+  BOOST_CHECK_EQUAL( num_assoc_lists( ref_lines ), 1u );
+
+  // Without lines, hiding the tool tabs deletes the tool
+  ref_lines->clearAllLines();
+  m_interspec->setToolTabsVisible( false );
+  Wt::WApplication::instance()->processEvents();
+  BOOST_REQUIRE( !m_interspec->referenceLinesWidget() );
+
+  MoreNuclideInfo::MoreNucInfoDb::remove_global_instance();
+  m_interspec->showGammaLinesWindow();
+  ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  ref_lines->deSerialize( xml );
+  BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_input_txt, "U235" );
+  m_interspec->closeGammaLinesWindow();
+  BOOST_REQUIRE( !m_interspec->referenceLinesWidget() );
+  let_nuc_info_load();
+}//test_ref_lines_change_before_nuc_info_loaded
+
+
 // Peaks the LLM tools add get a color per source, the way showing reference lines for each source in
 //  turn would: new sources in one call each get their own color, peaks of a source whose reference
 //  lines are showing take the lines' color, and other sources avoid that color.
@@ -1749,3 +1930,484 @@ BOOST_FIXTURE_TEST_CASE( test_added_peaks_colored_per_source, InterSpecTestFixtu
   BOOST_REQUIRE( colors.count("Ba133") && colors.count("Cs137") );
   check_one_color_per_source( colors );
 }//test_added_peaks_colored_per_source
+
+
+/** Lets a test enter text as the user does, and see what is shown. */
+struct RefLinesAccess : public ReferencePhotopeakDisplay
+{
+  static void enter_nuclide( ReferencePhotopeakDisplay &display, const string &text )
+  {
+    Wt::WLineEdit * const edit = display.*(&RefLinesAccess::m_nuclideEdit);
+    edit->setText( Wt::WString::fromUTF8(text) );
+    edit->changed().emit();
+  }
+
+  static void enter_age( ReferencePhotopeakDisplay &display, const string &text )
+  {
+    Wt::WLineEdit * const edit = display.*(&RefLinesAccess::m_ageEdit);
+    edit->setText( Wt::WString::fromUTF8(text) );
+    edit->changed().emit();
+  }
+
+  static void enter_shielding_thickness( ReferencePhotopeakDisplay &display, const string &text )
+  {
+    Wt::WLineEdit * const edit = (display.*(&RefLinesAccess::m_shieldingSelect))->thicknessEdit();
+    edit->setText( Wt::WString::fromUTF8(text) );
+    edit->changed().emit();
+  }
+
+  static string age( const ReferencePhotopeakDisplay &display ){ return (display.*(&RefLinesAccess::m_ageEdit))->text().toUTF8(); }
+
+  static string clear_button_key( const ReferencePhotopeakDisplay &display ){ return (display.*(&RefLinesAccess::m_clearLines))->text().key(); }
+};//struct RefLinesAccess
+
+
+// The button to clear the lines has another text on phones than on desktops, whatever was done before.
+BOOST_AUTO_TEST_CASE( test_ref_lines_clear_button_text )
+{
+  for( const bool phone : { false, true } )
+  {
+    BOOST_TEST_CONTEXT( (phone ? "Phone" : "Desktop") )
+    {
+      InterSpecTestFixture fixture( phone );
+      BOOST_REQUIRE_EQUAL( fixture.m_interspec->isPhone(), phone );
+      if( !fixture.m_interspec->referenceLinesWidget() )
+        fixture.m_interspec->showGammaLinesWindow();
+      ReferencePhotopeakDisplay * const ref_lines = fixture.m_interspec->referenceLinesWidget();
+      BOOST_REQUIRE( ref_lines );
+
+      const string one = phone ? "Remove" : "Clear", all = phone ? "RemoveAll" : "ClearAll";
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), one );
+      ref_lines->setNuclideAndAge( "Cs137", "" );
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), one );
+      ref_lines->clearAllLines();
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), one );
+
+      ref_lines->setNuclideAndAge( "Cs137", "" );
+      ref_lines->persistCurentLines();
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), all );
+      ref_lines->clearAllLines();
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), one );
+    }//BOOST_TEST_CONTEXT
+  }//for( const bool phone : { false, true } )
+}//test_ref_lines_clear_button_text
+
+
+// While the thickness of the shielding is blank, or not finished, the lines are shown without shielding, so it must also be
+//  possible to save them, and to show or hide the tool tabs, which moves the lines to another widget.
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_state_with_incomplete_shielding, InterSpecTestFixture )
+{
+  for( const char *thickness : { "", "1 c" } )
+  {
+    BOOST_TEST_CONTEXT( "Thickness '" << thickness << "'" )
+    {
+      m_interspec->setToolTabsVisible( true );
+      ReferencePhotopeakDisplay *ref_lines = m_interspec->referenceLinesWidget();
+      BOOST_REQUIRE( ref_lines );
+      ref_lines->clearAllLines();
+      ref_lines->setNuclideAndAge( "Co60", "" );
+      ref_lines->persistCurentLines();
+      ref_lines->setNuclideAndAge( "Cs137", "" );
+      ref_lines->setShieldingMaterialAndThickness( "Fe (iron)", "1 cm" );
+      BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+
+      BOOST_REQUIRE_NO_THROW( RefLinesAccess::enter_shielding_thickness( *ref_lines, thickness ) );
+      BOOST_CHECK( ref_lines->currentlyShowingNuclide().m_validity == ReferenceLineInfo::InputValidity::Valid );
+      BOOST_CHECK( !ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+
+      string xml;
+      BOOST_CHECK_NO_THROW( ref_lines->serialize( xml ) );
+      if( !xml.empty() )
+      {
+        BOOST_CHECK_NO_THROW( ref_lines->deSerialize( xml ) );
+        BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_input_txt, "Cs137" );
+        BOOST_CHECK_EQUAL( ref_lines->persistedNuclides().size(), 1u );
+      }
+
+      BOOST_CHECK_NO_THROW( m_interspec->setToolTabsVisible( false ) );
+      Wt::WApplication::instance()->processEvents();
+      BOOST_CHECK( !m_interspec->toolTabsVisible() );
+      ref_lines = m_interspec->referenceLinesWidget();
+      BOOST_REQUIRE( ref_lines );
+      BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_input_txt, "Cs137" );
+      BOOST_CHECK_EQUAL( ref_lines->persistedNuclides().size(), 1u );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over thicknesses )
+
+  // Undo back to when the thickness was not finished
+  vector<string> messages;
+  m_interspec->messageLogged().connect( [&messages]( const Wt::WString &msg, int ){ messages.push_back( msg.toUTF8() ); } );
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  ReferencePhotopeakDisplay * const ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( undo && ref_lines );
+  ref_lines->setShieldingMaterialAndThickness( "Fe (iron)", "1 cm" );
+  RefLinesAccess::enter_shielding_thickness( *ref_lines, "1 c" );
+  RefLinesAccess::enter_shielding_thickness( *ref_lines, "2 cm" );
+  BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+  undo->executeUndo();
+  BOOST_CHECK( !ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+  const Wt::WLineEdit * const thickness = ref_lines->shieldingSelect()->thicknessEdit();
+  BOOST_CHECK_EQUAL( thickness->text().toUTF8(), "" );
+  for( size_t i = 0; (i < 3) && (thickness->text() != "1 cm"); ++i )
+    undo->executeUndo();
+  BOOST_CHECK_EQUAL( thickness->text().toUTF8(), "1 cm" );
+  BOOST_CHECK( ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+  BOOST_CHECK_MESSAGE( messages.empty(), messages[0] );
+}//test_ref_lines_state_with_incomplete_shielding
+
+
+// A source starts with its own default age, not with the one of the source before it; but an age the user entered for it stays.
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_age_of_nuclide_mixture, InterSpecTestFixture )
+{
+  ReferencePhotopeakDisplay * const ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  ref_lines->clearAllLines();
+
+  const auto age_in_years = [ref_lines]() -> double {
+    if( ref_lines->currentlyShowingNuclide().m_validity != ReferenceLineInfo::InputValidity::Valid )
+      return -1.0;  //no lines are shown
+    return PhysicalUnits::stringToTimeDuration( ref_lines->currentlyShowingNuclide().m_input.m_age ) / PhysicalUnits::year;
+  };
+
+  RefLinesAccess::enter_nuclide( *ref_lines, "Pu low burnup" );
+  BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_source_type == ReferenceLineInfo::SourceType::NuclideMixture );
+  BOOST_CHECK_CLOSE( age_in_years(), 20.0, 0.1 );  //its "default-age"
+
+  for( const char *previous : { "Mo99", "Fission U235 Thermal, 1d buildup", "U238", "Cs137", "Pb", "background", "Pu high burnup" } )
+  {
+    BOOST_TEST_CONTEXT( "Previous source " << previous )
+    {
+      RefLinesAccess::enter_nuclide( *ref_lines, previous );
+      BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_validity == ReferenceLineInfo::InputValidity::Valid );
+      if( string(previous) == "Pu high burnup" )
+      {
+        RefLinesAccess::enter_age( *ref_lines, "3 y" );
+        BOOST_CHECK_CLOSE( age_in_years(), 3.0, 0.1 );
+      }
+
+      RefLinesAccess::enter_nuclide( *ref_lines, "Pu low burnup" );
+      BOOST_CHECK_CLOSE( age_in_years(), 20.0, 0.1 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over previous sources )
+
+  // The age of the user stays, also if the same name is entered again, as for nuclides
+  RefLinesAccess::enter_age( *ref_lines, "5 y" );
+  BOOST_CHECK_CLOSE( age_in_years(), 5.0, 0.1 );
+  RefLinesAccess::enter_nuclide( *ref_lines, "Pu low burnup" );
+  BOOST_CHECK_CLOSE( age_in_years(), 5.0, 0.1 );
+
+  // And the other tools can say what age to use
+  ref_lines->setNuclideAndAge( "Mo99", "" );
+  ref_lines->setNuclideAndAge( "Pu low burnup", "7 y" );
+  BOOST_CHECK_CLOSE( age_in_years(), 7.0, 0.1 );
+}//test_ref_lines_age_of_nuclide_mixture
+
+
+BOOST_AUTO_TEST_CASE( test_characteristic_gammas_of_unknown_element )
+{
+  set_data_dir();
+
+  BOOST_CHECK( !AnalystChecks::get_characteristic_gammas( "Pb xray" ).empty() );
+
+  // These used to dereference a null element
+  for( const char * const name : { "iron xrays", "Foo x-ray", "Foo" } )
+    BOOST_CHECK_THROW( AnalystChecks::get_characteristic_gammas( name ), std::exception );
+}//test_characteristic_gammas_of_unknown_element
+
+
+namespace
+{
+  /** Loads one of the "Common_Field_Nuclides" reference spectra, given as "<detector>/<file name>". */
+  void load_reference_spectrum( InterSpec * const interspec, const string &name, const SpecUtils::SpectrumType type )
+  {
+    const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                                "reference_spectra/Common_Field_Nuclides/" + name );
+    const shared_ptr<SpecMeas> meas = make_shared<SpecMeas>();
+    BOOST_REQUIRE_MESSAGE( meas->load_file( path, SpecUtils::ParserType::Auto, path ), "Could not load " << path );
+    BOOST_REQUIRE( !meas->sample_numbers().empty() );
+    interspec->setSpectrum( meas, { *meas->sample_numbers().begin() }, type, {} );
+    Wt::WApplication::instance()->processEvents();
+  }//load_reference_spectrum(...)
+
+
+  AnalystChecks::EditAnalysisPeakStatus edit_peak( InterSpec * const interspec, const double energy,
+                                      const std::function<void(AnalystChecks::EditAnalysisPeakOptions &)> &set_options,
+                                      const SpecUtils::SpectrumType type = SpecUtils::SpectrumType::Foreground )
+  {
+    AnalystChecks::EditAnalysisPeakOptions options;
+    options.energy = energy;
+    options.specType = type;
+    set_options( options );
+    return AnalystChecks::edit_analysis_peak( options, interspec );
+  }//edit_peak(...)
+}//namespace
+
+
+// Editing a peak of the background, or secondary, spectrum used to change the foreground's peak instead.
+BOOST_FIXTURE_TEST_CASE( test_edit_peak_of_background_and_secondary, InterSpecTestFixture )
+{
+  using SpecUtils::SpectrumType;
+  typedef AnalystChecks::EditAnalysisPeakOptions Options;
+  typedef deque<shared_ptr<const PeakDef>> PeakDeque;
+
+  load_reference_spectrum( m_interspec, "Detective X/Cs137_Unshielded.txt", SpectrumType::Foreground );
+  load_reference_spectrum( m_interspec, "Detective X/background.txt", SpectrumType::Background );
+  load_reference_spectrum( m_interspec, "Detective X/background.txt", SpectrumType::SecondForeground );
+
+  const auto peaks_of = [this]( const SpectrumType type ) -> PeakDeque {
+    const shared_ptr<const PeakDeque> peaks = m_interspec->peakModel()->peaks( type );
+    return peaks ? *peaks : PeakDeque{};
+  };
+
+  const auto fit_peak = [this]( const double energy, const SpectrumType type ){
+    AnalystChecks::FitPeakOptions options;
+    options.energy = energy;
+    options.specType = type;
+    options.explicitRoi = AnalystChecks::FitPeakOptions::ExplicitRoi{};
+    options.explicitRoi->energies = { energy };
+    BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_user_peak( options, m_interspec ) );
+  };
+
+  for( const SpectrumType type : { SpectrumType::Foreground, SpectrumType::Background, SpectrumType::SecondForeground } )
+  {
+    fit_peak( 1460.82, type );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 1 );
+  }
+
+  for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+  {
+    const SpectrumType other_type = (type == SpectrumType::Background) ? SpectrumType::SecondForeground : SpectrumType::Background;
+    const PeakDeque foreground_peaks = peaks_of( SpectrumType::Foreground ), other_peaks = peaks_of( other_type );
+    const auto check_others_unchanged = [&](){
+      BOOST_CHECK( peaks_of( SpectrumType::Foreground ) == foreground_peaks );
+      BOOST_CHECK( peaks_of( other_type ) == other_peaks );
+    };
+    const double area = peaks_of( type ).front()->amplitude();
+
+    AnalystChecks::EditAnalysisPeakStatus edit
+                        = edit_peak( m_interspec, 1460.82, []( Options &opt ){ opt.userLabel = "potassium"; }, type );
+    BOOST_CHECK_MESSAGE( edit.success, edit.message );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 1 );
+    BOOST_CHECK_EQUAL( peaks_of( type ).front()->userLabel(), "potassium" );
+    check_others_unchanged();
+
+    // The refit is to the peak's own spectrum
+    edit = edit_peak( m_interspec, 1460.82, [area]( Options &opt ){ opt.amplitude = 3.0*area; opt.refit = false; }, type );
+    BOOST_CHECK( edit.success );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 1 );
+    BOOST_CHECK_CLOSE( peaks_of( type ).front()->amplitude(), 3.0*area, 1.0E-6 );
+    edit = edit_peak( m_interspec, 1460.82, []( Options &opt ){ opt.refit = true; }, type );
+    BOOST_CHECK( edit.success && edit.refitPerformed );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 1 );
+    BOOST_CHECK_CLOSE( peaks_of( type ).front()->amplitude(), area, 5.0 );
+    BOOST_CHECK_EQUAL( peaks_of( type ).front()->userLabel(), "potassium" );
+    check_others_unchanged();
+
+    // Merging, splitting, and deleting
+    for( const double energy : { 609.31, 583.19 } )
+      fit_peak( energy, type );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 3 );
+
+    const auto action = [&]( const double energy, const AnalystChecks::EditPeakStructuralAction act ){
+      edit = edit_peak( m_interspec, energy, [act]( Options &opt ){ opt.structuralAction = act; }, type );
+      BOOST_CHECK_MESSAGE( edit.success, edit.message );
+      check_others_unchanged();
+    };
+
+    action( 609.31, AnalystChecks::EditPeakStructuralAction::MergeWithLeft );
+    BOOST_REQUIRE( edit.modifiedPeak.has_value() );
+    BOOST_CHECK_SMALL( (*edit.modifiedPeak)->mean() - 609.31, 1.0 );
+    BOOST_CHECK_EQUAL( edit.peaksInRoi.size(), 2 );
+    PeakDeque peaks = peaks_of( type );
+    BOOST_REQUIRE_EQUAL( peaks.size(), 3 );
+    BOOST_CHECK( std::is_sorted( begin(peaks), end(peaks), &PeakDef::lessThanByMeanShrdPtr ) );
+    BOOST_CHECK( peaks[0]->continuum() == peaks[1]->continuum() );
+
+    action( 583.19, AnalystChecks::EditPeakStructuralAction::SplitFromRoi );
+    peaks = peaks_of( type );
+    BOOST_REQUIRE_EQUAL( peaks.size(), 3 );
+    BOOST_CHECK( peaks[0]->continuum() != peaks[1]->continuum() );
+
+    action( 583.19, AnalystChecks::EditPeakStructuralAction::DeletePeak );
+    peaks = peaks_of( type );
+    BOOST_REQUIRE_EQUAL( peaks.size(), 2 );
+    BOOST_CHECK_SMALL( peaks[0]->mean() - 609.31, 1.0 );
+  }//for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+
+  // A spectrum that is also displayed as the foreground shares its list of peaks with it, so the rows of
+  //  the "Peak Manager" have to follow.
+  const shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
+  int num_rows = pmodel->rowCount(), num_other_changes = 0;
+  Wt::Signals::connection connections[] = {
+    pmodel->rowsInserted().connect( [&num_rows]( const Wt::WModelIndex &, int first, int last ){ num_rows += 1 + last - first; } ),
+    pmodel->rowsRemoved().connect( [&num_rows]( const Wt::WModelIndex &, int first, int last ){ num_rows -= 1 + last - first; } ),
+    pmodel->backgroundPeaksChanged().connect( [&num_other_changes](){ num_other_changes += 1; } ),
+    pmodel->secondaryPeaksChanged().connect( [&num_other_changes](){ num_other_changes += 1; } )
+  };
+
+  int num_sharing = 0;
+  for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+  {
+    m_interspec->setSpectrum( m_interspec->measurment( SpectrumType::Foreground ),
+                              m_interspec->displayedSamples( SpectrumType::Foreground ), type, {} );
+    num_sharing += 1;
+    BOOST_REQUIRE( pmodel->peaks( type ) == pmodel->peaks() );
+    BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 1 );
+    num_other_changes = 0;
+
+    const auto check_rows = [&]( const size_t num_expected ){
+      BOOST_CHECK_EQUAL( peaks_of( type ).size(), num_expected );
+      BOOST_CHECK_EQUAL( pmodel->rowCount(), static_cast<int>(num_expected) );
+      BOOST_CHECK_EQUAL( num_rows, static_cast<int>(num_expected) );
+      BOOST_CHECK( pmodel->sortedPeaks() == peaks_of( type ) );
+      BOOST_CHECK_EQUAL( num_other_changes, num_sharing );  // the chart draws the peaks of each spectrum
+      num_other_changes = 0;
+    };
+
+    AnalystChecks::EditAnalysisPeakStatus edit
+                        = edit_peak( m_interspec, 1460.82, []( Options &opt ){ opt.userLabel = "shared"; }, type );
+    BOOST_CHECK_MESSAGE( edit.success, edit.message );
+    check_rows( 1 );
+    BOOST_REQUIRE( !pmodel->sortedPeaks().empty() );
+    BOOST_CHECK_EQUAL( pmodel->sortedPeaks().front()->userLabel(), "shared" );
+
+    fit_peak( 661.66, type );
+    check_rows( 2 );
+
+    edit = edit_peak( m_interspec, 661.66, []( Options &opt ){
+      opt.structuralAction = AnalystChecks::EditPeakStructuralAction::DeletePeak;
+    }, type );
+    BOOST_CHECK_MESSAGE( edit.success, edit.message );
+    check_rows( 1 );
+
+    PeakDef peak = *peaks_of( type ).front();
+    peak.makeUniqueNewContinuum();
+    peak.setMean( 1300.0 );
+    peak.continuum()->setRange( 1290.0, 1310.0 );
+    m_interspec->addPeak( peak, false, type );
+    check_rows( 2 );
+
+    // The peak can still be removed through its row
+    BOOST_CHECK_NO_THROW( pmodel->removePeak( pmodel->index( 0, 0 ) ) );
+    BOOST_CHECK_EQUAL( pmodel->npeaks(), 1 );
+    BOOST_CHECK( pmodel->sortedPeaks() == peaks_of( type ) );
+  }//for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+
+  for( Wt::Signals::connection &connection : connections )
+    connection.disconnect();
+}//test_edit_peak_of_background_and_secondary
+
+
+// Values that make no sense used to be stored in the peak when it wasnt refit.
+BOOST_FIXTURE_TEST_CASE( test_edit_peak_refuses_bad_values, InterSpecTestFixture )
+{
+  typedef AnalystChecks::EditAnalysisPeakOptions Options;
+  const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+
+  load_reference_spectrum( m_interspec, "Detective X/Ba133_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  AnalystChecks::FitPeakOptions fit_options;
+  fit_options.explicitRoi = AnalystChecks::FitPeakOptions::ExplicitRoi{};
+  fit_options.explicitRoi->energies = { 276.40, 302.85 };
+  fit_options.explicitRoi->lowerEnergy = 270.0;
+  fit_options.explicitRoi->upperEnergy = 310.0;
+  fit_options.energy = 276.40;
+  BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_user_peak( fit_options, m_interspec ) );
+
+  const deque<shared_ptr<const PeakDef>> orig_peaks = *m_interspec->peakModel()->peaks();
+  BOOST_REQUIRE_EQUAL( orig_peaks.size(), 2 );
+
+  const vector<pair<string,std::function<void(Options &)>>> bad_edits = {
+    { "zero FWHM", []( Options &opt ){ opt.fwhm = 0.0; } },
+    { "negative FWHM", []( Options &opt ){ opt.fwhm = -2.0; } },
+    { "NaN FWHM", [nan]( Options &opt ){ opt.fwhm = nan; } },
+    { "infinite FWHM", [inf]( Options &opt ){ opt.fwhm = inf; } },
+    { "negative area", []( Options &opt ){ opt.amplitude = -500.0; } },
+    { "infinite area", [inf]( Options &opt ){ opt.amplitude = inf; } },
+    { "negative area uncertainty", []( Options &opt ){ opt.amplitudeUncertainty = -5.0; } },
+    { "mean below spectrum", []( Options &opt ){ opt.meanEnergy = -100.0; } },
+    { "mean above spectrum", []( Options &opt ){ opt.meanEnergy = 1.0E6; } },
+    { "mean outside of the ROI", []( Options &opt ){ opt.meanEnergy = 700.0; } },
+    { "huge ROI", []( Options &opt ){ opt.roiLowerEnergy = -1.0E9; opt.roiUpperEnergy = 1.0E9; } },
+    { "ROI without the peak", []( Options &opt ){ opt.roiLowerEnergy = 800.0; opt.roiUpperEnergy = 810.0; } },
+    { "ROI without the other peak", []( Options &opt ){ opt.roiLowerEnergy = 290.0; } },
+    { "reversed ROI", []( Options &opt ){ opt.roiLowerEnergy = 310.0; opt.roiUpperEnergy = 290.0; } }
+  };
+  for( const pair<string,std::function<void(Options &)>> &bad : bad_edits )
+  {
+    for( const bool refit : { false, true } )
+    {
+      const AnalystChecks::EditAnalysisPeakStatus edit = edit_peak( m_interspec, 302.85, [&]( Options &opt ){
+        bad.second( opt );
+        opt.refit = refit;
+      } );
+      BOOST_CHECK_MESSAGE( !edit.success, "Accepted " << bad.first );
+      BOOST_CHECK_MESSAGE( *m_interspec->peakModel()->peaks() == orig_peaks, "Peaks were changed by " << bad.first );
+      BOOST_TEST_MESSAGE( bad.first << ": " << edit.message );
+    }
+  }//for( loop over bad edits )
+
+  // Good values still work, including moving a peak together with its ROI
+  BOOST_CHECK( edit_peak( m_interspec, 302.85, []( Options &opt ){ opt.roiLowerEnergy = 268.0; opt.roiUpperEnergy = 312.0; } ).success );
+  BOOST_CHECK( edit_peak( m_interspec, 302.85, []( Options &opt ){
+    opt.structuralAction = AnalystChecks::EditPeakStructuralAction::SplitFromRoi;
+  } ).success );
+  BOOST_CHECK( edit_peak( m_interspec, 302.85, []( Options &opt ){
+    opt.meanEnergy = 356.01;
+    opt.roiLowerEnergy = 350.0;
+    opt.roiUpperEnergy = 362.0;
+  } ).success );
+  BOOST_REQUIRE_EQUAL( m_interspec->peakModel()->npeaks(), 2 );
+  BOOST_CHECK_SMALL( m_interspec->peakModel()->peakPtr( 1 )->mean() - 356.01, 0.5 );
+}//test_edit_peak_refuses_bad_values
+
+
+// A refit that moves a peak by more than 0.5 keV was thrown away, while the result said that the peak was refit.
+BOOST_FIXTURE_TEST_CASE( test_edit_peak_refit_moves_mean, InterSpecTestFixture )
+{
+  typedef AnalystChecks::EditAnalysisPeakOptions Options;
+  const shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
+
+  load_reference_spectrum( m_interspec, "IdentiFINDER-R500-NaI/Cs137_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  AnalystChecks::FitPeakOptions fit_options;
+  fit_options.energy = 661.66;
+  BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_user_peak( fit_options, m_interspec ) );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 1 );
+  const PeakDef cs137 = pmodel->peak( 0 );
+
+  BOOST_REQUIRE( edit_peak( m_interspec, cs137.mean(), [&]( Options &opt ){ opt.meanEnergy = cs137.mean() - 15.0; opt.refit = false; } ).success );
+  AnalystChecks::EditAnalysisPeakStatus edit = edit_peak( m_interspec, cs137.mean() - 15.0, []( Options &opt ){ opt.refit = true; } );
+  BOOST_CHECK( edit.success && edit.refitPerformed );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 1 );
+  BOOST_CHECK_SMALL( pmodel->peak( 0 ).mean() - cs137.mean(), 0.5 );
+  BOOST_CHECK_CLOSE( pmodel->peak( 0 ).amplitude(), cs137.amplitude(), 2.0 );
+  BOOST_REQUIRE( edit.modifiedPeak.has_value() );
+  BOOST_CHECK_EQUAL( (*edit.modifiedPeak)->mean(), pmodel->peak( 0 ).mean() );
+
+  // Two peaks that share a ROI, both moved
+  load_reference_spectrum( m_interspec, "IdentiFINDER-R500-NaI/Ba133_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 0 );
+  fit_options.explicitRoi = AnalystChecks::FitPeakOptions::ExplicitRoi{};
+  fit_options.explicitRoi->energies = { 300.0, 360.0 };
+  fit_options.explicitRoi->sources = { "Ba133 302.85 keV", "Ba133 356.01 keV" };
+  fit_options.explicitRoi->lowerEnergy = 250.0;
+  fit_options.explicitRoi->upperEnergy = 420.0;
+  fit_options.energy = 300.0;
+  BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_user_peak( fit_options, m_interspec ) );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 2 );
+  const PeakDef first = pmodel->peak( 0 ), second = pmodel->peak( 1 );
+
+  for( const double mean : { first.mean(), second.mean() } )
+    BOOST_REQUIRE( edit_peak( m_interspec, mean, [&]( Options &opt ){ opt.meanEnergy = mean - 6.0; opt.refit = false; } ).success );
+  edit = edit_peak( m_interspec, second.mean() - 6.0, []( Options &opt ){ opt.refit = true; } );
+  BOOST_CHECK( edit.success && edit.refitPerformed );
+  BOOST_CHECK_EQUAL( edit.peaksInRoi.size(), 2 );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 2 );
+  BOOST_CHECK( pmodel->peak( 0 ).continuum() == pmodel->peak( 1 ).continuum() );
+  BOOST_CHECK_SMALL( pmodel->peak( 0 ).mean() - first.mean(), 1.0 );
+  BOOST_CHECK_SMALL( pmodel->peak( 1 ).mean() - second.mean(), 1.0 );
+  BOOST_CHECK_CLOSE( pmodel->peak( 1 ).amplitude(), second.amplitude(), 5.0 );
+  BOOST_CHECK_SMALL( pmodel->peak( 0 ).gammaParticleEnergy() - 302.85f, 0.1f );
+  BOOST_CHECK_SMALL( pmodel->peak( 1 ).gammaParticleEnergy() - 356.01f, 0.1f );
+  BOOST_REQUIRE( edit.modifiedPeak.has_value() );
+  BOOST_CHECK_EQUAL( (*edit.modifiedPeak)->mean(), pmodel->peak( 1 ).mean() );
+}//test_edit_peak_refit_moves_mean

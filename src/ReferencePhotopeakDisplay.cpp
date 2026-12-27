@@ -37,6 +37,7 @@
 #include "rapidxml/rapidxml_utils.hpp"
 #include "rapidxml/rapidxml_print.hpp"
 
+#include <Wt/Utils.h>
 #include <Wt/WText.h>
 #include <Wt/WLabel.h>
 #include <Wt/WServer.h>
@@ -68,9 +69,11 @@
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/DrfSelect.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/ColorSelect.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SimpleDialog.h"
@@ -129,7 +132,7 @@ namespace
   /** Compares only RGB, so e.g. "#0000FF" and "rgb(0,0,255)" are the same color. */
   bool same_rgb( const WColor &lhs, const WColor &rhs )
   {
-    return (lhs.red() == rhs.red()) && (lhs.green() == rhs.green()) && (lhs.blue() == rhs.blue());
+    return ColorTheme::sameRgb( lhs, rhs );
   }
 
 
@@ -317,6 +320,14 @@ namespace
         return;
       }
       
+      // Source and material names may have a comma in them, for example "H(n,g)"
+      const auto csv_field = []( string val ) -> string {
+        if( val.find_first_of( ",\"\r\n" ) == string::npos )
+          return val;
+        SpecUtils::ireplace_all( val, "\"", "\"\"" );
+        return "\"" + val + "\"";
+      };//csv_field lambda
+      
       switch( refinfo.m_source_type )
       {
         case ReferenceLineInfo::SourceType::Nuclide:
@@ -341,7 +352,7 @@ namespace
           break;
           
         case ReferenceLineInfo::SourceType::Reaction:
-          out << "Reaction," << refinfo.m_input.m_input_txt << eol_char;
+          out << "Reaction," << csv_field(refinfo.m_input.m_input_txt) << eol_char;
           break;
           
         case ReferenceLineInfo::SourceType::Background:
@@ -352,14 +363,14 @@ namespace
           
         case ReferenceLineInfo::SourceType::NuclideMixture:
         {
-          out << "NuclideMixture," << refinfo.m_input.m_input_txt << eol_char;
+          out << "NuclideMixture," << csv_field(refinfo.m_input.m_input_txt) << eol_char;
           out << "AgeDecayedTo," << refinfo.m_input.m_age << eol_char;
           break;
         }//
           
         case ReferenceLineInfo::SourceType::FissionRefLines:
         {
-          out << "FissionProductLines," << refinfo.m_input.m_input_txt << eol_char;
+          out << "FissionProductLines," << csv_field(refinfo.m_input.m_input_txt) << eol_char;
           const bool spontaneous_fission = SpecUtils::icontains( refinfo.m_input.m_input_txt, "Fission" )
                                            && !SpecUtils::icontains( refinfo.m_input.m_input_txt, "Thermal" )
                                            && !SpecUtils::icontains( refinfo.m_input.m_input_txt, "Fast" )
@@ -367,6 +378,7 @@ namespace
                                            && !SpecUtils::icontains( refinfo.m_input.m_input_txt, "14MeV" );
           out << (spontaneous_fission ? "SourceAge" : "TimeAfterFission")
               << "," << refinfo.m_input.m_age << eol_char;
+          break;
         }
           
         case ReferenceLineInfo::SourceType::None:
@@ -398,7 +410,7 @@ namespace
           if( !material )
             throw runtime_error( "Invalid shielding '" + refinfo.m_input.m_shielding_name + "'" );
           
-          out << "Shielding Material," << material->name << eol_char;
+          out << "Shielding Material," << csv_field(material->name) << eol_char;
           
           const static double cm3PerG = PhysicalUnits::cm3 / PhysicalUnits::g;
           snprintf( buffer, sizeof(buffer), "%.6g", (material->density * cm3PerG) );
@@ -1574,8 +1586,9 @@ void ReferencePhotopeakDisplay::handleIsotopeChange( const bool useCurrentAge )
 {
   const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
   const string isotopeLabel = m_nuclideEdit->text().toUTF8();
-  const bool fission = SpecUtils::icontains(isotopeLabel, "Fission");
-  const SandiaDecay::Nuclide *nuc = fission ? nullptr : db->nuclide( isotopeLabel );
+  const bool custom_src = ReferenceLineInfo::is_custom_source( isotopeLabel );
+  const bool fission = (!custom_src && SpecUtils::icontains(isotopeLabel, "Fission"));
+  const SandiaDecay::Nuclide *nuc = (fission || custom_src) ? nullptr : db->nuclide( isotopeLabel );
   const string agestr = m_ageEdit->text().toUTF8();
   const SandiaDecay::Element *el = NULL;
   
@@ -1667,6 +1680,13 @@ void ReferencePhotopeakDisplay::handleIsotopeChange( const bool useCurrentAge )
     }//if( !useCurrentAge ) / else
   }//if( fission )
   
+  // A blank age gives a nuclide mixture its own default age, instead of the one of the source before it
+  if( custom_src && !useCurrentAge
+     && !SpecUtils::iequals_ascii( m_currentlyShowingNuclide.m_input.m_input_txt, SpecUtils::trim_copy(isotopeLabel) ) )
+  {
+    m_ageEdit->setText( "" );
+  }
+  
   updateDisplayChange();
   
   if( nuc || el )
@@ -1723,7 +1743,7 @@ std::map<std::string,std::vector<Wt::WColor>> ReferencePhotopeakDisplay::current
       vector<WColor> &colors = answer[src];
 
       auto pos = std::find_if( begin(colors), end(colors), [&color]( const WColor &rhs ){
-        return ((color.red() == rhs.red()) && (color.green() == rhs.green()) && (color.blue() == rhs.blue()) );
+        return same_rgb( color, rhs );
       } );
 
       if( pos == end(colors) )
@@ -1740,7 +1760,7 @@ std::map<std::string,std::vector<Wt::WColor>> ReferencePhotopeakDisplay::current
 
     const WColor &c = p.m_input.m_color;
     auto pos = std::find_if( begin(colors), end(colors), [&c]( const WColor &rhs ){
-      return ((c.red() == rhs.red()) && (c.green() == rhs.green()) && (c.blue() == rhs.blue()) );
+      return same_rgb( c, rhs );
     } );
 
     if( pos == end(colors) )
@@ -2430,7 +2450,15 @@ void ReferencePhotopeakDisplay::updateOtherNucsDisplay()
       case MoreNuclideInfo::InfoStatus::NotInited:
       {
         const string sessionid = wApp->sessionId();
-        std::function<void()> update_gui = [this](){ updateAssociatedNuclides(); };
+        
+        // This widget may be deleted, or showing something else, by the time the info is loaded
+        const string this_id = id();
+        std::function<void()> update_gui = [this_id](){
+          InterSpec * const viewer = InterSpec::instance();
+          ReferencePhotopeakDisplay * const display = viewer ? viewer->referenceLinesWidget() : nullptr;
+          if( display && (display->id() == this_id) )
+            display->updateOtherNucsDisplay();
+        };//update_gui
        
         auto worker = [update_gui, sessionid](){
           const auto infoDb = MoreNuclideInfo::MoreNucInfoDb::instance();
@@ -3207,7 +3235,7 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
       {
         const double hl = nuclide ? nuclide->halfLife : -1.0;
         const double duration = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( agestr, hl );
-        agestr = PhysicalUnitsLocalized::printToBestTimeUnits( duration );
+        agestr = PhysicalUnitsLocalized::printToBestTimeUnits( duration, PhysicalUnits::numDecimalsToKeepTime(duration) );
       }
     }catch( std::exception &e )
     {
@@ -3391,7 +3419,14 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
       if( !SpecUtils::iequals_ascii(curr_mat, new_mat)
           || !SpecUtils::iequals_ascii(curr_thick, new_thick) )
       {
-        m_shieldingSelect->setMaterialNameAndThickness( new_mat, new_thick );
+        try
+        {
+          m_shieldingSelect->setMaterialNameAndThickness( new_mat, new_thick );
+        }catch( std::exception & )
+        {
+          // Undo, or a previous source, may be for when the user had not finished entering the thickness, e.g. "1 c"
+          m_shieldingSelect->setMaterialNameAndThickness( new_mat, "" );
+        }
       }
     }else if( !user_input.m_shielding_an.empty() || !user_input.m_shielding_ad.empty() )
     {
@@ -3879,6 +3914,13 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
       m_showRandomSums->setChecked( node && node->value() && (node->value()[0] == '1') );
     }//if( gui_node )
     
+    // Not being able to restore one source (e.g., its shielding was a user-defined material since removed), shouldnt keep
+    //  us from restoring the others
+    const auto warn_not_restored = []( const std::exception &e, const char *msg_key ){
+      passMessage( WString::tr(msg_key).arg( WString::fromUTF8( Wt::Utils::htmlEncode( string(e.what()) ) ) ),
+                   WarningWidget::WarningMsgHigh );
+    };//warn_not_restored
+    
     if( showing_node )
     {
       m_currentlyShowingNuclide.reset();
@@ -3888,6 +3930,7 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
         node = showing_node->first_node( "RefLineInput", 12 );
       
       if( node )
+      try
       {
         RefLineInput input;
         input.deSerialize( node );
@@ -3924,7 +3967,10 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
         setCascadeSummingFcns( input );
 
         updateDisplayFromInput( input );
-      }
+      }catch( std::exception &e )
+      {
+        warn_not_restored( e, "rpd-err-restore-lines" );
+      }//if( node ) try / catch
     }//if( showing_node )
     
     m_persisted.clear();
@@ -3937,6 +3983,7 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
         node = persisted_node->first_node( "RefLineInput", 12 );
       
       for( ; node; node = node->next_sibling( node->name(), node->name_size() ) )
+      try
       {
         RefLineInput input;
         input.deSerialize( node );
@@ -3971,6 +4018,9 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
         if( !ref_line || (ref_line->m_validity != ReferenceLineInfo::InputValidity::Valid) )
           throw runtime_error( "Couldn't generate persisted reference lines from source '" + input.m_input_txt + "'" );
         m_persisted.push_back( *ref_line );
+      }catch( std::exception &e )
+      {
+        warn_not_restored( e, "rpd-err-restore-lines" );
       }//for( loop over DisplayedSource nodes )
     }//if( persisted_node )
     
@@ -3980,7 +4030,18 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
       // Wt4_TODO: Signal::setBlocked() was removed in Wt 4. Using a flag approach would be
       //  more robust, but for now we just call deSerialize and accept that signals may fire.
       const bool is_fixed_geom = false; //Shouldnt have an effect either way
-      m_shieldingSelect->deSerialize( node, is_fixed_geom );
+      try
+      {
+        m_shieldingSelect->deSerialize( node, is_fixed_geom );
+      }catch( std::exception &e )
+      {
+        warn_not_restored( e, "rpd-err-restore-shielding" );
+        {
+          UpdateGuard guard( m_currently_updating );
+          m_shieldingSelect->setToNoShielding();
+        }
+        updateDisplayChange(); //The signals from restoring the shielding would have done this
+      }//try / catch
     }
 //    else
 //      m_shieldingSelect-reset();
@@ -3989,7 +4050,17 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
     if( currentColor && currentColor->value_size() )
     {
       const string value( currentColor->value(), currentColor->value() + currentColor->value_size() );
-      try{ m_colorSelect->setColor( WColor(value) ); }catch(...){}
+      try
+      {
+        const WColor color = ColorTheme::colorFromText( value );
+        if( !color.isDefault() )
+        {
+          m_colorSelect->setColor( color );
+          m_currentlyShowingNuclide.m_input.m_color = color;  //updateDisplayFromInput(...) assigned it a new color
+        }
+      }catch(...)
+      {
+      }
       
       auto pickedAttrib = currentColor->first_attribute( "UserSelected", 12 );
       if( pickedAttrib && pickedAttrib->value_size() )
@@ -4090,7 +4161,7 @@ void ReferencePhotopeakDisplay::setIsotope( const SandiaDecay::Nuclide *nuc,
   {
     m_nuclideEdit->setText( nuc->symbol );
     if( age >= 0.0 )
-      m_ageEdit->setText( PhysicalUnitsLocalized::printToBestTimeUnits(age) );
+      m_ageEdit->setText( PhysicalUnitsLocalized::printToBestTimeUnits( age, PhysicalUnits::numDecimalsToKeepTime(age) ) );
   }else
   {
     if( m_nuclideEdit->valueText().empty() )
@@ -4237,9 +4308,9 @@ void ReferencePhotopeakDisplay::clearAllLines()
     m_shieldingSelect->setSphericalThickness( 0.0 );
   
   if( m_spectrumViewer && m_spectrumViewer->isPhone() )
-    m_clearLines->setText( WString::tr("Clear") );
-  else
     m_clearLines->setText( WString::tr("Remove") );
+  else
+    m_clearLines->setText( WString::tr("Clear") );
 
   m_moreInfoBtn->hide();
   updateOtherNucsDisplay();

@@ -29,7 +29,9 @@
 #include <set>
 #include <mutex>
 #include <chrono>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
@@ -184,6 +186,14 @@ public:
   
   static std::set<InterSpecApp *> runningInstances();
   
+  /** Has the session with this external token store its state, as when a session ends (so only if the user has
+   that option on); the session goes on.  For when the app can be ended without notice from now on, like on
+   Android once it is not visible any more.
+   
+   Does not wait for it to be done, so can be called from any thread.
+   */
+  static void saveStateOfSession( const std::string &externalToken );
+  
   //Need put put in a function that will minimize memmorry usage of all cuurently
   //  running sessions.
 #endif
@@ -288,6 +298,11 @@ public:
       @returns true if the rule was found and removed, false if it didn't exist
    */
   bool removeGlobalCssRule( const std::string &rulename );
+
+  /** The widgets #WidgetUtils::removeWidgetLater and #WidgetUtils::destroyLater have not destroyed yet, which
+   are no longer part of the page.  What is left when the session ends is destroyed by `~InterSpecApp()`.
+   */
+  std::vector<std::unique_ptr<Wt::WWidget>> &widgetsToDestroy();
 
 #if( USING_ELECTRON_NATIVE_MENU )
   /** Registry of menu items that have a counterpart in Electron's native menu, keyed by Wt id.
@@ -445,6 +460,9 @@ protected:
       Used to manage global theme colors that apply to all D3SpectrumDisplayDiv instances.
    */
   std::map<std::string, Wt::WCssTextRule*> m_globalD3SpectrumCssRules;
+
+  /** \sa widgetsToDestroy */
+  std::vector<std::unique_ptr<Wt::WWidget>> m_widgetsToDestroy;
 
 #if( USING_ELECTRON_NATIVE_MENU )
   /** \sa registerElectronMenuItem */

@@ -85,20 +85,27 @@ struct ParsedLlmResponse
     std::string name;      // Tool name
     std::string argsRaw;   // Tool arguments as a JSON *string* (passed through to the tool executor verbatim)
     nlohmann::json extra;  // Optional provider-specific passthrough (e.g. OpenAI "extra_content"); null if absent
+    bool cutOff = false;   // The reply ended (see ParsedLlmResponse::cutOff) before the arguments were complete
   };//struct ToolCall
 
   std::string content;            // Assistant visible text (concatenated across text blocks)
   std::string thinkingContent;    // Human-readable reasoning/thinking text (for display)
-  std::string thinkingSignature;  // Anthropic thinking-block signature (must be echoed back unchanged); empty otherwise
+  bool hasThinking = false;       // There is reasoning/thinking in the reply; its text is not always given
+  std::string thinkingSignature;  // Signature of the Anthropic thinking block with `thinkingContent` (must be echoed back unchanged); empty otherwise
   std::string reasoningContent;   // OpenAI-style `reasoning_content` passthrough
-  std::string reasoningDetails;   // OpenRouter `reasoning_details` array, as a JSON string (echoed back unchanged)
+  /** What else of the reasoning has to be echoed back unchanged, as a JSON array string: OpenRouter `reasoning_details`,
+   OpenAI Responses reasoning items, the Anthropic thinking blocks, if not just one that has text, or an item of type
+   "chat_thinking" with the signed thinking blocks an OpenAI chat API gave in the content of its message. */
+  std::string reasoningDetails;
   std::vector<ToolCall> toolCalls;
 
   std::optional<size_t> promptTokens, completionTokens, totalTokens;
   std::optional<size_t> cachedTokens;          // Prompt tokens served from cache (cache reads)
   std::optional<size_t> cacheCreationTokens;   // Prompt tokens written to cache (Anthropic cache_creation_input_tokens)
   std::optional<double> cost;                  // Provider-reported request cost in USD (e.g. OpenRouter `usage.cost`); nullopt if not reported
-  std::string stopReason;              // Normalized stop reason ("" if unknown/unavailable)
+  std::string stopReason;              // The provider's stop reason ("" if unknown/unavailable)
+  bool cutOff = false;                 // The reply was ended by a length limit, so may stop part way through
+  bool refused = false;                // The reply was ended by the model, or its provider, refusing to answer
 };//struct ParsedLlmResponse
 
 

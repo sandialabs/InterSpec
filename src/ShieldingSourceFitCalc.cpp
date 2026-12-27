@@ -57,6 +57,7 @@
 #include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/CeeLoUtils.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/CeresUtils.hpp"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DecayBatchCalc.h"
@@ -74,6 +75,44 @@
 
 using namespace std;
 
+namespace
+{
+  /** Converts the self-attenuating mass fractions of one element, from being of the whole material, to of the element.
+   
+   Before version 0.4 of the ShieldingInfo XML, the fractions were labeled as being of the element, but the calculation
+   used them as being of the whole material.  Dividing by the elements fraction of the material keeps the activity
+   the same.  But if someone entered fractions of the element, as the label asked for, there can then be more of the nuclides
+   than there is of the element; since that can not be, the fractions are scaled to add up to one.
+   
+   @param nuclide_fracs The fractions of the source nuclides; will be modified.
+   @param other_frac The fraction of the element that is not a source; may be nullptr.
+   @param element_frac The mass fraction of the material that is the element.
+   @returns What the source nuclides added up to before any scaling; if over one, they were scaled.
+   */
+  double material_to_element_fractions( const vector<double *> &nuclide_fracs, double * const other_frac,
+                                       const double element_frac )
+  {
+    if( !(element_frac > 0.0) )
+      return 0.0;
+    
+    double sum = 0.0;
+    for( double * const frac : nuclide_fracs )
+      sum += (*frac /= element_frac);
+    
+    if( sum > 1.0 )
+    {
+      for( double * const frac : nuclide_fracs )
+        *frac /= sum;
+    }
+    
+    if( other_frac )
+      *other_frac = std::max( 0.0, 1.0 - sum );
+    
+    return sum;
+  }//double material_to_element_fractions(...)
+}//namespace
+
+
 namespace ShieldingSourceFitCalc
 {
   const int ShieldingInfo::sm_xmlSerializationMajorVersion = 0;
@@ -85,8 +124,11 @@ namespace ShieldingSourceFitCalc
    - 20260920, version 0.3: added <MaterialDefinition> (see Material::toXml) under <Material>, holding the full
      material definition, so a user-modified density round-trips, and materials removed from the database
      still load.  Older versions ignore it, and look <Name> up in the MaterialDB as before.
+   - 20261224, version 0.4: added <ElementMassFrac> under <Nuclide>, the nuclides mass fraction of its element.  <MassFrac>
+     is still written as the fraction of the whole material, which is how older versions use it, so they get the
+     same activity.  If there is no <ElementMassFrac>, then <MassFrac> is converted when read.
    */
-  const int ShieldingInfo::sm_xmlSerializationMinorVersion = 3;
+  const int ShieldingInfo::sm_xmlSerializationMinorVersion = 4;
 
   
   /** Change log:
@@ -589,8 +631,8 @@ void TraceSourceInfo::deSerialize( const rapidxml::xml_node<char> *trace_node )
 {
   using GammaInteractionCalc::TraceActivityType;
   
-  if( !trace_node || !trace_node->value()
-     || rapidxml::internal::compare(trace_node->value(), trace_node->value_size(),"TraceSource", 11, true) )
+  if( !trace_node
+     || !rapidxml::internal::compare(trace_node->name(), trace_node->name_size(),"TraceSource", 11, true) )
     throw runtime_error( "TraceSourceInfo::deSerialize: called with invalid node" );
   
   const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
@@ -643,7 +685,7 @@ void TraceSourceInfo::deSerialize( const rapidxml::xml_node<char> *trace_node )
     
     try
     {
-      const string relaxstr = SpecUtils::xml_value_str(relax_node);
+      const string relaxstr = PhysicalUnits::savedDistanceText( SpecUtils::xml_value_str(relax_node) );
       m_relaxationDistance = PhysicalUnits::stringToDistance( relaxstr );
     }catch( std::exception & )
     {
@@ -910,11 +952,13 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
       {
         const SandiaDecay::Element *el = el_nucs.first;
         assert( el );
+        assert( m_material );
+        const double el_frac = m_material ? m_material->massFractionOfElementInMaterial( el ) : 1.0;
         
         for( const tuple<const SandiaDecay::Nuclide *,double,bool> &nuc_to_frac : el_nucs.second )
         {
           const SandiaDecay::Nuclide * const nuc = std::get<0>(nuc_to_frac);
-          const float frac = std::get<1>(nuc_to_frac);
+          const double frac = std::get<1>(nuc_to_frac);
           const bool fit = std::get<2>(nuc_to_frac);
           
           iso_node = doc->allocate_node( rapidxml::node_element, "Nuclide" );
@@ -926,9 +970,15 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
           node = doc->allocate_node( rapidxml::node_element, "Name", value );
           iso_node->append_node( node );
           
-          const string fracstr = SpecUtils::printCompact(frac, 12);
+          // The fraction of the whole material, for versions of InterSpec that dont know about <ElementMassFrac>
+          const string fracstr = SpecUtils::printCompact(frac*el_frac, 12);
           value = doc->allocate_string( fracstr.c_str(), fracstr.size() + 1 );
           node = doc->allocate_node( rapidxml::node_element, "MassFrac", value );
+          iso_node->append_node( node );
+          
+          const string el_fracstr = SpecUtils::printCompact(frac, 12);
+          value = doc->allocate_string( el_fracstr.c_str(), el_fracstr.size() + 1 );
+          node = doc->allocate_node( rapidxml::node_element, "ElementMassFrac", value );
           iso_node->append_node( node );
           
           value = fit ? "1" : "0";
@@ -1013,7 +1063,8 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
   }//void serialize( rapidxml::xml_node<char> *parent_node ) const
   
   
-  void ShieldingInfo::deSerialize( const rapidxml::xml_node<char> *shield_node )
+  void ShieldingInfo::deSerialize( const rapidxml::xml_node<char> *shield_node,
+                                   std::map<const SandiaDecay::Nuclide *,double> *scaled_nuclides )
   {
     using GammaInteractionCalc::GeometryType;
     
@@ -1042,6 +1093,7 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
     
     generic_node = shield_node->first_node( "Generic", 7 );
     material_node = shield_node->first_node( "Material", 8 );
+    m_scaledFractionSums.clear();
     
     if( (!generic_node) == (!material_node) )
       throw runtime_error( "Shielding element must have exactly one Generic or Material node." );
@@ -1207,7 +1259,7 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
         const string val( dim_nodes[i]->value(), dim_nodes[i]->value() + dim_nodes[i]->value_size() );
         try
         {
-          m_dimensions[i] = PhysicalUnits::stringToDistance(val);
+          m_dimensions[i] = PhysicalUnits::stringToDistance( PhysicalUnits::savedDistanceText(val) );
           if( m_dimensions[i] < 0.0 )
             throw runtime_error( "" );
         }catch( std::exception & )
@@ -1295,15 +1347,20 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
         }//if( m_forFitting )
       }//if( m_forFitting )
 
-      double last_frac = 0.0;
-      const SandiaDecay::Nuclide *last_nuc = NULL;
+      bool fracs_are_of_element = true;
       
       for( const rapidxml::xml_node<> *iso_node = XML_FIRST_NODE(material_node, "Nuclide");
           iso_node; iso_node = XML_NEXT_TWIN(iso_node) )
       {
         name_node = XML_FIRST_NODE( iso_node, "Name");
-        const rapidxml::xml_node<> * const frac_node = XML_FIRST_NODE( iso_node, "MassFrac" );
+        const rapidxml::xml_node<> *frac_node = XML_FIRST_NODE( iso_node, "ElementMassFrac" );
         const rapidxml::xml_node<> * const fit_node = XML_FIRST_NODE( iso_node, "Fit" );
+        
+        if( !frac_node )
+        {
+          fracs_are_of_element = false;
+          frac_node = XML_FIRST_NODE( iso_node, "MassFrac" );
+        }
         
         const string namestr = SpecUtils::xml_value_str( name_node );
         const string fractionstr = SpecUtils::xml_value_str( frac_node );
@@ -1340,18 +1397,73 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
         for( size_t i = 0; !valid_element && (i < m_material->elements.size()); ++i )
           valid_element = (m_material->elements[i].first == el);
         
-        // I dont recall if m_material->nuclides are a subset of elements that are in
-        //  m_material->elements so we'll check, just to be sure, for the moment
+        // A material may list nuclides, instead of their element.  `nuc` is nullptr for the "other", non-source,
+        //  part of the element.
         for( size_t i = 0; !valid_element && (i < m_material->nuclides.size()); ++i )
-          valid_element = (m_material->nuclides[i].first == nuc);
+        {
+          const SandiaDecay::Nuclide * const mat_nuc = m_material->nuclides[i].first;
+          valid_element = nuc ? (mat_nuc == nuc) : (mat_nuc && (mat_nuc->atomicNumber == el->atomicNumber));
+        }
         
         if( !valid_element )
-          throw runtime_error( "A mass-fraction for '" + nuc->symbol
+          throw runtime_error( "A mass-fraction for '" + namestr
                               + "' was specified, but material '" + m_material->name
                               + "' doesnt have that element." );
         
         m_nuclideFractions_[el].emplace_back( nuc, fraction, fitFraction );
       }//for( loop over isotope nodes )
+      
+      if( !fracs_are_of_element )
+      {
+        for( auto &el_nucs : m_nuclideFractions_ )
+        {
+          double *other_frac = nullptr;
+          vector<double *> nuclide_fracs;
+          for( tuple<const SandiaDecay::Nuclide *,double,bool> &nuc : el_nucs.second )
+          {
+            if( std::get<0>(nuc) )
+              nuclide_fracs.push_back( &(std::get<1>(nuc)) );
+            else
+              other_frac = &(std::get<1>(nuc));
+          }
+          
+          const double el_frac = m_material->massFractionOfElementInMaterial( el_nucs.first );
+          const double sum = material_to_element_fractions( nuclide_fracs, other_frac, el_frac );
+          if( scaled_nuclides && (sum > 1.0) )
+          {
+            for( const tuple<const SandiaDecay::Nuclide *,double,bool> &nuc : el_nucs.second )
+            {
+              if( std::get<0>(nuc) )
+                (*scaled_nuclides)[std::get<0>(nuc)] = 1.0 / sum;
+            }
+          }//if( scaled_nuclides && (sum > 1.0) )
+          
+          if( sum > 1.01 )
+            m_scaledFractionSums[el_nucs.first] = sum;
+        }//for( auto &el_nucs : m_nuclideFractions_ )
+        
+#if( INCLUDE_ANALYSIS_TEST_SUITE || PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
+        for( auto &el_nucs : m_truthFitMassFractions )
+        {
+          double *other_frac = nullptr;
+          vector<double *> nuclide_fracs;
+          const double el_frac = m_material ? m_material->massFractionOfElementInMaterial( el_nucs.first ) : 0.0;
+          for( auto &nuc_val_tol : el_nucs.second )
+          {
+            pair<double,double> &val_tol = nuc_val_tol.second;
+            if( nuc_val_tol.first )
+              nuclide_fracs.push_back( &val_tol.first );
+            else
+              other_frac = &val_tol.first;
+            
+            if( nuc_val_tol.first && (el_frac > 0.0) )
+              val_tol.second = std::min( 1.0, val_tol.second / el_frac );
+          }//for( auto &nuc_val_tol : el_nucs.second )
+          
+          material_to_element_fractions( nuclide_fracs, other_frac, el_frac );
+        }//for( auto &el_nucs : m_truthFitMassFractions )
+#endif
+      }//if( !fracs_are_of_element )
      
         
       for( auto trace_node = XML_FIRST_NODE(material_node, "TraceSource");
@@ -1398,16 +1510,26 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
         answer += "&FAD=1";
     }else
     {
+      const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+      const shared_ptr<const Material> base = m_material
+                            ? MaterialDB::materialFromNameOrFormula( m_material->name, db ) : nullptr;
+
+      // To keep URLs short, leave out what is in parentheses, e.g. "Fe (iron)" - but only if what is left still gives
+      //  this material; "soft tissue (ICRU-4)" and "soft tissue (ICRP)" differ in just that.
       std::string material = m_material ? m_material->name : string();
+      const string::size_type open_pos = material.find('(');
+      const string::size_type close_pos = (open_pos == string::npos) ? open_pos : material.find(')', open_pos);
+      if( close_pos != string::npos )
+      {
+        string short_name = material;
+        short_name.erase( open_pos, close_pos - open_pos + 1 );
+        SpecUtils::trim( short_name );
+        const shared_ptr<const Material> from_short = MaterialDB::materialFromNameOrFormula( short_name, db );
+        if( base && from_short && (from_short->name == base->name) && (from_short->density == base->density) )
+          material = short_name;
+      }//if( the name has something in parentheses )
       SpecUtils::ireplace_all(material, "#", "%23" );
       SpecUtils::ireplace_all(material, "&", "%26" );
-      const string::size_type open_pos = material.find('(');
-      if( open_pos != string::npos )
-      {
-        const string::size_type close_pos = material.find(')', open_pos);
-        if( close_pos != string::npos )
-          material.erase(open_pos, close_pos - open_pos + 1);
-      }
       SpecUtils::trim( material );
 
       answer += "&N=" + material;
@@ -1415,8 +1537,6 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
       // Only write the density if the user changed it from the materials default, to keep URLs short
       if( m_material )
       {
-        const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-        const shared_ptr<const Material> base = MaterialDB::materialFromNameOrFormula( m_material->name, db );
         const float base_density = base ? base->density : m_material->density;
         const float larger = std::max( fabs(base_density), fabs(m_material->density) );
         if( fabs(m_material->density - base_density) > 1.0E-6f*larger )
@@ -1521,10 +1641,11 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
       // Validate AN and AD are numbers, within acceptable range
       try
       {
+        // `parse_float` also takes NaN, and ignores what is after the number, like in "7,2"
         float an, ad;
-        if( !SpecUtils::parse_float( an_str.c_str(), an_str.size(), an) )
+        if( !XmlUtils::is_number_text(an_str, false) || !SpecUtils::parse_float( an_str.c_str(), an_str.size(), an) )
           throw runtime_error( "AN '" + an_str + "' not float" );
-        if( !SpecUtils::parse_float( ad_str.c_str(), ad_str.size(), ad) )
+        if( !XmlUtils::is_number_text(ad_str, false) || !SpecUtils::parse_float( ad_str.c_str(), ad_str.size(), ad) )
           throw runtime_error( "AD '" + ad_str + "' not float" );
         
         if( (an < MassAttenuation::sm_min_xs_atomic_number)
@@ -1583,7 +1704,7 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
         {
           try
           {
-            val = static_cast<float>( PhysicalUnits::stringToDistance(valstr) );
+            val = static_cast<float>( PhysicalUnits::stringToDistance( PhysicalUnits::savedDistanceText(valstr) ) );
             if( val < 0.0 )
               throw runtime_error( "Distance must be positive." );
           }catch( std::exception & )
@@ -1643,7 +1764,8 @@ void TraceSourceInfo::equalEnough( const TraceSourceInfo &lhs, const TraceSource
         if( iter != end(values) )
         {
           float density_g_cm3 = 0.0f;
-          if( !SpecUtils::parse_float( iter->second.c_str(), iter->second.size(), density_g_cm3 )
+          if( !XmlUtils::is_number_text( iter->second, false )
+             || !SpecUtils::parse_float( iter->second.c_str(), iter->second.size(), density_g_cm3 )
              || (density_g_cm3 <= 0.0f) )
             throw runtime_error( "ShieldingInfo invalid material density '" + iter->second + "' in URI" );
 
@@ -4107,7 +4229,26 @@ static void fill_fit_results( std::shared_ptr<GammaInteractionCalc::ShieldingSou
       size_t num_back_sub_peaks = 0;
       for( const GammaInteractionCalc::PeakDetail &p : *results->peak_calc_details )
         num_back_sub_peaks += (p.backgroundCounts > 0.0f);
-      if( num_back_sub_peaks == 0 )
+
+      // Only Gaussian background peaks are subtracted (see GammaInteractionCalc::scale_background_peaks), so say which
+      //  others there are at the peaks that were fit
+      string not_subtracted;
+      const vector<PeakDef> &fit_peaks = chi2Fcn->peaks();
+      const shared_ptr<const deque<shared_ptr<const PeakDef>>> back_peaks = chi2Fcn->createInput().background_peaks;
+      for( size_t i = 0; back_peaks && (i < back_peaks->size()); ++i )
+      {
+        const PeakDef &back_peak = *(*back_peaks)[i];
+        if( !back_peak.gausPeak()
+           && std::any_of( begin(fit_peaks), end(fit_peaks), [&back_peak]( const PeakDef &peak ) -> bool {
+                return (GammaInteractionCalc::overlapping_background( peak, {back_peak} ).counts > 0.0);
+              } ) )
+          not_subtracted += (not_subtracted.empty() ? "" : ", ") + SpecUtils::printCompact( back_peak.mean(), 5 ) + " keV";
+      }//for( loop over background peaks )
+
+      if( !not_subtracted.empty() )
+        results->errormsgs.push_back( "Not subtracted, because only Gaussian peaks can be: the data-defined background"
+                                     " peak(s) at " + not_subtracted + "." );
+      else if( num_back_sub_peaks == 0 )
         results->errormsgs.push_back( "Background peak subtraction requested, but no background"
                                      " peak overlapped a foreground peak.");
     }//if( background peak subtraction selected )
@@ -4596,13 +4737,16 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
       continue;
     }
 
-    const string act_str = PhysicalUnits::printToBestActivityUnits( info->implied_activity, 3,
-                                                                    use_curie );
+    const string act_str = string( (info->implied_activity < 0.0) ? "-" : "" )
+                 + PhysicalUnits::printToBestActivityUnits( fabs(info->implied_activity), 3, use_curie );
     const string uncert_str = PhysicalUnits::printToBestActivityUnits( info->implied_activity_uncert,
                                                                        2, use_curie );
 
+    // Not `ratio_to_fit`, which is of all the counts in the peak, including those of the other sources
+    const double implied_over_fit = info->implied_activity / info->fit_activity;
+
     char short_buffer[64] = { '\0' };
-    snprintf( short_buffer, sizeof(short_buffer), "%.2fx fitted", info->ratio_to_fit );
+    snprintf( short_buffer, sizeof(short_buffer), "%.2fx fitted", implied_over_fit );
     info->short_description = short_buffer;
 
     char summary_buffer[512] = { '\0' };
@@ -4610,7 +4754,7 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
              "This peak alone implies a %s activity of %s +- %s, which is %.2f times the fitted"
              " activity (%.1f sigma).",
              nuc->symbol.c_str(), act_str.c_str(), uncert_str.c_str(),
-             info->ratio_to_fit, info->num_sigma_off );
+             implied_over_fit, info->num_sigma_off );
     info->result_summary = summary_buffer;
 
     update_supplemental_description( *info );
@@ -6608,6 +6752,60 @@ const SandiaDecay::Nuclide *age_definer( const SourceFitDef &src )
 }
 
 
+void reassign_age_definers( std::vector<SourceFitDef> &sources, const std::vector<SourceFitDef> &previous )
+{
+  const auto find_src = []( const std::vector<SourceFitDef> &srcs, const SandiaDecay::Nuclide * const nuc ) -> const SourceFitDef * {
+    for( const SourceFitDef &src : srcs )
+    {
+      if( src.nuclide == nuc )
+        return &src;
+    }
+    return nullptr;
+  };
+
+  for( SourceFitDef &src : sources )
+  {
+    // Usually the definer defines its own age; if not, follow to the one that does (limited, in case of a loop)
+    const SandiaDecay::Nuclide *definer = src.nuclide;
+    const SourceFitDef *def_src = &src;
+    for( size_t i = 0; def_src && (age_definer(*def_src) != def_src->nuclide) && (i < sources.size()); ++i )
+    {
+      definer = age_definer( *def_src );
+      def_src = find_src( sources, definer );
+    }
+
+    if( def_src && (age_definer(*def_src) == def_src->nuclide) )
+    {
+      if( def_src != &src )
+        src.ageDefiningNuc = def_src->nuclide;
+      continue;
+    }
+
+    if( PeakDef::ageSetNotAllowed( src.nuclide ) )
+    {
+      src.ageDefiningNuc = nullptr;
+      continue;
+    }
+
+    const SourceFitDef * const missing = def_src ? nullptr : find_src( previous, definer );
+    if( missing )
+    {
+      src.age = missing->age;
+      src.fitAge = missing->fitAge;
+      src.ageUncertainty = missing->ageUncertainty;
+      src.ageLowerLimit = missing->ageLowerLimit;
+    }
+
+    for( SourceFitDef &other : sources )
+    {
+      if( other.ageDefiningNuc == definer )
+        other.ageDefiningNuc = src.nuclide;
+    }
+    src.ageDefiningNuc = nullptr;
+  }//for( SourceFitDef &src : sources )
+}//reassign_age_definers(...)
+
+
 AgeSensitivity::AgeConstraint shared_age_constraint( const SandiaDecay::Nuclide *definer,
                                                      const std::vector<SourceFitDef> &sources,
                                                      const std::vector<const PeakDef *> &peaks,
@@ -6748,7 +6946,12 @@ std::vector<std::string> sanitize_age_fits( std::vector<SourceFitDef> &sources,
 
     if( constraint.no_sensitivity || constraint.structurally_degenerate )
     {
-      src.fitAge = false;
+      const SandiaDecay::Nuclide * const definer = src.nuclide;
+      for( SourceFitDef &other : sources )
+      {
+        if( age_definer(other) == definer )  //`src`, and those that share its age
+          other.fitAge = false;
+      }
       if( constraint.no_sensitivity )
         notes.push_back( "The age of " + src.nuclide->symbol + " was not fit: its spectrum does not"
                          " change with age." );

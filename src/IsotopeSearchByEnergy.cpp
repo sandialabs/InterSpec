@@ -311,6 +311,8 @@ IsotopeSearchByEnergy::IsotopeSearchByEnergy( InterSpec *viewer,
   m_search_category_select( nullptr ),
   m_nextSearchEnergy( 0 ),
   m_minRelativeBr( 0.0 ), m_minHl( 6000.0 * PhysicalUnits::second ),
+  m_searchWhenShown( false ),
+  m_keepRefLines( false ),
   m_undo_redo_sentry{},
   m_state{},
   m_selected_row( -1 )
@@ -962,6 +964,12 @@ void IsotopeSearchByEnergy::loadSearchEnergiesToClient()
 {
   // We get here when user changes the current tools tab to this tool
   
+  if( m_searchWhenShown )
+  {
+    startSearch( true, true ); //calls this function again
+    return;
+  }
+  
   vector<pair<double,double>> searchRegions;
   
   for( auto sw : searches() )
@@ -1096,10 +1104,10 @@ std::vector<IsotopeSearchByEnergy::NucSearchCategory> IsotopeSearchByEnergy::cat
     throw runtime_error( "Could not open '" + xml_file_name + "'" );
 
   vector<NucSearchCategory> answer;
+  string category_error;
+  rapidxml::file<char> input_file( input ); //outside the `try`, as `parse_error::where()` points into it
   try
   {
-    rapidxml::file<char> input_file( input );
-
     rapidxml::xml_document<char> doc;
     doc.parse<rapidxml::parse_trim_whitespace>( input_file.data() );
 
@@ -1116,9 +1124,13 @@ std::vector<IsotopeSearchByEnergy::NucSearchCategory> IsotopeSearchByEnergy::cat
         answer.push_back( std::move(cat) );
       }catch( std::exception &e )
       {
-        cerr << "Failed to deserialize NucSearchCategory node: " << e.what() << endl;
+        category_error = e.what();
+        cerr << "Failed to deserialize NucSearchCategory node: " << category_error << endl;
       }
     }//for( loop over NucSearchCategory nodes )
+
+    if( answer.empty() && !category_error.empty() )
+      throw runtime_error( "No valid categories in '" + xml_file_name + "': " + category_error );
   }catch( rapidxml::parse_error &e )
   {
     string msg = "Failed parsing '" + xml_file_name + "': " + string(e.what());
@@ -1349,7 +1361,7 @@ void IsotopeSearchByEnergy::categoryChanged( const bool update_results )
   int current_index = m_search_category_select->currentIndex();
   assert( (current_index >= 0) && (current_index < static_cast<int>(m_search_categories.size())) );
   
-  if( (current_index < 0) || (current_index > static_cast<int>(m_search_categories.size())) )
+  if( (current_index < 0) || (current_index >= static_cast<int>(m_search_categories.size())) )
   {
     current_index = 0;
     m_search_category_select->setCurrentIndex( current_index );
@@ -1392,7 +1404,7 @@ void IsotopeSearchByEnergy::categoryChanged( const bool update_results )
 
 void IsotopeSearchByEnergy::resultSelectionChanged()
 {
-  if( !m_viewer )
+  if( !m_viewer || m_keepRefLines )
     return;
   
   // This is a bit of a hack, but if the tool tabs are not visible, then the
@@ -1420,7 +1432,7 @@ void IsotopeSearchByEnergy::resultSelectionChanged()
     int current_index = m_search_category_select->currentIndex();
     assert( (current_index >= 0) && (current_index < static_cast<int>(m_search_categories.size())) );
     
-    if( (current_index < 0) || (current_index > static_cast<int>(m_search_categories.size())) )
+    if( (current_index < 0) || (current_index >= static_cast<int>(m_search_categories.size())) )
       current_index = 0;
     assert( current_index < static_cast<int>(m_search_categories.size()) );
     const NucSearchCategory &cat = m_search_categories[current_index];
@@ -1523,7 +1535,8 @@ void IsotopeSearchByEnergy::resultSelectionChanged()
     string final_state_xml;
     display->serialize( final_state_xml );
     
-    auto redo = [final_state_xml, index](){
+    const int selected_row = m_selected_row;
+    auto redo = [final_state_xml, selected_row](){
       InterSpec *viewer = InterSpec::instance();
       ReferencePhotopeakDisplay *display = viewer ? viewer->referenceLinesWidget() : nullptr;
       IsotopeSearchByEnergy *search = viewer ? viewer->nuclideSearch() : nullptr;
@@ -1534,7 +1547,9 @@ void IsotopeSearchByEnergy::resultSelectionChanged()
       shared_ptr<void> ref_line_undo_sentry = display->getDisableUndoRedoSentry();
       shared_ptr<void> search_undo_sentry = search->getDisableUndoRedoSentry();
       
-      search->m_results->setSelectedIndexes( {index} );
+      // The results may not be the same as when the row was selected (e.g., a search is still running), so the row
+      //  may not exist now; an index from `m_model` is invalid then, and nothing is selected.
+      search->m_results->setSelectedIndexes( {search->m_model->index(selected_row, 0)} );
       search->resultSelectionChanged();
       
       //try
@@ -1953,7 +1968,7 @@ IsotopeSearchByEnergy::WidgetState IsotopeSearchByEnergy::guiState() const
 }//guiState()
 
 
-void IsotopeSearchByEnergy::setGuiState( const WidgetState &state, const bool renderOnChart )
+void IsotopeSearchByEnergy::setGuiState( const WidgetState &state, const bool renderOnChart, const bool keepRefLines )
 {
   vector<SearchEnergy *> origSearches;
   for( WWidget *w : m_searchEnergies->children() )
@@ -1976,7 +1991,26 @@ void IsotopeSearchByEnergy::setGuiState( const WidgetState &state, const bool re
     cat_index = 0;
   m_search_category_select->setCurrentIndex( static_cast<int>(cat_index) );
   if( cat_index < num_cats )
-    m_search_category_select->setToolTip( m_search_categories[cat_index].m_description );
+  {
+    const NucSearchCategory &cat = m_search_categories[cat_index];
+    m_search_category_select->setToolTip( cat.m_description );
+    m_minBranchRatioDiv->setHidden( !cat.m_nuclides );
+    m_minHalfLiveDiv->setHidden( !cat.m_nuclides );
+    m_minHl = cat.m_minHl; //used if the text below isnt valid
+  }//if( cat_index < num_cats )
+  
+  // Setting the texts above doesnt update the limits a search uses
+  m_minRelativeBr = m_minBranchRatio->value();
+  try
+  {
+    m_minHl = PhysicalUnitsLocalized::stringToTimeDuration( state.MinHalfLife.toUTF8() );
+  }catch( std::exception & )
+  {
+    m_minHalfLife->setValueText( PhysicalUnitsLocalized::printToBestTimeUnits(m_minHl, 1) );
+  }
+  
+  // The results showing are of the previous energies and limits
+  clearResults();
   
   int nnode = 0;
   for( const pair<double,double> &ene : state.SearchEnergies )
@@ -2003,12 +2037,23 @@ void IsotopeSearchByEnergy::setGuiState( const WidgetState &state, const bool re
     searcher->setWindow( ene.second );
   }//for( const pair<double,double> &ene : state.SearchEnergies )
   
+  if( state.SearchEnergies.empty() && !origSearches.empty() )
+  {
+    // Blank energies arent saved, so this is a state with a blank search energy
+    origSearches[0]->setEnergy( 0.0 );
+    origSearches[0]->setWindow( 10.0 );  //what a new SearchEnergy has
+  }//if( state.SearchEnergies.empty() )
+  
+  bool have_energy = false;
+  for( const SearchEnergy *search : searches() )
+    have_energy = (have_energy || (search->energy() > 0.01));
+  
+  m_searchWhenShown = (have_energy && !renderOnChart);
   
   if( renderOnChart )
   {
-    const vector<SearchEnergy *> vals = searches();
-    if( vals.size() && (fabs(vals[0]->energy())>0.01 || vals.size()>2) )
-      startSearch( true );
+    if( have_energy )
+      startSearch( true, keepRefLines );
     loadSearchEnergiesToClient();
   }else
   {
@@ -2016,6 +2061,8 @@ void IsotopeSearchByEnergy::setGuiState( const WidgetState &state, const bool re
     //  but I'm not certain why...
     clearSearchEnergiesOnClient();
   }//if( renderOnChart )
+  
+  m_state = guiState(); //so the next undo step will come back to this state
 }//void setGuiState( const WidgetState &state );
 
 
@@ -2237,8 +2284,8 @@ void IsotopeSearchByEnergy::NucSearchCategory::deSerialize( const rapidxml::xml_
   
   const rapidxml::xml_node<char> *desc_el = XML_FIRST_NODE(xml_data, "Description");
   const string desc = SpecUtils::xml_value_str( desc_el );
-  const rapidxml::xml_node<char> *trans_el = XML_FIRST_NODE(desc_el, "internationalize");
-  translate = get_bool_val( trans_el );
+  trans_ettrib = desc_el ? XML_FIRST_ATTRIB(desc_el, "internationalize") : nullptr;
+  translate = get_bool_val( trans_ettrib );
   m_description = translate ? Wt::WString::tr(desc) : Wt::WString::fromUTF8(desc);
   
   m_min_rel_br = 0.0;
@@ -2357,6 +2404,16 @@ void IsotopeSearchByEnergy::NucSearchCategory::deSerialize( const rapidxml::xml_
     }//for( loop over <Reactions> )
   }//if( reactions_el )
   
+  // An empty `m_specific_*` means everything is searched, which isnt what a list with only invalid values asks for
+  if( m_specific_elements.empty() && XML_FIRST_NODE_CHECKED(elements_el, "Element") )
+    throw runtime_error( "None of the elements specified for category '" + name + "' are known" );
+  
+  if( m_specific_nuclides.empty() && XML_FIRST_NODE_CHECKED(nuclides_el, "Nuclide") )
+    throw runtime_error( "None of the nuclides specified for category '" + name + "' are known" );
+  
+  if( m_specific_reactions.empty() && XML_FIRST_NODE_CHECKED(reactions_el, "Reaction") )
+    throw runtime_error( "None of the reactions specified for category '" + name + "' are known" );
+  
   if( !m_specific_nuclides.empty() && !m_nuclides && !m_alphas && !m_beta_endpoint )
     throw runtime_error( "Specific nuclides specified, but AllowNucGammas, AllowAlphas, and AllowBetas is false" );
   
@@ -2383,8 +2440,10 @@ void IsotopeSearchByEnergy::deSerialize( std::string &xml_data,
   try
   {
     WidgetState state;
-    state.deSerialize( xml_data, m_search_categories );
-    setGuiState( state, renderOnChart );
+    // At app start, the categories arent read in yet; if left until the first render, it would then set
+    //  the category and limits to the defaults
+    state.deSerialize( xml_data, search_categories() );
+    setGuiState( state, renderOnChart, true );
   }catch( std::exception &e )
   {
     cerr << "IsotopeSearchByEnergy::deSerialize(...) caught: " << e.what() << endl;
@@ -2422,7 +2481,7 @@ void IsotopeSearchByEnergy::addUndoRedoPoint()
         
         try
         {
-          search->setGuiState( prev_state, true );
+          search->setGuiState( prev_state, true, false );
         }catch(std::exception &)
         {
           assert(0);
@@ -2443,7 +2502,7 @@ void IsotopeSearchByEnergy::addUndoRedoPoint()
         
         try
         {
-          search->setGuiState( current_state, true );
+          search->setGuiState( current_state, true, false );
         }catch( std::exception &)
         {
           assert(0);
@@ -2456,8 +2515,10 @@ void IsotopeSearchByEnergy::addUndoRedoPoint()
 }//void addUndoRedoPoint()
 
 
-void IsotopeSearchByEnergy::startSearch( const bool refreshBr )
+void IsotopeSearchByEnergy::startSearch( const bool refreshBr, const bool keepRefLines )
 {
+  m_searchWhenShown = false;
+  
   addUndoRedoPoint();
   
   if( refreshBr )
@@ -2563,8 +2624,16 @@ void IsotopeSearchByEnergy::startSearch( const bool refreshBr )
   //Verified below is safe if the WApplication instance is terminated before
   //  search results are completed, as well as if the WApplication isnt
   //  terminated but m_model is deleted.
-  std::function< void(void) > updatefcnt = [model = m_model, workingspace](){
-    model->updateSearchResults( workingspace );
+  std::function< void(void) > updatefcnt = [currentSearch, keepRefLines, searchmodel, workingspace](){
+    // Another search, or a loaded state, may have made these results obsolete.
+    InterSpec * const viewer = InterSpec::instance();
+    IsotopeSearchByEnergy * const search = viewer ? viewer->nuclideSearch() : nullptr;
+    if( search && (search->m_model == searchmodel) && (search->m_currentSearch == currentSearch) )
+    {
+      search->m_keepRefLines = keepRefLines;
+      searchmodel->updateSearchResults( workingspace );
+      search->m_keepRefLines = false;
+    }
   };
   std::function< void(void) > worker = [workingspace, minRelBr = m_minRelativeBr, minHl = m_minHl,
       srcs, elements = std::move(elements), nuclides = std::move(nuclides),
@@ -2576,6 +2645,26 @@ void IsotopeSearchByEnergy::startSearch( const bool refreshBr )
   
   m_searching->show();
 }//void startSearch()
+
+
+void IsotopeSearchByEnergy::clearResults()
+{
+  // The results of a search that is still running arent wanted either
+  ++m_currentSearch;
+  m_searching->hide();
+  
+  if( m_model->rowCount() < 1 )
+    return;
+  
+  // Un-selecting a result normally clears the reference lines - which, when loading a state, have already
+  //  been restored.
+  m_keepRefLines = true;
+  m_results->setSelectedIndexes( {} );
+  m_model->clearResults();
+  m_keepRefLines = false;
+  m_selected_row = -1;
+  m_assignPeakToSelected->hide();
+}//void clearResults()
 
 
 void IsotopeSearchByEnergy::hideSearchingTxt( const int searchNum )

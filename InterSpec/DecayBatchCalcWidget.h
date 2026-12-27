@@ -288,8 +288,14 @@ protected:
    */
   bool minActivityCut( double &cut ) const;
 
+  /** Reads the number-of-steps field.  Returns false when its text is not a whole number within the range of the field,
+   in which case `steps` is one.  #updateResult reports this rather than computing with another number of steps.
+   */
+  bool numSteps( int &steps ) const;
+
   /** Reads options widgets into a core BatchDecayOptions struct.  An invalid minimum-activity is read
-   as no cut here; #updateResult checks it separately (see #minActivityCut) so it can say so. */
+   as no cut here, and an invalid number of steps as one; #updateResult checks them separately (see
+   #minActivityCut and #numSteps) so it can say so. */
   DecayBatchCalc::BatchDecayOptions gatherOptions() const;
 
   void handleFileDrop( const std::string &display_name, const std::string &spool_name );

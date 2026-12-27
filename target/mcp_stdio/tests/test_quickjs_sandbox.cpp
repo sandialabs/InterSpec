@@ -70,6 +70,13 @@ int main()
   json r = run( "1 + 2" );
   check( "expression", (r.value( "result", json() ) == 3) && (r.value( "resultType", "" ) == "number"), r );
 
+  for( const char * const code : { "data * 2;", "data * 2 // twice", "data * 2; // twice\n",
+                                   "data * 2; // it's \"twice\"", "data * 2; /* twice */", "data * 2; // a\n// b" } )
+  {
+    r = run( code, json(21) );
+    check( "expression ending in a semicolon or comment", r.value( "result", json() ) == 42, r );
+  }
+
   r = run( "var total = 0;\nfor( var i = 0; i < data.values.length; ++i )\n  total += data.values[i];\nreturn { total: total };",
            json{ {"values", {1, 2, 3.5}} } );
   check( "statements ending in return, with data", r.value( "result", json() ) == json{ {"total", 6.5} }, r );
@@ -83,10 +90,18 @@ int main()
   r = run( "var x = 1;\nthrow new RangeError('bad value');" );
   check( "thrown error",
          (r.value( "errorName", "" ) == "RangeError")
-         && (r.value( "error", "" ).find( "bad value" ) != string::npos) && r.contains( "errorLine" ), r );
+         && (r.value( "error", "" ).find( "bad value" ) != string::npos), r );
+  check( "line of a thrown error", (r.value( "errorLine", 0 ) == 2)
+                                   && (r.value( "error", "" ).find( "<input>:2:" ) != string::npos), r );
 
-  r = run( "var = ;" );
-  check( "syntax error", r.value( "errorName", "" ) == "SyntaxError", r );
+  r = run( "undefinedThing + 1" );
+  check( "line of an error in an expression", r.value( "errorLine", 0 ) == 1, r );
+
+  r = run( "var a = 1;\nvar b = ;" );
+  check( "syntax error", (r.value( "errorName", "" ) == "SyntaxError") && (r.value( "errorLine", 0 ) == 2), r );
+
+  r = run( "var a = 1;\nJSON.parse( '{\\n\\n\\nx' );" );
+  check( "line of a JSON error", (r.value( "errorName", "" ) == "SyntaxError") && (r.value( "errorLine", 0 ) == 2), r );
 
   r = run( "while( true ){}", json(), 300 );
   check( "infinite loop times out", (r.value( "timedOut", false ) == true) && (r.value( "executionTimeMs", 0 ) < 2000), r );

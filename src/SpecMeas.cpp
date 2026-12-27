@@ -950,15 +950,30 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
            << versionstr << "' is not an integer.  Assuming version 1" << endl;
   }//if( versionstr.size() )
   
+  // A peak, or continuum, that can not be read (e.g., of a type added by a newer InterSpec) is left out, so
+  //  the other peaks are still loaded.
+  size_t num_unread_peaks = 0;
+  string first_error;
+  const auto note_error = [&first_error]( const std::exception &e ){
+    if( first_error.empty() )
+      first_error = e.what();
+  };//note_error lambda
+  
   std::map<int,std::shared_ptr<PeakContinuum> > continuums;
   for( const xml_node<char> *node = peaksnode->first_node("PeakContinuum",13);
       node; node = node->next_sibling("PeakContinuum",13) )
   {
-    std::shared_ptr<PeakContinuum> continuum( new PeakContinuum() );
-    int contId;
-    continuum->fromXml( node, contId );
-    continuums[contId] = continuum;
-  }//for( loop over PeakSet nodes )
+    try
+    {
+      std::shared_ptr<PeakContinuum> continuum( new PeakContinuum() );
+      int contId;
+      continuum->fromXml( node, contId );
+      continuums[contId] = continuum;
+    }catch( std::exception &e )
+    {
+      note_error( e );  //reading its peaks will fail, as they wont have a continuum
+    }
+  }//for( loop over PeakContinuum nodes )
   
   if( version < 2 )
   {
@@ -973,28 +988,26 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
       if( !samples_node || !samples_node->value() )
         throw runtime_error( "Did not find SampleNumbers under PeakSet" );
     
-      //We'll assume a perfect convertion of int<-->float, which if the input
-      //  data is well formed, should be true
-      std::vector<float> contents;
-      SpecUtils::split_to_floats( samples_node->value(), samples_node->value_size(), contents );
-      set<int> samplenums;
-      for( const float t : contents )
-      {
-        if( !std::isfinite(t)
-           || (t < static_cast<float>(std::numeric_limits<int>::min()))
-           || (t > static_cast<float>(std::numeric_limits<int>::max())) )
-          throw runtime_error( "PeakSet samples contains a non-finite or out-of-range value." );
-        samplenums.insert( samplenums.end(), static_cast<int>(t) );
-      }
+      std::vector<int> samplenumvec;
+      if( !SpecUtils::split_to_ints( samples_node->value(), samples_node->value_size(), samplenumvec ) )
+        throw runtime_error( "PeakSet has invalid SampleNumbers" );
+      const set<int> samplenums( begin(samplenumvec), end(samplenumvec) );
     
       PeakDequeShrdPtr peaks = std::make_shared<PeakDeque>();
     
       for( const xml_node<char> *peak_node = node->first_node("Peak",4);
           peak_node; peak_node = peak_node->next_sibling("Peak",4) )
       {
-        std::shared_ptr<PeakDef> peak( new PeakDef() );
-        peak->fromXml( peak_node, continuums );
-        peaks->push_back( peak );
+        try
+        {
+          std::shared_ptr<PeakDef> peak( new PeakDef() );
+          peak->fromXml( peak_node, continuums );
+          peaks->push_back( peak );
+        }catch( std::exception &e )
+        {
+          num_unread_peaks += 1;
+          note_error( e );
+        }
       }//for( loop over Peak nodes )
     
       (*m_peaks)[samplenums] = peaks;
@@ -1007,23 +1020,30 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
     for( const xml_node<char> *peak_node = peaksnode->first_node("Peak",4);
         peak_node; peak_node = peak_node->next_sibling("Peak",4) )
     {
-      std::shared_ptr<PeakDef> peak( new PeakDef() );
-      peak->fromXml( peak_node, continuums );
+      try
+      {
+        std::shared_ptr<PeakDef> peak( new PeakDef() );
+        peak->fromXml( peak_node, continuums );
       
-      const xml_attribute<char> *idatt = peak_node->first_attribute( "id" );
-      const string peakidstr = SpecUtils::xml_value_str( idatt );
+        const xml_attribute<char> *idatt = peak_node->first_attribute( "id" );
+        const string peakidstr = SpecUtils::xml_value_str( idatt );
       
-      if( peakidstr.empty() )
-        throw runtime_error( "Peak elements must have a \"id\" attribute." );
+        if( peakidstr.empty() )
+          throw runtime_error( "Peak elements must have a \"id\" attribute." );
       
-      int peakid;
-      if( !(stringstream(peakidstr) >> peakid) )
-        throw runtime_error( "Peak \"id\" attribute must be numerical: '"
-                             + peakidstr + "' invalid" );
-      if( id_to_peak.count(peakid) )
-        throw runtime_error( "Peak elements \"id\" attribute must have a unique value: " + peakidstr );
+        int peakid;
+        if( !(stringstream(peakidstr) >> peakid) )
+          throw runtime_error( "Peak \"id\" attribute must be numerical: '"
+                               + peakidstr + "' invalid" );
+        if( id_to_peak.count(peakid) )
+          throw runtime_error( "Peak elements \"id\" attribute must have a unique value: " + peakidstr );
       
-      id_to_peak[peakid] = peak;
+        id_to_peak[peakid] = peak;
+      }catch( std::exception &e )
+      {
+        num_unread_peaks += 1;
+        note_error( e );
+      }
     }//for( loop over Peak nodes )
     
     
@@ -1045,20 +1065,19 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
       std::vector<int> samplenumvec, peakids;
       SpecUtils::split_to_ints( samples_node->value(), samples_node->value_size(), samplenumvec );
       SpecUtils::split_to_ints( peakid_node->value(), peakid_node->value_size(), peakids );
-      set<int> samplenums;
-      for( const float t : samplenumvec )
-        samplenums.insert( samplenums.end(), static_cast<int>(t) );
+      const set<int> samplenums( begin(samplenumvec), end(samplenumvec) );
       
       for( const int peakid : peakids )
       {
         const map<int,std::shared_ptr<const PeakDef> >::const_iterator iter
                                                     = id_to_peak.find( peakid );
-        if( iter == id_to_peak.end() )
+        if( iter != id_to_peak.end() )
+          peaks->push_back( iter->second );
+        else if( !num_unread_peaks )
           throw runtime_error( "Could not find peak with id '"
                                + std::to_string(peakid)
                                + "' in the XML for sample numbers '"
                                + SpecUtils::xml_value_str(samples_node) );
-        peaks->push_back( iter->second );
       }//for( const int peakid : peakids )
       
       //The problem here is that the sample numbers can change; what we need to
@@ -1073,7 +1092,9 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
         break;
           
         case AutomatedSearchPeaks:
-          m_autoSearchPeaks[samplenums] = peaks;
+          // Without an entry, the search will be done again
+          if( peaks->size() == peakids.size() )
+            m_autoSearchPeaks[samplenums] = peaks;
         break;
           
 //        case AutomatedSearchInitialPeaks:
@@ -1086,6 +1107,10 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
   {
     throw runtime_error( "Invalid version attribute for the Peak element" );
   }
+  
+  if( num_unread_peaks )
+    parse_warnings_.push_back( std::to_string(num_unread_peaks) + " of the InterSpec peaks in the N42 file could not"
+                               " be read, and will not be shown: " + first_error );
 }//void addPeaksFromXml( ::rapidxml::xml_node<char> *peaksnode );
 
 
@@ -1634,17 +1659,15 @@ void SpecMeas::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
     cout << "Got shape cal: [";  //[0.872247, 0.0260896, 0, 0, ]
     try
     {
+      // The FWHM is `B0 + B1*sqrt(energy)`; the third and fourth values are for the peaks low tail
       vector<float> coeffs = reader.GetShapeCalibration();
+      if( coeffs.size() > 2 )
+        coeffs.resize( 2 );
       while( !coeffs.empty() && (coeffs.back() == 0.0f) )
         coeffs.pop_back();
 
       if( coeffs.size() == 2 )
-      {
         det->setFwhmCoefficients( coeffs, DetectorPeakResponse::ResolutionFnctForm::kConstantPlusSqrtEnergy );
-      }else if( coeffs.size() > 2 )
-      {
-        det->setFwhmCoefficients( coeffs, DetectorPeakResponse::ResolutionFnctForm::kSqrtPolynomial );
-      }
     }catch( std::exception & )
     {
       cout << "none";

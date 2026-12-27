@@ -28,6 +28,12 @@
 #include <limits>
 #include <iostream>
 
+#include <Wt/Test/WTestEnvironment.h>
+
+#ifdef _WIN32
+#include "winsock2.h"
+#include "Windows.h"
+#endif
 
 //#define BOOST_TEST_DYN_LINK
 #define BOOST_TEST_MODULE DoseCalc_suite
@@ -53,8 +59,10 @@
 #include "InterSpec/DoseCalc.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DoseCalcWidget.h"
+#include "InterSpec/UserPreferences.h"
 #include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
@@ -1149,3 +1157,105 @@ BOOST_AUTO_TEST_CASE( PrintDose_Sv_Mega )
 {
   check_print_dose( 8.23688E6, "8.24 Msv/hr", true );
 }
+
+
+/** The activity units of the Dose Calc tool: the ones it opens with, and that a URL (also used for undo and redo) and a typed
+ in activity give the right ones. */
+BOOST_AUTO_TEST_CASE( ToolActivityUnits )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  InterSpec * const interspec = app->viewer();
+  BOOST_REQUIRE( interspec );
+  
+  const string mu = "\xCE\xBC";
+  const auto field = []( const string &url, const string &key ) -> string {
+    const size_t start = url.find( "&" + key + "=" );
+    BOOST_REQUIRE_MESSAGE( start != string::npos, "No " << key << " in " << url );
+    const size_t val_start = start + key.size() + 2;
+    return url.substr( val_start, url.find( '&', val_start ) - val_start );
+  };
+  
+  // What the tool opens with
+  for( const bool use_bq : { true, false } )
+  {
+    UserPreferences::setPreferenceValue<bool>( "DisplayBecquerel", use_bq, interspec );
+    DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", "VER=1&NUC=Cs137&AGE=20 y&DIST=100 cm" ) );
+    BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "ACTINUNIT" ), (use_bq ? string("MBq") : (mu + "Ci")) );
+  }
+  
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
+  const auto url_with = []( const string &activity, const string &unit ) -> string {
+    return "VER=1&NUC=Cs137&AGE=20 y&ACT=" + activity + "&ACTINUNIT=" + unit + "&ACTOUTUNIT=curies"
+           "&DOSE=100&DOSEINUNIT=mR/hr&DOSEOUTUNIT=rem/hr&DIST=100 cm";
+  };
+  
+  // "mBq" and "MBq" only differ by case
+  for( const PhysicalUnits::UnitNameValuePair &unit : PhysicalUnits::sm_activityUnitHtmlNameValues )
+  {
+    string name = unit.first;
+    SpecUtils::ireplace_all( name, "&mu;", mu.c_str() );
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( "5", name ) ) );
+    BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "ACTINUNIT" ), name );
+  }
+  
+  // The case is not important, unless there is no telling which unit is meant
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( "5", "GBQ" ) ) );
+  BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "ACTINUNIT" ), "GBq" );
+  BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( "5", "MBQ" ) ), std::exception );
+  
+  // Typed in activities, with units; the text is split into the number, and the unit menu
+  struct Case{ string text, number, unit; };
+  for( const Case &c : { Case{"5 becquerel","5","bq"}, Case{"5 kilo-becquerel","5","kBq"}, Case{"5 microbq","5",mu + "Bq"},
+                         Case{"5 MBq","5","MBq"}, Case{"5 curie","5","ci"}, Case{"5 microcurie","5",mu + "Ci"} } )
+  {
+    BOOST_TEST_CONTEXT( c.text )
+    {
+      BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( c.text, "ci" ) ) );
+      const string url = tool->encodeStateToUrl();
+      BOOST_CHECK_EQUAL( field( url, "ACT" ), c.number );
+      BOOST_CHECK_EQUAL( field( url, "ACTINUNIT" ), c.unit );
+    }
+  }
+}//BOOST_AUTO_TEST_CASE( ToolActivityUnits )
+
+
+// Released versions wrote a shielding thickness into links as it was typed, and used just the start of, e.g., "1 cm 50"
+BOOST_AUTO_TEST_CASE( LinkWithOldShieldingThickness )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  InterSpec * const interspec = app->viewer();
+  BOOST_REQUIRE( interspec );
+  
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
+  const auto url_with = []( const string &thickness ) -> string {
+    return "VER=1&NUC=Cs137&AGE=20 y&ACT=5&ACTINUNIT=MBq&DIST=1 m&INSHIELD=&V=1&G=S&D1=" + thickness
+           + "&N=Fe (iron)&NTRACE=0&NSELF=0";
+  };
+  
+  // The field must show the thickness that is used
+  const pair<string,string> cases[] = { {"1 cm 50","1 cm"}, {"5 ft 10","1.524 m"}, {"2.5 cm","2.5 cm"}, {"1 ft 2 in","1 ft 2 in"} };
+  for( const pair<string,string> &val : cases )
+  {
+    BOOST_TEST_CONTEXT( val.first )
+    {
+      BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( val.first ) ) );
+      const string url = tool->encodeStateToUrl() + "&";
+      BOOST_CHECK_MESSAGE( url.find( "&D1=" + val.second + "&" ) != string::npos, "Shows another thickness: " << url );
+    }
+  }
+  
+  BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( "widgets" ) ), std::exception );
+}//BOOST_AUTO_TEST_CASE( LinkWithOldShieldingThickness )

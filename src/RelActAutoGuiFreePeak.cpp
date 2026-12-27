@@ -132,7 +132,8 @@ void RelActAutoGuiFreePeak::setFwhmConstrained( const bool constrained )
 
 bool RelActAutoGuiFreePeak::applyEnergyCal() const
 {
-  return (m_apply_energy_cal->isVisible() && m_apply_energy_cal->isChecked());
+  // This is hidden when the energy calibration is not being fit; it then has no effect, but the users choice is still kept
+  return m_apply_energy_cal->isChecked();
 }
 
 
@@ -144,7 +145,7 @@ void RelActAutoGuiFreePeak::setApplyEnergyCal( const bool apply )
 
 void RelActAutoGuiFreePeak::setInvalidEnergy( const bool invalid )
 {
-  if( invalid != m_invalid->isVisible() )
+  if( invalid == m_invalid->isHidden() )
     m_invalid->setHidden( !invalid );
 }
 
@@ -175,7 +176,7 @@ void RelActAutoGuiFreePeak::handleApplyEnergyCalChanged()
 
 void RelActAutoGuiFreePeak::setApplyEnergyCalVisible( const bool visible )
 {
-  if( m_apply_energy_cal->isVisible() != visible )
+  if( m_apply_energy_cal->isHidden() == visible )
     m_apply_energy_cal->setHidden( !visible );
 }
 

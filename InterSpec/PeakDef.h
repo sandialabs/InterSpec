@@ -924,6 +924,13 @@ public:
                                    double &lower_value, double &upper_value,
                                    double &starting_value, double &step_size );
   
+  /** Returns if a skew parameter may have this value, e.g., when read from a file.
+
+   That is, if `value` is within #skew_parameter_range, or only as far outside of it as InterSpec itself gives to peaks.
+   Returns false if the parameter is not applicable to the skew type.
+   */
+  static bool is_valid_skew_value( const SkewType skew_type, const CoefficientType coefficient, const double value );
+  
   /** Returns the number of parameters required to describe the skew type.
    Will return 0, 1, 2, 3, 4, or 6 (the GADRAS types use 6).
    */
@@ -1055,6 +1062,21 @@ public:
    batch report's `AreaBetweenContinuumAndData` field.
    */
   double areaFromData( std::shared_ptr<const SpecUtils::Measurement> data ) const;
+  
+  /** Returns the counts of `data` in the ROI, minus the counts of the continuum; the area of a data-defined peak.
+
+   Unlike for #areaFromData, channels with fewer counts than the continuum are subtracted, so noise averages out.
+   Only the part of the ROI that is within the spectrum is used.
+
+   @param data_counts If not null, set to the counts of `data`, without the continuum being subtracted.
+   */
+  double netAreaFromData( const std::shared_ptr<const SpecUtils::Measurement> &data,
+                          double *data_counts = nullptr ) const;
+  
+  /** Sets the area of a data-defined peak, and its uncertainty, using #netAreaFromData.  To be called when the ROI,
+   continuum, or spectrum of the peak changes; does nothing for Gaussian peaks, whose area is fit.
+   */
+  void setAreaFromData( const std::shared_ptr<const SpecUtils::Measurement> &data );
   
   
   inline double meanUncert() const;

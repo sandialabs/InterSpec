@@ -18,6 +18,6 @@
     Allowed activity units: bq, becquerel, ci, curie, gray, Gy, rad, sievert, Sv, rem,
     roentgen, m, meter, ft, inch, in, gram, g, ounce, oz, pound, lb, and grain.<br />
     Allowed (optional) prefixes: n, nano, u, µ, micro, m, milli,
-     k, killo, M, mega, G, Giga, T, and Tera
+     k, kilo, M, mega, G, Giga, T, and Tera
   </message>
 </messages>

@@ -24,6 +24,7 @@
  */
 
 #include <string>
+#include <vector>
 #include <stdio.h>
 
 #include "InterSpec_config.h"
@@ -107,6 +108,8 @@ namespace InterSpecServer
 #endif
                    );
   
+  /** Says why #start_server returned the (negative) value `error_code`, for showing to the user. */
+  InterSpec_API std::string start_server_error( const int error_code );
 
   InterSpec_API void killServer();
   
@@ -226,14 +229,17 @@ namespace InterSpecServer
    \param files_json: a JSON array of files to open.  Opened,
    ex. ["/path/to/some/file","/some/other/file","interspec://drf/define?..."] .
    Input files are opened one at a time using #InterSpecApp::userOpenFromFileSystem
-   \returns number of files opened.
+   
+   If the session is still starting, it will open the files once it has started; see #session_started.
+   
+   \returns number of files opened, or that the session will open once it has started.
    Will be zero if files were not valid spectrum files.
    -1 if files_json is invalid format.
    -2 if session_token is invalid (however, for everywhere besides iOS, currently asks ALL
    sessions to open the files... ToDo: decide on this behavior).
 
-   TODO: currently if session_token is valid, file will be opened synchronously, meaning you 
-         can delete the file immediately after this call.  But if token is invalid, it will
+   TODO: currently if session_token is valid, and its session has started, file will be opened synchronously,
+         meaning you can delete the file immediately after this call.  But if token is invalid, it will
          open it asynchonously (in all open sessions), meaning you cant delete the file yet... 
          Not a very nice interface, should brobably remove this latter behaviour
    */
@@ -241,6 +247,7 @@ namespace InterSpecServer
 
   /** Passes the specified url to InterSpecApp::handleAppUrl(url), and returns
   if the URL was used.
+  If the session is still starting, it will handle the url once it has started, and true is returned.
   */
   InterSpec_API bool pass_app_url_to_session( const char *session_token, const std::string &url );
 
@@ -269,6 +276,13 @@ namespace InterSpecServer
    loading the file/url again later
    */
   InterSpec_API void clear_file_to_open_on_load( const std::string &session_token );
+
+  /** A session calls this when it has started, i.e., once #InterSpecApp::instanceFromExtenalToken finds it.
+   
+   \returns the files and app urls that #open_file_in_session and #pass_app_url_to_session were given for the
+   session until now, which the session should open; from now on they will be passed to it directly.
+   */
+  InterSpec_API std::vector<std::string> session_started( const std::string &session_token );
 
 #if( !NO_WT_HTTP_SERVER )
   /** Asynchronously fetches `url` from the embedded Wt server's I/O service

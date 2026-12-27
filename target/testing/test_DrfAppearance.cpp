@@ -232,6 +232,11 @@ BOOST_AUTO_TEST_CASE( svg_validation )
     svg_with( "<a href=\"javascript:alert(1)\"><rect/></a>" ),
     svg_with( "<rect style=\"fill:url(https://example.com/x)\"/>" ),
     svg_with( "<style>@import url(x.css);</style>" ),
+    svg_with( "<rect style=\"fill:URL(http://example.com/a)\"/>" ),
+    svg_with( "<style>a{fill:ur<!-- -->l(http://example.com/a)}</style>" ),
+    svg_with( "<style>a{fill:ur<![CDATA[l(http://example.com/a)]]>}</style>" ),
+    svg_with( "<rect style=\"fill:u\\72l(http://example.com/a)\"/>" ),
+    svg_with( "<style>a{fill:\\000055 r\\l(http://example.com/a)}</style>" ),
     svg_with( "<rect/>", "" ),                                    //no viewBox
     svg_with( "<rect/>", "viewBox=\"0 0 0 10\"" ),                //zero width
     svg_with( "<rect/>", "viewBox=\"0 0 10\"" ),                  //three numbers
@@ -247,7 +252,47 @@ BOOST_AUTO_TEST_CASE( svg_validation )
   BOOST_CHECK_NO_THROW( DrfAppearance::validated_svg( svg_with(
       "<defs><linearGradient id=\"g\"/></defs><rect fill=\"url(#g)\"/>"
       "<image href=\"data:image/png;base64,AAAA\"/>" ) ) );
+  BOOST_CHECK_NO_THROW( DrfAppearance::validated_svg( svg_with(
+      "<style>rect{fill:URL( '#g' )} text:after{content:\"\\201C\"}</style><rect/>" ) ) );
+
+  // An icon that is accepted can also be read back, although it is stored with a little more text than was given
+  for( const size_t size : { size_t(64*1024 - 60), size_t(64*1024) } )
+  {
+    string icon = "<svg viewBox=\"0 0 1 1\"><path d=\"\"/></svg>";
+    icon.insert( icon.find( "\"/></svg>" ), string( size - icon.size(), '1' ) );
+    string stored;
+    try{ stored = DrfAppearance::validated_svg( icon ); }catch( std::exception & ){}
+    BOOST_CHECK_EQUAL( stored.empty(), (size == 64*1024) );
+    if( !stored.empty() )
+      BOOST_CHECK_EQUAL( DrfAppearance::validated_svg( stored ), stored );
+  }
 }//svg_validation
+
+
+// Other ways to refer to something outside of the icon than a "url(...)", or a link
+BOOST_AUTO_TEST_CASE( svg_other_references )
+{
+  const vector<string> bad = {
+    svg_with( "<rect style=\"mask-image:image-set('http://example.com/a.png' 1x)\"/>" ),
+    svg_with( "<style>rect{mask-image:-webkit-IMAGE-SET( \"http://example.com/a.png\" 1x )}</style><rect/>" ),
+    svg_with( "<image><set attributeName=\"href\" to=\"http://example.com/a.png\"/></image>" ),
+    svg_with( "<image><animate attributeName=\"href\" values=\"#a;http://example.com/a.png\" dur=\"1s\"/></image>" ),
+    svg_with( "<image><set attributeName=\"xlink:href\" to=\"http://example.com/a.png\"/></image>" ),
+    svg_with( "<rect style=\"mask-image:src('http://example.com/a.png')\"/>" ),
+    svg_with( "<rect style=\"fill:u\\72\r\nl(http://example.com/a)\"/>" ),
+    svg_with( "<style>rect{fill:u\\72\r\nl(http://example.com/a)}</style><rect/>" ) };
+  for( const string &svg : bad )
+    BOOST_CHECK_THROW( DrfAppearance::validated_svg( svg ), std::exception );
+
+  // Animations, and links within the icon, are fine
+  const vector<string> good = {
+    svg_with( "<rect><animate attributeName=\"x\" from=\"0\" to=\"5\" dur=\"1s\"/></rect>" ),
+    svg_with( "<path id=\"a\"/><use href=\"#a\"/>" ),
+    svg_with( "<path id=\"a\"/><path id=\"b\"/><use href=\"#a\"><animate attributeName=\"href\" values=\"#a; #b\" dur=\"1s\"/></use>" ),
+    svg_with( "<style>rect{fill:url(#g)}\r\ntext:after{content:\"\\201C\r\n\"}</style><rect/>" ) };
+  for( const string &svg : good )
+    BOOST_CHECK_NO_THROW( DrfAppearance::validated_svg( svg ) );
+}//svg_other_references
 
 
 BOOST_AUTO_TEST_CASE( gltf_validation )
@@ -344,6 +389,25 @@ BOOST_AUTO_TEST_CASE( drf_xml_round_trip )
   BOOST_CHECK_THROW( DetectorPeakResponse::equalEnough( *drf, *plain ), std::exception );
 #endif
   BOOST_CHECK( !(*drf == *plain) );
+
+  // A .glb that is just small enough is still there after saving the DRF, although it is stored as base64
+  {
+    string bin;
+    const nlohmann::json doc = triangle_gltf( &bin );
+    bin.resize( 2*1024*1024 - 4096, '\0' );
+    nlohmann::json big_doc = doc;
+    big_doc["buffers"][0]["byteLength"] = bin.size();
+    auto look = make_shared<DrfAppearance>();
+    BOOST_REQUIRE_NO_THROW( look->model_gltf = DrfAppearance::validated_gltf( to_glb( big_doc, bin ) ) );
+    drf->setAppearance( look );
+    const shared_ptr<DetectorPeakResponse> big_back = xml_round_trip( *drf, nullptr );
+    BOOST_REQUIRE( big_back->appearance() );
+    BOOST_CHECK( *big_back->appearance() == *look );
+
+    bin.resize( 2*1024*1024, '\0' );
+    big_doc["buffers"][0]["byteLength"] = bin.size();
+    BOOST_CHECK_THROW( DrfAppearance::validated_gltf( to_glb( big_doc, bin ) ), std::exception );
+  }
 
   // An empty appearance is no appearance
   drf->setAppearance( make_shared<DrfAppearance>() );
@@ -450,6 +514,31 @@ BOOST_AUTO_TEST_CASE( hostile_inputs )
     BOOST_CHECK( look.model_bounds_m( bounds ) );
   }
 
+  // A node tree is walked recursively, so a very deep one is refused, as is one with a loop
+  for( const int num_nodes : { 100, 200, 20000 } )
+  {
+    nlohmann::json doc = triangle_gltf();
+    for( int i = 1; i < num_nodes; ++i )
+    {
+      doc["nodes"].back()["children"] = { i };
+      doc["nodes"].push_back( { {"mesh", 0} } );
+    }
+
+    if( num_nodes > 128 )
+    {
+      BOOST_CHECK_THROW( DrfAppearance::validated_gltf( doc.dump() ), std::exception );
+      continue;
+    }
+
+    DrfAppearance look;
+    BOOST_REQUIRE_NO_THROW( look.model_gltf = DrfAppearance::validated_gltf( doc.dump() ) );
+    array<double,6> bounds;
+    BOOST_CHECK( look.model_bounds_m( bounds ) );
+
+    doc["nodes"].back()["children"] = { 0 };
+    BOOST_CHECK_THROW( DrfAppearance::validated_gltf( doc.dump() ), std::exception );
+  }//for( const int num_nodes : { 100, 200, 20000 } )
+
   // What InterSpec does not use is not kept: neither a deep nesting (which serializing would
   //  recurse into) nor text (which would reach the browser).
   {
@@ -476,21 +565,17 @@ BOOST_AUTO_TEST_CASE( hostile_inputs )
     BOOST_CHECK_THROW( DrfAppearance::validated_gltf( doc.dump() ), std::exception );
   }
 
-  // Deep SVG nesting is refused before it is parsed - including when hidden behind a quoted ">"
+  // Deep SVG nesting is refused - including when hidden behind what is not a closing tag
   {
-    string inner, hidden;
-    for( int i = 0; i < 100; ++i )
+    for( const string tag : { "<g>", "<g a=\"/>\">", "<g><![CDATA[></x>]]>", "<g><?a ></x>?>", "<g><!DOCTYPE a [></x>]>" } )
     {
-      inner += "<g>";
-      hidden += "<g a=\"/>\">";
+      string inner;
+      for( int i = 0; i < 100; ++i )
+        inner += tag;
+      for( int i = 0; i < 100; ++i )
+        inner += "</g>";
+      BOOST_CHECK_THROW( DrfAppearance::validated_svg( svg_with( inner ) ), std::exception );
     }
-    for( int i = 0; i < 100; ++i )
-    {
-      inner += "</g>";
-      hidden += "</g>";
-    }
-    BOOST_CHECK_THROW( DrfAppearance::validated_svg( svg_with( inner ) ), std::exception );
-    BOOST_CHECK_THROW( DrfAppearance::validated_svg( svg_with( hidden ) ), std::exception );
     BOOST_CHECK_NO_THROW( DrfAppearance::validated_svg( svg_with( "<g><g><g><rect/></g></g></g>" ) ) );
   }
 

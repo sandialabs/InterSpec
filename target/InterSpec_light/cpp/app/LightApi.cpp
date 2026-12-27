@@ -50,10 +50,10 @@ extern "C" LIGHT_EXPORT const char *light_call( const char *request )
     const nlohmann::json req = nlohmann::json::parse( request ? request : "" );
     const std::string method = req.at( "method" ).get<std::string>();
     const nlohmann::json params = req.value( "params", nlohmann::json::object() );
-    result = session.call( method, params ).dump();
+    result = Session::toText( session.call( method, params ) );
   }catch( std::exception &e )
   {
-    result = nlohmann::json( { {"error", e.what()} } ).dump();
+    result = Session::toText( nlohmann::json( { {"error", e.what()} } ) );
   }catch( ... )
   {
     result = "{\"error\":\"Unknown error\"}";

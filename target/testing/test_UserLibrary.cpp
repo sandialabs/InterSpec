@@ -64,9 +64,11 @@
 #include "InterSpec/DrfLibrary.h"
 #include "InterSpec/BatchPeak.h"
 #include "InterSpec/BatchInfoLog.h"
+#include "InterSpec/MaterialDB.h"
 #include "InterSpec/UserLibrary.h"
 #include "InterSpec/MakeDrfSrcDef.h"
 #include "InterSpec/IsotopeSearchByEnergy.h"
+#include "InterSpec/RefSpectraModel.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/UserLibraryPackage.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -228,6 +230,32 @@ const UserLibraryPackage::IncomingItem *incoming( const UserLibraryPackage::Insp
   return nullptr;
 }
 }//namespace
+
+
+/** The user's materials replace InterSpec's of the same name, without mixing up names that differ only by case.
+ The first test, as the material database is only read once. */
+BOOST_AUTO_TEST_CASE( user_materials_in_database )
+{
+  set_dirs();
+  const string user = make_temp_dir( "materials_user" );
+  use_user_dir( user );
+
+  // InterSpec has a "Bone", a "bone", a "brass", and a "Brass".
+  write_file( SpecUtils::append_path( user, "materials/team.txt" ),
+              "Bone\nTeam plastic\n1 0 1.4\nC\n100\n!\nbone\nTeam bone\n1 0 1.9\nCa\n100\n!\n"
+              "BRASS\nTeam brass\n2 0 8.4\nCu\n60\nZn\n40\n!Notes\nThe team's materials\n" );
+
+  BOOST_REQUIRE( !MaterialDB::initialized() );  //so the below reads the file
+  const shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  BOOST_REQUIRE( matdb );
+
+  BOOST_CHECK_EQUAL( matdb->material( "Bone" )->description, "Team plastic" );
+  BOOST_CHECK_EQUAL( matdb->material( "bone" )->description, "Team bone" );
+  for( const char * const name : { "BRASS", "Brass", "brass" } )
+    BOOST_CHECK_EQUAL( matdb->material( name )->description, "Team brass" );
+
+  std::filesystem::remove_all( fs_path( user ) );
+}//BOOST_AUTO_TEST_CASE( user_materials_in_database )
 
 
 BOOST_AUTO_TEST_CASE( entry_names )
@@ -518,6 +546,22 @@ BOOST_AUTO_TEST_CASE( validation_statuses )
       BOOST_CHECK( v.status == UserLibrary::Status::Unreadable );
     }
   }
+
+  // A detector folder is checked again after a file in it is corrected, or damaged, in place - which does not change
+  //  the time of the folder.
+  const string det = SpecUtils::append_path( user, "drfs/My Detector" );
+  copy_folder( SpecUtils::append_path( g_data_dir, "GenericGadrasDetectors/NaI 10%" ), det );
+  const string csv = SpecUtils::append_path( det, "Efficiency.csv" ), csv_text = read_file( csv );
+  const std::filesystem::file_time_type folder_time = std::filesystem::last_write_time( fs_path( det ) );
+  UserLibrary::FoundItem det_item;
+  det_item.path = det;
+  det_item.isFolder = true;
+  BOOST_CHECK( UserLibrary::validateItem( "drf", det_item ).status == UserLibrary::Status::Ok );
+  write_file( csv, "nonsense" );
+  BOOST_CHECK( std::filesystem::last_write_time( fs_path( det ) ) == folder_time );
+  BOOST_CHECK( UserLibrary::validateItem( "drf", det_item ).status == UserLibrary::Status::Unreadable );
+  write_file( csv, csv_text );
+  BOOST_CHECK( UserLibrary::validateItem( "drf", det_item ).status == UserLibrary::Status::Ok );
 
   // The old template folder is still read.
   write_file( SpecUtils::append_path( user, "act_shield_fit_templates/old.tmplt.txt" ), "old" );
@@ -884,6 +928,67 @@ BOOST_AUTO_TEST_CASE( template_includes_confined )
     BOOST_CHECK( out.find( "TOP SECRET" ) == string::npos );
   }
 
+  // Every way Inja allows an include to be written is found, so the file comes along, and is used, or is flagged.
+  {
+    const vector<pair<string,string>> tmplts{
+      {"plus.tmplt.html", "A {%+ include \"p1.html\" %}"},
+      {"line.tmplt.html", "## include \"p2.html\"\n"},
+      {"later_line.tmplt.html", "A\n##include \"p3.html\"\n"},
+      {"bom.tmplt.html", "\xEF\xBB\xBF## include \"p4.html\"\n"},
+      {"dot.tmplt.html", "A {% include \"./p5.html\" %}{% include \"p5.html\" %}{%- include \"././sub/p6.html\" -%}"},
+      {"comment.tmplt.html", "T {# \n## include \"gone.html\"\n{% include \"gone.html\" %} #}{% include \"p7.html\" %}E"},
+      {"string.tmplt.html", "{{ \"{#\" }} {% if \"\\\"{#\" == \"\" %}{% endif %}{% include \"p8.html\" %}"} };
+    vector<pair<string,string>> files{ {"interspec-package.json", R"({"format_version":1,"id":"includes-test","name":"Includes","version":"1"})"} };
+    for( const pair<string,string> &t : tmplts )
+      files.emplace_back( "report_templates/act_shield/" + t.first, t.second );
+    for( const string name : { "p1.html", "p2.html", "p3.html", "p4.html", "p5.html", "sub/p6.html", "p7.html", "p8.html" } )
+      files.emplace_back( "report_templates/act_shield/" + name, "[" + SpecUtils::filename( name ) + "]" );
+    files.emplace_back( "report_templates/act_shield/evil_line.tmplt.html", "## include \"../../../secret.txt\"\n" );
+    files.emplace_back( "report_templates/act_shield/evil_dot.tmplt.html", "{% include \"./../../../secret.txt\" %}" );
+
+    const shared_ptr<UserLibraryPackage::Inspection> inc
+                = UserLibraryPackage::inspect( make_zip( work, "includes.ispkg", files ), "includes.ispkg" );
+    BOOST_REQUIRE_MESSAGE( inc->error.empty(), inc->error );
+    BOOST_CHECK_EQUAL( inc->skipped.size(), 0 );
+    for( const char * const name : { "evil_line.tmplt.html", "evil_dot.tmplt.html" } )
+    {
+      const UserLibraryPackage::IncomingItem * const item = incoming( *inc, string("report_templates/act_shield/") + name );
+      BOOST_CHECK_MESSAGE( item && (item->state == UserLibraryPackage::ItemState::Unreadable), name );
+    }
+
+    const UserLibrary::Package pkg_inc = UserLibraryPackage::install( *inc, {} );
+    const string inc_dir = SpecUtils::append_path( pkg_inc.path, "report_templates/act_shield" );
+    const map<string,string> expected{ {"plus.tmplt.html", "A [p1.html]"}, {"line.tmplt.html", "[p2.html]"},
+      {"later_line.tmplt.html", "A\n[p3.html]"}, {"bom.tmplt.html", "[p4.html]"}, {"dot.tmplt.html", "A [p5.html][p5.html][p6.html]"},
+      {"comment.tmplt.html", "T [p7.html]E"}, {"string.tmplt.html", "{# [p8.html]"} };
+    for( const pair<const string,string> &name_text : expected )
+    {
+      const string path = SpecUtils::append_path( inc_dir, name_text.first );
+      BOOST_CHECK_MESSAGE( UserLibrary::templateIncludesOutsideFolder( path ).empty(), name_text.first );
+      inja::Environment env = BatchInfoLog::get_default_inja_env( inc_dir + "/" );
+      UserLibrary::confineTemplateIncludes( env, path );
+      string text;
+      BOOST_CHECK_NO_THROW( text = env.render_file( name_text.first, nlohmann::json::object() ) );
+      BOOST_CHECK_EQUAL( text, name_text.second );
+    }
+
+    // Not include statements
+    const string not_inc = SpecUtils::append_path( work, "not_inc.html" );
+    write_file( not_inc, "A ## include \"x.html\"\n{% set include = \"y.html\" %}{{ include(\"z.html\") }} {% includes \"w.html\" %}{%" );
+    BOOST_CHECK( UserLibrary::templateIncludesOutsideFolder( not_inc ).empty() );
+
+    for( const char * const text : { "T {# \n## include \"gone.html\"\n #} E", "T {# {% include \"gone.html\" %} #} E",
+                                     "T {#- a #\n## include \"gone.html\"\n", "{{ \"{% include 'gone.html' %}\" }}" } )
+    {
+      write_file( not_inc, text );
+      BOOST_CHECK_MESSAGE( UserLibrary::templateIncludesOutsideFolder( not_inc ).empty(), text );
+    }
+
+    // A name that never ends, in a large file
+    write_file( not_inc, "{% include \"" + string( 7*1024*1024, 'a' ) );
+    BOOST_CHECK( UserLibrary::templateIncludesOutsideFolder( not_inc ).empty() );
+  }
+
   // The user's own template that includes a file outside its folder can not be packaged.
   write_file( SpecUtils::append_path( user, "report_templates/shared.html" ), "shared" );
   write_file( SpecUtils::append_path( user, "report_templates/act_shield/mine.tmplt.html" ), "{% include \"../shared.html\" %}" );
@@ -905,6 +1010,72 @@ BOOST_AUTO_TEST_CASE( template_includes_confined )
   std::filesystem::remove_all( fs_path( user ) );
   std::filesystem::remove_all( fs_path( work ) );
 }//BOOST_AUTO_TEST_CASE( template_includes_confined )
+
+
+// A template that works in the user data folder can be packaged, and gives the same report once installed: a file is included by
+//  its name relative to the file with the include statement, and can have an apostrophe in its name.
+BOOST_AUTO_TEST_CASE( template_nested_and_apostrophe_includes )
+{
+  set_dirs();
+  const string user = make_temp_dir( "nested_inc" );
+  const string work = make_temp_dir( "nested_inc_work" );
+  use_user_dir( user );
+
+  const string dir = SpecUtils::append_path( user, "report_templates/act_shield" );
+  const map<string,string> files{
+    {"nested.tmplt.html", "T {% include \"sub/a.html\" %}"},
+    {"sub/a.html", "[a {% include \"b.html\" %}]"},
+    {"sub/b.html", "[sub b {% include \"../c.html\" %}]"},
+    {"c.html", "[c]"},
+    {"same_name.tmplt.html", "T {% include \"b.html\" %}{% include \"sub/a.html\" %}"},
+    {"b.html", "[top b]"},
+    {"apostrophe.tmplt.html", "T {% include \"Bob's.html\" %}"},
+    {"Bob's.html", "[bob]"} };
+  for( const pair<const string,string> &f : files )
+    write_file( SpecUtils::append_path( dir, f.first ), f.second );
+
+  const map<string,string> expected{ {"nested.tmplt.html", "T [a [sub b [c]]]"},
+    {"same_name.tmplt.html", "T [top b][a [sub b [c]]]"}, {"apostrophe.tmplt.html", "T [bob]"} };
+
+  for( const pair<const string,string> &name_text : expected )
+  {
+    BOOST_TEST_CONTEXT( name_text.first )
+    {
+      // As it is used from the user data folder
+      inja::Environment user_env = BatchInfoLog::get_default_inja_env( dir + "/" );
+      user_env.set_search_included_templates_in_files( true );
+      string text;
+      BOOST_CHECK_NO_THROW( text = user_env.render_file( name_text.first, nlohmann::json::object() ) );
+      BOOST_CHECK_EQUAL( text, name_text.second );
+
+      UserLibraryPackage::CreateRequest request;
+      request.manifest.name = "Nested";
+      request.manifest.version = "1";
+      for( const UserLibrary::Item &item : user_items( "act_shield_template" ) )
+      {
+        if( SpecUtils::filename( item.found.path ) != name_text.first )
+          continue;
+        UserLibraryPackage::CreateItem ci;
+        ci.item = item;
+        request.items.push_back( ci );
+      }
+      BOOST_REQUIRE_EQUAL( request.items.size(), 1 );
+      for( const UserLibraryPackage::PreflightIssue &issue : UserLibraryPackage::preflight( request ) )
+        BOOST_CHECK_MESSAGE( !issue.blocking, "Can not be packaged: " << issue.message );
+
+      // As it is used from a package
+      const string path = SpecUtils::append_path( dir, name_text.first );
+      inja::Environment pkg_env = BatchInfoLog::get_default_inja_env( dir + "/" );
+      string packaged;
+      BOOST_CHECK_NO_THROW( UserLibrary::confineTemplateIncludes( pkg_env, path );
+                            packaged = pkg_env.render_file( name_text.first, nlohmann::json::object() ) );
+      BOOST_CHECK_EQUAL( packaged, name_text.second );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over the templates )
+
+  std::filesystem::remove_all( fs_path( user ) );
+  std::filesystem::remove_all( fs_path( work ) );
+}//BOOST_AUTO_TEST_CASE( template_nested_and_apostrophe_includes )
 
 
 BOOST_AUTO_TEST_CASE( create_from_mixed_sources )
@@ -1296,6 +1467,28 @@ BOOST_AUTO_TEST_CASE( ref_lines_and_materials )
   BOOST_REQUIRE_EQUAL( names["materials"].size(), 2 );
   BOOST_CHECK( (names["materials"][0] == "Team Steel") || (names["materials"][1] == "Team Steel") );
 
+  // An entry with a mistake is left out, and named, but the ones after it are still used.
+  const string typo_file = SpecUtils::append_path( user, "ref_lines/typo.xml" );
+  write_file( typo_file, "<RefLineDefinitions>"
+              "<NucMixture name=\"Good before\"><Nuc name=\"Cs137\" act-frac=\"1\"/></NucMixture>"
+              "<NucMixture name=\"Typo mix\"><Nuc name=\"Ra2266\" act-frac=\"1\"/></NucMixture>"
+              "<NucMixture name=\"Good after\"><Nuc name=\"Co60\" act-frac=\"1\"/></NucMixture>"
+              "<SourceLines name=\"Good lines after\"><Line>100 1.0</Line></SourceLines>"
+              "</RefLineDefinitions>" );
+  for( const UserLibrary::Item &item : user_items( "ref_lines" ) )
+  {
+    if( SpecUtils::filename( item.found.path ) != "typo.xml" )
+      continue;
+    UserLibrary::Validation v = UserLibrary::validateItem( "ref_lines", item.found );
+    std::sort( begin(v.names), end(v.names) );
+    BOOST_CHECK( v.status == UserLibrary::Status::Ok );
+    BOOST_CHECK( v.names == (vector<string>{ "Good after", "Good before", "Good lines after" }) );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( v.message, "Typo mix" ) && SpecUtils::icontains( v.message, "Ra2266" ),
+                         "Message was '" << v.message << "'" );
+  }
+  BOOST_CHECK( SpecUtils::remove_file( typo_file ) );
+  UserLibrary::notifyChanged();
+
   // A package defining the same reference-line source: the user's own answers by default; a choice
   //  switches it.  (InterSpec reads these when it starts.)
   const string manifest = R"({"format_version":1,"id":"lines-pkg","name":"Lines","version":"1"})";
@@ -1652,3 +1845,117 @@ BOOST_AUTO_TEST_CASE( review_fixes )
   std::filesystem::remove_all( fs_path( user ) );
   std::filesystem::remove_all( fs_path( work ) );
 }//BOOST_AUTO_TEST_CASE( review_fixes )
+
+
+// The reference-spectra browser lists names in any language, and an odd entry does not hide the others.
+BOOST_AUTO_TEST_CASE( ref_spectra_folder_contents )
+{
+  set_dirs();
+  const string work = make_temp_dir( "refspec" );
+  const string folder = SpecUtils::append_path( work, "Pr\xC3\xBC" "fstrahler_\xE7\xB7\x9A" );
+  write_file( SpecUtils::append_path( folder, "Cs137_Pr\xC3\xBC" "fstrahler.n42" ), "a" );
+  write_file( SpecUtils::append_path( folder, "\xE7\xB7\x9A\xE6\xBA\x90.n42" ), "b" );
+  write_file( SpecUtils::append_path( SpecUtils::append_path( folder, "Sub_\xCE\xB1" ), "c.n42" ), "c" );
+
+  // Whether a link to itself is a folder can not be told
+  std::error_code ec;
+  std::filesystem::create_symlink( "loop.n42", fs_path( SpecUtils::append_path( folder, "loop.n42" ) ), ec );
+
+  RefSpectraModel model;
+  const Wt::WModelIndex root = model.addBaseDirectory( folder );
+  BOOST_REQUIRE( root.isValid() );
+  BOOST_CHECK_EQUAL( model.getDisplayName( root ), "Pr\xC3\xBC" "fstrahler \xE7\xB7\x9A" );
+
+  BOOST_CHECK_EQUAL( model.rowCount( root ), (ec ? 3 : 4) );
+  const pair<string,string> expected[] = {
+    { "Cs137 Pr\xC3\xBC" "fstrahler", "a" }, { "\xE7\xB7\x9A\xE6\xBA\x90", "b" }
+  };
+  for( const pair<string,string> &name_contents : expected )
+  {
+    const Wt::WModelIndex index = model.indexForDisplayName( name_contents.first, root );
+    BOOST_REQUIRE_MESSAGE( index.isValid(), name_contents.first );
+    BOOST_CHECK( !model.isDirectory( index ) );
+    BOOST_CHECK_EQUAL( read_file( model.getFilePath( index ) ), name_contents.second );
+  }
+
+  const Wt::WModelIndex sub = model.indexForDisplayName( "Sub \xCE\xB1", root );
+  BOOST_REQUIRE( sub.isValid() && model.isDirectory( sub ) );
+  BOOST_CHECK_EQUAL( model.rowCount( sub ), 1 );
+
+  std::filesystem::remove_all( fs_path( work ) );
+}//BOOST_AUTO_TEST_CASE( ref_spectra_folder_contents )
+
+
+// What `IsotopeSearchByEnergy::categories_in_file` makes of files with something missing, or wrong.
+namespace
+{
+  /** The error `IsotopeSearchByEnergy::categories_in_file` gives for a file with this inside its category "Mine"; empty if none. */
+  string search_category_error( const string &path, const string &category_contents )
+  {
+    write_file( path, "<NucSearchCategories><NucSearchCategory><Name>Mine</Name>" + category_contents
+                      + "</NucSearchCategory></NucSearchCategories>" );
+    try
+    {
+      IsotopeSearchByEnergy::categories_in_file( path );
+    }catch( std::exception &e )
+    {
+      return e.what();
+    }
+    return "";
+  }//search_category_error(...)
+}//namespace
+
+
+BOOST_AUTO_TEST_CASE( nuclide_search_category_files )
+{
+  typedef IsotopeSearchByEnergy::NucSearchCategory Category;
+
+  set_dirs();
+  const string work = make_temp_dir( "nsc_files" );
+  const string path = SpecUtils::append_path( work, "cats.xml" );
+
+  // The description is optional
+  BOOST_CHECK_EQUAL( search_category_error( path, "<AllowNucGammas>1</AllowNucGammas>"
+                                                  "<Nuclides><Nuclide>Co60</Nuclide></Nuclides>" ), "" );
+  vector<Category> cats = IsotopeSearchByEnergy::categories_in_file( path );
+  BOOST_REQUIRE_EQUAL( cats.size(), 1 );
+  BOOST_CHECK( cats[0].m_description.empty() );
+  BOOST_CHECK_EQUAL( cats[0].m_specific_nuclides.size(), 1 );
+
+  // The descriptions of InterSpec's own categories are translated
+  cats = IsotopeSearchByEnergy::categories_in_file(
+                    SpecUtils::append_path( InterSpec::staticDataDirectory(), "NuclideSearchCatagories.xml" ) );
+  BOOST_CHECK( !cats.empty() );
+  for( const Category &cat : cats )
+    BOOST_CHECK_EQUAL( cat.m_description.key(), cat.m_name.key() + "-desc" );
+
+  // An empty list is all nuclides, and unknown names are ignored - but if no name is known, that isnt all nuclides
+  BOOST_CHECK_EQUAL( search_category_error( path, "<AllowNucGammas>1</AllowNucGammas><Nuclides></Nuclides>" ), "" );
+  BOOST_CHECK_EQUAL( search_category_error( path, "<AllowNucGammas>1</AllowNucGammas><Nuclides><Nuclide>Coo60</Nuclide>"
+                                                  "<Nuclide>Co60</Nuclide></Nuclides>" ), "" );
+  const string error = search_category_error( path, "<AllowNucGammas>1</AllowNucGammas>"
+                                                    "<Nuclides><Nuclide>Coo60</Nuclide></Nuclides>" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "None of the nuclides" ), "Error was: '" << error << "'" );
+  BOOST_CHECK( !search_category_error( path, "<AllowFluorXrays>1</AllowFluorXrays>"
+                                             "<Elements><Element>Xx</Element></Elements>" ).empty() );
+  BOOST_CHECK( !search_category_error( path, "<AllowReactions>1</AllowReactions>"
+                                             "<Reactions><Reaction>Xx(n,g)</Reaction></Reactions>" ).empty() );
+
+  std::filesystem::remove_all( fs_path( work ) );
+}//BOOST_AUTO_TEST_CASE( nuclide_search_category_files )
+
+
+// The message for invalid XML has the text at the problem (which was read from memory already freed; run with
+//  MallocScribble=1, or the address sanitizer, to see it).
+BOOST_AUTO_TEST_CASE( nuclide_search_category_invalid_xml )
+{
+  set_dirs();
+  const string work = make_temp_dir( "nsc_invalid" );
+  const string path = SpecUtils::append_path( work, "cats.xml" );
+
+  const string error = search_category_error( path, "<Elements all=yes></Elements>" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "\nyes></Elements></NucSearchCategory>" ), "Error was: '" << error << "'" );
+  BOOST_CHECK( !search_category_error( path, "<Elements><Element>U<Element></Elements>" ).empty() );
+
+  std::filesystem::remove_all( fs_path( work ) );
+}//BOOST_AUTO_TEST_CASE( nuclide_search_category_invalid_xml )

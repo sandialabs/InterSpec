@@ -285,6 +285,20 @@ BOOST_AUTO_TEST_CASE( ShieldingInfoUri )
     }
   }// End test Trace source serialization, with empty src
   
+  {// Only a <TraceSource> element is a trace source
+    TraceSourceInfo trace;
+    trace.m_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+    trace.m_fitActivity = false;
+    trace.m_nuclide = db->nuclide( "U238" );
+    trace.m_activity = 1.0*PhysicalUnits::microCi;
+    trace.m_relaxationDistance = 0.0f;
+    
+    rapidxml::xml_document<char> doc;
+    BOOST_REQUIRE_NO_THROW( trace.serialize( &doc ) );
+    doc.first_node()->name( "SomethingElse" );
+    BOOST_CHECK_THROW( TraceSourceInfo().deSerialize( doc.first_node() ), std::exception );
+  }
+  
 
   
   
@@ -480,6 +494,107 @@ BOOST_AUTO_TEST_CASE( ShieldingInfoUri )
     }
   }// End test ShieldingInfo encode/decode from URI
 }//BOOST_AUTO_TEST_CASE( ShieldingInfoUri )
+
+
+/** The URL of a shielding leaves out what is in parentheses in the material name, which must not make it another material. */
+BOOST_AUTO_TEST_CASE( ShieldingInfoUriMaterialName )
+{
+  set_data_dir();
+  const std::shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  BOOST_REQUIRE( matdb );
+  
+  const auto to_url = []( const shared_ptr<const Material> &mat ) -> string {
+    ShieldingSourceFitCalc::ShieldingInfo info;
+    info.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+    info.m_isGenericMaterial = false;
+    info.m_forFitting = false;
+    info.m_material = mat;
+    info.m_dimensions[0] = 1.0*PhysicalUnits::cm;
+    return info.encodeStateToUrl();
+  };
+  
+  for( const shared_ptr<const Material> &mat : matdb->materials() )
+  {
+    // Names that only differ by case can not be told apart; skip those that already are not found by their full name
+    const shared_ptr<const Material> by_name = matdb->material( mat->name );
+    if( by_name->name != mat->name )
+      continue;
+    
+    ShieldingSourceFitCalc::ShieldingInfo decoded;
+    const string url = to_url( mat );
+    BOOST_REQUIRE_NO_THROW( decoded.handleAppUrl( url ) );
+    BOOST_CHECK_MESSAGE( (!mat->name.empty() && decoded.m_material && (decoded.m_material->name == mat->name)
+                          && (decoded.m_material->density == mat->density)),
+                         "'" << mat->name << "' became '" << (decoded.m_material ? decoded.m_material->name : string("null"))
+                         << "' from " << url );
+  }//for( loop over materials )
+  
+  // Still short where it can be, and the full name where it is needed.
+  BOOST_CHECK( to_url( matdb->material("Fe (iron)") ).find( "&N=Fe&" ) != string::npos );
+  BOOST_CHECK( to_url( matdb->material("soft tissue (ICRU-4)") ).find( "&N=soft tissue (ICRU-4)&" ) != string::npos );
+  
+  // A material not in the database must be refused when read, not become another one
+  auto unknown = make_shared<Material>( *matdb->material("Fe (iron)") );
+  unknown->name = "Fe (my own mix)";
+  ShieldingSourceFitCalc::ShieldingInfo decoded;
+  BOOST_CHECK_THROW( decoded.handleAppUrl( to_url( unknown ) ), std::exception );
+}//BOOST_AUTO_TEST_CASE( ShieldingInfoUriMaterialName )
+
+
+BOOST_AUTO_TEST_CASE( ReassignAgeDefiners )
+{
+  using ShieldingSourceFitCalc::SourceFitDef;
+  
+  set_data_dir();
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const u234 = db->nuclide( "U234" );
+  const SandiaDecay::Nuclide * const u235 = db->nuclide( "U235" );
+  const SandiaDecay::Nuclide * const u238 = db->nuclide( "U238" );
+  const SandiaDecay::Nuclide * const pu239 = db->nuclide( "Pu239" );
+  
+  const auto src = []( const SandiaDecay::Nuclide *nuc, const double age, const SandiaDecay::Nuclide *definer ) -> SourceFitDef {
+    SourceFitDef def;
+    def.nuclide = nuc;
+    def.age = age;
+    def.ageDefiningNuc = definer;
+    return def;
+  };
+  
+  // The definer is missing: the first that used it takes over with its age; others are left alone
+  SourceFitDef missing = src( u235, 30.0, nullptr );
+  missing.fitAge = true;
+  vector<SourceFitDef> srcs{ src(u234,1.0,u235), src(u238,2.0,u235), src(pu239,3.0,nullptr) };
+  ShieldingSourceFitCalc::reassign_age_definers( srcs, { missing } );
+  BOOST_CHECK( !srcs[0].ageDefiningNuc && (srcs[0].age == 30.0) && srcs[0].fitAge );
+  BOOST_CHECK_EQUAL( srcs[1].ageDefiningNuc, u234 );
+  BOOST_CHECK( !srcs[2].ageDefiningNuc && (srcs[2].age == 3.0) && !srcs[2].fitAge );
+  
+  // Nothing known about the missing one
+  srcs = { src(u234,1.0,u235), src(u238,2.0,u235) };
+  ShieldingSourceFitCalc::reassign_age_definers( srcs, {} );
+  BOOST_CHECK( !srcs[0].ageDefiningNuc && (srcs[0].age == 1.0) );
+  BOOST_CHECK_EQUAL( srcs[1].ageDefiningNuc, u234 );
+  
+  // Nothing is missing
+  srcs = { src(u234,1.0,u238), src(u235,3.0,u238), src(u238,2.0,nullptr) };
+  ShieldingSourceFitCalc::reassign_age_definers( srcs, {} );
+  BOOST_CHECK_EQUAL( srcs[0].ageDefiningNuc, u238 );
+  BOOST_CHECK_EQUAL( srcs[1].ageDefiningNuc, u238 );
+  BOOST_CHECK( !srcs[2].ageDefiningNuc && (srcs[2].age == 2.0) );
+  
+  // One that uses the age of one that uses the age of another
+  srcs = { src(u234,1.0,u235), src(u235,3.0,u238), src(u238,2.0,nullptr) };
+  ShieldingSourceFitCalc::reassign_age_definers( srcs, {} );
+  BOOST_CHECK_EQUAL( srcs[0].ageDefiningNuc, u238 );
+  BOOST_CHECK_EQUAL( srcs[1].ageDefiningNuc, u238 );
+  BOOST_CHECK( !srcs[2].ageDefiningNuc );
+  
+  // Each uses the age of the other, as could be saved after the defining nuclides peak was removed, and added again
+  srcs = { src(u235,3.0,u238), src(u238,2.0,u235) };
+  ShieldingSourceFitCalc::reassign_age_definers( srcs, {} );
+  BOOST_CHECK( !srcs[0].ageDefiningNuc );
+  BOOST_CHECK_EQUAL( srcs[1].ageDefiningNuc, u235 );
+}//BOOST_AUTO_TEST_CASE( ReassignAgeDefiners )
 
 
 BOOST_AUTO_TEST_CASE( SourceFitDefSerialization )
@@ -1806,6 +1921,65 @@ BOOST_AUTO_TEST_CASE( SourceOffsetsSerialization )
   BOOST_CHECK_EQUAL( zero_reparsed.source_offsets[0], 0.0 );
   BOOST_CHECK_EQUAL( zero_reparsed.source_offsets[1], 0.0 );
 }//BOOST_AUTO_TEST_CASE( SourceOffsetsSerialization )
+
+
+/** Versions through 1.0.14 saved distances as they were typed, and used just the start of text like "5' 10" (as 5 feet);
+ which is no longer taken as input, but the saved models must still open, with the distances that were used. */
+BOOST_AUTO_TEST_CASE( SavedDistanceTextIsStillRead )
+{
+  set_data_dir();
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  const double feet = 12.0*2.54*PhysicalUnits::cm;
+
+  GammaInteractionCalc::ShieldSourceConfig config;
+  config.distance = 150.0*PhysicalUnits::cm;
+  config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+
+  rapidxml::xml_document<char> doc;
+  rapidxml::xml_node<char> *root = doc.allocate_node( rapidxml::node_element, "ShieldingSourceFit" );
+  doc.append_node( root );
+  BOOST_REQUIRE_NO_THROW( config.serialize( root ) );
+
+  rapidxml::xml_node<char> *distance = root->first_node( "Distance" );
+  BOOST_REQUIRE( distance );
+  distance->value( "5' 10" );
+
+  GammaInteractionCalc::ShieldSourceConfig from_xml;
+  BOOST_REQUIRE_NO_THROW( from_xml.deSerialize( root ) );
+  BOOST_CHECK_CLOSE_FRACTION( from_xml.distance, 5.0*feet, 1.0E-6 );
+
+  distance->value( "widgets" );
+  BOOST_CHECK_THROW( from_xml.deSerialize( root ), std::exception );
+
+  ShieldingSourceFitCalc::ShieldingInfo info;
+  info.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+  info.m_isGenericMaterial = false;
+  info.m_forFitting = false;
+  info.m_material = MaterialDB::instance()->material( "Fe (iron)" );
+  BOOST_REQUIRE( info.m_material );
+  info.m_dimensions[0] = 1.0*PhysicalUnits::cm;
+
+  rapidxml::xml_document<char> shield_doc;
+  rapidxml::xml_node<char> *shield_node = nullptr;
+  BOOST_REQUIRE_NO_THROW( shield_node = info.serialize( &shield_doc ) );
+  BOOST_REQUIRE( shield_node && shield_node->first_node( "Material" ) );
+  rapidxml::xml_node<char> *thickness = shield_node->first_node( "Material" )->first_node( "SphericalThickness" );
+  BOOST_REQUIRE( thickness );
+  thickness->value( "1 ft 2 1/2 in" );
+
+  ShieldingSourceFitCalc::ShieldingInfo info_from_xml;
+  BOOST_REQUIRE_NO_THROW( info_from_xml.deSerialize( shield_node ) );
+  BOOST_CHECK_CLOSE_FRACTION( info_from_xml.m_dimensions[0], 1.0*feet, 1.0E-6 );
+
+  // And in a link
+  ShieldingSourceFitCalc::ShieldingInfo info_from_url;
+  BOOST_REQUIRE_NO_THROW( info_from_url.handleAppUrl( "V=1&G=CE&D1=1 cm 50&D2=5 ft 10&N=Fe (iron)" ) );
+  BOOST_CHECK_CLOSE_FRACTION( info_from_url.m_dimensions[0], 1.0*PhysicalUnits::cm, 1.0E-6 );
+  BOOST_CHECK_CLOSE_FRACTION( info_from_url.m_dimensions[1], 5.0*feet, 1.0E-6 );
+  for( const string dim : { "widgets", "-5 cm", "5" } )
+    BOOST_CHECK_THROW( info_from_url.handleAppUrl( "V=1&G=S&D1=" + dim + "&N=Fe (iron)" ), std::exception );
+}//BOOST_AUTO_TEST_CASE( SavedDistanceTextIsStillRead )
 
 
 std::tuple<bool,int,int,vector<string>> test_fit_against_truth( const ShieldingSourceFitCalc::ModelFitResults &results,
@@ -4884,7 +5058,8 @@ BOOST_AUTO_TEST_CASE( SelfAttenUNpFitGoldenValues )
     { "U18.0Np0.10_dummyshielding1",  0.0,              0.0  },
     { "U18.0Np0.10_dummyshielding2",  0.0,              0.0  },
     { "U18.0Np0.1_U235_0",            0.196203499255,   0.05 },
-    { "U18.0Np0.1_Np237_0",           8.39058037494e-08, 0.05 },
+    // Fraction of the Np; it was 8.39e-08 when it was a fraction of the whole material, of which Np is 0.55%
+    { "U18.0Np0.1_Np237_0",           1.36083188483e-05, 0.05 },
   };
   const size_t num_expected = sizeof(expected) / sizeof(expected[0]);
 
@@ -5538,12 +5713,13 @@ BOOST_AUTO_TEST_CASE( FitAnalystShieldingSourcecases )
     BOOST_REQUIRE( shieldings_node );
     
     bool success_parsing = true;
+    map<const SandiaDecay::Nuclide *,double> scaled_nuclides;
     XML_FOREACH_CHILD(shield_node, shieldings_node, "Shielding")
     {
       try
       {
         ShieldingSourceFitCalc::ShieldingInfo info;
-        info.deSerialize( shield_node );
+        info.deSerialize( shield_node, &scaled_nuclides );
         shield_definitions.push_back( std::move(info) );
       }catch( std::exception &e )
       {
@@ -5569,6 +5745,18 @@ BOOST_AUTO_TEST_CASE( FitAnalystShieldingSourcecases )
       {
         ShieldingSourceFitCalc::SourceFitDef info;
         info.deSerialize( src_node );
+        
+        // In some of the files the uranium fractions, as they were used then, came to 100.6% of the uranium; the activities
+        //  are scaled down with them.
+        if( scaled_nuclides.count( info.nuclide ) )
+        {
+          const double scale = scaled_nuclides[info.nuclide];
+          BOOST_CHECK_CLOSE( scale, 1.0, 1.0 );
+          info.activity *= scale;
+          if( info.activityUncertainty )
+            info.activityUncertainty = scale * info.activityUncertainty.value();
+        }
+        
         src_definitions.push_back( std::move(info) );
       }catch( std::exception &e )
       {
@@ -6641,7 +6829,7 @@ BOOST_AUTO_TEST_CASE( CoefCovariancePropagates )
     const size_t M = coefs.size();
 
     // A hand-built, symmetric PSD coefficient covariance (diagonal-dominant), row-major M*M.
-    vector<float> coefCov( M*M, 0.0f );
+    vector<double> coefCov( M*M, 0.0 );
     coefCov[0*M + 0] = 4.0e-2f;
     coefCov[1*M + 1] = 1.0e-2f;
     coefCov[2*M + 2] = 2.5e-3f;
@@ -6649,7 +6837,7 @@ BOOST_AUTO_TEST_CASE( CoefCovariancePropagates )
     coefCov[1*M + 2] = coefCov[2*M + 1] = 1.0e-3f;
 
     auto uncert = make_shared<DetectorEfficiencyUncert>();
-    uncert->setCoefficientCovariance( coefCov );
+    uncert->setCoefficientCovariance( coefCov, equationEnergyUnits );
     drf->setEfficiencyUncert( uncert );
 
     const vector<double> energies = { 100.0, 500.0, 1173.228, 1332.492, 2000.0 };

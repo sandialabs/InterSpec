@@ -96,6 +96,7 @@ LlmSubAgentFollowup::LlmSubAgentFollowup( std::shared_ptr<LlmInteraction> intera
   m_llmInterface->setHistory( history );
 
   m_llmInterface->conversationFinished().connect( this, &LlmSubAgentFollowup::handleConversationFinished );
+  m_llmInterface->responseError().connect( this, &LlmSubAgentFollowup::handleConversationFinished );
 }//LlmSubAgentFollowup constructor
 
 
@@ -188,7 +189,7 @@ void LlmSubAgentFollowup::handleConversationFinished()
       const shared_ptr<LlmInteraction> &lastConvo = convos.back();
       if( lastConvo )
       {
-        // Walk backwards through responses to find the last FinalLlmResponse
+        // Walk backwards through responses to find the last FinalLlmResponse, or the error there is instead of one
         for( auto it = lastConvo->responses.rbegin(); it != lastConvo->responses.rend(); ++it )
         {
           const LlmInteractionFinalResponse *resp
@@ -196,6 +197,15 @@ void LlmSubAgentFollowup::handleConversationFinished()
           if( resp )
           {
             responseText = resp->content();
+            if( resp->cutOff() )
+              responseText += "\n\n(" + WString::tr( "lcw-answer-cut-off" ).toUTF8() + ")";
+            break;
+          }
+
+          const LlmInteractionError *error = dynamic_cast<const LlmInteractionError *>( it->get() );
+          if( error )
+          {
+            responseText = "Error: " + error->errorMessage();
             break;
           }
         }//for reverse iterate responses

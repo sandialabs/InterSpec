@@ -76,7 +76,7 @@
   <message id="ctwidget-time-background">Fondo Gráfico Tiempo</message>
   <message id="ctwidget-time-background-desc">Color de fondo para gráfico de tiempo</message>
   <message id="ctwidget-time-margins">Márgenes Gráfico Tiempo</message>
-  <message id="ctwidget-time-margins-desc">Color para márgenes del gráfico de espectro</message>
+  <message id="ctwidget-time-margins-desc">Color para márgenes del gráfico de tiempo</message>
   <message id="ctwidget-same-as-background">Igual que fondo</message>
   <message id="ctwidget-time-text">Texto Gráfico Tiempo</message>
   <message id="ctwidget-time-text-desc">Color texto para gráfico tiempo (etiquetas eje x e y)</message>

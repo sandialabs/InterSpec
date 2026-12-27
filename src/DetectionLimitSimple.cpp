@@ -61,6 +61,7 @@
 #include "InterSpec/GammaXsGui.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/PhysicalUnits.h"
@@ -417,6 +418,7 @@ void DetectionLimitSimple::init()
   validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_distance->setValidator( validator );
   HelpSystem::attachToolTipOn( m_distance, WString::tr("app-tt-distance-from-face"), showToolTips );
+  WidgetUtils::addMissingDistanceUnit( m_distance );
   m_distance->changed().connect( this, &DetectionLimitSimple::handleDistanceChanged );
   m_distance->enterPressed().connect( this, &DetectionLimitSimple::handleDistanceChanged );
   
@@ -463,6 +465,12 @@ void DetectionLimitSimple::init()
   m_detectorDisplay->addStyleClass( "DetectorDisplay GridFourthCol GridThirdRow GridSpanTwoCol GridSpanTwoRows GridVertCenter" );
   m_viewer->detectorChanged().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> det ){ handleDetectorChanged( det ); } );
   m_viewer->detectorModified().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> det ){ handleDetectorChanged( det ); } );
+  
+  // The highlighted regions of the spectrum have the colors of the theme
+  m_viewer->colorThemeChanged().connect( this, [this]( std::shared_ptr<const ColorTheme> ){
+    m_renderFlags |= DetectionLimitSimple::RenderActions::UpdateSpectrumDecorations;
+    scheduleRender();
+  } );
   
   
   
@@ -991,7 +999,7 @@ double DetectionLimitSimple::currentPlanTimeSeconds() const
   if( txt.empty() )
     return 0.0;
 
-  const double t = PhysicalUnits::stringToTimeDuration( txt ); //throws on parse error
+  const double t = PhysicalUnitsLocalized::stringToTimeDuration( txt ); //throws on parse error
   if( t <= 0.0 )
     throw runtime_error( WString::tr("dl-err-bad-plan-time").toUTF8() );
 
@@ -3724,7 +3732,7 @@ std::string DetectionLimitSimple::encodeStateToUrl() const
   {
     try
     {
-      const double t = PhysicalUnits::stringToTimeDuration( m_planTimeEdit->text().toUTF8() );
+      const double t = PhysicalUnitsLocalized::stringToTimeDuration( m_planTimeEdit->text().toUTF8() );
       if( t > 0.0 )
         answer += "&SCALE=" + SpecUtils::printCompact( t / PhysicalUnits::second, 6 ) + "s";
     }catch( std::exception & )

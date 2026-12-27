@@ -124,15 +124,6 @@
     },
 
     {
-      "name": "muparserx",
-      "version": "4.0.7",
-      "type": "library",
-      "license": "BSD-2-Clause",
-      "url": "https://github.com/beltoforion/muparserx",
-      "notes": "Vendored math expression parser.",
-      "version_source": "vendored:external_libs/muparserx-4.0.7"
-    },
-    {
       "name": "pugixml",
       "version": "1.9",
       "type": "library",

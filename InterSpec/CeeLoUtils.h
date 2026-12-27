@@ -445,8 +445,9 @@ namespace CeeLoUtils
    converted to cm here.  `reference_point` is set to EndcapFront (ANGLE's
    convention).
 
-   Throws std::runtime_error when `contents.hasGeometry` is false or the
-   crystal dimensions are non-positive.
+   Throws std::runtime_error when `contents.hasGeometry` is false, the crystal
+   dimensions are non-positive, or the parts do not fit together (e.g., a bore
+   wider than the crystal).
    */
   ceelo::GeometryDescriptor buildAngleGeometry( const AngleOutxContents &contents,
                                                 std::vector<std::string> &warnings );
@@ -606,8 +607,8 @@ namespace CeeLoUtils
    behind the crystal).
 
    Throws std::runtime_error when the crystal dimensions are non-positive (e.g.
-   the shipped "HPGe 40%", whose length is 0) or the crystal material cannot be
-   resolved.
+   the shipped "HPGe 40%", whose length is 0), the dead layer is thicker than the
+   crystal, or the crystal material cannot be resolved.
    */
   ceelo::GeometryDescriptor buildGadrasGeometry( const GadrasDetectorDat &dat,
                                                  std::vector<std::string> &warnings );
@@ -845,8 +846,9 @@ namespace CeeLoUtils
   std::string genericAttenuatorName( const double atomic_number,
                                      const double areal_density_g_cm2 );
 
-  /** Reads #genericAttenuatorName back.  Returns false (leaving the outputs
-   untouched) when @p text is not in that form, so a caller can fall through to
+  /** Reads #genericAttenuatorName back.  The areal density may also be in mg/cm2 or kg/m2, and is
+   in g/cm2 if no unit is given.  Returns false (leaving the outputs untouched) when @p text is not
+   in that form - including when it has any other unit - so a caller can fall through to
    resolving it as an ordinary material name.
    */
   bool parseGenericAttenuatorName( const std::string &text, double &atomic_number,

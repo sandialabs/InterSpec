@@ -300,6 +300,9 @@ namespace
    */
   std::string write_combined_ca_bundle( const CurlApi &api, CURL *easy, const std::string &ca_file )
   {
+    if( std::ifstream( ca_file.c_str(), std::ios::binary ).peek() == std::ifstream::traits_type::eof() )
+      throw std::runtime_error( "Could not read certificates from '" + ca_file + "'" );
+
     std::string system_bundle;
     if( api.version_num >= 0x075400 )  // 7.84: libcurl can say what it would use
     {
@@ -359,6 +362,7 @@ namespace
       case CURLE_RECV_ERROR:
       case CURLE_SEND_ERROR:
       case CURLE_GOT_NOTHING:
+      case CURLE_PARTIAL_FILE:
         return Error::ConnectFailed;
 
       case 51:  // CURLE_PEER_FAILED_VERIFICATION before 7.62

@@ -3587,16 +3587,21 @@ WModelIndex InterSpec::addPeak( PeakDef peak,
   if( !peaks && (spec_type != SpecUtils::SpectrumType::Foreground) )
     return WModelIndex();
 
+  // The PeakModel takes care of if this spectrum is also displayed as another type, and of redrawing the peaks
+  const auto add_non_foreground_peak = [this, &peaks, spec_type]( const PeakDef &p ){
+    const auto new_peak = make_shared<const PeakDef>( p );
+    deque<shared_ptr<const PeakDef>> new_peaks = *peaks;
+    const auto insert_pos = lower_bound( begin(new_peaks), end(new_peaks), new_peak, &PeakDef::lessThanByMeanShrdPtr );
+    new_peaks.insert( insert_pos, new_peak );
+    m_peakModel->setPeaks( new_peaks, spec_type );
+  };//add_non_foreground_peak lambda
+
   if( !associateShowingNuclideXrayRctn || (!m_referencePhotopeakLines && ref_line_name.empty()) || peak.hasSourceGammaAssigned() )
   {
     if( spec_type == SpecUtils::SpectrumType::Foreground )
       return m_peakModel->addNewPeak( peak );
 
-    auto new_peak = make_shared<PeakDef>( peak );
-    // Insert the new peak into peaks, sorted by energy
-    auto insert_pos = lower_bound(begin(*peaks), end(*peaks), new_peak, &PeakDef::lessThanByMeanShrdPtr );
-    peaks->insert(insert_pos, new_peak);
-    m_spectrum->schedulePeakRedraw( spec_type );
+    add_non_foreground_peak( peak );
     return WModelIndex();
   }
     
@@ -3752,10 +3757,7 @@ WModelIndex InterSpec::addPeak( PeakDef peak,
 
     assign_from_ref_lines( all_ref_lines, false );
 
-    shared_ptr<PeakDef> new_peak = make_shared<PeakDef>( peak );
-    auto insert_pos = lower_bound(begin(*peaks), end(*peaks), new_peak, &PeakDef::lessThanByMeanShrdPtr );
-    peaks->insert(insert_pos, new_peak);
-    m_spectrum->schedulePeakRedraw( spec_type );
+    add_non_foreground_peak( peak );
     return WModelIndex();
   }
 
@@ -5103,7 +5105,12 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
         string data = entry->gammaLinesXml;
         m_referencePhotopeakLines->deSerialize( data );
         
-        if( toolTabsHidden )
+        // With the tool tabs hidden, the lines last only as long as this window (which on phones is only
+        //  hidden when closed), so leave it open if there are lines to show.
+        const ReferenceLineInfo &lines = m_referencePhotopeakLines->currentlyShowingNuclide();
+        const bool hasLines = ((lines.m_validity == ReferenceLineInfo::InputValidity::Valid)
+                                || m_referencePhotopeakLines->persistedNuclides().size());
+        if( toolTabsHidden && (isPhone() || !hasLines) )
           closeGammaLinesWindow();
       }catch( std::exception &e )
       {
@@ -5117,7 +5124,8 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
       {
         string data = entry->isotopeSearchEnergiesXml;
         
-        bool display = (entry->currentTab == UserState::kIsotopeSearch);
+        // (`currentTab` isnt always the tab now showing, e.g., phones dont save it)
+        bool display = (m_toolsTabs && (m_toolsTabs->currentWidget() == m_nuclideSearchContainer));
         
         if( !wasDocked )
         {
@@ -7188,6 +7196,10 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long
         const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
         memberModified = memberModified || (meas && meas->modified());
       }
+      
+      // The displayed background and secondary are saved with the state too
+      for( const std::shared_ptr<SpecMeas> &meas : { m_backgroundMeasurement, m_secondDataMeasurement } )
+        memberModified = memberModified || (meas && meas->modified());
       
       // We will only save a state if the foreground file (or other files of the state) has been modified
       //  since it was stored, or last auto-saved; we wont remove any previous auto-saved work, until we
@@ -10642,16 +10654,24 @@ DrfModifyWidget *InterSpec::drfModifyWidget() const
 #if( USE_DETECTION_LIMIT_TOOL )
 void InterSpec::showDetectionLimitTool( const std::string &query_str )
 {
-  if( m_detectionLimitWindow )
+  // Choosing the already open tool in the menu leaves it as it is, but the state of a URL has to be used
+  if( m_detectionLimitWindow && query_str.empty() )
     return;
-    
+  
+  const string prev_state = m_detectionLimitWindow ? m_detectionLimitWindow->tool()->encodeStateToUrl() : string();
+  
   auto tool = createDetectionLimitTool();
   if( tool && !query_str.empty() )
     tool->tool()->handleAppUrl( query_str );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto undo = [this](){ programmaticallyCloseDetectionLimit(); };
+    auto undo = [this,prev_state](){
+      if( prev_state.empty() )
+        programmaticallyCloseDetectionLimit();
+      else
+        showDetectionLimitTool( prev_state );
+    };
     auto redo = [this,query_str](){ showDetectionLimitTool(query_str); };
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show detection limit tool" );
   }//if( dialog && m_undo && m_undo->canAddUndoRedoNow() )
@@ -10696,7 +10716,7 @@ void InterSpec::handleDetectionLimitWindowClose()
       if( tool && tool->tool() )
         tool->tool()->handleAppUrl(state_uri);
     };
-    auto redo = [this](){ programmaticallyCloseSimpleMda(); };
+    auto redo = [this](){ programmaticallyCloseDetectionLimit(); };
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close Detection Limit Tool" );
   }//if( dialog && m_undo && m_undo->canAddUndoRedoNow() )
 }//void handleDetectionLimitWindowClose()
@@ -10709,7 +10729,7 @@ void InterSpec::programmaticallyCloseDetectionLimit()
   
   DetectionLimitWindow *dialog = m_detectionLimitWindow.get();
   m_detectionLimitWindow = nullptr; //Prevents undo/redo
-  dialog->hide();
+  AuxWindow::deleteAuxWindow( dialog );
 }//void programmaticallyCloseDetectionLimit()
 
 
@@ -10732,7 +10752,7 @@ void InterSpec::programmaticallyCloseSimpleMda()
   
   DetectionLimitSimpleWindow *dialog = m_simpleMdaWindow.get();
   m_simpleMdaWindow = nullptr; //Prevents undo/redo
-  dialog->done( DialogCode::Accepted );
+  AuxWindow::deleteAuxWindow( dialog );
 }//void programmaticallyCloseSimpleMda()
 
 
@@ -10989,7 +11009,7 @@ void InterSpec::programmaticallyCloseSimpleActivityCalc()
   
   SimpleActivityCalcWindow *dialog = m_simpleActivityCalcWindow.get();
   m_simpleActivityCalcWindow = nullptr;
-  dialog->done( DialogCode::Accepted );
+  AuxWindow::deleteAuxWindow( dialog );
 }//void programmaticallyCloseSimpleActivityCalc()
 
 void InterSpec::handleSimpleActivityCalcWindowClose()
@@ -12917,7 +12937,8 @@ void InterSpec::showGammaLinesWindow()
   setReferenceLineColors( nullptr );
 
   m_externalRidResultsRecieved.connect( this, [this]( std::shared_ptr<const ExternalRidResults> v ){
-    m_referencePhotopeakLines->setExternalRidResults( v );
+    if( m_referencePhotopeakLines )
+      m_referencePhotopeakLines->setExternalRidResults( v );
   } );
 
   if( xml_state.size() )
@@ -14577,6 +14598,12 @@ bool InterSpec::userOpenFileFromFilesystem( const std::string path, std::string 
     //  etc.), the same way in-app drag-drop does.  Only show the invalid-file message if nothing does.
     try
     {
+      // If a ZIP file has only one file in it, that is opened right away, without asking the user.
+      const int prev_num_files = m_fileManager ? m_fileManager->model()->rowCount() : 0;
+      if( m_fileManager && SpecMeasManager::isZipFile( path )
+         && m_fileManager->handleZippedFile( displayFileName, path, SpecUtils::SpectrumType::Foreground ) )
+        return (m_fileManager->model()->rowCount() > prev_num_files);
+      
       if( m_fileManager
          && m_fileManager->handleNonSpectrumFile( displayFileName, path, SpecUtils::SpectrumType::Foreground ) )
         return false;
@@ -14602,7 +14629,7 @@ void InterSpec::handleAppUrl( const std::string &url_encoded_url )
      || SpecUtils::istarts_with(url, "interspec://G0/") )
   {
 #if( USE_QR_CODES )
-    m_fileManager->handleSpectrumUrl( std::move(url) );
+    m_fileManager->handleSpectrumUrl( url_encoded_url );
     return;
 #else
     throw runtime_error( "This build of InterSpec does not support spectra encoded in URLs." );
@@ -15787,6 +15814,7 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
     }//if / else
 
     continuum->setRange( lowx, upperx );
+    peak.setAreaFromData( data );  //only for a region peak; the others are fit
     
     peaks_to_keep.push_back( peak );
   }//for( PeakDef peak : peaks_in_range )

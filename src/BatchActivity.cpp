@@ -398,10 +398,10 @@ const char *BatchActivityFitResult::to_str( const BatchActivityFitResult::Result
   return "InvalidResultCode";
 }//const char *BatchActivityFitResult::to_str( const ResultCode code )
   
-shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::string drf_name )
+/** Loads the detector for #init_drf_from_name; the only detector in a file is returned whatever its name is. */
+static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, const std::string &drf_name )
 {
-  if( drf_file.empty() && drf_name.empty() )
-    return nullptr;
+  vector<string> problems;  //why a file that is a DRF can not be used
     
   //  Check if we are over-riding the DRF to use
   if( !drf_file.empty() )
@@ -413,6 +413,14 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
       {
         auto drf = make_shared<DetectorPeakResponse>();
         drf->fromGadrasDirectory( drf_file );
+        
+        string name = SpecUtils::filename( drf_file );
+        string full_path = drf_file;
+        if( name.empty() && SpecUtils::make_canonical_path( full_path ) )  //ex. "detectors/HPGe 40%/", or "."
+          name = SpecUtils::filename( full_path );
+        if( !name.empty() )
+          drf->setName( name );
+        
         return drf;
       }catch( std::exception &e )
       {
@@ -468,8 +476,14 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
         if( root )
         {
           auto drf = make_shared<DetectorPeakResponse>();
-          drf->fromXml( root );
-          return drf;
+          try
+          {
+            drf->fromXml( root );
+            return drf;
+          }catch( std::exception &e )
+          {
+            problems.push_back( e.what() );
+          }
         }
       }//if( !data.empty() )
     }catch( std::exception & )
@@ -479,7 +493,11 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
 
 
     // Try a CSV/TSV file that may have multiple DRF in it
+#ifdef _WIN32
+    fstream input( SpecUtils::convert_from_utf8_to_utf16( drf_file ).c_str(), ios::binary | ios::in );
+#else
     fstream input( drf_file.c_str(), ios::binary | ios::in );
+#endif
     if( !input )
       throw runtime_error( "Couldnt open DRF file '" + drf_file + "'." );
       
@@ -487,12 +505,17 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
     vector<shared_ptr<DetectorPeakResponse>> drfs;
     try
     {
-      vector<string> credits;
+      vector<string> credits, notes;
         
       // This should also cover files that could be parsed by
       //  `DetectorPeakResponse::parseSingleCsvLineRelEffDrf(string &)`
         
-      DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs );
+      DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs, &notes );
+      if( drfs.empty() )
+        problems.insert( end(problems), begin(notes), end(notes) );
+      
+      for( size_t i = 0; !drfs.empty() && (i < notes.size()); ++i )
+        cerr << "Warning, from '" << drf_file << "': " << notes[i] << endl;
     }catch(...)
     {
     }//try / catch for parseMultipleRelEffDrfCsv
@@ -500,18 +523,7 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
       
     if( drfs.size() == 1 )
     {
-      if( drf_name.empty() )
-      {
-        return drfs[0];
-      }else
-      {
-        // The given name may match either the DRF's name or its description.
-        if( (drfs[0]->name() != drf_name) && (drfs[0]->description() != drf_name) )
-          throw runtime_error( "The DRF in '" + drf_file + "' is named '"
-                              + drfs[0]->name() + "', but you specified a name of '"
-                                + drf_name + "'" );
-        return drfs[0];
-      }//if( drf_name.empty() ) / else
+      return drfs[0];
     }else if( drfs.size() > 1 )
     {
       string names;
@@ -525,18 +537,39 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
       if( drf_name.empty() )
         throw runtime_error( "No DRF name specified; possible DRFs in '" + drf_file
                               + "', are: " + names );
+      
+      // No detector has the name, but it may be the description of one
+      shared_ptr<DetectorPeakResponse> described;
+      for( const shared_ptr<DetectorPeakResponse> &drf : drfs )
+      {
+        if( drf->description() != drf_name )
+          continue;
+        
+        if( described )
+          throw runtime_error( "More than one DRF in '" + drf_file + "' has the description '" + drf_name
+                              + "'; please give its name instead.  Possible DRFs are: " + names );
+        described = drf;
+      }//for( loop over DRFs )
+      
+      if( !described )
+        throw runtime_error( "There is no DRF named '" + drf_name + "' in '" + drf_file
+                              + "'; possible DRFs are: " + names );
+      
+      return described;
     }//if( drfs.size() == 1 ) / else
     
     
     // Try a Rel Eff CSV file
     try
     {
-      input.seekg( 0, ios::beg );
       input.clear();
+      input.seekg( 0, ios::beg );
       
-      auto det = DrfSelect::parseInterSpecRelEffCsvFile( drf_file );
+      vector<string> notes;
+      auto det = DrfSelect::parseInterSpecRelEffCsvFile( drf_file, &notes );
       if( det )
         return det;
+      problems.insert( end(problems), begin(notes), end(notes) );
     }catch( std::exception &e )
     {
       
@@ -546,8 +579,8 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
     // Try a ECC file
     try
     {
-      input.seekg( 0, ios::beg );
       input.clear();
+      input.seekg( 0, ios::beg );
 
       const DetectorPeakResponse::EccParseResult answer = DetectorPeakResponse::parseEccFile( input );
       if( answer.drf )
@@ -560,8 +593,8 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
     // Try an ANGLE .outx file
     try
     {
-      input.seekg( 0, ios::beg );
       input.clear();
+      input.seekg( 0, ios::beg );
 
       shared_ptr<DetectorPeakResponse> outx_det = DetectorPeakResponse::parseAngleOutxFile( input );
       if( outx_det )
@@ -572,22 +605,8 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
     }
   }else if( !drf_name.empty() )  //if( !drf_file.empty() )
   {
-    try
-    {
-      string manufacturer = "";
-      string model = drf_name;
-      auto drf = DrfSelect::initARelEffDetector( SpecUtils::DetectorType::Unknown,
-                                                manufacturer, model );
-      if( drf )
-        return drf;
-    }catch( std::exception &e )
-    {
-      
-    }//try /catch to load a standard Detector by name
-    
-    
     // TODO: Look for previous DRFs in the DB, that the user has used
-      
+    return DrfSelect::detectorByName( drf_name );  //throws if not found, or if ambiguous
   }//if( !drf_file.empty() ) / else if( !drf_name.empty() )
 
 
@@ -603,13 +622,31 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
   
   throw runtime_error( "Could not load specified detector efficiency function."
                         + (drf_file.empty() ? string("") : " Filename='" + drf_file + "'.")
-                        + (drf_name.empty() ? string("") : " Name='" + drf_name + "'.") );
+                        + (drf_name.empty() ? string("") : " Name='" + drf_name + "'.")
+                        + (problems.empty() ? string("") : "  " + problems.front()) );
   
   return nullptr;
+}//shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, const std::string &drf_name )
+
+
+shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::string drf_name )
+{
+  if( drf_file.empty() && drf_name.empty() )
+    return nullptr;
+  
+  const shared_ptr<DetectorPeakResponse> drf = load_drf( drf_file, drf_name );
+  
+  // The given name may match either the DRF's name or its description.
+  if( drf && !drf_file.empty() && !drf_name.empty()
+     && (drf->name() != drf_name) && (drf->description() != drf_name) )
+    throw runtime_error( "The DRF in '" + drf_file + "' is named '" + drf->name()
+                        + "', but you specified a name of '" + drf_name + "'" );
+  
+  return drf;
 }//shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::string drf-name )
 
   
-void fit_activities_in_files( const std::string &exemplar_filename,
+size_t fit_activities_in_files( const std::string &exemplar_filename,
                           std::shared_ptr<const SpecMeas> cached_exemplar_n42,
                           const std::set<int> &exemplar_sample_nums,
                           const std::vector<std::string> &files,
@@ -682,7 +719,7 @@ void fit_activities_in_files( const std::string &exemplar_filename,
   // Each input file becomes one or more work items; more than one when the user has asked for a
   //  file holding several foreground records to be analyzed record-by-record.  The expansion is
   //  done a file at a time so that only one input file is held parsed in memory at once.
-  size_t num_analyses = 0;
+  size_t num_analyses = 0, num_succeeded = 0;
 
   // The representative gamma line per nuclide, chosen once from the exemplar (its largest-amplitude
   //  peak used for the activity fit), so per-source detection-limit columns report a consistent
@@ -759,9 +796,9 @@ void fit_activities_in_files( const std::string &exemplar_filename,
             continue;
 
           const map<string,double>::const_iterator prev = best_amp.find( nuc->symbol );
-          if( (prev == end(best_amp)) || (p->amplitude() > prev->second) )
+          if( (prev == end(best_amp)) || (p->peakArea() > prev->second) )
           {
-            best_amp[nuc->symbol] = p->amplitude();
+            best_amp[nuc->symbol] = p->peakArea();
             exemplar_rep_energy[nuc->symbol] = p->mean();
           }
         }//for( const shared_ptr<const PeakDef> &p : *ex_peaks )
@@ -858,6 +895,7 @@ void fit_activities_in_files( const std::string &exemplar_filename,
                           && fit_results.m_fit_results);
     if( success )
     {
+      num_succeeded += 1;
       cout << "Success analyzing '" << item.label << "'!" << endl;
       assert( fit_results.m_fit_results );
       assert( fit_results.m_peak_fit_results && fit_results.m_peak_fit_results->measurement );
@@ -903,7 +941,7 @@ void fit_activities_in_files( const std::string &exemplar_filename,
     if( summary_results )
     {
       summary_results->file_results.push_back( fit_results );
-      summary_results->file_json.push_back( data.dump() );
+      summary_results->file_json.push_back( data.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace ) );
       summary_results->file_peak_csvs.push_back( "" );              //We will fill this in below
       summary_results->file_reports.push_back( vector<string>() );  //We will fill this in below
       summary_results->exemplar = fit_results.m_exemplar_file;      //JIC we havent grabbed this yet
@@ -1171,9 +1209,11 @@ void fit_activities_in_files( const std::string &exemplar_filename,
 
   if( summary_results )
   {
-    summary_results->summary_json = summary_json.dump();
+    summary_results->summary_json = summary_json.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
     summary_results->warnings = warnings;
   }//if( summary_results )
+
+  return num_succeeded;
 }//fit_activities_in_files(...)
   
 
@@ -1435,15 +1475,15 @@ BatchActivityFitResult fit_activities_in_file( const std::string &exemplar_filen
   // Apply exemplar energy cal - if wanted
   if( options.use_exemplar_energy_cal || options.use_exemplar_energy_cal_for_background )
   {
-    
-    set<int> exemplar_sample_nums;
+    // A copy, as `get_exemplar_spectrum_and_peaks` fills this in when the user did not specify the samples
+    set<int> energy_cal_sample_nums = exemplar_sample_nums;
     shared_ptr<const SpecUtils::Measurement> exemplar_spectrum;
     shared_ptr<const deque<std::shared_ptr<const PeakDef>>> exemplar_peaks;
     
     try
     {
       BatchPeak::get_exemplar_spectrum_and_peaks( exemplar_spectrum, exemplar_peaks,
-                                                 exemplar_sample_nums, cached_exemplar_n42, true );
+                                                 energy_cal_sample_nums, cached_exemplar_n42, true );
       if( !exemplar_spectrum )
         throw runtime_error( "Couldnt determine exemplar spectrum" );
       
@@ -1824,6 +1864,15 @@ BatchActivityFitResult fit_activities_in_file( const std::string &exemplar_filen
     fit_options = config.options;
     shield_definitions = config.shieldings;
     src_definitions = config.sources;
+    
+    for( const ShieldingSourceFitCalc::ShieldingInfo &shield : shield_definitions )
+    {
+      for( const pair<const SandiaDecay::Element * const,double> &el_sum : shield.m_scaledFractionSums )
+        result.m_warnings.push_back( "The " + el_sum.first->symbol + " nuclide fractions of the exemplar, for the shielding '"
+                + shield.m_material->name + "', add up to " + SpecUtils::printCompact(100.0*el_sum.second, 4) + "% of its "
+                + el_sum.first->symbol + ", because earlier versions of InterSpec used them as fractions of the whole material."
+                " They have been scaled to add up to 100%, so activities will be lower than earlier versions gave." );
+    }//for( loop over shieldings )
   }
   
   if( specified_dist )
@@ -1903,6 +1952,9 @@ BatchActivityFitResult fit_activities_in_file( const std::string &exemplar_filen
     }//for( const ShieldingSourceFitCalc::SourceFitDef &src : src_definitions )
     
     srcs_with_peaks.swap( src_definitions );
+
+    // The nuclide that defined the age for others may be one of those removed (`srcs_with_peaks` is now the original list)
+    ShieldingSourceFitCalc::reassign_age_definers( src_definitions, srcs_with_peaks );
   }// End remove sources without peaks
 
   if( src_definitions.empty() )

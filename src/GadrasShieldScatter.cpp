@@ -201,9 +201,10 @@ namespace
     db.energyCount = read_value<int>( in, filePath );
 
     // Sanity bounds; the file is ~1.4 MB and a corrupt header could otherwise
-    // request many gigabytes of allocation below.
+    // request many gigabytes of allocation below.  Except for the groups, each
+    // axis is interpolated on, so needs at least two entries.
     if( db.groupCount <= 0 || db.groupCount > 4096
-       || db.energyCount <= 0 || db.energyCount > 1024 )
+       || db.energyCount < 2 || db.energyCount > 1024 )
     {
       throw runtime_error( "GadrasShieldScatter: implausible counts in " + filePath );
     }
@@ -212,7 +213,7 @@ namespace
     read_floats( in, db.energyCount, energies, filePath );
 
     db.atomicNumberCount = read_value<int>( in, filePath );
-    if( db.atomicNumberCount <= 0 || db.atomicNumberCount > 256 )
+    if( db.atomicNumberCount < 2 || db.atomicNumberCount > 256 )
       throw runtime_error( "GadrasShieldScatter: implausible AN count in " + filePath );
 
     vector<float> atomicNumbers;
@@ -227,14 +228,14 @@ namespace
     read_floats( in, db.atomicNumberCount, mUpper, filePath );
 
     db.arealDensityCount = read_value<int>( in, filePath );
-    if( db.arealDensityCount <= 0 || db.arealDensityCount > 1024 )
+    if( db.arealDensityCount < 2 || db.arealDensityCount > 1024 )
       throw runtime_error( "GadrasShieldScatter: implausible AD count in " + filePath );
 
     vector<float> arealDensities;
     read_floats( in, db.arealDensityCount, arealDensities, filePath );
 
     db.hydrogenMassFractionCount = read_value<int>( in, filePath );
-    if( db.hydrogenMassFractionCount <= 0 || db.hydrogenMassFractionCount > 64 )
+    if( db.hydrogenMassFractionCount < 2 || db.hydrogenMassFractionCount > 64 )
       throw runtime_error( "GadrasShieldScatter: implausible H count in " + filePath );
 
     vector<float> hydrogenMassFractions;
@@ -243,8 +244,12 @@ namespace
     const int dataIsLogScaledFlag = read_value<int>( in, filePath );
     const bool dataIsLogScaled = ( dataIsLogScaledFlag == 1 );
 
-    const int totalScatter = db.hydrogenMassFractionCount * db.arealDensityCount
+    // The product of the counts can be larger than an `int`; there are three such tables in the file.
+    const int64_t numScatter = static_cast<int64_t>( db.hydrogenMassFractionCount ) * db.arealDensityCount
                               * db.atomicNumberCount * db.energyCount * db.groupCount;
+    if( numScatter > static_cast<int64_t>( SpecUtils::file_size( filePath ) / (3*sizeof(float)) ) )
+      throw runtime_error( "GadrasShieldScatter: counts are too large for the size of " + filePath );
+    const int totalScatter = static_cast<int>( numScatter );
     const int totalShape = db.atomicNumberCount * db.arealDensityCount;
 
     vector<float> primaryScatterPoint, primaryScatterBasis, primaryScatterSlab;
@@ -370,7 +375,7 @@ namespace
         if( sourceEnergies[ii] > upperBound )
           break;
       }
-      result.Idx2 = ii;
+      result.Idx2 = std::min( ii, sourceEnergyCount - 1 );
     }
 
     result.Weight = ( sourceEnergy - sourceEnergies[result.Idx1] )

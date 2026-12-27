@@ -175,6 +175,9 @@ void write( std::ostream &out, const std::deque<std::shared_ptr<const PeakDef>> 
 
     string color_str = peak.lineColor().cssText();
     string user_label = peak.userLabel();
+    // Peaks are read back in one line at a time, so a line break in a label would end the peak there
+    for( const char * const eol : { "\r\n", "\n", "\r" } )
+      SpecUtils::ireplace_all( user_label, eol, " " );
     csv_escape( color_str );
     csv_escape( user_label );
 

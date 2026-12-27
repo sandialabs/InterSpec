@@ -677,7 +677,7 @@ void propagate_energy_cal( const shared_ptr<const SpecUtils::EnergyCalibration> 
             new_cal.reset();
           }else
           {
-            vector<float> channel_energies = *new_cal->channel_energies();
+            vector<float> channel_energies = *energy_cal->channel_energies();
             channel_energies.resize( num_spec_chan + 1 );
             new_cal->set_lower_channel_energy( num_spec_chan, channel_energies );
           }
@@ -699,17 +699,14 @@ void propagate_energy_cal( const shared_ptr<const SpecUtils::EnergyCalibration> 
   {
     const vector<string> &det_names = to_specfile->detector_names();
     
-    if( used_sample_nums.size() > 1 )
+    // Translate peaks from old energy, to new energy
+    auto peaks = to_specfile->peaks( used_sample_nums );
+    if( peaks && peaks->size() && (original_cal != updated_cal) )
     {
-      // Translate peaks from old energy, to new energy
-      auto peaks = to_specfile->peaks( used_sample_nums );
-      if( peaks && peaks->size() && (original_cal != updated_cal) )
-      {
-        const deque<shared_ptr<const PeakDef>> new_peaks
-               = EnergyCal::translatePeaksForCalibrationChange( *peaks, original_cal, updated_cal );
-        to_specfile->setPeaks( new_peaks, used_sample_nums );
-      }
-    }//if( used_sample_nums.size() > 1 )
+      const deque<shared_ptr<const PeakDef>> new_peaks
+             = EnergyCal::translatePeaksForCalibrationChange( *peaks, original_cal, updated_cal );
+      to_specfile->setPeaks( new_peaks, used_sample_nums );
+    }
     
     for( const int sample : used_sample_nums )
     {
@@ -727,7 +724,7 @@ void propagate_energy_cal( const shared_ptr<const SpecUtils::EnergyCalibration> 
       
       if( prev_cal && (used_sample_nums.size() > 1) && (prev_cal != updated_cal) )
       {
-        // Translate peaks from old energy, to new energy, only if we havent already done it
+        // Translate peaks from old energy, to new energy; for a single sample, it is already done above
         auto peaks = to_specfile->peaks( {sample} );
         if( peaks && peaks->size() )
         {
@@ -993,7 +990,7 @@ std::shared_ptr<SpecMeas> write_concatenated_n42( const std::vector<ConcatRecord
 }//std::shared_ptr<SpecMeas> write_concatenated_n42(...)
 
 
-void fit_peaks_in_files( const std::string &exemplar_filename,
+size_t fit_peaks_in_files( const std::string &exemplar_filename,
                         std::shared_ptr<const SpecMeas> cached_exemplar_n42,
                           const std::set<int> &exemplar_sample_nums,
                           const std::vector<std::string> &files,
@@ -1054,6 +1051,7 @@ void fit_peaks_in_files( const std::string &exemplar_filename,
   //  file holding several foreground records to be analyzed record-by-record.  The expansion is
   //  done a file at a time so that only one input file is held parsed in memory at once.
   size_t file_index = 0;  //index of the analysis, which is not the input file index when splitting
+  size_t num_succeeded = 0;
 
   for( size_t input_index = 0; input_index < files.size(); input_index += 1 )
   {
@@ -1133,7 +1131,7 @@ void fit_peaks_in_files( const std::string &exemplar_filename,
 
     if( results )
     {
-      results->file_json[file_index] = data.dump(2);
+      results->file_json[file_index] = data.dump( 2, ' ', false, nlohmann::json::error_handler_t::replace );
       results->file_results[file_index] = fit_results;
       results->file_reports[file_index].resize( options.report_templates.size() );
     }
@@ -1199,6 +1197,7 @@ void fit_peaks_in_files( const std::string &exemplar_filename,
     if( !fit_results.success )
       continue;
     
+    num_succeeded += 1;
     assert( fit_results.measurement );
     
     if( options.write_n42_with_results && fit_results.measurement )
@@ -1391,9 +1390,11 @@ void fit_peaks_in_files( const std::string &exemplar_filename,
     results->exemplar = cached_exemplar_n42;
     results->exemplar_sample_nums = exemplar_sample_nums;
 
-    results->summary_json = summary_json.dump(2);
+    results->summary_json = summary_json.dump( 2, ' ', false, nlohmann::json::error_handler_t::replace );
     results->warnings = warnings;
   }
+
+  return num_succeeded;
 }//fit_peaks_in_files(...)
   
   
@@ -1545,7 +1546,7 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
   std::shared_ptr<const SpecUtils::Measurement> exemplar_spectrum;
   std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> exemplar_peaks;
 
-  if( options.fit_all_peaks && !options.use_exemplar_energy_cal )
+  if( options.fit_all_peaks && !options.use_exemplar_energy_cal && !options.use_exemplar_energy_cal_for_background )
   {
     // Nothing to do here
   }else if( options.fit_all_peaks )
@@ -1755,36 +1756,38 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
                                      + filename + "'." );
           return results;
         }//try / catch to sum background
-        
-        if( !results.background->energy_calibration()
-           || !results.background->energy_calibration()->valid()
-           || (results.background->num_gamma_channels() < 16)
-           || (results.background->live_time() <= 1.0E-3) )
-        {
-          results.warnings.push_back( "Background '"
-                                     + options.background_subtract_file
-                                     + "' didnt have energy calibration, too few channels, or no live-time"
-                                     " -- skipping '" + filename + "'." );
-          return results;
-        }//
-        
-        if( options.use_exemplar_energy_cal_for_background )
-        {
-          try
-          {
-             shared_ptr<const SpecUtils::EnergyCalibration> exemplar_cal = exemplar_spectrum->energy_calibration();
-            if( !exemplar_cal || !exemplar_cal->valid() )
-              throw runtime_error( "Exemplar spectrum doesnt have a valid energy calibration." );        
-            shared_ptr<SpecUtils::EnergyCalibration> spec_cal = make_shared<SpecUtils::EnergyCalibration>( *exemplar_cal );
-
-            propagate_energy_cal( spec_cal, results.background, background_n42, back_sample_nums );
-          }catch( std::exception &e )
-          {
-            results.warnings.push_back( "Not using exemplar energy calibration for background of '" + filename + "': "
-                                       + std::string(e.what()) );
-          }
-        }//if( options.use_exemplar_energy_cal_for_background )
       }//if( background->num_measurements() == 1 ) / else
+      
+      if( results.background && options.use_exemplar_energy_cal_for_background )
+      {
+        try
+        {
+          shared_ptr<const SpecUtils::EnergyCalibration> exemplar_cal = exemplar_spectrum->energy_calibration();
+          if( !exemplar_cal || !exemplar_cal->valid() )
+            throw runtime_error( "Exemplar spectrum doesnt have a valid energy calibration." );
+          shared_ptr<SpecUtils::EnergyCalibration> spec_cal = make_shared<SpecUtils::EnergyCalibration>( *exemplar_cal );
+
+          propagate_energy_cal( spec_cal, results.background, background_n42, back_sample_nums );
+        }catch( std::exception &e )
+        {
+          results.warnings.push_back( "Not using exemplar energy calibration for background of '" + filename + "': "
+                                     + std::string(e.what()) );
+        }
+      }//if( results.background && options.use_exemplar_energy_cal_for_background )
+      
+      // A single record without a live-time is not refused, but subtracted without scaling it, below
+      if( !results.background
+         || !results.background->energy_calibration()
+         || !results.background->energy_calibration()->valid()
+         || (results.background->num_gamma_channels() < 16)
+         || ((results.background->live_time() <= 1.0E-3) && (background_n42->num_measurements() != 1)) )
+      {
+        results.warnings.push_back( "Background '"
+                                   + options.background_subtract_file
+                                   + "' didnt have energy calibration, too few channels, or no live-time"
+                                   " -- skipping '" + filename + "'." );
+        return results;
+      }//if( background can not be used )
       
       
       try
@@ -1794,7 +1797,16 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
         
         double sf = spec->live_time() / results.background->live_time();
         if( IsInf(sf) || IsNan(sf) )
+        {
           sf = 1.0; //e.g., if we dont have live-time
+          results.warnings.push_back( "Background '" + options.background_subtract_file + "' has no live-time, so it was"
+                                     " subtracted from '" + filename + "' without scaling it." );
+        }else if( spec->live_time() <= 0.0f )
+        {
+          sf = 1.0;
+          results.warnings.push_back( "'" + filename + "' has no live-time, so the background was subtracted from it"
+                                     " without scaling it." );
+        }
 
         shared_ptr<const vector<float>> fore_counts = spec->gamma_counts();
         shared_ptr<const vector<float>> back_counts = results.background->gamma_counts();
@@ -2001,7 +2013,8 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
             //  for the starting amplitude — the step coefficient will be fit later.
             //  Note: setType(origType) will init the step coefficient to zero, so the only-one-peak
             //  vs all-ROI-peers distinction for CDF step types is moot here.
-            continuum->calc_linear_continuum_eqn( spec, peak.mean(), peak.lowerX(), peak.upperX(), 2, 2 );
+            const double mean_in_roi = std::min( std::max( peak.mean(), peak.lowerX() ), peak.upperX() ); //mean can be outside
+            continuum->calc_linear_continuum_eqn( spec, mean_in_roi, peak.lowerX(), peak.upperX(), 2, 2 );
 
             const double mean = peak.mean(), fwhm = peak.fwhm();
             const double data_area = spec->gamma_integral( mean - fwhm, mean + fwhm );
@@ -2086,14 +2099,49 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
         results.refit_energy_cal = spec ? spec->energy_calibration() : nullptr;
       }//if( options.refit_energy_cal )
 
+      // Region ("data defined") peaks are not fit; their continuum, and area, are from the data of this spectrum.
+      vector<PeakDef> peaks_to_fit, region_peaks;
+      for( PeakDef &peak : candidate_peaks )
+      {
+        if( peak.gausPeak() )
+        {
+          peaks_to_fit.push_back( peak );
+          continue;
+        }
+
+        const double roi_lower = std::max( peak.lowerX(), static_cast<double>(spec->gamma_energy_min()) );
+        const double roi_upper = std::min( peak.upperX(), static_cast<double>(spec->gamma_energy_max()) );
+        if( !(roi_lower < roi_upper) )
+          continue;  //not in this spectrum, so will be reported as not fit
+
+        std::shared_ptr<PeakContinuum> continuum = peak.continuum();
+        if( continuum->isPolynomial() )
+        {
+          const PeakContinuum::OffsetType origType = continuum->type();
+          const double mean_in_roi = std::min( std::max( peak.mean(), roi_lower ), roi_upper );
+          continuum->calc_linear_continuum_eqn( spec, mean_in_roi, roi_lower, roi_upper, 2, 2 );
+          continuum->setType( origType );
+        }//if( continuum->isPolynomial() )
+
+        peak.setAreaFromData( spec );
+        region_peaks.push_back( peak );
+      }//for( PeakDef &peak : candidate_peaks )
+
       vector<PeakDef> fit_peaks = fitPeaksInRange( lower_energy, uppper_energy, ncausalitysigma,
                                                   stat_threshold, hypothesis_threshold,
-                                                  candidate_peaks, spec, {}, det_type );
+                                                  peaks_to_fit, spec, {}, det_type );
+      fit_peaks.insert( end(fit_peaks), begin(region_peaks), end(region_peaks) );
+      std::sort( begin(fit_peaks), end(fit_peaks), &PeakDef::lessThanByMean );
 
 
       //cout << "Fit for the following " << fit_peaks.size() << " peaks (the exemplar file had "
       //<< starting_peaks.size() <<  ") from the raw spectrum:"
       //<< endl;
+
+      // A region peak does not have a FWHM, so use half of its ROI, like `PeakModel::write_peak_csv(...)`
+      const auto peak_width = []( const PeakDef &peak ) -> double {
+        return peak.gausPeak() ? peak.fwhm() : 0.5*peak.roiWidth();
+      };
 
       for( PeakDef &p: fit_peaks )
       {
@@ -2129,8 +2177,8 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
           //  fit peak
           const double fwhm_match_multiple = 1.5;
           const double min_overlap_frac = 0.75; //arbitrary
-          if( ((energy_diff < fwhm_match_multiple*p.fwhm())
-               || (energy_diff < fwhm_match_multiple*exemplar->fwhm())
+          if( ((energy_diff < fwhm_match_multiple*peak_width(p))
+               || (energy_diff < fwhm_match_multiple*peak_width(*exemplar))
                || (overlap_frac > min_overlap_frac) )
              && (!exemplar_parent || (energy_diff < fabs(exemplar_parent->mean() - fit_mean))) )
           {
@@ -2169,16 +2217,16 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
         new_peak->setContinuum( pos->second );
         fit_peaks_ptrs.push_back( new_peak );
       }
-
-      if( options.background_subtract_file.empty() && !options.cached_background_subtract_spec )
-      {
-        specfile->setPeaks( fit_peaks_ptrs, used_sample_nums );
-      }else
-      {
-        assert( specfile->num_measurements() == 1 );
-        specfile->setPeaks( fit_peaks_ptrs, specfile->sample_numbers() );
-      }
     }//if( options.fit_all_peaks ) / else
+
+    if( options.background_subtract_file.empty() && !options.cached_background_subtract_spec )
+    {
+      specfile->setPeaks( fit_peaks_ptrs, used_sample_nums );
+    }else
+    {
+      assert( specfile->num_measurements() == 1 );
+      specfile->setPeaks( fit_peaks_ptrs, specfile->sample_numbers() );
+    }
 
     results.success = true;
     results.fit_peaks = fit_peaks_ptrs;

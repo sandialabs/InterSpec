@@ -63,6 +63,7 @@
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/ReactionGamma.h"
@@ -262,7 +263,11 @@ void load_custom_nuc_mixes()
         // Scan just the CSV header to determine which yield types are available
         bool has_thermal = false, has_fast = false, has_14mev = false, has_spontaneous = false;
         {
+#ifdef _WIN32
+          ifstream header_input( SpecUtils::convert_from_utf8_to_utf16(name_path).c_str() );
+#else
           ifstream header_input( name_path.c_str() );
+#endif
           string line;
           while( SpecUtils::safe_get_line( header_input, line, 16384 ) )
           {
@@ -410,7 +415,7 @@ shared_ptr<const vector<NuclideYield>> fission_nuclide_info( const SandiaDecay::
 
 #ifdef _WIN32
   const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
-  ifstream input( filename.c_str() );
+  ifstream input( wfilename.c_str() );
 #else
   ifstream input( filename.c_str() );
 #endif
@@ -1018,7 +1023,7 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
 
   string input_txt = text;
   SpecUtils::ireplace_all( input_txt, "Fission", " " );
-  SpecUtils::ireplace_all( input_txt, "+", " " );
+  SpecUtils::ireplace_all( input_txt, "+", "," );
   SpecUtils::ireplace_all( input_txt, "  ", " " );
   SpecUtils::trim( input_txt );
 
@@ -1048,67 +1053,270 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
     return false;
   }
 
-  SpecUtils::ireplace_all( input_txt, "buildup", "" );
-  SpecUtils::ireplace_all( input_txt, "build-up", "" );
+  // We'll leave a mark where "buildup", and later the nuclide, was, as a time doesnt continue past these
+  const string buildup_mark = "|", other_mark = "||";
+  SpecUtils::ireplace_all( input_txt, "buildup", " | " );
+  SpecUtils::ireplace_all( input_txt, "build-up", " | " );
   SpecUtils::ireplace_all( input_txt, "  ", " " );
   SpecUtils::trim( input_txt );
 
-  // Find the fissioning nuclide; it may be the whole remaining text, or one or two of its fields
-  vector<string> fields;
-  SpecUtils::split( fields, input_txt, ", " );
+  const auto has_digit = []( const string &field ) -> bool {
+    return std::any_of( begin(field), end(field), []( const char c ){ return (c >= '0') && (c <= '9'); } );
+  };
+  const auto has_letter = []( const string &field ) -> bool {
+    return std::any_of( begin(field), end(field), []( const char c ){ return std::isalpha( static_cast<unsigned char>(c) ); } );
+  };
 
-  const SandiaDecay::Nuclide *nuc = db->nuclide( input_txt );
-  size_t nuc_field_end = 0;  //index one past the field(s) that made up the nuclide
+  vector<string> fields, clauses;
+  vector<bool> after_comma; //same size as `fields`
+  SpecUtils::split( clauses, input_txt, "," );
+  for( const string &clause : clauses )
+  {
+    vector<string> clause_fields;
+    SpecUtils::split( clause_fields, clause, " " );
+    bool first_field = true;
+    for( const string &field : clause_fields )
+    {
+      if( (!has_digit(field) && !has_letter(field) && (field != buildup_mark))  //e.g., the dash of "U - 235"
+         || SpecUtils::iequals_ascii(field, "of") )
+        continue;
+      fields.push_back( field );
+      after_comma.push_back( first_field );
+      first_field = false;
+    }//for( const string &field : clause_fields )
+  }//for( const string &clause : clauses )
+
+  // Find the fissioning nuclide; it is one field (e.g., "Pu239"), or an element and a number (e.g., "Pu", "239").  We cant
+  //  use `db->nuclide(...)` on more text than this, as it takes the largest number, so maybe the buildup, as the mass number.
+  const auto heavy_nuclide = [db]( const string &label ) -> const SandiaDecay::Nuclide * {
+    const SandiaDecay::Nuclide * const candidate = db->nuclide( label );
+    return (candidate && (candidate->atomicNumber >= 90)) ? candidate : nullptr;  //"90 y" isnt Y90
+  };
+  const auto are_element_and_number = [&]( const string &element, const string &number ) -> bool {
+    return has_letter(element) && !has_digit(element) && has_digit(number) && !has_letter(number);
+  };
+
+  const SandiaDecay::Nuclide *nuc = nullptr;
   for( size_t i = 0; !nuc && (i < fields.size()); ++i )
   {
-    nuc = db->nuclide( fields[i] );
-    nuc_field_end = i + 1;
-    if( !nuc && ((i + 1) < fields.size()) )
+    size_t num_fields = 1;
+    nuc = heavy_nuclide( fields[i] );
+    if( !nuc && ((i + 1) < fields.size())
+       && (are_element_and_number(fields[i], fields[i+1]) || are_element_and_number(fields[i+1], fields[i])) )
     {
-      nuc = db->nuclide( fields[i] + fields[i+1] );
-      nuc_field_end = i + 2;
+      num_fields = 2;
+      nuc = heavy_nuclide( fields[i] + fields[i+1] );
     }
+
+    if( !nuc )
+      continue;
+
+    fields.erase( begin(fields) + i + 1, begin(fields) + i + num_fields );
+    after_comma.erase( begin(after_comma) + i + 1, begin(after_comma) + i + num_fields );
+    fields[i] = other_mark;
+
+    // "Am242 m" isnt the ground state
+    const SandiaDecay::Nuclide * const isomer = ((i + 1) < fields.size()) ? db->nuclide( nuc->symbol + fields[i+1] ) : nullptr;
+    if( isomer && (isomer->isomerNumber > 0) )
+      nuc = isomer;
   }//for( loop over fields to find nuclide )
 
   if( !nuc || (nuc->isomerNumber > 0) )
     return false;
 
-  // Look for a buildup time in the remaining fields (e.g., "1d", "1 y", "3 days")
-  double buildup = 0.0;
-  if( type != FissionType::Spontaneous )
-  {
-    bool found_buildup = false;
-    for( size_t i = 0; !found_buildup && (i < fields.size()); ++i )
+  // Look for a buildup time in the remaining fields (e.g., "1d", "1 y", "3 days"); it may have a few parts (e.g., "1 d 12 h"),
+  //  each less than the unit of the one before it.  If it isnt clear what is meant (e.g., "1,5 d", or "1 d 36 h"), we wont
+  //  guess, but give the same answer as when there is no buildup time.
+  const auto starts_number = []( const string &field ) -> bool {
+    return !field.empty() && (((field[0] >= '0') && (field[0] <= '9')) || (field[0] == '.'));
+  };
+
+  // Reads a number and its unit (e.g., "3d", or "3", "days"); returns the number of fields used, or zero if it isnt a time
+  const auto read_time = [&]( const size_t index, double &time, double &unit ) -> size_t {
+    const string &field = fields[index];
+    const string next = ((index + 1) < fields.size()) ? fields[index+1] : string();
+
+    // Try two fields first, and then one
+    for( size_t nfields = ((next.empty() || starts_number(next)) ? 1 : 2); nfields > 0; --nfields )
     {
-      if( i < nuc_field_end )  //skip the field(s) that made up the nuclide (e.g., "Pu", "239")
-        continue;
-
-      const string &field = fields[i];
-      const char c = field.empty() ? ' ' : field[0];
-      if( field.empty() || (((c < '0') || (c > '9')) && (c != '.')) )
-        continue;
-
-      // Try two fields first (e.g., "3", "days"), since a bare number would be interpreted as seconds
-      for( const size_t nfields : {size_t(2), size_t(1)} )
+      try
       {
-        if( found_buildup || ((i + nfields) > fields.size()) )
-          continue;
+        time = PhysicalUnits::stringToTimeDuration( (nfields == 2) ? (field + " " + next) : field );
 
-        const string candidate = (nfields == 1) ? field : (field + fields[i+1]);
-        try
-        {
-          const double t = PhysicalUnits::stringToTimeDuration( candidate );
-          if( t >= 1.0*PhysicalUnits::second )
-          {
-            buildup = t;
-            found_buildup = true;
-          }
-        }catch( std::exception & )
-        {
-        }
-      }//for( try one or two fields )
-    }//for( loop over fields )
-  }//if( not spontaneous )
+        double number = 0.0;
+        stringstream( field.substr( 0, field.find_first_not_of("0123456789.") ) ) >> number;
+        unit = (number > 0.0) ? (time / number) : time;
+        return nfields;
+      }catch( std::exception & )
+      {
+      }
+    }//for( try two fields, and then one )
+
+    return 0;
+  };//read_time
+
+  // Returns the index one past the time starting at `index`, which may have a few parts, but no commas (e.g., "5 h 30 m")
+  const auto end_of_time = [&]( size_t index ) -> size_t {
+    double time = 0.0, unit = 0.0, previous_unit = std::numeric_limits<double>::infinity();
+    while( (index < fields.size()) && starts_number(fields[index]) )
+    {
+      const size_t nfields = read_time( index, time, unit );
+      if( (nfields == 0) || (time >= previous_unit) )
+        break;
+      previous_unit = unit;
+      index += nfields;
+      if( (index < fields.size()) && after_comma[index] )
+        break;
+    }//while( there may be another part of the time )
+    return index;
+  };//end_of_time
+
+  const auto starts_with_any = []( const string &field, const std::initializer_list<const char *> words ) -> bool {
+    return std::any_of( std::begin(words), std::end(words), [&field]( const char * const word ){
+      return SpecUtils::istarts_with( field, word );
+    } );
+  };
+  const auto is_decay_word = [&]( const string &field ) -> bool {
+    return starts_with_any( field, {"decay", "cool", "wait", "delay"} );
+  };
+
+  // Returns the index of the time that comes after, and belongs to, a word like "decay" (e.g., "decay 5 h", or "cooled for
+  //  5 h"), or `fields.size()` if there isnt one, in which case the word belongs to the time before it (e.g., "5 h decay").
+  const auto time_after_word = [&]( const size_t word ) -> size_t {
+    if( has_digit(fields[word]) ) //e.g., "decay=5h"
+      return word;
+
+    for( size_t i = word + 1; (i < fields.size()) && !after_comma[i]; ++i )
+    {
+      if( has_digit(fields[i]) )
+      {
+        // The second time of "5 d decay 3 d buildup" is the buildup, but the first one of "decay 5 h buildup 1 d" isnt
+        const size_t next = end_of_time( i );
+        const bool is_buildup = ((next < fields.size()) && (fields[next] == buildup_mark) && !after_comma[next]
+                  && (((next + 1) >= fields.size()) || after_comma[next+1] || !starts_number(fields[next+1])));
+        return is_buildup ? fields.size() : i;
+      }//if( has_digit(fields[i]) )
+
+      if( !has_letter(fields[i]) ) //the buildup, or the nuclide
+        break;
+
+      // e.g., "5 h cooling after 1 d"
+      if( !after_comma[word] && starts_with_any(fields[i], {"after", "and", "then", "with", "follow", "irradiat"}) )
+        break;
+    }//for( loop over rest of the fields, up to the next comma )
+
+    return fields.size();
+  };//time_after_word
+
+  // The time after the irradiation isnt part of the buildup (e.g., "1 d, 5 h decay", or "1 d, decay 5 h"), so take it out
+  for( size_t i = 0; (type != FissionType::Spontaneous) && (i < fields.size()); ++i )
+  {
+    size_t first = i, last = i; //`last` is one past the last field to take out
+    if( is_decay_word(fields[i]) )
+    {
+      const size_t time_start = time_after_word( i );
+      const size_t time_end = end_of_time( time_start );
+      if( time_end > time_start )
+        last = time_end;
+    }else if( starts_number(fields[i]) )
+    {
+      const size_t time_end = end_of_time( i );
+      if( time_end == i )
+        continue;
+
+      bool is_decay = false;
+      if( time_end < fields.size() )
+        is_decay = is_decay_word(fields[time_end])
+                    ? (time_after_word(time_end) == fields.size())
+                    : (!after_comma[time_end] && starts_with_any(fields[time_end], {"after", "later", "post", "ago"}));
+
+      if( (i > 0) && (fields[i-1] == buildup_mark) && !after_comma[i] )
+      {
+        // This is marked as the buildup, so only what is right before the word can be the decay (e.g., "buildup 1 d 5 h decay")
+        double time = 0.0, unit = 0.0;
+        first += read_time( i, time, unit );
+        is_decay = (is_decay && !after_comma[time_end]);
+      }
+
+      if( !is_decay )
+      {
+        i = time_end - 1;
+        continue;
+      }
+
+      last = time_end + 1;
+    }//if( a word like "decay" ) / else if( a time )
+
+    if( last > first )
+    {
+      std::fill( begin(fields) + first, begin(fields) + last, other_mark );
+      i = last - 1;
+    }
+  }//for( loop over fields to take out the time after the irradiation )
+
+  // The energy of the neutrons is not part of the time: "2 MeV", "500keV", or, for thermal ones, also just "0.0253"
+  const auto is_energy = [&]( const size_t index ) -> bool {
+    const string &field = fields[index];
+    const bool has_next = (((index + 1) < fields.size()) && !after_comma[index+1]);
+    if( SpecUtils::iends_with(field, "eV") || (has_next && SpecUtils::iends_with(fields[index+1], "eV")) )
+      return true;
+
+    double number = 0.0;
+    const bool has_unit = (has_next && has_letter(fields[index+1]) && !starts_number(fields[index+1]));
+    return (!has_unit && (field.find_first_not_of("0123456789.") == string::npos)
+            && (stringstream(field) >> number) && (number < 0.1));
+  };//is_energy
+
+  double buildup = 0.0, previous_unit = 0.0;
+  bool other_word = false; //If there was a word that does not belong to the time after (the first part of) it
+  for( size_t i = 0; (type != FissionType::Spontaneous) && (i < fields.size()); ++i )
+  {
+    const string &field = fields[i];
+    if( !starts_number(field) )
+    {
+      if( (buildup > 0.0) && !has_letter(field) ) //one of the marks
+        break;
+      other_word |= ((buildup > 0.0) && !starts_with_any(field, {"and", "plus"}));
+      continue;
+    }
+
+    // Two numbers after each other may be a decimal comma, a thousands separator, or a typo
+    if( ((i + 1) < fields.size()) && starts_number(fields[i+1])
+       && (field.find_first_not_of("0123456789") == string::npos) )
+    {
+      buildup = 0.0;
+      break;
+    }
+
+    if( is_energy(i) )
+      continue;
+
+    double time = 0.0, unit = 0.0;
+    const size_t nfields = read_time( i, time, unit );
+    if( (nfields == 0) && other_word ) //a number for something else
+      break;
+
+    // If only a part of the time is understood (e.g., "1 week 3 d", or "1 d 5 hourz"), then none of it can be used
+    if( (nfields == 0) || other_word )
+    {
+      buildup = 0.0;
+      break;
+    }
+
+    i += (nfields - 1);
+
+    if( time < 1.0*PhysicalUnits::second )
+      continue;
+
+    if( (buildup > 0.0) && (time >= previous_unit) )
+    {
+      buildup = 0.0;
+      break;
+    }
+
+    previous_unit = unit;
+    buildup += time;
+  }//for( loop over fields )
 
   nuc_out = nuc;
   type_out = type;
@@ -2169,7 +2377,7 @@ const vector<OtherRefLine> &getBackgroundRefLines()
     assert( fabs(soil->density - 1.6*PhysicalUnits::g/PhysicalUnits::cm3) < 0.001*soil->density );
     
     vector<OtherRefLine> prelim_answer;
-    prelim_answer.resize( 3000 ); //we actually need 2890
+    prelim_answer.resize( 3000 ); //About what we need; we'll make it larger below, if the decay data has more photons
     answer.reserve( 2100 ); //we actaully need 2062, when rel_threshold==1.0E-17;
     
     
@@ -2458,6 +2666,8 @@ const vector<OtherRefLine> &getBackgroundRefLines()
           };//do_calc
                     
 #if( USE_PRE_COMPUTED_BACKGROUND_LINE_TRANSPORT )
+          if( calc_index >= prelim_answer.size() )
+            prelim_answer.resize( calc_index + 1000 );
           do_calc();
 #else
           // We dont want to bog the thread pool down with ~2k jobs, so we'll batch things in
@@ -3281,7 +3491,7 @@ void RefLineInput::deSerialize( const rapidxml::xml_node<char> *base_node )
   
   node = base_node->first_node( "LineColor", 9 );
   if( node && node->value_size() )
-    try{ input.m_color = Wt::WColor( node->value() ); }catch(...){ }
+    input.m_color = ColorTheme::colorFromText( SpecUtils::xml_value_str(node) );  //no CSS/JS injection
   
   //node = base_node->first_node( "DisplayLines", 12 );
   //if( node && node->value_size() )
@@ -3388,10 +3598,10 @@ void RefLineInput::deSerialize( const rapidxml::xml_node<char> *base_node )
     
     if( node && node->value_size() )
     {
-      input.m_shielding_thickness = node->value();
       try
       {
         // Make sure a proper distance
+        input.m_shielding_thickness = PhysicalUnits::savedDistanceText( node->value() );
         PhysicalUnits::stringToDistance(input.m_shielding_thickness);
       }catch( std::exception &e )
       {
@@ -3524,7 +3734,7 @@ void RefLineInput::serialize( rapidxml::xml_node<char> *parent_node ) const
           try
           {
             const double duration = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( age_str, hl );
-            age_str = PhysicalUnits::printToBestTimeUnits( duration );
+            age_str = PhysicalUnits::printToBestTimeUnits( duration, PhysicalUnits::numDecimalsToKeepTime(duration) );
           }catch( std::exception &e )
           {
             cerr << "Error converting age ('" << age_str << "') to English time-span: " << e.what() << endl;
@@ -3725,11 +3935,9 @@ void RefLineInput::setShieldingAttFcn()
     return;
   }//if( m_shielding_name.empty() )
   
-  const std::shared_ptr<const MaterialDB> db = MaterialDB::instance();
-  if( !db )
-    throw runtime_error( "MaterialDB not available." );
-
-  const std::shared_ptr<const Material> material = db->material( m_shielding_name );
+  // `m_shielding_name` may be a chemical formula
+  const std::shared_ptr<const Material> material
+                  = MaterialDB::materialFromNameOrFormula( m_shielding_name, DecayDataBaseServer::database() );
   if( !material )
     throw runtime_error( "No material named '" + m_shielding_name + "' available." );
   const double thickness = PhysicalUnits::stringToDistance( m_shielding_thickness );
@@ -3743,7 +3951,43 @@ void RefLineInput::setShieldingAttFcn()
 }//void RefLineInput::setShieldingAttFcn()
 
 
-std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLineInput input )
+bool ReferenceLineInfo::is_custom_source( const std::string &label )
+{
+  if( !get_custom_nuc_mix(label) && !get_custom_src_lines(label) )
+    return false;
+
+  // The names of InterSpec's own sources are also how the other tools ask for them, so these keep their meaning
+  string name = label;
+  sanitize_label_str( name );
+  if( name == "background" )
+    return false;
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const nuc = db->nuclide( label );
+  const SandiaDecay::Element * const el = db->element( label );
+  if( (nuc && SpecUtils::iequals_ascii(nuc->symbol, name)) || (el && SpecUtils::iequals_ascii(el->symbol, name)) )
+    return false;
+
+  try
+  {
+    vector<ReactionGamma::ReactionPhotopeak> gammas;
+    const ReactionGamma * const rctn_db = ReactionGammaServer::database();
+    string rctn_name = rctn_db ? rctn_db->gammas( label, gammas ) : string();
+    sanitize_label_str( rctn_name );
+    if( rctn_name == name )
+      return false;
+  }catch( std::exception & )
+  {
+    // Not a reaction
+  }
+
+  return true;
+}//bool is_custom_source( const std::string &label )
+
+
+std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLineInput input,
+                                              const ReferenceLinePredef::NucMix * const mix,
+                                              const ReferenceLinePredef::CustomSrcLines * const custom_lines )
 {
   // The gamma or xray energy below which we wont show lines for.
   //  x-rays for nuclides were limited at above 10 keV, so we'll just impose this
@@ -3777,8 +4021,12 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
                                   || SpecUtils::icontains(input.m_input_txt, "("));
   
   
+  // The name of a custom source may have a nuclide, "background", etc. in it (e.g., "Ra226 ore")
+  const bool is_custom_src = (mix || custom_lines || is_custom_source( input.m_input_txt ));
+  
   double age = 0.0;
-  const SandiaDecay::Nuclide * const nuc = maybe_fission_rct ? nullptr
+  const SandiaDecay::Nuclide * const nuc = (maybe_fission_rct || is_custom_src)
+                                                             ? nullptr
                                                              : db->nuclide( input.m_input_txt );
   
   if( nuc )
@@ -3830,7 +4078,8 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   }//if( nuc )
   
   
-  const bool check_element = (!nuc && (input.m_input_txt.find_first_of( "0123456789" ) == string::npos));
+  const bool check_element = (!nuc && !is_custom_src
+                              && (input.m_input_txt.find_first_of( "0123456789" ) == string::npos));
   const SandiaDecay::Element * el = check_element ? db->element( input.m_input_txt ) : nullptr;
   if( !el && check_element
      && (SpecUtils::icontains(input.m_input_txt, "xray") || SpecUtils::icontains(input.m_input_txt, "x-ray")) )
@@ -3869,7 +4118,7 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   
   string reaction_txt; //CSV list of reactions - I think for our context, only ever a single reaction
   vector<ReactionGamma::ReactionPhotopeak> rctn_gammas;
-  if( !nuc && !el )
+  if( !nuc && !el && !is_custom_src )
   {
     const size_t open_paren = input.m_input_txt.find( "(" );
     const size_t close_paren = (open_paren == string::npos) ? string::npos
@@ -3905,7 +4154,7 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   
   
   vector<OtherRefLine> otherRefLinesToShow;
-  const bool is_background = (nuc || el || !rctn_gammas.empty())
+  const bool is_background = (nuc || el || !rctn_gammas.empty() || is_custom_src)
                                ? false
                                : SpecUtils::icontains( input.m_input_txt, "background" );
   if( is_background )
@@ -3923,7 +4172,7 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   }//if( is_background )
   
   bool is_custom_energy = false;
-  if( !nuc && !el && rctn_gammas.empty() && !is_background )
+  if( !nuc && !el && rctn_gammas.empty() && !is_background && !is_custom_src )
   {
     try
     {
@@ -3959,7 +4208,7 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   const ReferenceLinePredef::CustomSrcLines *src_lines = nullptr;
   if( !nuc && !el && rctn_gammas.empty() && !is_background && !is_custom_energy )
   {
-    nuc_mix = get_custom_nuc_mix( input.m_input_txt );
+    nuc_mix = (mix || custom_lines) ? mix : get_custom_nuc_mix( input.m_input_txt );
     if( nuc_mix )
     {
       if( input.m_age == "" )
@@ -3978,12 +4227,21 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
           answer_ptr->m_input = input;
           return answer_ptr;
         }//try /catch to get the age
+        
+        if( age < 0.0 )
+        {
+          const string old_age_str = input.m_age;
+          input.m_age = nuc_mix->m_default_age_str;
+          age = nuc_mix->m_default_age;
+          answer.m_input_warnings.push_back( "Changed age from '" + old_age_str + "', which is negative, to '"
+                                            + (input.m_age.empty() ? string("0 s") : input.m_age) + "'." );
+        }//if( age < 0.0 )
       }//if( input.m_age == "" ) / else
     }//if( nuc_mix )
     
     if( !nuc_mix )
     {
-      src_lines = get_custom_src_lines( input.m_input_txt );
+      src_lines = custom_lines ? custom_lines : get_custom_src_lines( input.m_input_txt );
       if( src_lines )
       {
         age = 0.0;
@@ -3999,7 +4257,7 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   FissionType fission_type = FissionType::Thermal;
   const SandiaDecay::Nuclide *fission_nuclide = nullptr;
   double fission_buildup_time = 0.0;
-  if( !nuc && !el && rctn_gammas.empty() && !is_background && !is_custom_energy
+  if( !nuc && !el && rctn_gammas.empty() && !is_background && !is_custom_energy && !nuc_mix && !src_lines
      && SpecUtils::icontains( input.m_input_txt, "Fission" ) )
   {
     if( !parse_fission_source_text( input.m_input_txt, fission_nuclide, fission_type, fission_buildup_time ) )
@@ -4015,7 +4273,7 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
     {
       cerr << "Failed to interpret buildup time in '" << input.m_input_txt << "', - using 1 day." << endl;
 
-      fission_buildup_time = 24*2600*PhysicalUnits::second;
+      fission_buildup_time = 24*3600*PhysicalUnits::second;
       input.m_input_txt = "Fission " + fission_nuclide->symbol + " ";
       switch( fission_type )
       {
@@ -4057,6 +4315,13 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
           answer_ptr->m_input = input;
           return answer_ptr;
         }//try /catch to get the age
+        
+        if( age < 0.0 )
+        {
+          answer.m_input_warnings.push_back( "Changed age from '" + input.m_age + "', which is negative, to '1 day'." );
+          input.m_age = "1 day";
+          age = 24.0*3600.0*PhysicalUnits::second;
+        }//if( age < 0.0 )
       }//if( input.m_age == "" ) / else
     }//if( fission_nuclide )
   }//if( not anything else so far - so try fission products )

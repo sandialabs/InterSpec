@@ -47,7 +47,7 @@
   <message id="ss-fixed">fixed </message> <!-- Note: trailing space is Nbsp character -->
   <message id="ss-generic">Generic</message>
   <message id="ss-consists-of-mass-frac">consist of (mass fraction, element)</message>
-  <message id="ss-err-invalid-material">{1} is not a valid material</message>
+  <message id="ss-err-invalid-material">{1} is not a valid material. Pick one from the list, or enter a formula with the mass fraction after each element, and optionally the density in g/cm3 at the end, e.g. C0.5H0.2Ni0.3 d=2.2; nuclides need quotes, e.g. 'U235'0.2'U238'0.8 d=18.95</message>
   <message id="ss-invalid-mat">invalid mat.</message>
   <message id="ss-tt-density">Click to edit the density of the material, in g/cm<sup>3</sup>; the value used in calculations is shown italic if it differs from the default of {1} g/cm<sup>3</sup>. Leave blank to restore the default.</message>
   <message id="ss-src-mass-frac-label">mass frac of {1}:</message>

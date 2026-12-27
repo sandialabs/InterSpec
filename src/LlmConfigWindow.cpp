@@ -36,6 +36,7 @@
 #include <functional>
 #include <string_view>
 
+#include <Wt/Utils.h>
 #include <Wt/WText.h>
 #include <Wt/WLabel.h>
 #include <Wt/WString.h>
@@ -55,12 +56,15 @@
 #include "SpecUtils/Filesystem.h"
 
 #include "InterSpec/AppUtils.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/SimpleDialog.h"
+#include "InterSpec/WarningWidget.h"
+#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmInterface.h"
 #include "InterSpec/LlmApiProtocol.h"
 #include "InterSpec/InterSpecServer.h"
@@ -353,6 +357,7 @@ void LlmConfigWindow::seedWorkingCopy()
     }catch( std::exception & )
     {
       // try next candidate
+      m_savedConfigUnreadable = true;
     }
   }//for( candidates )
 
@@ -1133,17 +1138,26 @@ void LlmConfigWindow::buildModelEditor( WContainerWidget *parent, const size_t p
     return edit;
   };
 
+  // If what was entered is not a number, the user is told, and `value` is kept.
+  const auto readTokenCount = []( WLineEdit *e, int &value ){
+    const string text = SpecUtils::trim_copy( e->text().toUTF8() );
+    int entered = 0;
+    if( text.empty() || (XmlUtils::parse_number( text, entered ) && (entered >= 0)) )
+      value = entered;
+    else
+      passMessage( WString::tr("lcw-bad-token-count").arg( Wt::Utils::htmlEncode(text) ), WarningWidget::WarningMsgHigh );
+    e->setText( WString::fromUTF8( value > 0 ? std::to_string(value) : string() ) );
+  };//readTokenCount
+
   makeNumField( WString::tr("lcw-max-tokens"), WString::tr("lcw-api-default"),
     (m.maxTokens > 0 ? std::to_string(m.maxTokens) : string()),
-    [this,pi,mi,clearDefaultsHint]( WLineEdit *e ){
+    [this,pi,mi,clearDefaultsHint,readTokenCount]( WLineEdit *e ){
       if( pi >= m_working.llmApi.providers.size() || mi >= m_working.llmApi.providers[pi].models.size() )
         return;
       clearDefaultsHint();
       ModelInfo &mm = m_working.llmApi.providers[pi].models[mi];
       const bool wasAnthroErr = (resolvedFormat(pi) == ApiFormat::Anthropic) && (mm.maxTokens <= 0);
-      string s = e->text().toUTF8(); SpecUtils::trim(s);
-      int v = 0;
-      mm.maxTokens = (!s.empty() && SpecUtils::parse_int(s.c_str(), s.size(), v) && v > 0) ? v : 0;
+      readTokenCount( e, mm.maxTokens );
       const bool nowAnthroErr = (resolvedFormat(pi) == ApiFormat::Anthropic) && (mm.maxTokens <= 0);
       updateValidation();
       refreshPreview();
@@ -1155,14 +1169,11 @@ void LlmConfigWindow::buildModelEditor( WContainerWidget *parent, const size_t p
 
   makeNumField( WString::tr("lcw-context-limit"), WString::tr("lcw-api-default"),
     (m.contextLengthLimit > 0 ? std::to_string(m.contextLengthLimit) : string()),
-    [this,pi,mi,clearDefaultsHint]( WLineEdit *e ){
+    [this,pi,mi,clearDefaultsHint,readTokenCount]( WLineEdit *e ){
       if( pi >= m_working.llmApi.providers.size() || mi >= m_working.llmApi.providers[pi].models.size() )
         return;
       clearDefaultsHint();
-      string s = e->text().toUTF8(); SpecUtils::trim(s);
-      int v = 0;
-      m_working.llmApi.providers[pi].models[mi].contextLengthLimit
-        = (!s.empty() && SpecUtils::parse_int(s.c_str(), s.size(), v) && v > 0) ? v : 0;
+      readTokenCount( e, m_working.llmApi.providers[pi].models[mi].contextLengthLimit );
       updateValidation();
       refreshPreview();
     } );
@@ -1172,12 +1183,16 @@ void LlmConfigWindow::buildModelEditor( WContainerWidget *parent, const size_t p
     [this,pi,mi]( WLineEdit *e ){
       if( pi >= m_working.llmApi.providers.size() || mi >= m_working.llmApi.providers[pi].models.size() )
         return;
-      string s = e->text().toUTF8(); SpecUtils::trim(s);
+      std::optional<double> &temperature = m_working.llmApi.providers[pi].models[mi].temperature;
+      const string text = SpecUtils::trim_copy( e->text().toUTF8() );
       double v = 0.0;
-      if( !s.empty() && SpecUtils::parse_double(s.c_str(), s.size(), v) )
-        m_working.llmApi.providers[pi].models[mi].temperature = std::min( 2.0, std::max(0.0, v) );
+      if( text.empty() )
+        temperature.reset();
+      else if( XmlUtils::parse_number( text, v ) )
+        temperature = std::min( 2.0, std::max(0.0, v) );
       else
-        m_working.llmApi.providers[pi].models[mi].temperature.reset();
+        passMessage( WString::tr("lcw-bad-temperature").arg( Wt::Utils::htmlEncode(text) ), WarningWidget::WarningMsgHigh );
+      e->setText( WString::fromUTF8( temperature.has_value() ? SpecUtils::printCompact(*temperature, 6) : string() ) );
       refreshPreview();
     } );
 
@@ -1963,15 +1978,17 @@ void LlmConfigWindow::handleAccept()
   if( m_writableDir.empty() || !m_saveBlockedReason.empty() )
     return;  // Accept is disabled when there is nowhere to save, or saving is not allowed.
 
-  // Import mode: the user opened a config file to install it.  Warn before clobbering any existing
-  //  config; there is nothing to preserve on the session side, so just save+apply on confirmation.
-  if( !m_importConfigPath.empty() )
+  // Import mode (the user opened a config file to install it), or the existing config could not be read.
+  //  Warn before clobbering any existing config; there is nothing to preserve on the session side, so
+  //  just save+apply on confirmation.
+  if( !m_importConfigPath.empty() || m_savedConfigUnreadable )
   {
     const string existing = SpecUtils::append_path( m_writableDir, "llm_config.xml" );
     if( SpecUtils::is_file(existing) )
     {
       SimpleDialog *dialog = SimpleDialog::make<SimpleDialog>( WString::tr("lcw-overwrite-title") );
-      WText *txt = dialog->contents()->addNew<WText>( WString::tr("lcw-overwrite-msg") );
+      WText *txt = dialog->contents()->addNew<WText>( WString::tr(
+                                      m_savedConfigUnreadable ? "lcw-overwrite-unreadable-msg" : "lcw-overwrite-msg" ) );
       txt->setTextFormat( Wt::TextFormat::XHTML );
 
       WPushButton *ok = dialog->addButton( WString::tr("lcw-overwrite-confirm"), WidgetUtils::ButtonRole::Affirm );
@@ -1982,7 +1999,7 @@ void LlmConfigWindow::handleAccept()
 
     doAccept( true );
     return;
-  }//if( import mode )
+  }//if( import mode, or the existing config could not be read )
 
   const bool hasConversation = m_hasConversation && m_hasConversation();
   if( !hasConversation )

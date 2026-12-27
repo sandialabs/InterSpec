@@ -31,6 +31,7 @@
 
 #include <map>
 #include <set>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,12 +40,16 @@
 #include <chrono>
 #include <sstream>
 #include <filesystem>
+#include <functional>
 
 #define BOOST_TEST_MODULE TestAppStateDb
 #include <boost/test/included/unit_test.hpp>
 
 #include <nlohmann/json.hpp>
 
+#include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WTabWidget.h>
 #include <Wt/WApplication.h>
 #include <Wt/Dbo/Dbo.h>
 #include <Wt/Test/WTestEnvironment.h>
@@ -68,7 +73,12 @@
 #include "InterSpec/UserLibrary.h"
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/UserStatePackage.h"
+#include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/UserLibraryPackage.h"
+#include "InterSpec/RowStretchTreeView.h"
+#include "InterSpec/IsotopeSearchByEnergy.h"
+#include "InterSpec/ReferencePhotopeakDisplay.h"
 
 using namespace std;
 
@@ -503,6 +513,15 @@ public:
     transaction.commit();
   }
 
+  /** Runs a statement from another database session, as another window of the user, or another program, would. */
+  static void executeInOtherSession( const string &sql )
+  {
+    DataBaseUtils::DbSession other;
+    DataBaseUtils::DbTransaction transaction( other );
+    other.session()->execute( sql );
+    transaction.commit();
+  }
+
   /** Adds a file to the file manager, and displays it as `type`. */
   shared_ptr<SpecMeas> show( const string &filename, const set<int> &samples,
                              const SpecUtils::SpectrumType type = SpecUtils::SpectrumType::Foreground )
@@ -628,6 +647,22 @@ public:
   {
     BOOST_REQUIRE_NO_THROW( m_interspec->loadStateFromDb( stateById( id ) ) );
   }
+
+  /** Lets the session run what worker threads post to it, until `done` (or the time is up); returns if done. */
+  bool run_posted( const std::function<bool()> &done, const int max_wait_ms )
+  {
+    for( int waited = 0; waited < max_wait_ms; waited += 50 )
+    {
+      m_lock.reset();
+      m_env->endRequest();
+      std::this_thread::sleep_for( std::chrono::milliseconds(50) );
+      m_env->startRequest();
+      m_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+      if( done() )
+        return true;
+    }
+    return false;
+  }//run_posted(...)
 
   /** Displays the file as foreground the same way the "Spectrum Files" tab does
    (see `CompactFileManager::handleFileChangeRequest`).
@@ -843,6 +878,51 @@ BOOST_FIXTURE_TEST_CASE( AutoSaveOnForegroundChange, StateFixture )
 }//AutoSaveOnForegroundChange
 
 
+// Changing only the peaks of the background or secondary file is work to save too
+BOOST_FIXTURE_TEST_CASE( AutoSaveOtherTypesPeaks, StateFixture )
+{
+  using SpecUtils::SpectrumType;
+  const shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
+  for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+  {
+    BOOST_TEST_CONTEXT( ((type == SpectrumType::Background) ? "Background" : "Secondary") )
+    {
+      show( "fore.n42", {1} );
+      const shared_ptr<SpecMeas> other = show( "other.n42", {1}, type );
+      const long long int state = storeAs( "Stored" );
+      BOOST_REQUIRE( !foreground()->modified() && !other->modified() );
+
+      PeakDef peak( 554.3, 1.0, 1000.0 );
+      peak.continuum()->setRange( 548.3, 560.3 );
+      pmodel->setPeaks( { make_shared<const PeakDef>( peak ) }, type );
+      BOOST_CHECK_EQUAL( other->peaks( set<int>{1} )->size(), 1 );
+      BOOST_CHECK_MESSAGE( other->modified(), "The file is not marked as modified after its peaks were set" );
+
+      m_interspec->saveStateAtForegroundChange( false );
+      const DbSnapshot snap = snapshot();
+      BOOST_CHECK_EQUAL( snap.children( state, UserState::kUserStateAutoSavedWork ).size(), 1 );
+      check_invariants( snap );
+
+      // The file being marked as modified, as it also is by a change of its energy calibration, has to be enough for saving
+      const long long int next_state = storeAs( "Stored again" );
+      BOOST_REQUIRE( !foreground()->modified() && !other->modified() );
+      other->setModified();
+      m_interspec->saveStateAtForegroundChange( false );
+      BOOST_CHECK_MESSAGE( snapshot().children( next_state, UserState::kUserStateAutoSavedWork ).size() == 1,
+                           "Not saved, although the file is marked as modified" );
+      m_interspec->resetCurrentAppStateDbId();
+
+      // What a double-click does when no peak is near
+      other->reset_modified();
+      m_interspec->addPeak( PeakDef( 776.5, 1.0, 1000.0 ), false, type );
+      BOOST_CHECK_EQUAL( other->peaks( set<int>{1} )->size(), 2 );
+      BOOST_CHECK_MESSAGE( other->modified(), "The file is not marked as modified after a peak was added" );
+      m_interspec->setSpectrum( nullptr, {}, type, {} );
+    }//BOOST_TEST_CONTEXT
+  }//for( const SpectrumType type : ... )
+}//AutoSaveOtherTypesPeaks
+
+
 // The generic spectrum saving (used when files are removed from memory, etc.) must never write
 //  to, or delete, a database entry that belongs to a state.
 BOOST_FIXTURE_TEST_CASE( HeaderSaveNeverAltersState, StateFixture )
@@ -998,6 +1078,252 @@ BOOST_FIXTURE_TEST_CASE( EndOfSessionStates, StateFixture )
   BOOST_CHECK_EQUAL( snap.children( state, UserState::kEndOfSessionTemp ).size(), 1 );
   check_invariants( snap );
 }//EndOfSessionStates
+
+
+// With the tool tabs hidden, the reference lines are shown for as long as their window is open.
+BOOST_FIXTURE_TEST_CASE( ReferenceLinesWithHiddenToolTabs, StateFixture )
+{
+  show( "fore.n42", {1} );
+  m_interspec->setToolTabsVisible( false );
+  const long long int noLines = storeAs( "No lines" );
+
+  m_interspec->showGammaLinesWindow();
+  BOOST_REQUIRE( m_interspec->referenceLinesWidget() );
+  m_interspec->referenceLinesWidget()->setNuclideAndAge( "Cs137", "" );
+  m_interspec->referenceLinesWidget()->persistCurentLines();
+  m_interspec->referenceLinesWidget()->setNuclideAndAge( "Co60", "" );
+  m_interspec->saveStateForEndOfSession();
+  const vector<StateRow> eos = snapshot().children( noLines, UserState::kEndOfSessionTemp );
+  BOOST_REQUIRE_EQUAL( eos.size(), 1 );
+  const long long int state = storeAs( "With lines" );
+
+  for( const long long int id : { eos.front().id, state } )
+  {
+    m_interspec->closeGammaLinesWindow();
+    BOOST_REQUIRE( !m_interspec->referenceLinesWidget() );
+
+    load( id );
+    BOOST_CHECK( !m_interspec->toolTabsVisible() );
+    ReferencePhotopeakDisplay * const lines = m_interspec->referenceLinesWidget();
+    BOOST_REQUIRE( lines );
+    BOOST_CHECK_EQUAL( lines->currentlyShowingNuclide().m_input.m_input_txt, "Co60" );
+    BOOST_REQUIRE_EQUAL( lines->persistedNuclides().size(), 1 );
+    BOOST_CHECK_EQUAL( lines->persistedNuclides().front().m_input.m_input_txt, "Cs137" );
+  }
+
+  // No window is opened for a state without lines
+  m_interspec->closeGammaLinesWindow();
+  load( noLines );
+  BOOST_CHECK( !m_interspec->referenceLinesWidget() );
+}//ReferenceLinesWithHiddenToolTabs
+
+
+namespace
+{
+/** To get at the protected parts of the Nuclide Search tool. */
+struct NuclideSearch : public IsotopeSearchByEnergy
+{
+  static double minHalfLife( IsotopeSearchByEnergy *tool ){ return tool->*(&NuclideSearch::m_minHl); }
+  static double minBranchRatio( IsotopeSearchByEnergy *tool ){ return tool->*(&NuclideSearch::m_minRelativeBr); }
+  static string halfLifeText( IsotopeSearchByEnergy *tool ){ return (tool->*(&NuclideSearch::m_minHalfLife))->text().toUTF8(); }
+  static int category( IsotopeSearchByEnergy *tool ){ return (tool->*(&NuclideSearch::m_search_category_select))->currentIndex(); }
+  static RowStretchTreeView *results( IsotopeSearchByEnergy *tool ){ return tool->*(&NuclideSearch::m_results); }
+  /** What the first time the tool is rendered does. */
+  static void initCategories( IsotopeSearchByEnergy *tool ){ (tool->*(&NuclideSearch::initFilterTypes))(); }
+};//struct NuclideSearch
+
+
+/** To show the Nuclide Search, or another, tool tab. */
+struct ToolTabs : public InterSpec
+{
+  static void showNuclideSearch( InterSpec *viewer )
+  {
+    (viewer->*(&ToolTabs::m_toolsTabs))->setCurrentWidget( viewer->*(&ToolTabs::m_nuclideSearchContainer) );
+  }
+  static void showPeaks( InterSpec *viewer ){ (viewer->*(&ToolTabs::m_toolsTabs))->setCurrentIndex( 0 ); }
+  static bool nuclideSearchShowing( InterSpec *viewer )
+  {
+    return ((viewer->*(&ToolTabs::m_toolsTabs))->currentWidget() == viewer->*(&ToolTabs::m_nuclideSearchContainer));
+  }
+};//struct ToolTabs
+
+
+string nuclide_search_xml( const string &min_br, const string &min_hl, const int category, const vector<double> &energies )
+{
+  string xml = "<IsotopeSearchByEnergy version=\"0\"><MinBranchRatio>" + min_br + "</MinBranchRatio><MinHalfLife>"
+               + min_hl + "</MinHalfLife><NextSearchEnergy>0</NextSearchEnergy><CategoryIndex>"
+               + std::to_string(category) + "</CategoryIndex><SearchEnergies>";
+  for( const double energy : energies )
+    xml += "<SearchEnergy><Energy>" + std::to_string(energy) + "</Energy><Window>5</Window></SearchEnergy>";
+  return xml + "</SearchEnergies></IsotopeSearchByEnergy>";
+}//nuclide_search_xml(...)
+}//namespace
+
+
+// The category and limits of the Nuclide Search tool are restored when InterSpec is started again.
+BOOST_FIXTURE_TEST_CASE( NuclideSearchAfterRestart, StateFixture )
+{
+  show( "fore.n42", {1} );
+  UserPreferences::setPreferenceValue<bool>( "LoadPrevStateOnStart", true, m_interspec );
+
+  const int medical = 5;
+  BOOST_REQUIRE_EQUAL( m_interspec->nuclideSearch()->search_categories().at( medical ).key(),
+                       IsotopeSearchByEnergy::sm_medical_category_key );
+  string xml = nuclide_search_xml( "0.1", "10 d", medical, { 661.66 } );
+  m_interspec->nuclideSearch()->deSerialize( xml, false );
+  m_interspec->saveStateForEndOfSession();
+
+  // Start again
+  const string app_root = SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) );
+  m_lock.reset();
+  m_env.reset();
+  m_env.reset( new Wt::Test::WTestEnvironment( "", "", Wt::EntryPointType::Application ) );
+  m_env->setAppRoot( app_root );
+  m_app = new InterSpecApp( *m_env );
+  m_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+  m_interspec = m_app->viewer();
+  BOOST_REQUIRE( m_interspec && foreground() );
+  IsotopeSearchByEnergy * const search = m_interspec->nuclideSearch();
+  BOOST_REQUIRE( search );
+  NuclideSearch::initCategories( search );
+
+  BOOST_REQUIRE_EQUAL( search->searches().size(), 1 );
+  BOOST_CHECK_CLOSE( search->searches()[0]->energy(), 661.66, 1.0E-4 );
+  BOOST_CHECK_EQUAL( NuclideSearch::category( search ), medical );
+  BOOST_CHECK_EQUAL( NuclideSearch::halfLifeText( search ), "10 d" );
+  BOOST_CHECK_CLOSE( NuclideSearch::minHalfLife( search ), 10.0*PhysicalUnits::day, 1.0E-4 );
+  BOOST_CHECK_CLOSE( NuclideSearch::minBranchRatio( search ), 0.1, 1.0E-4 );
+
+  // The results come once the tool is shown
+  const shared_ptr<Wt::WAbstractItemModel> results = NuclideSearch::results( search )->model();
+  BOOST_CHECK_EQUAL( results->rowCount(), 0 );
+  ToolTabs::showNuclideSearch( m_interspec );
+  BOOST_CHECK( run_posted( [&results](){ return (results->rowCount() > 0); }, 60000 ) );
+  UserPreferences::setPreferenceValue<bool>( "LoadPrevStateOnStart", false, m_interspec );
+}//NuclideSearchAfterRestart
+
+
+// The Nuclide Search tool searches with the limits of the state loaded, and shows nothing of the previous search.
+BOOST_FIXTURE_TEST_CASE( NuclideSearchState, StateFixture )
+{
+  show( "fore.n42", {1} );
+  IsotopeSearchByEnergy * const search = m_interspec->nuclideSearch();
+  ReferencePhotopeakDisplay * const lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( search && lines );
+  search->search_categories();
+  const shared_ptr<Wt::WAbstractItemModel> results = NuclideSearch::results( search )->model();
+
+  const auto search_and_select = [&](){
+    string xml = nuclide_search_xml( "0", "6000 s", 0, { 661.66 } );
+    search->deSerialize( xml, true );
+    BOOST_REQUIRE( run_posted( [&results](){ return (results->rowCount() > 0); }, 60000 ) );
+    NuclideSearch::results( search )->setSelectedIndexes( { results->index(0, 0) } );
+    BOOST_REQUIRE( lines->currentlyShowingNuclide().m_validity == ReferenceLineInfo::InputValidity::Valid );
+  };
+
+  // The limits are the ones displayed; if they are not valid, the defaults of the category are used and displayed
+  string xml = nuclide_search_xml( "0.1", "10 d", 0, { 661.66 } );
+  search->deSerialize( xml, true );
+  BOOST_CHECK_CLOSE( NuclideSearch::minHalfLife( search ), 10.0*PhysicalUnits::day, 1.0E-4 );
+  BOOST_CHECK_CLOSE( NuclideSearch::minBranchRatio( search ), 0.1, 1.0E-4 );
+  xml = nuclide_search_xml( "0", "10 jours", 0, { 661.66 } );
+  search->deSerialize( xml, true );
+  BOOST_CHECK_CLOSE( NuclideSearch::minHalfLife( search ), 6000.0*PhysicalUnits::second, 1.0E-4 );
+  BOOST_CHECK_EQUAL( NuclideSearch::halfLifeText( search ), "100.0 m" );
+
+  // Load states without an energy, and with another energy, while the tool is, and isnt, showing
+  for( const bool showing : { true, false } )
+  {
+    search_and_select();
+    xml = nuclide_search_xml( "0", "6000 s", 0, {} );
+    search->deSerialize( xml, showing );
+    BOOST_REQUIRE_EQUAL( search->searches().size(), 1 );
+    BOOST_CHECK_EQUAL( search->searches()[0]->energy(), 0.0 );
+    BOOST_CHECK_EQUAL( search->searches()[0]->window(), 10.0 );
+    BOOST_CHECK( !run_posted( [&results](){ return (results->rowCount() > 0); }, 1000 ) );
+    // Any reference lines are restored before the search is
+    BOOST_CHECK( lines->currentlyShowingNuclide().m_validity == ReferenceLineInfo::InputValidity::Valid );
+  }//for( const bool showing : { true, false } )
+
+  // A search with two energies, whose results arrive only after a state was loaded
+  search_and_select();
+  xml = nuclide_search_xml( "0", "6000 s", 0, { 1173.23, 1332.49 } );
+  search->deSerialize( xml, true );
+  xml = nuclide_search_xml( "0", "6000 s", 0, { 59.54 } );
+  search->deSerialize( xml, false );
+  BOOST_CHECK( !run_posted( [&results](){ return (results->rowCount() > 0); }, 3000 ) );
+  BOOST_REQUIRE_EQUAL( search->searches().size(), 1 );
+  BOOST_CHECK_CLOSE( search->searches()[0]->energy(), 59.54, 1.0E-4 );
+}//NuclideSearchState
+
+
+// A state holds what was searched for, but not the results, so these are searched for again once the tool shows.
+BOOST_FIXTURE_TEST_CASE( NuclideSearchResultsAfterLoad, StateFixture )
+{
+  show( "fore.n42", {1} );
+  IsotopeSearchByEnergy * const search = m_interspec->nuclideSearch();
+  ReferencePhotopeakDisplay * const lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( search && lines );
+  search->search_categories();
+  const shared_ptr<Wt::WAbstractItemModel> results = NuclideSearch::results( search )->model();
+  const auto have_results = [&results](){ return (results->rowCount() > 0); };
+  const auto lines_txt = [lines]() -> string {
+    const ReferenceLineInfo &info = lines->currentlyShowingNuclide();
+    return (info.m_validity == ReferenceLineInfo::InputValidity::Valid) ? info.m_input.m_input_txt : string();
+  };
+
+  // Search, and select a result
+  ToolTabs::showNuclideSearch( m_interspec );
+  BOOST_REQUIRE( ToolTabs::nuclideSearchShowing( m_interspec ) );
+  search->searches().at( 0 )->setWindow( 5.0 );
+  search->setNextSearchEnergy( 661.66 );
+  BOOST_REQUIRE( run_posted( have_results, 60000 ) );
+  const int nresults = results->rowCount();
+  NuclideSearch::results( search )->setSelectedIndexes( { results->index(0, 0) } );
+  const string selected = lines_txt();
+  BOOST_REQUIRE( !selected.empty() );
+
+  const long long int showing = storeAs( "Search showing" );
+  ToolTabs::showPeaks( m_interspec );
+  BOOST_REQUIRE( !ToolTabs::nuclideSearchShowing( m_interspec ) );
+  const long long int notShowing = storeAs( "Search not showing" );
+
+  // Load each, over its own results, and over the ones of another search
+  for( const long long int id : { notShowing, showing } )
+  {
+    for( const bool other_search : { false, true } )
+    {
+      if( other_search )
+      {
+        ToolTabs::showNuclideSearch( m_interspec );
+        search->setNextSearchEnergy( 1332.49 );
+        BOOST_REQUIRE( run_posted( [&](){ return have_results() && (results->rowCount() != nresults); }, 60000 ) );
+        BOOST_CHECK_EQUAL( lines_txt(), "" ); //they were of the previous search
+      }
+
+      load( id );
+      BOOST_CHECK_EQUAL( ToolTabs::nuclideSearchShowing( m_interspec ), (id == showing) );
+      ToolTabs::showNuclideSearch( m_interspec );
+      BOOST_REQUIRE_EQUAL( search->searches().size(), 1 );
+      BOOST_CHECK_CLOSE( search->searches()[0]->energy(), 661.66, 1.0E-4 );
+      BOOST_CHECK( run_posted( have_results, 60000 ) );
+      BOOST_CHECK_EQUAL( results->rowCount(), nresults );
+      BOOST_CHECK_EQUAL( lines_txt(), selected );
+    }//for( const bool other_search : { false, true } )
+  }//for( const long long int id : { notShowing, showing } )
+
+  // States saved on a phone dont say which tab was showing, so the one showing now stays
+  Wt::Dbo::ptr<UserState> state = stateById( notShowing );
+  {
+    DataBaseUtils::DbTransaction transaction( *m_interspec->sql() );
+    state.modify()->currentTab = UserState::kNoTabs;
+    transaction.commit();
+  }
+  load( notShowing );
+  BOOST_CHECK( ToolTabs::nuclideSearchShowing( m_interspec ) );
+  BOOST_CHECK( run_posted( have_results, 60000 ) );
+  BOOST_CHECK_EQUAL( lines_txt(), selected );
+}//NuclideSearchResultsAfterLoad
 
 
 // If the connected state is deleted (e.g., from another window), saving work must still work, and
@@ -2594,8 +2920,9 @@ BOOST_FIXTURE_TEST_CASE( StatePackageThroughUserLibrary, StateFixture )
     const UserStatePackage::StateInfo info = UserStatePackage::readStateFolder( item.found.path, true );
     UserStatePackage::importStates( { info }, dbsession, user_id, "test-session" );
 
+    const string item_path = item.found.path;  //`removeDatabaseItems(...)` replaces the list `item` is in
     BOOST_CHECK( !UserLibraryPackage::removeDatabaseItems( *insp ) );  //nothing else to install
-    BOOST_CHECK( !SpecUtils::is_directory( item.found.path ) );
+    BOOST_CHECK( !SpecUtils::is_directory( item_path ) );
     UserLibraryPackage::discard( *insp );
     BOOST_CHECK( UserLibrary::installedPackages().empty() );
     BOOST_CHECK( UserLibrary::items( UserStatePackage::TypeId, true ).empty() );
@@ -3135,6 +3462,260 @@ BOOST_FIXTURE_TEST_CASE( UnstoredSpectrumAwkwardNamesAndFields, StateFixture )
 }//UnstoredSpectrumAwkwardNamesAndFields
 
 
+// A spectrum file without a measurement time comes back from a package without one - also when it was stored, or
+//  exported, by an earlier version, which took the missing time to be the start of 1970.
+BOOST_FIXTURE_TEST_CASE( UndatedSpectrumExportImport, StateFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_file( "undated.n42" );
+  for( const shared_ptr<const SpecUtils::Measurement> &m : meas->measurements() )
+    meas->set_start_time( SpecUtils::time_point_t{}, m );
+
+  const shared_ptr<SpectraFileHeader> header = m_manager->addFile( meas->filename(), meas );
+  BOOST_REQUIRE( header );
+  BOOST_CHECK( !header->spectrumTime().isValid() );
+  header->saveToDatabase( meas );
+  BOOST_REQUIRE( header->dbEntry() );
+  const long long int id = header->dbEntry().id();
+  const long long user_id = m_interspec->user().id();
+
+  for( const string stored_by : { "this version", "an earlier version", "an earlier version, and exported by it" } )
+  {
+    BOOST_TEST_CONTEXT( "Stored by " << stored_by )
+    {
+      if( stored_by != "this version" )
+      {
+        std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+        DataBaseUtils::DbTransaction transaction( *sql );
+        Wt::Dbo::ptr<UserFileInDb> entry = sql->session()->find<UserFileInDb>().where( "id = ?" ).bind( id ).resultValue();
+        BOOST_REQUIRE( entry );
+        entry.modify()->measurementsStartTime = Wt::WDateTime::fromTime_t( 0 );
+        transaction.commit();
+      }
+
+      DataBaseUtils::DbSession dbsession;
+      std::ostringstream zip;
+      BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, {}, { id }, zip ) );
+      const string dir = unzip_to_temp( zip.str(), "undated" );
+      const UserLibrary::Manifest manifest
+                    = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+      BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+      const string folder = SpecUtils::append_path( dir, manifest.items[0].path );
+
+      if( stored_by == "an earlier version, and exported by it" )
+      {
+        const string xml_path = SpecUtils::append_path( folder, UserStatePackage::SpectrumFileName );
+        const string no_time = "<MeasurementsStartTime/>";
+        string xml = read_text_file( xml_path );
+        const size_t pos = xml.find( no_time );
+        BOOST_REQUIRE( pos != string::npos );
+        xml.replace( pos, no_time.size(), "<MeasurementsStartTime>not-a-date-timeZ</MeasurementsStartTime>" );
+        write_text_file( xml_path, xml );
+      }
+
+      UserStatePackage::SpectrumFile file;
+      BOOST_CHECK_NO_THROW( file = UserStatePackage::readSpectrumFolder( folder, true ) );
+      BOOST_CHECK_EQUAL( file.info.filename, "undated.n42" );
+      BOOST_CHECK( !file.info.measurementsStartTime.isValid() );
+      std::filesystem::remove_all( dir );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over who stored it )
+}//UndatedSpectrumExportImport
+
+
+// A spectrum file that is no longer in memory is stored from its temporary file; if that fails, what is already stored
+//  is kept.
+BOOST_FIXTURE_TEST_CASE( SaveFromTempFile, StateFixture )
+{
+  const shared_ptr<SpectraFileHeader> header = open( "temp.n42" );
+  header->saveToDatabase( header->measurementIfInMemory() );
+  BOOST_REQUIRE( header->dbEntry() );
+  const long long int id = header->dbEntry().id();
+
+  {
+    shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+    BOOST_REQUIRE( meas );
+    meas->add_remark( "Changed since stored" );
+    m_manager->removeFromSpectrumInfoCache( meas, false );
+    const weak_ptr<SpecMeas> weak = meas;
+    meas.reset();
+    for( int i = 0; (i < 5000) && !weak.expired(); ++i )
+      std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+    BOOST_REQUIRE( weak.expired() && !header->measurementIfInMemory() );
+  }
+  BOOST_REQUIRE( SpecUtils::is_file( header->m_fileSystemLocation ) );
+
+  const auto has_change = []( const FileRow &row ) -> bool {
+    return string( begin(row.data), end(row.data) ).find( "Changed since stored" ) != string::npos;
+  };
+
+  const DbSnapshot before = snapshot();
+  BOOST_REQUIRE( before.files.count( id ) );
+  BOOST_CHECK( !has_change( before.files.at( id ) ) );
+
+  BOOST_REQUIRE_NO_THROW( header->saveToDatabaseFromTempFile() );
+  const DbSnapshot saved = snapshot();
+  BOOST_CHECK_EQUAL( saved.files.size(), before.files.size() );
+  BOOST_REQUIRE( saved.files.count( id ) );
+  BOOST_CHECK( has_change( saved.files.at( id ) ) );
+
+  // Another window of the user changes the stored copy after this one has read it; the error is handled, and the user is told
+  Wt::Dbo::ptr<UserFileInDbData> as_read;
+  {
+    DataBaseUtils::DbTransaction transaction( *m_interspec->sql() );
+    as_read = header->dbEntry()->filedata.front();
+    BOOST_REQUIRE( as_read && !as_read->fileData.empty() );
+    transaction.commit();
+  }
+  executeInOtherSession( "UPDATE UserFileInDbData SET FileData = X'00', version = version + 1"
+                         " WHERE UserFileInDb_id = " + std::to_string( id ) );
+  BOOST_REQUIRE( !has_change( snapshot().files.at( id ) ) );
+  header->saveToDatabaseFromTempFileWorker();
+  BOOST_CHECK_NO_THROW( touchAppSession() );
+  BOOST_CHECK( has_change( snapshot().files.at( id ) ) );
+
+  // A temporary file that can not be read
+  BOOST_REQUIRE( SpecUtils::remove_file( header->m_fileSystemLocation ) );
+  BOOST_CHECK_THROW( header->saveToDatabaseFromTempFile(), std::exception );
+  const DbSnapshot failed = snapshot();
+  BOOST_CHECK_EQUAL( failed.files.size(), saved.files.size() );
+  BOOST_REQUIRE( failed.files.count( id ) );
+  BOOST_CHECK( failed.files.at( id ).data == saved.files.at( id ).data );
+}//SaveFromTempFile
+
+
+// If the stored copy of a spectrum in memory can not be updated, the copy that was stored before is kept, and the session can
+//  go on using the database.
+BOOST_FIXTURE_TEST_CASE( FailedUpdateKeepsStoredCopy, StateFixture )
+{
+  const shared_ptr<SpectraFileHeader> header = open( "update.n42" );
+  const shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+  BOOST_REQUIRE( meas );
+  BOOST_REQUIRE_NO_THROW( header->saveToDatabase( meas ) );
+  BOOST_REQUIRE( header->dbEntry() );
+  const long long int id = header->dbEntry().id();
+  const DbSnapshot before = snapshot();
+  BOOST_REQUIRE( before.files.count( id ) );
+
+  meas->add_remark( "Changed since stored" );
+  BOOST_REQUIRE( meas->modified() );
+  executeInOtherSession( "CREATE TRIGGER NoUpdates BEFORE UPDATE ON UserFileInDbData BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+  BOOST_CHECK_THROW( header->saveToDatabase( meas ), std::exception );
+  executeInOtherSession( "DROP TRIGGER NoUpdates" );
+
+  DbSnapshot snap = snapshot();
+  BOOST_CHECK_EQUAL( snap.files.size(), before.files.size() );
+  BOOST_REQUIRE_MESSAGE( snap.files.count( id ), "The copy stored before was deleted" );
+  BOOST_CHECK( snap.files.at( id ).data == before.files.at( id ).data );
+  BOOST_CHECK( meas->modified() );  //still to be stored
+
+  // The next times the database is used, e.g. for a preference, or a state
+  BOOST_CHECK_NO_THROW( touchAppSession() );
+  BOOST_CHECK_NO_THROW( touchAppSession() );
+  BOOST_CHECK_NO_THROW( header->saveToDatabase( meas ) );
+  snap = snapshot();
+  BOOST_CHECK_EQUAL( snap.files.size(), before.files.size() );
+  BOOST_REQUIRE_MESSAGE( snap.files.count( id ), "The copy stored before was deleted after all" );
+  const vector<unsigned char> &data = snap.files.at( id ).data;
+  BOOST_CHECK( string( begin(data), end(data) ).find( "Changed since stored" ) != string::npos );
+
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  m_interspec->finishStoreStateInDb( "After failure", "", Wt::Dbo::ptr<UserState>() );
+  BOOST_CHECK_MESSAGE( link() >= 0, "Could not store a state afterwards" );
+}//FailedUpdateKeepsStoredCopy
+
+
+// After the stored copy could not be updated, the same file can be opened again (which looks at the stored entry).
+BOOST_FIXTURE_TEST_CASE( OpenAgainAfterFailedUpdate, StateFixture )
+{
+  const shared_ptr<SpectraFileHeader> header = open( "again.n42" );
+  const shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+  BOOST_REQUIRE( meas );
+  BOOST_REQUIRE_NO_THROW( header->saveToDatabase( meas ) );
+
+  meas->add_remark( "Changed since stored" );
+  executeInOtherSession( "CREATE TRIGGER NoUpdates BEFORE UPDATE ON UserFileInDbData"
+                         " BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+  BOOST_CHECK_THROW( header->saveToDatabase( meas ), std::exception );
+  executeInOtherSession( "DROP TRIGGER NoUpdates" );
+  BOOST_REQUIRE( header->dbEntry() );
+
+  const shared_ptr<SpecMeas> same = make_file( "again.n42" );
+  const int row = m_manager->model()->rowCount();
+  m_manager->addFile( same->filename(), same );
+  BOOST_CHECK_NO_THROW( m_manager->displayFile( row, same, SpecUtils::SpectrumType::Foreground, true, false,
+                                                SpecMeasManager::VariantChecksToDo::None ) );
+  BOOST_CHECK( foreground() );
+}//OpenAgainAfterFailedUpdate
+
+
+// A file that could not be stored the first time, e.g., as the database was locked, can be the next time.
+BOOST_FIXTURE_TEST_CASE( StoreAfterFailedFirstStore, StateFixture )
+{
+  for( const string table : { "UserFileInDb", "UserFileInDbData" } )
+  {
+    BOOST_TEST_CONTEXT( "Can not write to " << table )
+    {
+      const shared_ptr<SpectraFileHeader> header = open( "first_" + table + ".n42" );
+      const shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+      BOOST_REQUIRE( meas );
+      const size_t num_before = snapshot().files.size();
+
+      executeInOtherSession( "CREATE TRIGGER NoInserts BEFORE INSERT ON " + table
+                             + " BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+      BOOST_CHECK_THROW( header->saveToDatabase( meas ), std::exception );
+      executeInOtherSession( "DROP TRIGGER NoInserts" );
+
+      BOOST_CHECK_NO_THROW( header->saveToDatabase( meas ) );
+      BOOST_CHECK( header->dbEntry() );
+      BOOST_CHECK_NO_THROW( touchAppSession() );
+      BOOST_CHECK_EQUAL( snapshot().files.size(), num_before + 1 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over tables )
+}//StoreAfterFailedFirstStore
+
+
+// Another window of the user has changed the stored copy of the same file; the work of this one is still stored, and it can go
+//  on using the database.
+BOOST_FIXTURE_TEST_CASE( StoredCopyChangedByOtherWindow, StateFixture )
+{
+  const shared_ptr<SpectraFileHeader> header = open( "two_windows.n42" );
+  const shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+  BOOST_REQUIRE( meas );
+  BOOST_REQUIRE_NO_THROW( header->saveToDatabase( meas ) );
+  BOOST_REQUIRE( header->dbEntry() );
+  const long long int id = header->dbEntry().id();
+
+  {
+    DataBaseUtils::DbSession other;
+    DataBaseUtils::DbTransaction transaction( other );
+    Wt::Dbo::ptr<UserFileInDb> entry = other.session()->find<UserFileInDb>().where( "id = ?" ).bind( id ).resultValue();
+    BOOST_REQUIRE( entry && (entry->filedata.size() == 1) );
+    Wt::Dbo::ptr<UserFileInDbData> data = entry->filedata.front();
+    UserFileInDbData copy = *data;
+    copy.setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat );
+    (*data.modify()) = copy;
+    entry.modify()->serializeTime = Wt::WDateTime::currentDateTime();
+    transaction.commit();
+  }
+
+  meas->add_remark( "Changed since stored" );
+  SpectraFileHeader::saveToDatabaseWorker( meas, header );  //handles the errors, and tells the user
+  BOOST_CHECK_NO_THROW( touchAppSession() );
+
+  bool stored = false;
+  for( const auto &id_file : snapshot().files )
+  {
+    const vector<unsigned char> &data = id_file.second.data;
+    stored = stored || (string( begin(data), end(data) ).find( "Changed since stored" ) != string::npos);
+  }
+  BOOST_CHECK_MESSAGE( stored, "The work of this window was not stored" );
+
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  m_interspec->finishStoreStateInDb( "After conflict", "", Wt::Dbo::ptr<UserState>() );
+  BOOST_CHECK_MESSAGE( link() >= 0, "Could not store a state afterwards" );
+}//StoredCopyChangedByOtherWindow
+
+
 // A package with a saved state and a spectrum file that is not part of one goes through the package importer:
 //  both are items for the database, and bad spectrum folders are refused.
 BOOST_FIXTURE_TEST_CASE( StatesAndUnstoredSpectraThroughUserLibrary, StateFixture )
@@ -3482,6 +4063,15 @@ BOOST_AUTO_TEST_CASE( StateXmlReferencesAndChildren )
   for( int i = 0; i < 100000; ++i )
     deep += "<a>";
   BOOST_CHECK_THROW( UserStatePackage::fromStateXml( deep ), std::runtime_error );
+
+  // The check for that takes no more than an instant, even if there are many tags, and only the last is closed.
+  string unclosed = "<InterSpecSavedState version=\"1\">";
+  for( int i = 0; i < 1000000; ++i )
+    unclosed += "<a ";
+  unclosed += "/>";
+  const std::clock_t start = std::clock();
+  BOOST_CHECK_THROW( UserStatePackage::fromStateXml( unclosed ), std::runtime_error );
+  BOOST_CHECK_LT( double(std::clock() - start) / CLOCKS_PER_SEC, 5.0 );
 }//StateXmlReferencesAndChildren
 
 #else

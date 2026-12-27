@@ -61,6 +61,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/InterSpecUser.h"
@@ -103,6 +104,30 @@ double distance_of_input_text( const WLineEdit *edit )
   
   return 0.0;
 }//distance_of_input_text(...)
+
+
+/** If the text is a distance; false if it is blank, or the user has not finished entering it. */
+bool is_valid_distance( const WLineEdit *edit )
+{
+  try
+  {
+    distance_of_input_text( edit );
+    return true;
+  }catch( std::exception & )
+  {
+  }
+  
+  return false;
+}//is_valid_distance(...)
+
+
+/** If the text is blank, or a distance of zero; text that is not understood is neither. */
+bool is_blank_or_zero_distance( const WLineEdit *edit )
+{
+  if( SpecUtils::trim_copy( edit->text().toUTF8() ).empty() )
+    return true;
+  return (is_valid_distance( edit ) && (distance_of_input_text( edit ) <= 0.0));
+}//is_blank_or_zero_distance(...)
 }//namespace
 
 
@@ -502,7 +527,7 @@ public:
           break;
         
         case TraceActivityType::ExponentialDistribution:
-          m_currentTotalActivity = m_currentDisplayActivity * m_parent->inSituSurfaceArea();
+          m_currentTotalActivity = m_currentDisplayActivity * (m_parent->inSituSurfaceArea() / PhysicalUnits::m2);
           break;
           
         case TraceActivityType::NumTraceActivityType:
@@ -1217,7 +1242,7 @@ public:
     m_isoSelect->clear();
     m_isoSelect->addItem( WString::tr("ss-select-option") );
     
-    int indexToSelect = -1, numNucAdded = 0;
+    int indexToSelect = -1;
     for( int index = 0; index < numNucs; ++index )
     {
       const SandiaDecay::Nuclide *nuc = model->nuclide( index );
@@ -1232,7 +1257,7 @@ public:
       
       if( nuc == currentNuc )
       {
-        indexToSelect = index + 1;
+        indexToSelect = m_isoSelect->count();  //Not `index`, as self-attenuating sources are left out
       }else
       {
         // Next line checks for self-attenuating source - should we extend to trace sources? If we
@@ -1241,7 +1266,6 @@ public:
           continue;
       }
       
-      numNucAdded += 1;
       m_isoSelect->addItem( nuc->symbol );
     }//for( int index = 0; index < numNucs; ++index )
     
@@ -1860,22 +1884,22 @@ bool ShieldingSelect::isNoShielding()
   switch( m_geometry )
   {
     case GammaInteractionCalc::GeometryType::Spherical:
-      if( m_thicknessEdit->text().empty() || (thickness() <= 0.0) )
+      if( is_blank_or_zero_distance( m_thicknessEdit ) )
         return true;
       break;
       
     case GammaInteractionCalc::GeometryType::CylinderEndOn:
-      if( m_cylLengthEdit->text().empty() || (cylindricalLengthThickness() <= 0.0) )
+      if( is_blank_or_zero_distance( m_cylLengthEdit ) )
         return true;
       break;
       
     case GammaInteractionCalc::GeometryType::CylinderSideOn:
-      if( m_cylRadiusEdit->text().empty() || (cylindricalRadiusThickness() <= 0.0) )
+      if( is_blank_or_zero_distance( m_cylRadiusEdit ) )
         return true;
       break;
       
     case GammaInteractionCalc::GeometryType::Rectangular:
-      if( m_rectDepthEdit->text().empty() || (rectangularDepthThickness() <= 0.0) )
+      if( is_blank_or_zero_distance( m_rectDepthEdit ) )
         return true;
       break;
       
@@ -3619,16 +3643,21 @@ void ShieldingSelect::isotopeCheckedCallback( const SandiaDecay::Nuclide *nuc )
 {
   checkAndUpdateMassFractionCanFit();
   
-  // Make sure sum of source isotopes are not above 1.0;
+  // Make sure sum of source isotopes of this element are not above 1.0 (mass fractions are of the
+  //  element, so the sources of the materials other elements dont matter)
   if( nuc )
   {
     SourceCheckbox *this_src_cb = nullptr;
     double other_nuc_sum = 0.0;
     
     const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
+    const SandiaDecay::Element * const element = db->element( nuc->atomicNumber );
     
     for( const ElementToNuclideMap::value_type &elDiv : m_sourceIsotopes )
     {
+      if( elDiv.first != element )
+        continue;
+
       for( WWidget *child : elDiv.second->children() )
       {
         SourceCheckbox *cb = dynamic_cast<SourceCheckbox *>( child );
@@ -3657,6 +3686,9 @@ void ShieldingSelect::isotopeCheckedCallback( const SandiaDecay::Nuclide *nuc )
         
         for( const ElementToNuclideMap::value_type &elDiv : m_sourceIsotopes )
         {
+          if( elDiv.first != element )
+            continue;
+
           for( WWidget *child : elDiv.second->children() )
           {
             SourceCheckbox *cb = dynamic_cast<SourceCheckbox *>( child );
@@ -4035,7 +4067,7 @@ double ShieldingSelect::nuclidesMassFractionInElementOfMaterial( const SandiaDec
   if( elementsMassFraction == 0.0 )
     return 0.0;
 
-  return nuclidesMassFraction;
+  return nuclidesMassFraction / elementsMassFraction;
 }//double nuclidesMassFractionInElementOfMaterial( const SandiaDecay::Nuclide *iso )
 
 
@@ -4356,7 +4388,6 @@ void ShieldingSelect::updateSelfAttenOtherNucFraction()
     //  and set the "other" non-src fraction to be zero
     if( num_as_src && (nuc_frac_in_el > 1.0) )
     {
-      nuc_frac_in_el = 1.0;
       for( WWidget *child : children )
       {
         SourceCheckbox *cb = dynamic_cast<SourceCheckbox *>( child );
@@ -4366,6 +4397,7 @@ void ShieldingSelect::updateSelfAttenOtherNucFraction()
           cb->setMassFraction( new_frac, 0.0 );
         }
       }//for( WWidget *child : children )
+      nuc_frac_in_el = 1.0;
     }//if( num_as_src && (nuc_frac_in_el > 1.0) )
 
     if( !num_as_src && non_src_frac_cb )
@@ -4447,21 +4479,20 @@ void ShieldingSelect::setMassFractionDisplaysToMaterial( std::shared_ptr<const M
       cb->setMassFraction( massFrac, 0.0 );
       
       // Lets set a tool tip with a little more information
-      string tt = nuc->symbol + " is " + SpecUtils::printCompact(100.0*massFrac, 4) + "%";
-      if( massFrac < 0.01 )
+      const SandiaDecay::Element * const el = db->element( nuc->atomicNumber );
+      const double frac_of_material = el ? massFrac * mat->massFractionOfElementInMaterial( el ) : 0.0;
+      string tt = nuc->symbol + " is " + SpecUtils::printCompact(100.0*frac_of_material, 4) + "%";
+      if( frac_of_material < 0.01 )
       {
         char buffer[64] = { '\0' };
-        snprintf( buffer, sizeof(buffer), " (%.0f PPM)", 1.0E6*massFrac );
+        snprintf( buffer, sizeof(buffer), " (%.0f PPM)", 1.0E6*frac_of_material );
         tt += buffer;
       }
       tt += " of the shielding material by mass.";
       
-      double el_mass_frac = 0.0;
-      const SandiaDecay::Element * const el = db->element( nuc->atomicNumber );
       if( el )
       {
-        el_mass_frac = elementsMassFractionInMaterial( el, mat );
-        const double nuc_frac_of_el = massFrac / el_mass_frac;
+        const double nuc_frac_of_el = massFrac;
         const string percent_of_el_by_mass_str = SpecUtils::printCompact(100.0*nuc_frac_of_el, 4);
         tt += "\t" + nuc->symbol + " is " + percent_of_el_by_mass_str + "%";
         if( nuc_frac_of_el < 0.01 )
@@ -4494,6 +4525,9 @@ void ShieldingSelect::removeUncertFromDistanceEdit( Wt::WLineEdit *edit )
   string thickstr = edit->text().toUTF8();
   
   SpecUtils::trim( thickstr );
+  
+  if( thickstr.empty() )
+    return;
   
   if( thickstr.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos )
   {
@@ -5124,20 +5158,34 @@ void ShieldingSelect::handleUserChangeForUndoRedo()
   // We'll wait until after the current event loop to grab this widgets state;
   //  we could be here before all the changes have taken effect (e.g., I havent
   //  taken the care to make sure this function is called last in signal slots).
-
-  Wt::WServer *server = Wt::WServer::instance();
-  assert( server && wApp );
-  if( server )
-  {
-    server->post( wApp->sessionId(), [this](){ handleUserChangeForUndoRedoWorker( true ); } );
-    //server->schedule( std::chrono::milliseconds(1), wApp->sessionId(), [this](){ handleUserChangeForUndoRedoWorker( true ); } );
-  }
+  postUndoRedoWorker( true );
 }//void handleUserChangeForUndoRedo()
 
 
-ShieldingSourceFitCalc::ShieldingInfo ShieldingSelect::toShieldingInfo() const
+void ShieldingSelect::postUndoRedoWorker( const bool emit_change )
+{
+  Wt::WServer *server = Wt::WServer::instance();
+  assert( server && wApp );
+  if( !server )
+    return;
+  
+  // This shielding may be removed before the function gets called
+  const WidgetUtils::WidgetHandle self( this );
+  server->post( wApp->sessionId(), [self,emit_change](){
+    ShieldingSelect * const select = self.resolve_as<ShieldingSelect>();
+    if( select )
+      select->handleUserChangeForUndoRedoWorker( emit_change );
+  } );
+}//void postUndoRedoWorker( const bool emit_change )
+
+
+ShieldingSourceFitCalc::ShieldingInfo ShieldingSelect::toShieldingInfo( const bool for_state ) const
 {
   ShieldingSourceFitCalc::ShieldingInfo answer;
+  
+  const auto distance = [for_state]( const WLineEdit *edit ) -> double {
+    return (for_state && !is_valid_distance(edit)) ? 0.0 : distance_of_input_text(edit);
+  };
   
   answer.m_isGenericMaterial = m_isGenericMaterial;
   answer.m_forFitting = m_forFitting;
@@ -5172,15 +5220,15 @@ ShieldingSourceFitCalc::ShieldingInfo ShieldingSelect::toShieldingInfo() const
     switch( m_geometry )
     {
       case GammaInteractionCalc::GeometryType::Spherical:
-        answer.m_dimensions[0] = thickness();
+        answer.m_dimensions[0] = distance( m_thicknessEdit );
         if( m_forFitting )
           answer.m_fitDimensions[0] = (m_fitThicknessCB && m_fitThicknessCB->isChecked());  //fitThickness();
         break;
         
       case GammaInteractionCalc::GeometryType::CylinderEndOn:
       case GammaInteractionCalc::GeometryType::CylinderSideOn:
-        answer.m_dimensions[0] = cylindricalRadiusThickness();
-        answer.m_dimensions[1] = cylindricalLengthThickness();
+        answer.m_dimensions[0] = distance( m_cylRadiusEdit );
+        answer.m_dimensions[1] = distance( m_cylLengthEdit );
         if( m_forFitting )
         {
           answer.m_fitDimensions[0] = (m_fitCylRadiusCB && m_fitCylRadiusCB->isChecked()); //fitCylindricalRadiusThickness();
@@ -5189,9 +5237,9 @@ ShieldingSourceFitCalc::ShieldingInfo ShieldingSelect::toShieldingInfo() const
         break;
         
       case GammaInteractionCalc::GeometryType::Rectangular:
-        answer.m_dimensions[0] = rectangularWidthThickness();
-        answer.m_dimensions[1] = rectangularHeightThickness();
-        answer.m_dimensions[2] = rectangularDepthThickness();
+        answer.m_dimensions[0] = distance( m_rectWidthEdit );
+        answer.m_dimensions[1] = distance( m_rectHeightEdit );
+        answer.m_dimensions[2] = distance( m_rectDepthEdit );
         if( m_forFitting )
         {
           answer.m_fitDimensions[0] = (m_fitRectWidthCB && m_fitRectWidthCB->isChecked());   //fitRectangularWidthThickness();
@@ -5431,10 +5479,11 @@ void ShieldingSelect::fromShieldingInfo( const ShieldingSourceFitCalc::Shielding
         {
           src->setUseAsSource( false );
           src->setFitMassFraction( false );
-          if( !src->isotope() )
-            src->setMassFraction( 0.0, 0.0 );
         }//if( !setSources.count(src) )
       }//for( SourceCheckbox *src : allSources )
+      
+      // Makes sure the fractions of an element dont add up to more than one, and updates the "other" non-source part
+      updateSelfAttenOtherNucFraction();
       
       // Get rid of all the trace sources - I dont *think* we need to emit signals and all that
       if( m_traceSources )
@@ -5476,10 +5525,10 @@ void ShieldingSelect::fromShieldingInfo( const ShieldingSourceFitCalc::Shielding
 
 void ShieldingSelect::serialize( rapidxml::xml_node<char> *parent_node ) const
 {
-  const ShieldingSourceFitCalc::ShieldingInfo info = toShieldingInfo();
+  const ShieldingSourceFitCalc::ShieldingInfo info = toShieldingInfo( true );
   rapidxml::xml_node<char> * const added_node = info.serialize( parent_node );
   
-  // Lets update the XML to have the user inputted text, to help exactly round-trip things
+  // Lets update the XML to have the user inputted text, to help exactly round-trip things - but only if it can be read back
   if( !m_isGenericMaterial )
   {
     rapidxml::xml_node<char> * const material_node = XML_FIRST_NODE(added_node, "Material");
@@ -5488,7 +5537,7 @@ void ShieldingSelect::serialize( rapidxml::xml_node<char> *parent_node ) const
       assert( material_node && name && edit );
       rapidxml::xml_node<char> *node = material_node ? material_node->first_node(name) : nullptr;
       assert( node );
-      if( node )
+      if( node && is_valid_distance(edit) )
       {
         const string valstr = edit->text().toUTF8();
         char *val = node->document()->allocate_string( valstr.c_str(), valstr.size() + 1 );
@@ -5688,7 +5737,7 @@ void ShieldingSelect::deSerialize( const rapidxml::xml_node<char> *shield_node,
       assert( node );
       if( node && edit )
       {
-        const string valstr = SpecUtils::xml_value_str( node );
+        const string valstr = PhysicalUnits::savedDistanceText( SpecUtils::xml_value_str( node ) );
         edit->setText( WString::fromUTF8(valstr) );
       }
     };
@@ -5740,24 +5789,21 @@ void ShieldingSelect::deSerialize( const rapidxml::xml_node<char> *shield_node,
 #endif
   
   // Make sure the `m_prevState` will get updated
-  Wt::WServer *server = Wt::WServer::instance();
-  assert( server && wApp );
-  if( m_userChangedStateSignal.isConnected() && server )
-  {
-    server->post( wApp->sessionId(), [this](){ handleUserChangeForUndoRedoWorker( false ); } );
-    //server->schedule( std::chrono::milliseconds(1), wApp->sessionId(), [this](){ handleUserChangeForUndoRedoWorker( false ); } );
-  }//if( m_userChangedStateSignal.isConnected() && server )
+  if( m_userChangedStateSignal.isConnected() )
+    postUndoRedoWorker( false );
 }//void deSerialize( const rapidxml::xml_node<char> *shielding_node ) const
 
 
 std::string ShieldingSelect::encodeStateToUrl() const
 {
-  const ShieldingSourceFitCalc::ShieldingInfo info = toShieldingInfo();
+  const ShieldingSourceFitCalc::ShieldingInfo info = toShieldingInfo( true );
   string uri = info.encodeStateToUrl();
   
-  // Update distances to exactly match user input for round-tripping
-  auto updateval = [&uri]( const string name, WLineEdit *edit ){
+  // Update distances to exactly match user input for round-tripping, if it can be read back
+  auto updateval = [this,&uri]( const string name, WLineEdit *edit ){
     assert( edit );
+    if( !m_isGenericMaterial && !is_valid_distance(edit) )
+      return;
     const auto pos = uri.find( "&" + name + "=" );
     assert( pos != string::npos );
     if( pos == string::npos )
@@ -5822,6 +5868,8 @@ void ShieldingSelect::handleAppUrl( std::string query_str )
     
     string val = query_str.substr( pos + 2 + name.size() );
     val = val.substr( 0, val.find( "&" ) );
+    if( (name[0] == 'D') && !val.empty() )
+      val = PhysicalUnits::savedDistanceText( val );
     if( edit )
       edit->setText( WString::fromUTF8(val) );
   };//updateval...

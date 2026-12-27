@@ -123,6 +123,56 @@ namespace
   using WidgetUtils::removeWidgetLater;
 
 
+  /** Updates the indexes of Rel. Eff. curves in `options.profile_targets` and `options.option_rules`, for the curve at
+   `removed` no longer being there; what is about that curve is removed.
+   */
+  void remove_curve_index( RelActCalcAuto::Options &options, const size_t removed )
+  {
+    using RelActCalcAuto::Options;
+
+    // These return false if it is about the removed curve
+    const auto update_index = [removed]( size_t &index ) -> bool {
+      const bool keep = (index != removed);
+      if( index > removed )
+        index -= 1;
+      return keep;
+    };
+    const auto update_target = [&update_index]( Options::ProfileTarget &target ) -> bool {
+      return update_index( target.rel_eff_curve_index )
+             && ((target.kind != Options::ProfileTarget::Kind::ActivityRatio)
+                 || update_index( target.denominator_curve_index ));
+    };
+
+    vector<Options::ProfileTarget> targets;
+    for( Options::ProfileTarget &target : options.profile_targets )
+    {
+      if( update_target( target ) )
+        targets.push_back( target );
+    }
+    options.profile_targets = targets;
+
+    vector<Options::OptionRule> rules;
+    for( Options::OptionRule &rule : options.option_rules )
+    {
+      bool keep = true;
+      for( Options::OptionRule::Condition &condition : rule.conditions )
+        keep = (update_target( condition.quantity ) && keep);
+
+      vector<Options::OptionRule::CurveChange> changes;
+      for( Options::OptionRule::CurveChange &change : rule.curve_changes )
+      {
+        if( update_index( change.rel_eff_curve_index ) )
+          changes.push_back( change );
+      }
+      rule.curve_changes = changes;
+
+      if( keep )
+        rules.push_back( rule );
+    }//for( Options::OptionRule &rule : options.option_rules )
+    options.option_rules = rules;
+  }//void remove_curve_index(...)
+
+
   /** Helper function to format numeric values consistently for localization.
    * 
    * \param value The numeric value to format
@@ -661,6 +711,28 @@ const char *RelActAutoGui::to_str( const RelActAutoGui::AddUncert val )
 }//to_str( const AddUncert val )
 
 
+double RelActAutoGui::add_uncert_value( const RelActAutoGui::AddUncert val )
+{
+  switch( val )
+  {
+    case AddUncert::StatOnly:           return 0.00;
+    case AddUncert::OneHundrethPercent: return 0.0001;
+    case AddUncert::OneTenthPercent:    return 0.001;
+    case AddUncert::OnePercent:         return 0.01;
+    case AddUncert::FivePercent:        return 0.05;
+    case AddUncert::TenPercent:         return 0.10;
+    case AddUncert::TwentyFivePercent:  return 0.25;
+    case AddUncert::FiftyPercent:       return 0.50;
+    case AddUncert::SeventyFivePercent: return 0.75;
+    case AddUncert::OneHundredPercent:  return 1.00;
+    case AddUncert::NumAddUncert:       break;
+  }//switch( val )
+  
+  assert( 0 );
+  return 0.0;
+}//add_uncert_value( const AddUncert val )
+
+
 
 RelActAutoGui::RelActAutoGui( InterSpec *viewer )
 : WContainerWidget(),
@@ -698,6 +770,7 @@ RelActAutoGui::RelActAutoGui( InterSpec *viewer )
   m_same_z_age( nullptr ),
   m_skew_type( nullptr ),
   m_add_uncert( nullptr ),
+  m_other_add_uncert( 0.0 ),
   m_lorentzian_xrays_enabled( false ),
   m_lorentzian_xrays( nullptr ),
   m_skew_source( nullptr ),
@@ -1962,28 +2035,13 @@ RelActCalcAuto::Options RelActAutoGui::getCalcOptions() const
     }
   }//if( custom skew )
 
-  options.additional_br_uncert = -1.0;
   const auto add_uncert = RelActAutoGui::AddUncert(m_add_uncert->currentIndex());
-  switch( add_uncert )
-  {
-    case AddUncert::StatOnly:           options.additional_br_uncert = 0.00;   break;
-    case AddUncert::OneHundrethPercent: options.additional_br_uncert = 0.0001; break;
-    case AddUncert::OneTenthPercent:    options.additional_br_uncert = 0.001;  break;
-    case AddUncert::OnePercent:         options.additional_br_uncert = 0.01;   break;
-    case AddUncert::FivePercent:        options.additional_br_uncert = 0.05;   break;
-    case AddUncert::TenPercent:         options.additional_br_uncert = 0.10;   break;
-    case AddUncert::TwentyFivePercent:  options.additional_br_uncert = 0.25;   break;
-    case AddUncert::FiftyPercent:       options.additional_br_uncert = 0.50;   break;
-    case AddUncert::SeventyFivePercent: options.additional_br_uncert = 0.75;   break;
-    case AddUncert::OneHundredPercent:  options.additional_br_uncert = 1.00;   break;
-    case AddUncert::NumAddUncert:       assert( 0 );                           break;
-  }//switch( add_uncert )
+  options.additional_br_uncert = (add_uncert == AddUncert::NumAddUncert) ? m_other_add_uncert : add_uncert_value( add_uncert );
   assert( options.additional_br_uncert >= 0.0 );
   options.additional_br_uncert = std::max( options.additional_br_uncert, 0.0 );
   
   options.floating_peaks = getFloatingPeaks();
   options.rois = getRoiRanges();
-  options.roi_settings = m_roi_settings;
   
   int num_phys_model_curves = 0;
   bool any_using_corr_fcn = false, same_corr_fcn_all_curves = false, same_ext_shieldings = false;
@@ -2011,6 +2069,7 @@ RelActCalcAuto::Options RelActAutoGui::getCalcOptions() const
     rel_eff_curve.phys_model_self_atten = opts->phys_model_self_atten();
     rel_eff_curve.phys_model_external_atten = opts->phys_model_external_atten();
     rel_eff_curve.phys_model_corr = opts->phys_model_corr();
+    rel_eff_curve.cascade_summing = opts->cascade_summing();
     rel_eff_curve.pu242_correlation_method = opts->pu242_correlation_method();
 
     if( rel_eff_curve.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel )
@@ -2063,6 +2122,9 @@ RelActCalcAuto::Options RelActAutoGui::getCalcOptions() const
       
       for( RelActCalcAuto::RelEffCurveInput &curve : options.rel_eff_curves )
       {
+        if( curve.rel_eff_eqn_type != RelActCalc::RelEffEqnForm::FramPhysicalModel )
+          continue;
+
         assert( curve.phys_model_external_atten.size() == phys_model_external_attens.size() );
         curve.phys_model_external_atten = phys_model_external_attens;
       }
@@ -2077,8 +2139,36 @@ RelActCalcAuto::Options RelActAutoGui::getCalcOptions() const
                                              || m_auto_profile_weak_mass_fractions->isChecked();
   options.robust_solve = m_robust_solve && m_robust_solve->isChecked();
 
+  copyOptionsWithoutInput( m_options_without_input, options );
+
+  // The requested profiles are not shown, so ones the user has since made impossible (e.g., by removing the nuclide) are
+  //  left out, or else the fit would be refused for something the user can not change.
+  options.profile_targets.clear();
+  for( const RelActCalcAuto::Options::ProfileTarget &target : m_options_without_input.profile_targets )
+  {
+    if( target.why_not_usable( options ).empty() )
+      options.profile_targets.push_back( target );
+  }
+
   return options;
 }//RelActCalcAuto::Options getCalcOptions() const
+
+
+void RelActAutoGui::copyOptionsWithoutInput( const RelActCalcAuto::Options &from, RelActCalcAuto::Options &to )
+{
+  to.starting_fwhm_form = from.starting_fwhm_form;
+  to.starting_fwhm_coefficients = from.starting_fwhm_coefficients;
+  to.iodine_escape_peaks = from.iodine_escape_peaks;
+  to.model_lines_outside_roi_span = from.model_lines_outside_roi_span;
+  to.additional_br_min_yield_fraction = from.additional_br_min_yield_fraction;
+  to.random_sum_peaks = from.random_sum_peaks;
+  to.fwhm_max_ratio_to_start = from.fwhm_max_ratio_to_start;
+  to.fwhm_channel_floor_factor = from.fwhm_channel_floor_factor;
+  to.max_solve_iterations = from.max_solve_iterations;
+  to.roi_settings = from.roi_settings;
+  to.profile_targets = from.profile_targets;
+  to.option_rules = from.option_rules;
+}//void copyOptionsWithoutInput( const Options &from, Options &to )
 
 
 vector<RelActCalcAuto::NucInputInfo> RelActAutoGui::getNucInputInfo( const int rel_eff_curve_index ) const
@@ -2999,33 +3089,19 @@ void RelActAutoGui::setCalcOptionsGui( const RelActCalcAuto::Options &options )
   m_skew_params->setResults( {} );
   m_skew_use_fit->setHidden( true );
 
-  // We'll just round add-uncert to the nearest-ish value we allow in the GUI
-  RelActAutoGui::AddUncert add_uncert = AddUncert::NumAddUncert;
-  if( options.additional_br_uncert <= 0.00005 )
-    add_uncert = AddUncert::StatOnly;
-  else if( options.additional_br_uncert <= 0.0005 )
-    add_uncert = AddUncert::OneHundrethPercent;
-  else if( options.additional_br_uncert <= 0.005 )
-    add_uncert = AddUncert::OneTenthPercent;
-  else if( options.additional_br_uncert <= 0.025 )
-    add_uncert = AddUncert::OnePercent;
-  else if( options.additional_br_uncert <= 0.075 )
-    add_uncert = AddUncert::FivePercent;
-  else if( options.additional_br_uncert <= 0.175 )
-    add_uncert = AddUncert::TenPercent;
-  else if( options.additional_br_uncert <= 0.375 )
-    add_uncert = AddUncert::TwentyFivePercent;
-  else if( options.additional_br_uncert <= 0.625 )
-    add_uncert = AddUncert::FiftyPercent;
-  else if( options.additional_br_uncert <= 0.875 )
-    add_uncert = AddUncert::SeventyFivePercent;
-  else
-    add_uncert = AddUncert::OneHundredPercent;
-  
-  assert( add_uncert != AddUncert::NumAddUncert );
-  if( add_uncert == AddUncert::NumAddUncert )
-    add_uncert = AddUncert::StatOnly;
-  m_add_uncert->setCurrentIndex( static_cast<int>(add_uncert) );
+  // If the additional uncertainty is not one of the choices, it is added as one, so it is what will be used
+  removeOtherAddUncert();
+  const double br_uncert = std::max( options.additional_br_uncert, 0.0 );
+  int add_uncert_index = 0;
+  while( (add_uncert_index < static_cast<int>(AddUncert::NumAddUncert))
+         && (fabs(add_uncert_value( AddUncert(add_uncert_index) ) - br_uncert) > 1.0E-5*br_uncert) )
+    ++add_uncert_index;
+  if( add_uncert_index == static_cast<int>(AddUncert::NumAddUncert) )
+  {
+    m_other_add_uncert = br_uncert;
+    m_add_uncert->addItem( WString::fromUTF8( SpecUtils::printCompact( 100.0*br_uncert, 4 ) + "%" ) );
+  }
+  m_add_uncert->setCurrentIndex( add_uncert_index );
 
   // Auto-simplify (greedy redundant-DOF removal); the value input is only shown when enabled.
   if( m_auto_simplify )
@@ -3140,7 +3216,15 @@ void RelActAutoGui::setCalcOptionsGui( const RelActCalcAuto::Options &options )
   }//for( loop over curve_index )
 
   
-  m_roi_settings = options.roi_settings;
+  copyOptionsWithoutInput( options, m_options_without_input );
+  for( const RelActCalcAuto::Options::ProfileTarget &target : options.profile_targets )
+  {
+    const string reason = target.why_not_usable( options );
+    if( !reason.empty() )
+      passMessage( WString::tr("raag-profile-target-not-usable").arg( target.display_name() ).arg( reason ),
+                   WarningWidget::WarningMsgHigh );
+  }
+
   m_energy_ranges->clear();
   for( const RelActCalcAuto::RoiRange &roi : options.rois )
   {
@@ -3331,6 +3415,7 @@ Wt::WWidget *RelActAutoGui::handleCombineRoi( Wt::WWidget *left_roi, Wt::WWidget
 void RelActAutoGui::serialize( RelActCalcAuto::RelActAutoGuiState &state ) const
 {
   state.note = m_user_note->text().toUTF8();
+  state.description = m_description;
   state.options = getCalcOptions();
   state.background_subtract = (m_background_subtract->isEnabled() && m_background_subtract->isChecked());
   state.show_ref_lines = m_hide_ref_lines_item->isEnabled();
@@ -3359,6 +3444,7 @@ void RelActAutoGui::deSerialize( const RelActCalcAuto::RelActAutoGuiState &state
   const WString user_note = WString::fromUTF8(state.note);
   m_user_note->setText( user_note );
   m_user_note->setToolTip( user_note );
+  m_description = state.description;
 
   m_background_subtract->setChecked( state.background_subtract );
 
@@ -3540,6 +3626,11 @@ void RelActAutoGui::handlePresetChange()
     if( content )
       content->clear();
   }
+
+  // What was loaded, but isnt shown, shouldnt stay for the new configuration
+  m_description.clear();
+  m_options_without_input = RelActCalcAuto::Options{};
+  getRelEffCurveOptions( 0 )->setCascadeSumming( {} );
 
   if( index <= 0 )
   {
@@ -4691,8 +4782,19 @@ void RelActAutoGui::handleFreePeakChange()
 }//void handleFreePeakChange()
 
 
+void RelActAutoGui::removeOtherAddUncert()
+{
+  const int index = static_cast<int>( AddUncert::NumAddUncert );
+  if( m_add_uncert->count() > index )
+    m_add_uncert->removeItem( index );
+}//void removeOtherAddUncert()
+
+
 void RelActAutoGui::handleAdditionalUncertChanged()
 {
+  if( m_add_uncert->currentIndex() != static_cast<int>(AddUncert::NumAddUncert) )
+    removeOtherAddUncert();
+
   checkIfInUserConfigOrCreateOne( false );
   m_render_flags |= RenderActions::UpdateCalculations;
   m_render_flags |= RenderActions::AddUndoRedoStep;
@@ -4872,7 +4974,7 @@ RelActAutoGuiNuclide *RelActAutoGui::addNuclideForRelEffCurve( const int rel_eff
       {
         const WColor color = src_widget->color();
         const auto pos = std::find_if( begin(colors), end(colors), [&color]( const WColor &rhs ){
-          return ((color.red() == rhs.red()) && (color.blue() == rhs.blue()) && (color.green() == rhs.green()));
+          return ColorTheme::sameRgb( color, rhs );
         } );
         if( pos != end(colors) )
           colors.erase( pos );
@@ -6069,6 +6171,9 @@ void RelActAutoGui::handleDelRelEffCurve( RelActAutoGuiRelEffOptions *curve )
     WidgetUtils::destroyLater( m_rel_eff_opts_menu->removeItem( item ) );
   }
 
+  // Options that refer to curves by index, but there are no inputs for
+  remove_curve_index( m_options_without_input, static_cast<size_t>(index_to_remove) );
+
   WMenuItem *nuc_item = m_rel_eff_nuclides_menu->itemAt( index_to_remove );
   assert( nuc_item );
   if( nuc_item )
@@ -6317,6 +6422,8 @@ void RelActAutoGui::handleRequestToUploadXmlConfig()
   upload->changed().connect( upload, &WFileUpload::upload );
   upload->uploaded().connect( this, [this,dialog,upload](){
 
+    unique_ptr<rapidxml::file<char>> input_file; // define file out here to keep in scope for catch
+
     try
     {
       const string xml_path = upload->spoolFileName();
@@ -6325,9 +6432,9 @@ void RelActAutoGui::handleRequestToUploadXmlConfig()
       if( filesize > 50 * 1024 * 1024 )
         throw runtime_error( "Uploaded file is too large (max 50 MB)." );
 
-      rapidxml::file<char> input_file( xml_path.c_str() );;
+      input_file.reset( new rapidxml::file<char>( xml_path.c_str() ) );
       rapidxml::xml_document<char> doc;
-      doc.parse<rapidxml::parse_trim_whitespace>( input_file.data() );
+      doc.parse<rapidxml::parse_trim_whitespace>( input_file->data() );
 
       setGuiStateFromXml( &doc );
     }catch( rapidxml::parse_error &e )
@@ -6875,11 +6982,11 @@ void RelActAutoGui::updateDuringRenderForEnergyRangeChange()
   // Need to make sure energy ranges arent overlapping tooo much
   
   const bool show_clear_ranges = (m_energy_ranges->count() > 0);
-  if( m_clear_energy_ranges->isVisible() != show_clear_ranges )
+  if( m_clear_energy_ranges->isHidden() == show_clear_ranges )
     m_clear_energy_ranges->setHidden( !show_clear_ranges );
 
   const bool show_sort_ranges = (m_energy_ranges->count() > 1);
-  if( m_sort_energy_ranges->isVisible() != show_sort_ranges )
+  if( m_sort_energy_ranges->isHidden() == show_sort_ranges )
     m_sort_energy_ranges->setHidden( !show_sort_ranges );
 
   // So empty edge fields show the defaults that will be used, for this detector (rows may have been
@@ -7837,8 +7944,9 @@ void RelActAutoGui::updateFromCalc( std::shared_ptr<RelActCalcAuto::RelActAutoSo
    
       //phys_info_ref.hoerl_b/hoerl_c will have (double) values iff the correction function was used
       assert( phys_info_ref.hoerl_b.has_value() == phys_info_ref.hoerl_c.has_value() );
+      // An option rule may have changed which is used, but that is only for this spectrum, and not a change to the inputs.
       const bool soln_uses_corr = phys_info_ref.hoerl_b.has_value();
-      if( soln_uses_corr != opts->phys_model_corr().uses_correction() )
+      if( (soln_uses_corr != opts->phys_model_corr().uses_correction()) && !m_solution->m_applied_option_rule )
       {
         cerr << "Warning: mismatch between solution using a correction function, and GUI saying it is"
         << " {solution: " << soln_uses_corr << ", GUI: " << opts->phys_model_corr().uses_correction() << "}";

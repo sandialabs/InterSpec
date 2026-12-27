@@ -1655,6 +1655,11 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
   
   const char *q = "\""; // for creating valid json format
 
+  // Text from files may not be valid UTF-8, for which dump() throws by default, so replace the invalid bytes
+  const auto json_str = []( const string &str ) -> string {
+    return nlohmann::json( str ).dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
+  };
+
   answer << "{" << q << "type" << q << ":" << q;
   switch( continuum->type() )
   {
@@ -1890,12 +1895,12 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
     {
       string label = p.userLabel();
       
-      answer << q << "userLabel" << q << ":" << nlohmann::json( label ).dump() << ",";
+      answer << q << "userLabel" << q << ":" << json_str( label ) << ",";
     }
 
     const Wt::WColor &peak_color = p.lineColor().isDefault() ? defaultPeakColor : p.lineColor();
     if( !peak_color.isDefault() )
-      answer << q << "lineColor" << q << ":" << nlohmann::json( peak_color.cssText() ).dump() << ",";
+      answer << q << "lineColor" << q << ":" << json_str( peak_color.cssText() ) << ",";
     
     answer << q << "type" << q << ":" << q << PeakDef::to_str(p.type()) << q << ",";
     
@@ -2252,16 +2257,16 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
         break;
 
       case PeakDef::Source::Kind::Nuclide:
-        answer << "," << q << "nuclide" << q << ":{" << q << "name" << q << ":" << nlohmann::json( src.name ).dump();
+        answer << "," << q << "nuclide" << q << ":{" << q << "name" << q << ":" << json_str( src.name );
         if( !src.decay_parent.empty() )
-          answer << "," << q << "decayParent" << q << ":" << nlohmann::json( src.decay_parent ).dump();
+          answer << "," << q << "decayParent" << q << ":" << json_str( src.decay_parent );
         answer << "," << q << "energy" << q << ":" << src_energy << srcTypeJSON( src.gamma_type ) << "}";
         break;
 
       case PeakDef::Source::Kind::Xray:
       case PeakDef::Source::Kind::Reaction:
         answer << "," << q << ((src.kind == PeakDef::Source::Kind::Xray) ? "xray" : "reaction") << q
-               << ":{" << q << "name" << q << ":" << nlohmann::json( src.name ).dump() << ","
+               << ":{" << q << "name" << q << ":" << json_str( src.name ) << ","
                << q << "energy" << q << ":" << src_energy << srcTypeJSON( src.gamma_type ) << "}";
         break;
     }//switch( src.kind )
@@ -3770,8 +3775,8 @@ void PeakContinuum::calc_linear_continuum_eqn( const std::shared_ptr<const SpecU
   
   // We'll try to make the side channels be completely independent from the channels in the ROI, but
   //  we'll let there be up 10% of a channel overlap.
-  double lower_cont_bound = cal->channel_for_energy( roi_start );
-  double upper_cont_bound = cal->channel_for_energy( roi_end );
+  double lower_cont_bound = std::max( 0.0, PeakFitUtils::channel_for_energy_in_spectrum( *cal, roi_start ) );
+  double upper_cont_bound = PeakFitUtils::channel_for_energy_in_spectrum( *cal, roi_end );
   
   double frac_part = lower_cont_bound - std::floor(lower_cont_bound);
   if( frac_part > 0.9 )

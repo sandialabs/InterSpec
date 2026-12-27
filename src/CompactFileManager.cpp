@@ -696,7 +696,7 @@ void CompactFileManager::handleUserChangeSampleNum( SpecUtils::SpectrumType type
         continue;
 
       boost::smatch matches;
-      boost::regex range_expression( "(\\d+)\\s*(\\-|to|through)\\s*(\\d+)",
+      boost::regex range_expression( "(\\-?\\d+)\\s*(\\-|to|through)\\s*(\\-?\\d+)",
                                      boost::regex::perl|boost::regex::icase );
       if( boost::regex_match( textStr, matches, range_expression ) )
       {
@@ -728,12 +728,13 @@ void CompactFileManager::handleUserChangeSampleNum( SpecUtils::SpectrumType type
         sampleNumToLoad.insert( firstPos, lastPos );
       }else
       {
-        const int sample = std::stoi( textStr );
+        const bool isNumber = boost::regex_match( textStr, boost::regex("\\-?\\d+") );
+        const int sample = isNumber ? std::stoi( textStr ) : 0;
         
-        if( !samples.count(sample) )
+        if( !isNumber || !samples.count(sample) )
         {
-          WString msg = WString::tr("cfm-err-sample-num-doesnt-exist")
-                        .arg( sample );
+          WString msg = isNumber ? WString::tr("cfm-err-sample-num-doesnt-exist").arg( sample )
+                                 : WString::tr("cfm-err-sample-num-txt").arg( textStr );
           passMessage( msg, WarningWidget::WarningMsgHigh );
           
           const auto dets = m_interspec->detectorsToDisplay(type);
@@ -1316,10 +1317,12 @@ void CompactFileManager::refreshContents()
   {
     for( int i = 0; i < m_files->rowCount(); ++i )
     {
-      const WString name = m_files->fileHeader( i )->displayName();
-      const WString time = m_files->fileHeader(i)->spectrumTime().toString("MMM d, yyyy");
+      WString name = m_files->fileHeader( i )->displayName();
+      const WDateTime &time = m_files->fileHeader(i)->spectrumTime();
+      if( time.isValid() ) //Not all files have a measurement time
+        name += " (" + time.toString("MMM d, yyyy") + ")";
       for( int i = 0; i < 3; ++i )
-        m_selects[i]->addItem( name + " (" + time + ")" );
+        m_selects[i]->addItem( name );
     }//for( loop over available files )
 
     m_selects[static_cast<int>(SpecUtils::SpectrumType::Foreground)]->addItem( WString::tr("cfm-no-fore") );

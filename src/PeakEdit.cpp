@@ -657,7 +657,15 @@ void PeakEdit::init()
   
   m_cancel->clicked().connect( this, &PeakEdit::cancel );
   m_refit->actionButton()->clicked().connect( this, [this](){ refit( RefitOption::Normal ); } );
-  m_apply->clicked().connect(  this, &PeakEdit::apply  );
+  m_apply->clicked().connect( this, [this](){
+    try
+    {
+      apply();
+    }catch( std::exception &e )
+    {
+      passMessage( e.what(), WarningWidget::WarningMsgHigh );  //if not caught, it would end the session
+    }
+  } );
   m_accept->clicked().connect( this, &PeakEdit::accept );
   deleteButton->clicked().connect( this, &PeakEdit::deletePeak );
   
@@ -728,7 +736,7 @@ void PeakEdit::validateMeanOrRoiChange()
       throw runtime_error( "" );
     }
     
-    if( m_values[Mean]->validate() != Wt::ValidationState::Valid )
+    if( m_values[RangeEndEnergy]->validate() != Wt::ValidationState::Valid )
     {
       passMessage( "Invalid ROI end value - must be numeric.", WarningWidget::WarningMsgHigh );
       throw runtime_error( "" );
@@ -792,7 +800,16 @@ void PeakEdit::changeToNextPeakInRoi( const bool back )
   //If we're here, we will change peaks; lets check if we have changes to accept
   //  and if so, accept them.
   if( m_apply->isEnabled() )
-    apply();
+  {
+    try
+    {
+      apply();
+    }catch( std::exception &e )
+    {
+      passMessage( e.what(), WarningWidget::WarningMsgHigh );
+      return;
+    }
+  }//if( m_apply->isEnabled() )
     
   peakn += (back ? -1 : +1);
   
@@ -2950,6 +2967,14 @@ void PeakEdit::apply()
           if( !(stringstream(valtxt) >> val) && !valtxt.empty() )
             throw runtime_error( "Error converting " + valtxt + " to float" );
         }//if( t != PeakEdit::PeakColor )
+        
+        // The peak model does not take a Gaussian peak that is not in the spectrum, so it would be lost
+        const std::shared_ptr<const Measurement> foreground = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
+        if( (t == PeakEdit::Mean) && m_currentPeak.gausPeak() && foreground
+           && ((val < foreground->gamma_energy_min()) || (val > foreground->gamma_energy_max())) )
+        {
+          throw runtime_error( PeakModel::mean_outside_spectrum_msg( val, *foreground ).toUTF8() );
+        }
         
         switch( t )
         {

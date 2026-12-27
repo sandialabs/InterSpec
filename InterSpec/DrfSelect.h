@@ -248,6 +248,15 @@ public:
   static std::shared_ptr<DetectorPeakResponse> initARelEffDetector( const SpecUtils::DetectorType type,
                                                                    std::string manufacturer,
                                                                    std::string model );
+
+  /** Finds the detector the user gave the name of, among the ones that come with InterSpec, and the ones in the user's data
+   folder; the detectors in the database are not looked at.
+
+   Uses the detector with exactly this name; else the one whose name only differs in punctuation, capitals, or by
+   not having the " (40%)" many names end with; else the one that has `name` as part of its name.
+   Throws exception if there is no such detector, or, listing them, if there are more than one.
+   */
+  static std::shared_ptr<DetectorPeakResponse> detectorByName( const std::string &name );
   
   /** Per-caller additions to the "Use DRF?" dialog #createChooseDrfDialog builds.
    
@@ -297,9 +306,12 @@ public:
    coefficients for the exp( c0 + c1*logx + c2*logx^2 + ...) equation.
    If so, returns detector.  If not, returns nullptr.
 
+   If `notes` is not null, a message for the user is appended for each part of the file that could not be used.
+
    ToDo: Currently reads in most of the information exported in the CSV from MakeDrf tool, but maybe not all.
    */
-  static std::shared_ptr<DetectorPeakResponse> parseInterSpecRelEffCsvFile( const std::string filePath );
+  static std::shared_ptr<DetectorPeakResponse> parseInterSpecRelEffCsvFile( const std::string filePath,
+                                                                    std::vector<std::string> *notes = nullptr );
 
   /** Searches for potential relative efficiency detector files in static and user data directories.
    Returns a vector of file paths to potential RelEff detector definition files.

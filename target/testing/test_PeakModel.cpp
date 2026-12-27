@@ -23,17 +23,37 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
+#include <array>
 #include <cmath>
 #include <deque>
+#include <tuple>
+#include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include <sstream>
+#include <functional>
+
+#include <Wt/WApplication.h>
+#include <Wt/WAbstractItemView.h>
+#include <Wt/WAbstractItemDelegate.h>
+#include <Wt/Test/WTestEnvironment.h>
+
+#ifdef _WIN32
+#include "winsock2.h"
+#include "Windows.h"
+#endif
 
 //#define BOOST_TEST_DYN_LINK
 #define BOOST_TEST_MODULE PeakModel_suite
 //#include <boost/test/unit_test.hpp>
 #include <boost/test/included/unit_test.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include "rapidxml/rapidxml.hpp"
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -43,9 +63,24 @@
 #include "SpecUtils/EnergyCalibration.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/PeakFit.h"
+#include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/AuxWindow.h"
+#include "InterSpec/RelEffChart.h"
+#include "InterSpec/InterSpecApp.h"
+#include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/InterSpecUser.h"
+#include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/PeakInfoDisplay.h"
+#include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/RelActCalcAuto.h"
+#include "InterSpec/UserPreferences.h"
+#include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/D3SpectrumDisplayDiv.h"
 
 
 using namespace std;
@@ -114,12 +149,12 @@ void set_data_dir()
 }//void set_data_dir()
 
 
-/** A flat spectrum, 1 keV per channel over [0,3000] keV, to read peak CSVs against. */
-shared_ptr<const SpecUtils::Measurement> make_flat_spectrum()
+/** A flat spectrum of 3000 channels, to read peak CSVs against. */
+shared_ptr<const SpecUtils::Measurement> make_flat_spectrum( const float keV_per_channel = 1.0f )
 {
   const size_t nchannel = 3000;
   const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
-  cal->set_polynomial( nchannel, { 0.0f, 1.0f }, {} );
+  cal->set_polynomial( nchannel, { 0.0f, keV_per_channel }, {} );
 
   const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>();
   meas->set_gamma_counts( make_shared<vector<float>>( nchannel, 10.0f ), 300.0f, 300.0f );
@@ -561,3 +596,1329 @@ BOOST_AUTO_TEST_CASE( continuumFitForKeepsOtherPeaksOfRoi )
   model->setContinuumPolynomialFitFor( model->index( 1, 0 ), 0, true );
   check_peaks( true, "after un-pinning from the second peak" );
 }//BOOST_AUTO_TEST_CASE( continuumFitForKeepsOtherPeaksOfRoi )
+
+
+/** A Gaussian peak with a ROI of +-4 sigma, and optionally a source: its text, with the exact energy of the line. */
+shared_ptr<const PeakDef> make_source_peak( const double mean, const double sigma, const string &src )
+{
+  const shared_ptr<PeakDef> peak = make_shared<PeakDef>( mean, sigma, 1000.0 );
+  peak->continuum()->setType( PeakContinuum::Linear );
+  peak->continuum()->setRange( mean - 4.0*sigma, mean + 4.0*sigma );
+  if( !src.empty() )
+  {
+    BOOST_REQUIRE_MESSAGE( PeakModel::setNuclideXrayReaction( *peak, src, -1.0 ) != PeakModel::SetGammaSource::FailedSourceChange,
+                           "Could not set '" << src << "'" );
+  }
+  return peak;
+}//make_source_peak(...)
+
+
+/** A model with just the one peak. */
+shared_ptr<PeakModel> make_model( const shared_ptr<const PeakDef> &peak )
+{
+  const shared_ptr<PeakModel> model = PeakModel::create();
+  model->setNoSpecMeasBacking();
+  model->setForeground( make_flat_spectrum( 3.0f ) );  //to 9 MeV
+  model->setPeaks( vector<shared_ptr<const PeakDef>>{ peak } );
+  BOOST_REQUIRE_EQUAL( model->rowCount(), 1 );
+  return model;
+}//make_model(...)
+
+
+/** Enters `text` in a cell of the models only peak, as the editor of the peak table does. */
+bool enter_text( const shared_ptr<PeakModel> &model, const PeakModel::Columns column, const string &text )
+{
+  return model->setData( model->index( 0, column ), Wt::WString::fromUTF8( text ), Wt::ItemDataRole::Edit );
+}
+
+/** The text the editor of a cell starts with. */
+string cell_text( const shared_ptr<PeakModel> &model, const PeakModel::Columns column )
+{
+  return Wt::asString( model->data( model->index( 0, column ), Wt::ItemDataRole::Edit ) ).toUTF8();
+}
+
+string source_description( const PeakDef &p )
+{
+  char energy[32];
+  snprintf( energy, sizeof(energy), " %.2f keV", source_energy(p) );
+  const char *types[] = { "", " annih.", " S.E.", " D.E.", " xray", " sum" };
+  return p.sourceName() + types[static_cast<int>(p.sourceGammaType())] + energy;
+}
+
+
+// The energy given with a source says which line is meant, no matter how strong the lines next to it are.
+BOOST_AUTO_TEST_CASE( energyInSourceTextGivesLine )
+{
+  set_data_dir();
+
+  const auto check = []( const double mean, const double sigma, const string &txt, const double expected ){
+    PeakDef peak( mean, sigma, 1000.0 );
+    BOOST_CHECK_MESSAGE( PeakModel::setNuclideXrayReaction( peak, txt, 4.0 ) != PeakModel::SetGammaSource::FailedSourceChange,
+                         "'" << txt << "' failed" );
+    BOOST_CHECK_MESSAGE( fabs( source_energy(peak) - expected ) < 0.01, "'" << txt << "' on a peak at " << mean
+                         << " keV gave " << source_energy(peak) << " keV - expected " << expected );
+  };//check lambda
+
+  // Widths of a NaI detector
+  check( 379.42, 15.0, "Ba133 383.85 keV", 383.848 );
+  check( 383.85, 15.0, "Ba133 383.85 keV", 383.848 );
+  check( 379.42, 15.0, "Ba133 0.38385 MeV", 383.848 );
+  check( 379.42, 15.0, "Ba133 384 keV", 383.848 );
+  check( 201.0, 8.0, "U235 205.31 keV", 205.309 );
+  check( 165.0, 8.0, "U235 163.36 keV", 163.357 );
+  check( 1163.0, 1.0, "Cl(n,g) 1162.74 keV", 1162.74 );
+  check( 778.2, 25.0, "Mo(n,g) 777.92 keV", 777.92 );
+
+  // A rounded energy means the strong line it was rounded from, and not a very weak one that happens to be closer
+  check( 351.9, 0.7, "Ra226 351.9 keV", 351.932 );
+  check( 766.4, 0.9, "U238 766 keV", 766.37 );
+  check( 205.3, 0.5, "U235 205 keV", 205.309 );
+  check( 727.3, 0.9, "Th232 727 keV", 727.33 );
+  check( 778.2, 0.7, "Mo(n,g) 778 keV", 778.22 );
+  check( 696.5, 0.7, "Nd(n,g) 696 keV", 696.50 );
+  check( 204.4, 0.4, "Tm(n,g) 204 keV", 204.45 );
+  check( 74.7, 0.4, "U(n,g) 75 keV", 74.66 );
+  check( 199.2, 0.4, "Gd(n,g) 0.199 MeV", 199.21 );
+
+  // No line rounds to this energy, so it is the closest one, and not the much stronger one at 778.22 keV
+  check( 778.2, 0.7, "Mo(n,g) 780.0 keV", 778.29 );
+
+  // Without an energy, the strongest line that is reasonably near is still used
+  check( 379.42, 15.0, "Ba133", 356.013 );
+
+  // A CSV gives the energy of the line too
+  const shared_ptr<const PeakDef> orig = make_source_peak( 379.42, 15.0, "Ba133 383.85 keV" );
+  const shared_ptr<const SpecUtils::Measurement> meas = make_flat_spectrum();
+  stringstream csv;
+  PeakModel::write_peak_csv( csv, "nai", PeakModel::PeakCsvType::Full, { orig }, meas );
+  const vector<PeakDef> read = PeakModel::csv_to_candidate_fit_peaks( meas, csv );
+  BOOST_REQUIRE_EQUAL( read.size(), size_t(1) );
+  BOOST_CHECK_EQUAL( source_description( read[0] ), source_description( *orig ) );
+}//BOOST_AUTO_TEST_CASE( energyInSourceTextGivesLine )
+
+
+// The mass number may be before the element
+BOOST_AUTO_TEST_CASE( massNumberFirst )
+{
+  set_data_dir();
+
+  const pair<string,string> cases[] = { {"137Cs", "Cs137"}, {"137-Cs 661.7 keV", "Cs137"}, {"60Co 1173.2 keV", "Co60"},
+    {"99mTc", "Tc99m"}, {"110mAg 657.76 keV", "Ag110m"}, {"178m2Hf", "Hf178m2"}, {"99Mo", "Mo99"}, {"137 Cs", "Cs137"},
+    {"Cs-137", "Cs137"}, {"hf178-meta2", "Hf178m2"}
+  };
+  for( const pair<string,string> &c : cases )
+  {
+    PeakDef peak( 661.0, 1.0, 1000.0 );
+    PeakModel::setNuclideXrayReaction( peak, c.first, 4.0 );
+    BOOST_CHECK_MESSAGE( peak.sourceName() == c.second, "'" << c.first << "' gave '" << peak.sourceName() << "'" );
+  }
+
+  for( const string txt : { "137", "98 U232", "137Xx", "999Cs" } )
+  {
+    PeakDef peak( 661.0, 1.0, 1000.0 );
+    BOOST_CHECK_MESSAGE( PeakModel::setNuclideXrayReaction( peak, txt, 4.0 ) == PeakModel::SetGammaSource::FailedSourceChange,
+                         "'" << txt << "' gave '" << peak.sourceName() << "'" );
+  }
+}//BOOST_AUTO_TEST_CASE( massNumberFirst )
+
+
+// Clicking in a cell, and then somewhere else, enters the text the cell already has.
+BOOST_AUTO_TEST_CASE( peakTableSameTextChangesNothing )
+{
+  set_data_dir();
+
+  const pair<double,string> cases[] = { {2103.53, "Th232 2614.53 keV S.E."}, {1592.54, "Th232 2614.53 keV D.E."},
+    {2742.42, "Co56 3253.42 keV S.E."}, {1732.03, "Na24 2754.03 keV D.E."}, {1712.25, "H(n,g) 2223.25 keV S.E."},
+    {7120.14, "Fe(n,g) 7631.14 keV S.E."}, {6609.14, "Fe(n,g) 7631.14 keV D.E."}, {1440.14, "Cl(n,g) 1951.14 keV S.E."},
+    {661.66, "Cs137 661.66 keV"}, {379.42, "Ba133 383.85 keV"}, {511.0, "Na22 511 keV"}, {75.0, "Pb xray 75.0 keV"}
+  };
+  for( const pair<double,string> &c : cases )
+  {
+    const shared_ptr<const PeakDef> orig = make_source_peak( c.first, 3.0, c.second );
+    const string orig_src = source_description( *orig );
+
+    for( const PeakModel::Columns column : { PeakModel::kIsotope, PeakModel::kPhotoPeakEnergy } )
+    {
+      const shared_ptr<PeakModel> model = make_model( orig );
+      const string text = cell_text( model, column );
+      BOOST_CHECK_MESSAGE( !enter_text( model, column, text ), "'" << text << "' was reported as a change" );
+      const shared_ptr<const PeakDef> now = model->peaks()->front();
+      BOOST_CHECK_MESSAGE( source_description( *now ) == orig_src,
+                           "Entering '" << text << "' changed " << orig_src << " to " << source_description( *now ) );
+      BOOST_CHECK( now->useForShieldingSourceFit() == orig->useForShieldingSourceFit() );
+    }
+  }//for( const pair<double,string> &c : cases )
+
+  // The cell gives the energy of the gamma, for a reaction too, so that is what is read back
+  const shared_ptr<PeakModel> model = make_model( make_source_peak( 7120.14, 3.0, "Fe(n,g) 7631.14 keV S.E." ) );
+  BOOST_CHECK_EQUAL( cell_text( model, PeakModel::kPhotoPeakEnergy ), "S.E. 7631.14 keV" );
+  BOOST_CHECK( enter_text( model, PeakModel::kPhotoPeakEnergy, "S.E. 7631.1 keV" ) );
+  BOOST_CHECK_EQUAL( source_description( *model->peaks()->front() ), "Fe(n,g) S.E. 7120.14 keV" );
+
+  // An escape peak can still be made a normal peak
+  BOOST_CHECK( enter_text( model, PeakModel::kPhotoPeakEnergy, "7278.8 keV" ) );
+  BOOST_CHECK_EQUAL( source_description( *model->peaks()->front() ), "Fe(n,g) 7278.84 keV" );
+}//BOOST_AUTO_TEST_CASE( peakTableSameTextChangesNothing )
+
+
+// 511 keV is not a gamma of the nuclide, and there is no decay for it, if several of the decays emit positrons
+BOOST_AUTO_TEST_CASE( peakTableAnnihilationEnergy )
+{
+  set_data_dir();
+
+  const tuple<string,double,string> cases[] = { {"Na22", 1274.54, "511 keV"}, {"Co56", 1238.29, "511"}, {"Na22", 1274.54, "511.00 keV"},
+                                                {"Na22", 1274.54, "0.511 MeV"} };
+  for( const tuple<string,double,string> &c : cases )
+  {
+    const string &nuc = get<0>(c);
+    const string gamma = to_string( get<1>(c) ) + " keV";
+    const shared_ptr<PeakModel> model = make_model( make_source_peak( get<1>(c), 1.0, nuc + " " + gamma ) );
+    const string orig_src = source_description( *model->peaks()->front() );
+    BOOST_CHECK( enter_text( model, PeakModel::kPhotoPeakEnergy, get<2>(c) ) );
+
+    const shared_ptr<const PeakDef> peak = model->peaks()->front();
+    BOOST_CHECK_EQUAL( source_description( *peak ), nuc + " annih. 511.00 keV" );
+    BOOST_CHECK( !peak->useForShieldingSourceFit() );
+
+    // And back again
+    BOOST_CHECK( enter_text( model, PeakModel::kPhotoPeakEnergy, gamma ) );
+    BOOST_CHECK_EQUAL( source_description( *model->peaks()->front() ), orig_src );
+    BOOST_CHECK( model->peaks()->front()->useForShieldingSourceFit() );
+  }//for( loop over cases )
+
+  const shared_ptr<PeakModel> model = make_model( make_source_peak( 1274.54, 1.0, "Na22 1274.54 keV" ) );
+  for( const string txt : { "1,274.5 keV", "1274.5 foo", "nan" } )
+    BOOST_CHECK_MESSAGE( !enter_text( model, PeakModel::kPhotoPeakEnergy, txt ), "'" << txt << "' was used" );
+  BOOST_CHECK_EQUAL( source_description( *model->peaks()->front() ), "Na22 1274.54 keV" );
+}//BOOST_AUTO_TEST_CASE( peakTableAnnihilationEnergy )
+
+
+// Text that is only partly a number is refused, instead of using the part that is one
+BOOST_AUTO_TEST_CASE( peakTableNumbers )
+{
+  set_data_dir();
+
+  const auto values = []( const shared_ptr<PeakModel> &model ) -> vector<double> {
+    const PeakDef &p = *model->peaks()->front();
+    return { p.mean(), p.meanUncert(), p.fwhm(), p.sigmaUncert(), p.amplitude(), p.amplitudeUncert(), p.lowerX(), p.upperX() };
+  };
+
+  const pair<PeakModel::Columns,string> refused[] = {
+    {PeakModel::kAmplitude, "12,345"}, {PeakModel::kAmplitude, "12345 \xC2\xB1 1,200"}, {PeakModel::kAmplitude, "12345 +- -5"},
+    {PeakModel::kAmplitude, "nan"}, {PeakModel::kAmplitude, "inf"}, {PeakModel::kAmplitude, "12345 keV"}, {PeakModel::kAmplitude, ""},
+    {PeakModel::kLowerX, "1,320"}, {PeakModel::kLowerX, "1.32 foo"}, {PeakModel::kUpperX, "1,345"},
+    {PeakModel::kMean, "1,332.5"}, {PeakModel::kMean, "1332.5 1"}, {PeakModel::kMean, "nan"},
+    {PeakModel::kFwhm, "0"}, {PeakModel::kFwhm, "-3"}, {PeakModel::kFwhm, "nan"}, {PeakModel::kFwhm, "2,5"}, {PeakModel::kFwhm, "0.2%"}
+  };
+  for( const pair<PeakModel::Columns,string> &c : refused )
+  {
+    const shared_ptr<PeakModel> model = make_model( make_source_peak( 1332.5, 1.0, "" ) );
+    const vector<double> before = values( model );
+    BOOST_CHECK_MESSAGE( !enter_text( model, c.first, c.second ), "'" << c.second << "' was used for column " << int(c.first) );
+    BOOST_CHECK_MESSAGE( values( model ) == before, "'" << c.second << "' changed the peak, in column " << int(c.first) );
+  }
+
+  const shared_ptr<PeakModel> model = make_model( make_source_peak( 1332.5, 1.0, "" ) );
+  const auto peak = [&model]() -> const PeakDef & { return *model->peaks()->front(); };
+
+  BOOST_CHECK( enter_text( model, PeakModel::kAmplitude, "12345 \xC2\xB1 1.2e2" ) );
+  BOOST_CHECK_CLOSE( peak().amplitude(), 12345.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( peak().amplitudeUncert(), 120.0, 1.0E-6 );
+  BOOST_CHECK( enter_text( model, PeakModel::kFwhm, " 2.5 keV" ) );
+  BOOST_CHECK_CLOSE( peak().fwhm(), 2.5, 1.0E-3 );
+
+  const string mean_txts[] = { "1333.5 \xC2\xB1 0.4", "1.3335 +- 0.0004 MeV", "1.3335 mev +- 0.0004", "1333.5 KeV \xC2\xB1 0.4 keV",
+                               "1333500 eV +- 400" };
+  for( const string &txt : mean_txts )
+  {
+    BOOST_CHECK( enter_text( model, PeakModel::kMean, "1332.5 +- 0.1" ) );
+    BOOST_CHECK_CLOSE( peak().mean(), 1332.5, 1.0E-6 );
+    BOOST_CHECK_MESSAGE( enter_text( model, PeakModel::kMean, txt ), "'" << txt << "' was refused" );
+    BOOST_CHECK_MESSAGE( fabs(peak().mean() - 1333.5) < 1.0E-6, "'" << txt << "' gave " << peak().mean() );
+    BOOST_CHECK_MESSAGE( fabs(peak().meanUncert() - 0.4) < 1.0E-6, "'" << txt << "' gave +- " << peak().meanUncert() );
+  }
+
+  BOOST_CHECK( enter_text( model, PeakModel::kLowerX, "1.32 MeV" ) );
+  BOOST_CHECK_CLOSE( peak().lowerX(), 1320.0, 1.0E-3 );
+}//BOOST_AUTO_TEST_CASE( peakTableNumbers )
+
+
+/** A session, with the flat spectrum displayed. */
+struct SessionFixture
+{
+  unique_ptr<Wt::Test::WTestEnvironment> m_env;
+  InterSpecApp *m_app = nullptr;
+  unique_ptr<Wt::WApplication::UpdateLock> m_update_lock;
+  InterSpec *m_interspec = nullptr;
+
+  SessionFixture()
+  {
+    set_data_dir();
+    m_env.reset( new Wt::Test::WTestEnvironment( "", "", Wt::EntryPointType::Application ) );
+    m_env->setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( sm_static_data_dir, ".." ) ) );
+    m_app = new InterSpecApp( *m_env );
+    m_update_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+    m_interspec = m_app->viewer();
+    BOOST_REQUIRE( m_interspec );
+    UserPreferences::setPreferenceValue<bool>( "AutoSaveSpectraToDb", false, m_interspec );
+
+    const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>( *make_flat_spectrum() );
+    meas->set_sample_number( 1 );
+    const shared_ptr<SpecMeas> spec = make_shared<SpecMeas>();
+    spec->add_measurement( meas, true );
+    m_interspec->setSpectrum( spec, { 1 }, SpecUtils::SpectrumType::Foreground, {} );
+  }//SessionFixture constructor
+
+  ~SessionFixture()
+  {
+    m_update_lock.reset();
+    m_env.reset();
+  }
+
+  /** The delegate the Peak Manager edits the mean with. */
+  shared_ptr<Wt::WAbstractItemDelegate> mean_delegate()
+  {
+    BOOST_REQUIRE( m_interspec->peakModel() && m_interspec->peakInfoDisplay() );
+
+    Wt::WAbstractItemView *table = nullptr;
+    const std::function<void(Wt::WWidget *)> find_table = [&]( Wt::WWidget *w ){
+      Wt::WAbstractItemView * const view = dynamic_cast<Wt::WAbstractItemView *>( w );
+      if( view && (view->model() == m_interspec->peakModel()) )
+        table = view;
+      for( Wt::WWidget * const child : w->children() )
+        find_table( child );
+    };
+    find_table( m_interspec->peakInfoDisplay() );
+    BOOST_REQUIRE( table );
+    const shared_ptr<Wt::WAbstractItemDelegate> delegate = table->itemDelegateForColumn( PeakModel::kMean );
+    BOOST_REQUIRE( delegate );
+    return delegate;
+  }//mean_delegate()
+
+  /** Lets the session run what other threads post to it, until `done` returns true; false if this takes too long. */
+  bool run_posted( const std::function<bool()> &done )
+  {
+    for( size_t i = 0; i < 600; ++i )
+    {
+      m_update_lock.reset();
+      m_env->endRequest();
+      std::this_thread::sleep_for( std::chrono::milliseconds(50) );
+      m_env->startRequest();
+      m_update_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+      if( done() )
+        return true;
+    }
+    return false;
+  }//run_posted(...)
+
+  /** Displays a spectrum, from 0 to 3000 keV, with peaks of 5000 counts at 6, 1000, and 2992 keV.  Its energies are given by
+   its channel edges, so can not be used past the ends of the spectrum; where a peak from elsewhere may be.
+   */
+  shared_ptr<const SpecUtils::Measurement> display_channel_edge_spectrum()
+  {
+    const shared_ptr<const SpecUtils::Measurement> flat = make_flat_spectrum();
+    const shared_ptr<vector<float>> counts = make_shared<vector<float>>( *flat->gamma_counts() );
+    for( const double mean : { 6.0, 1000.0, 2992.0 } )
+    {
+      for( size_t i = 0; i < counts->size(); ++i )
+        (*counts)[i] += static_cast<float>( 5000.0/std::sqrt(2.0*3.14159265*4.0) * std::exp( -0.125*(i + 0.5 - mean)*(i + 0.5 - mean) ) );
+    }
+    const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_lower_channel_energy( 3000, *flat->channel_energies() );
+    const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>( *flat );
+    meas->set_gamma_counts( counts, 300.0f, 300.0f );
+    meas->set_energy_calibration( cal );
+    meas->set_sample_number( 1 );
+    const shared_ptr<SpecMeas> spec = make_shared<SpecMeas>();
+    spec->add_measurement( meas, true );
+    m_interspec->setSpectrum( spec, { 1 }, SpecUtils::SpectrumType::Foreground, {} );
+
+    const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    BOOST_REQUIRE( data && (data->energy_calibration()->type() == SpecUtils::EnergyCalType::LowerChannelEdge) );
+    return data;
+  }//display_channel_edge_spectrum()
+
+  /** Waits for the dialog that asks which of the fit peaks to keep, and accepts all of them. */
+  void accept_fit_peaks()
+  {
+    AuxWindow *window = nullptr;
+    BOOST_REQUIRE( run_posted( [&]() -> bool {
+      for( Wt::WWidget * const child : m_app->domRoot()->children() )
+      {
+        AuxWindow * const w = dynamic_cast<AuxWindow *>( child );
+        if( w && !w->isHidden() )
+          window = w;
+      }
+      return window;
+    } ) );
+    window->accept();
+  }//accept_fit_peaks()
+
+  /** Accepts the fit peaks, and checks they are the three peaks of #display_channel_edge_spectrum. */
+  void check_fit_peaks()
+  {
+    accept_fit_peaks();
+    const deque<shared_ptr<const PeakDef>> &peaks = *m_interspec->peakModel()->peaks();
+    BOOST_REQUIRE_EQUAL( peaks.size(), size_t(3) );
+    BOOST_CHECK_SMALL( peaks[0]->mean() - 6.0, 0.5 );
+    BOOST_CHECK_SMALL( peaks[1]->mean() - 1000.0, 0.5 );
+    BOOST_CHECK_SMALL( peaks[2]->mean() - 2992.0, 0.5 );
+    BOOST_CHECK_CLOSE( peaks[2]->amplitude(), 5000.0, 5.0 );
+  }//check_fit_peaks()
+
+  /** Checks the user is told that peaks could not be fit, when `fcn` fits them to a spectrum with only two channels. */
+  void check_error_is_shown( const std::function<void(shared_ptr<const SpecUtils::Measurement>)> &fcn )
+  {
+    const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_lower_channel_energy( 2, vector<float>{ 0.0f, 1500.0f, 3000.0f } );
+    const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>();
+    meas->set_gamma_counts( make_shared<vector<float>>( 2, 10.0f ), 300.0f, 300.0f );
+    meas->set_energy_calibration( cal );
+
+    bool was_told = false;
+    Wt::Signals::connection conn = m_interspec->messageLogged().connect( [&was_told]( const Wt::WString &msg, int ){
+      was_told |= (msg.toUTF8().find( "The peaks could not be fit" ) != string::npos);
+    } );
+    BOOST_CHECK_NO_THROW( fcn( meas ) );
+    BOOST_CHECK( run_posted( [&was_told](){ return was_told; } ) );
+    conn.disconnect();
+  }//check_error_is_shown(...)
+};//struct SessionFixture
+
+
+// The Peak Manager moves the ROI with the mean, so it reads the text itself, before the model gets it
+BOOST_FIXTURE_TEST_CASE( peakManagerMean, SessionFixture )
+{
+  const shared_ptr<Wt::WAbstractItemDelegate> delegate = mean_delegate();
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+
+  const pair<string,double> cases[] = { {"1333.5", 1333.5}, {"1.3335 MeV", 1333.5}, {"1333.5 KeV", 1333.5}, {"1333.5 +- 0.2", 1333.5},
+    {"1.3335 \xC2\xB1 0.0004 MeV", 1333.5}, {"1.3335 +- 0.0004 MeV", 1333.5}, {"1.3335 MeV +- 0.0004", 1333.5}, {"1333500 +- 400 eV", 1333.5},
+    {"1333.5 +- ", 1333.5}, {"1844.5 keV - 511 keV", 1333.5}, {"1844.5 keV - 511 keV \xC2\xB1 0.2", 1333.5},
+    {"1,333.5", 1332.5}, {"1333.5 1", 1332.5}, {"nan", 1332.5}, {"foo", 1332.5}, {"1.3335 +- 0,0004 MeV", 1332.5}, {"1333.5 keV +- foo", 1332.5}
+  };
+  for( const pair<string,double> &c : cases )
+  {
+    model->setPeaks( vector<shared_ptr<const PeakDef>>{ make_source_peak( 1332.5, 1.0, "" ) } );
+    BOOST_REQUIRE_EQUAL( model->rowCount(), 1 );
+    delegate->setModelData( Wt::cpp17::any( Wt::WString::fromUTF8(c.first) ), model.get(), model->index( 0, PeakModel::kMean ) );
+    const PeakDef &peak = *model->peaks()->front();
+    BOOST_CHECK_MESSAGE( fabs( peak.mean() - c.second ) < 0.001, "'" << c.first << "' gave " << peak.mean() );
+    BOOST_CHECK_MESSAGE( fabs( peak.lowerX() - (c.second - 4.0) ) < 0.001, "'" << c.first << "' gave a ROI from " << peak.lowerX() );
+  }
+}//BOOST_FIXTURE_TEST_CASE( peakManagerMean, SessionFixture )
+
+
+// All the digits, and the uncertainty, that are entered for the mean are used; and nothing is changed if the text was not
+BOOST_FIXTURE_TEST_CASE( peakManagerMeanDigits, SessionFixture )
+{
+  const shared_ptr<Wt::WAbstractItemDelegate> delegate = mean_delegate();
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+  const double mean = 1332.4921, uncert = 0.0123;
+
+  const auto edit_first_peak = [&]( const string &txt ){
+    delegate->setModelData( Wt::cpp17::any( Wt::WString::fromUTF8(txt) ), model.get(), model->index( 0, PeakModel::kMean ) );
+  };
+
+  // {text, mean, uncertainty}
+  const tuple<string,double,double> cases[] = {
+    { "1332.492 \xC2\xB1 0.012", mean, uncert },
+    { "1332.492 \xC2\xB1 0.5", mean, 0.5 },
+    { "1332.492", mean, uncert },
+    { "2614.533", 2614.533, uncert },
+    { "2614.533 \xC2\xB1 0.012", 2614.533, uncert },
+    { "1.3345678 +- 0.0002 MeV", 1334.5678, 0.2 },
+    { "1844.5331 keV - 511 keV \xC2\xB1 0.2", 1333.5331, 0.2 },
+    { "1844.5331 keV - 511 keV \xC2\xB1 0.0002 MeV", 1333.5331, 0.2 },
+    { "1844.5331 keV - 511 keV", 1333.5331, uncert }
+  };
+  for( const tuple<string,double,double> &c : cases )
+  {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( *make_source_peak( mean, 1.0, "" ) );
+    peak->setMeanUncert( uncert );
+    model->setPeaks( vector<shared_ptr<const PeakDef>>{ peak } );
+    BOOST_REQUIRE_EQUAL( Wt::asString( model->data( model->index( 0, PeakModel::kMean ), Wt::ItemDataRole::Edit ) ).toUTF8(),
+                         "1332.492 \xC2\xB1 0.012" );
+
+    edit_first_peak( get<0>(c) );
+    const PeakDef &result = *model->peaks()->front();
+    BOOST_CHECK_MESSAGE( fabs( result.mean() - get<1>(c) ) < 1.0E-7, "'" << get<0>(c) << "' gave " << result.mean() );
+    BOOST_CHECK_MESSAGE( fabs( result.meanUncert() - get<2>(c) ) < 1.0E-7, "'" << get<0>(c) << "' gave +- " << result.meanUncert() );
+    BOOST_CHECK_MESSAGE( fabs( result.lowerX() - (get<1>(c) - 4.0) ) < 1.0E-7, "'" << get<0>(c) << "' gave a ROI from " << result.lowerX() );
+  }
+
+  // Moving a peak past another one changes its row; only its own ROI is to move with it
+  model->setPeaks( vector<shared_ptr<const PeakDef>>{ make_source_peak( 1332.5, 1.0, "" ), make_source_peak( 1400.0, 1.0, "" ) } );
+  edit_first_peak( "1500" );
+  const deque<shared_ptr<const PeakDef>> peaks = *model->peaks();
+  BOOST_REQUIRE_EQUAL( peaks.size(), size_t(2) );
+  for( const shared_ptr<const PeakDef> &p : peaks )
+    BOOST_CHECK_MESSAGE( fabs( p->mean() - p->lowerX() - 4.0 ) < 0.001, "Peak at " << p->mean() << " has a ROI from " << p->lowerX() );
+}//BOOST_FIXTURE_TEST_CASE( peakManagerMeanDigits, SessionFixture )
+
+
+// Peaks of a CSV are fit again in another thread, where an exception would end the program
+BOOST_FIXTURE_TEST_CASE( importPeakWithMeanOutsideRoi, SessionFixture )
+{
+  const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  stringstream csv( "Centroid,Net_Area,FWHM,ROI_Lower_Energy,ROI_Upper_Energy\n671,1000,2,650,670\n1000,1000,2,1100,1120\n" );
+  const vector<PeakDef> peaks = PeakModel::csv_to_candidate_fit_peaks( data, csv );
+  BOOST_REQUIRE_EQUAL( peaks.size(), size_t(2) );
+  BOOST_CHECK_NO_THROW( PeakSearchGuiUtils::fit_template_peaks( data, peaks, {}, PeakSearchGuiUtils::PeakTemplateFitSrc::CsvFile,
+                                                                make_shared<PeakFitDetPrefs>(), m_app->sessionId() ) );
+  accept_fit_peaks();  //there is no dialog if there was an error
+}//BOOST_FIXTURE_TEST_CASE( importPeakWithMeanOutsideRoi, SessionFixture )
+
+
+// These are run in a background thread, where an exception would end the program
+BOOST_FIXTURE_TEST_CASE( gadrasPeaksPastEndsOfSpectrum, SessionFixture )
+{
+  const shared_ptr<const SpecUtils::Measurement> data = display_channel_edge_spectrum();
+
+  // The rows at 3500 and -20 keV are outside of the spectrum, and the one at 1500 keV has a negative width
+  stringstream csv( "Energy(keV),sigma,Rate(cps),sigma,FWHM(keV),sigma,Leakage(1/s),Centroid,FileName\n"
+                    "6,0.1,16.67,0.1,4.71,0.1,0,6,c.pcf\n1000,0.1,16.67,0.1,4.71,0.1,0,1000,c.pcf\n"
+                    "2992,0.1,16.67,0.1,4.71,0.1,0,2992,c.pcf\n3500,0.1,16.67,0.1,4.71,0.1,0,3500,c.pcf\n"
+                    "-20,0.1,16.67,0.1,4.71,0.1,0,-20,c.pcf\n1500,0.1,16.67,0.1,-4.71,0.1,0,1500,c.pcf\n" );
+  const vector<PeakDef> peaks = PeakModel::gadras_peak_csv_to_peaks( data, csv );
+  BOOST_CHECK_EQUAL( peaks.size(), size_t(3) );
+
+  const auto fit = [&]( const shared_ptr<const SpecUtils::Measurement> &meas ){
+    PeakSearchGuiUtils::prepare_and_add_gadras_peaks( meas, peaks, {}, make_shared<PeakFitDetPrefs>(), nullptr, m_app->sessionId() );
+  };
+  BOOST_REQUIRE_NO_THROW( fit( data ) );
+  check_fit_peaks();
+  check_error_is_shown( fit );
+}//BOOST_FIXTURE_TEST_CASE( gadrasPeaksPastEndsOfSpectrum, SessionFixture )
+
+
+BOOST_FIXTURE_TEST_CASE( templatePeaksPastEndsOfSpectrum, SessionFixture )
+{
+  const shared_ptr<const SpecUtils::Measurement> data = display_channel_edge_spectrum();
+
+  // {mean, ROI lower, ROI upper}
+  vector<PeakDef> peaks;
+  for( const std::array<double,3> &p : vector<std::array<double,3>>{ {6.0,-10.0,20.0}, {1000.0,985.0,1015.0}, {2992.0,2975.0,3010.0},
+                                                          {3005.0,2985.0,3020.0}, {3500.0,3480.0,3520.0} } )
+  {
+    PeakDef peak( p[0], 2.0, 5000.0 );
+    peak.continuum()->setType( PeakContinuum::Linear );
+    peak.continuum()->setRange( p[1], p[2] );
+    peaks.push_back( peak );
+  }
+
+  const auto fit = [&]( const shared_ptr<const SpecUtils::Measurement> &meas ){
+    PeakSearchGuiUtils::fit_template_peaks( meas, peaks, {}, PeakSearchGuiUtils::PeakTemplateFitSrc::CsvFile,
+                                            make_shared<PeakFitDetPrefs>(), m_app->sessionId() );
+  };
+  BOOST_REQUIRE_NO_THROW( fit( data ) );
+  check_fit_peaks();
+  BOOST_CHECK_CLOSE( m_interspec->peakModel()->peaks()->back()->upperX(), 3000.0, 1.0E-4 );
+  check_error_is_shown( fit );
+}//BOOST_FIXTURE_TEST_CASE( templatePeaksPastEndsOfSpectrum, SessionFixture )
+
+
+// The area of a region ("data defined") peak is what is above its continuum, also after its CSV is imported, or it is taken
+//  over from the previous spectrum
+BOOST_FIXTURE_TEST_CASE( templateRegionPeakArea, SessionFixture )
+{
+  // 5000 counts in the peak at 1000 keV, on 10 counts per keV
+  const shared_ptr<const SpecUtils::Measurement> data = display_channel_edge_spectrum();
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 1000.0, 2.0, 5000.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->continuum()->setType( PeakContinuum::Linear );
+  region->continuum()->setRange( 985.0, 1015.0 );
+  region->continuum()->setParameters( 1000.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+
+  stringstream csv;
+  PeakModel::write_peak_csv( csv, "a.n42", PeakModel::PeakCsvType::Full, { region }, data );
+  const vector<PeakDef> from_csv = PeakModel::csv_to_candidate_fit_peaks( data, csv );
+  BOOST_REQUIRE_EQUAL( from_csv.size(), size_t(1) );
+  BOOST_REQUIRE( from_csv[0].type() == PeakDef::DataDefined );
+  BOOST_CHECK_CLOSE( from_csv[0].peakArea(), 5000.0, 1.0 );
+
+  typedef PeakSearchGuiUtils::PeakTemplateFitSrc FitSrc;
+  for( const FitSrc src : { FitSrc::CsvFile, FitSrc::PreviousSpectrum } )
+  {
+    m_interspec->peakModel()->setPeaks( vector<shared_ptr<const PeakDef>>{} );
+    const vector<PeakDef> input = (src == FitSrc::CsvFile) ? from_csv : vector<PeakDef>( 1, *region );
+    PeakSearchGuiUtils::fit_template_peaks( data, input, {}, src, make_shared<PeakFitDetPrefs>(), m_app->sessionId() );
+    accept_fit_peaks();
+    const deque<shared_ptr<const PeakDef>> &peaks = *m_interspec->peakModel()->peaks();
+    BOOST_REQUIRE_EQUAL( peaks.size(), size_t(1) );
+    BOOST_CHECK( peaks[0]->type() == PeakDef::DataDefined );
+    BOOST_CHECK_CLOSE( peaks[0]->peakArea(), 5000.0, 1.0 );
+  }
+}//BOOST_FIXTURE_TEST_CASE( templateRegionPeakArea, SessionFixture )
+
+
+// The area that is used for a region peak also changes when its region, or type of continuum, is changed in the table
+BOOST_AUTO_TEST_CASE( regionPeakAreaAfterEdit )
+{
+  set_data_dir();
+
+  // 10 counts per keV, and 100 more from 990 to 1010 keV
+  const shared_ptr<SpecUtils::Measurement> data = make_shared<SpecUtils::Measurement>( *make_flat_spectrum() );
+  const shared_ptr<vector<float>> counts = make_shared<vector<float>>( *data->gamma_counts() );
+  for( size_t i = 990; i < 1010; ++i )
+    (*counts)[i] += 100.0f;
+  data->set_gamma_counts( counts, 300.0f, 300.0f );
+
+  const string no_offset = Wt::WString::tr( PeakContinuum::offset_type_label_tr(PeakContinuum::NoOffset) ).toUTF8();
+  for( const tuple<PeakModel::Columns,string,double> &c : vector<tuple<PeakModel::Columns,string,double>>{
+                       {PeakModel::kLowerX, "1000", 1000.0}, {PeakModel::kUpperX, "1000", 1000.0}, {PeakModel::kContinuumType, no_offset, 2300.0} } )
+  {
+    const shared_ptr<PeakDef> region = make_shared<PeakDef>( 1000.0, 2.0, 2000.0 );
+    region->m_type = PeakDef::DataDefined;
+    region->continuum()->setType( PeakContinuum::Linear );
+    region->continuum()->setRange( 985.0, 1015.0 );
+    region->continuum()->setParameters( 1000.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+
+    const shared_ptr<PeakModel> model = PeakModel::create();
+    model->setNoSpecMeasBacking();
+    model->setForeground( data );
+    model->setPeaks( vector<shared_ptr<const PeakDef>>{ region } );
+    BOOST_CHECK( enter_text( model, get<0>(c), get<1>(c) ) );
+    BOOST_CHECK_MESSAGE( fabs( model->peaks()->front()->peakArea() - get<2>(c) ) < 1.0, "After entering '" << get<1>(c) << "' the area is "
+                         << model->peaks()->front()->peakArea() << ", and not " << get<2>(c) );
+  }//for( loop over changes )
+}//BOOST_AUTO_TEST_CASE( regionPeakAreaAfterEdit )
+
+
+// Changing the type of continuum of a region peak changes it for all peaks that share the region, which stays a single one
+BOOST_FIXTURE_TEST_CASE( sharedRegionPeakContinuumType, SessionFixture )
+{
+  // 5000 counts in the peak at 1000 keV, on 10 counts per keV; and the Gaussian peak at 1015 keV has none
+  const shared_ptr<const SpecUtils::Measurement> data = display_channel_edge_spectrum();
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+
+  const auto set_peaks = [&](){
+    const shared_ptr<PeakDef> region = make_shared<PeakDef>( 1000.0, 2.0, 1.0 );
+    region->m_type = PeakDef::DataDefined;
+    region->continuum()->setType( PeakContinuum::Linear );
+    region->continuum()->setRange( 985.0, 1030.0 );
+    region->continuum()->setParameters( 1000.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+    const shared_ptr<PeakDef> gaus = make_shared<PeakDef>( 1015.0, 2.0, 100.0 );
+    gaus->setContinuum( region->continuum() );
+    model->setPeaks( vector<shared_ptr<const PeakDef>>{ region, gaus } );
+  };
+
+  const auto check_peaks = [&]( const PeakContinuum::OffsetType type, const double area ){
+    BOOST_REQUIRE_EQUAL( model->npeaks(), size_t(2) );
+    const shared_ptr<const PeakDef> region = model->peakPtr( 0 ), gaus = model->peakPtr( 1 );
+    BOOST_CHECK( region->type() == PeakDef::DataDefined );
+    BOOST_CHECK( gaus->type() == PeakDef::GaussianDefined );
+    BOOST_CHECK( region->continuum() == gaus->continuum() );
+    BOOST_CHECK_EQUAL( static_cast<int>(region->continuum()->type()), static_cast<int>(type) );
+    BOOST_CHECK_EQUAL( static_cast<int>(gaus->continuum()->type()), static_cast<int>(type) );
+    BOOST_CHECK_CLOSE( region->peakArea(), area, 1.0 );
+    BOOST_CHECK_CLOSE( gaus->peakArea(), 100.0, 1.0E-6 );  //it is not fit again
+  };
+
+  for( const PeakContinuum::OffsetType type : { PeakContinuum::Quadratic, PeakContinuum::NoOffset, PeakContinuum::External } )
+  {
+    BOOST_TEST_CONTEXT( "Continuum type " << PeakContinuum::offset_type_name(type) )
+    {
+      const double area = (type == PeakContinuum::NoOffset) ? 5450.0 : 5000.0;
+
+      set_peaks();
+      const deque<shared_ptr<const PeakDef>> orig = *model->peaks();
+      PeakSearchGuiUtils::change_continuum_type_from_right_click( m_interspec, 1000.0, type );
+      check_peaks( type, area );
+      BOOST_CHECK_EQUAL( static_cast<int>(orig[0]->continuum()->type()), static_cast<int>(PeakContinuum::Linear) );  //undo needs this
+
+      // The same in the Peak Manager, from the row of either peak
+      for( const int row : { 0, 1 } )
+      {
+        set_peaks();
+        const string label = Wt::WString::tr( PeakContinuum::offset_type_label_tr(type) ).toUTF8();
+        BOOST_CHECK( model->setData( model->index( row, PeakModel::kContinuumType ), Wt::WString::fromUTF8(label), Wt::ItemDataRole::Edit ) );
+        check_peaks( type, area );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over types )
+}//BOOST_FIXTURE_TEST_CASE( sharedRegionPeakContinuumType, SessionFixture )
+
+
+// A mean that is not in the spectrum is refused, with a message; it used to remove the peak
+BOOST_FIXTURE_TEST_CASE( meanOutsideOfSpectrum, SessionFixture )
+{
+  const shared_ptr<Wt::WAbstractItemDelegate> delegate = mean_delegate();
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();  //the spectrum is from 0 to 3000 keV
+
+  int num_messages = 0;
+  Wt::Signals::connection conn = m_interspec->messageLogged().connect( [&num_messages]( const Wt::WString &, int ){ num_messages += 1; } );
+
+  for( const string txt : { "-5", "1333.5 MeV", "3500", "-1.3325 MeV" } )
+  {
+    for( const bool use_delegate : { true, false } )  //the table of the Energy Calibration tab does not have this delegate
+    {
+      BOOST_TEST_CONTEXT( "'" << txt << "' " << (use_delegate ? "in the Peak Manager" : "in another table") )
+      {
+        model->setPeaks( vector<shared_ptr<const PeakDef>>{ make_source_peak( 1332.5, 1.0, "" ) } );
+        num_messages = 0;
+        const Wt::WModelIndex index = model->index( 0, PeakModel::kMean );
+        if( use_delegate )
+          delegate->setModelData( Wt::cpp17::any( Wt::WString::fromUTF8(txt) ), model.get(), index );
+        else
+          BOOST_CHECK( !model->setData( index, Wt::cpp17::any( Wt::WString::fromUTF8(txt) ) ) );
+
+        BOOST_CHECK_EQUAL( num_messages, 1 );
+        BOOST_CHECK_EQUAL( model->rowCount(), 1 );
+        if( model->rowCount() == 1 )
+        {
+          BOOST_CHECK_CLOSE( model->peaks()->front()->mean(), 1332.5, 1.0E-6 );
+          BOOST_CHECK_CLOSE( model->peaks()->front()->lowerX(), 1328.5, 1.0E-6 );
+        }
+      }//BOOST_TEST_CONTEXT
+    }//for( const bool use_delegate : { true, false } )
+  }//for( const string txt : ... )
+  conn.disconnect();
+}//BOOST_FIXTURE_TEST_CASE( meanOutsideOfSpectrum, SessionFixture )
+
+
+// Region limits that are reversed, or leave out the peak, are refused with a message; so is a mean outside of a shared region
+BOOST_FIXTURE_TEST_CASE( regionLimitsRefused, SessionFixture )
+{
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+  model->setPeaks( vector<shared_ptr<const PeakDef>>{ make_source_peak( 1332.5, 1.0, "" ) } );
+  const shared_ptr<const PeakDef> orig = model->peaks()->front();
+
+  int num_messages = 0;
+  Wt::Signals::connection conn = m_interspec->messageLogged().connect( [&num_messages]( const Wt::WString &, int ){ num_messages += 1; } );
+  for( const pair<PeakModel::Columns,string> &c : vector<pair<PeakModel::Columns,string>>{
+                        {PeakModel::kLowerX, "1400"}, {PeakModel::kLowerX, "1333"}, {PeakModel::kUpperX, "1300"}, {PeakModel::kUpperX, "1332"} } )
+  {
+    num_messages = 0;
+    BOOST_CHECK( !enter_text( model, c.first, c.second ) );
+    BOOST_CHECK_EQUAL( num_messages, 1 );
+    BOOST_CHECK( model->peaks()->front() == orig );
+  }
+
+  const shared_ptr<PeakDef> other = make_shared<PeakDef>( *orig );
+  other->setMean( orig->mean() + 1.0 );
+  model->setPeaks( vector<shared_ptr<const PeakDef>>{ orig, other } );
+  num_messages = 0;
+  mean_delegate()->setModelData( Wt::cpp17::any( Wt::WString( "1400" ) ), model.get(), model->index( 0, PeakModel::kMean ) );
+  BOOST_CHECK_EQUAL( num_messages, 1 );
+  BOOST_CHECK( model->peaks()->front() == orig );
+  conn.disconnect();
+}//BOOST_FIXTURE_TEST_CASE( regionLimitsRefused, SessionFixture )
+
+
+// If a spectrum is displayed as the foreground, and also as the background or secondary, these share their peaks, so the
+//  chart has to be told that all of them changed
+BOOST_FIXTURE_TEST_CASE( foregroundPeaksSharedWithOtherTypes, SessionFixture )
+{
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Background, SpecUtils::SpectrumType::SecondForeground } )
+  {
+    m_interspec->setSpectrum( m_interspec->measurment( SpecUtils::SpectrumType::Foreground ), { 1 }, type, {} );
+    BOOST_REQUIRE( model->peaks( type ) == model->peaks() );
+
+    int num_signals = 0;
+    Wt::Signal<> &signal = (type == SpecUtils::SpectrumType::Background) ? model->backgroundPeaksChanged() : model->secondaryPeaksChanged();
+    Wt::Signals::connection conn = signal.connect( [&num_signals](){ num_signals += 1; } );
+    const auto check_signal = [&]( const string &what ){
+      BOOST_CHECK_MESSAGE( num_signals > 0, "No signal when " << what );
+      num_signals = 0;
+    };
+
+    model->addNewPeak( *make_source_peak( 661.66, 1.0, "Cs137 661.66 keV" ) );
+    check_signal( "a peak was added" );
+    BOOST_CHECK( model->setData( model->index( 0, PeakModel::kAmplitude ), Wt::WString( "2000" ) ) );
+    check_signal( "the area was changed" );
+    BOOST_CHECK( model->setData( model->index( 0, PeakModel::kUserLabel ), Wt::WString( "a label" ) ) );
+    check_signal( "the label was changed" );
+    model->updatePeak( model->peakPtr( 0 ), *make_source_peak( 661.66, 1.5, "" ) );
+    check_signal( "the peak was replaced" );
+    model->removePeak( model->peakPtr( 0 ) );
+    check_signal( "the peak was removed" );
+    model->setPeaks( vector<shared_ptr<const PeakDef>>{ make_source_peak( 1332.5, 1.0, "" ) } );
+    check_signal( "the peaks were set" );
+    model->removePeak( size_t(0) );
+    check_signal( "the peak was removed by its number" );
+    conn.disconnect();
+  }//for( loop over types )
+}//BOOST_FIXTURE_TEST_CASE( foregroundPeaksSharedWithOtherTypes, SessionFixture )
+
+
+// Undo takes back all of a double-click that fit a peak, also for the background and secondary, and when there was a peak
+//  next to it already
+BOOST_FIXTURE_TEST_CASE( doubleClickIsOneUndoStep, SessionFixture )
+{
+  const string path = SpecUtils::append_path( sm_static_data_dir, "reference_spectra/Common_Field_Nuclides/Detective X/U235_Unshielded.txt" );
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground, SpecUtils::SpectrumType::Background,
+                                              SpecUtils::SpectrumType::SecondForeground } )
+  {
+    const Wt::WFlags<Wt::KeyboardModifier> mods = (type == SpecUtils::SpectrumType::Foreground) ? Wt::KeyboardModifier::None
+                           : ((type == SpecUtils::SpectrumType::Background) ? Wt::KeyboardModifier::Alt : Wt::KeyboardModifier::Shift);
+    for( const vector<double> &energies : { vector<double>{ 205.0 }, vector<double>{ 205.0, 202.0 } } )
+    {
+      BOOST_TEST_CONTEXT( energies.size() << " double-clicks, spectrum type " << static_cast<int>(type) )
+      {
+        const shared_ptr<SpecMeas> spec = make_shared<SpecMeas>();
+        BOOST_REQUIRE( spec->load_file( path, SpecUtils::ParserType::Auto, path ) );
+        m_interspec->setSpectrum( spec, spec->sample_numbers(), type, {} );
+        UndoRedoManager * const undo = m_interspec->undoRedoManager();
+        BOOST_REQUIRE( undo );
+        bool undid_earlier_step = false;
+        undo->addUndoRedoStep( [&undid_earlier_step](){ undid_earlier_step = true; }, [](){}, "An earlier step" );
+
+        const auto peaks = [&]() -> deque<shared_ptr<const PeakDef>> { return *m_interspec->peakModel()->peaks( type ); };
+        vector<deque<shared_ptr<const PeakDef>>> states( 1, peaks() );
+        for( const double energy : energies )
+        {
+          m_interspec->searchForSinglePeak( energy, "", mods );
+          states.push_back( peaks() );
+          BOOST_REQUIRE_EQUAL( states.back().size(), states.size() - 1 );
+        }
+
+        for( size_t i = energies.size(); i > 0; --i )
+        {
+          undo->executeUndo();
+          BOOST_CHECK_MESSAGE( peaks() == states[i-1], "The undo of double-click " << i << " did not give the peaks before it" );
+        }
+        for( size_t i = 1; i <= energies.size(); ++i )
+        {
+          undo->executeRedo();
+          BOOST_CHECK_MESSAGE( peaks() == states[i], "The redo of double-click " << i << " did not give the peaks after it" );
+        }
+        for( size_t i = 0; i < energies.size(); ++i )
+          undo->executeUndo();
+        BOOST_CHECK( !undid_earlier_step );
+        undo->executeUndo();
+        BOOST_CHECK_MESSAGE( undid_earlier_step, "There are more undo steps than double-clicks" );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over number of double-clicks )
+  }//for( loop over spectrum types )
+}//BOOST_FIXTURE_TEST_CASE( doubleClickIsOneUndoStep, SessionFixture )
+
+
+// A source that can not be used leaves the one the peak has
+BOOST_AUTO_TEST_CASE( peakTableUnusableSource )
+{
+  set_data_dir();
+
+  const shared_ptr<PeakModel> model = make_model( make_source_peak( 661.66, 1.0, "Cs137 661.66 keV" ) );
+  for( const string txt : { "H3", "Zz999", "Xx(n,g)" } )
+  {
+    BOOST_CHECK_MESSAGE( !enter_text( model, PeakModel::kIsotope, txt ), "'" << txt << "' was reported as a change" );
+    BOOST_CHECK_EQUAL( source_description( *model->peaks()->front() ), "Cs137 661.66 keV" );
+  }
+
+  // Emptying the cell still removes the source
+  BOOST_CHECK( enter_text( model, PeakModel::kIsotope, "" ) );
+  BOOST_CHECK( !model->peaks()->front()->hasSourceGammaAssigned() );
+}//BOOST_AUTO_TEST_CASE( peakTableUnusableSource )
+
+
+// Peak CSVs as spreadsheets, and other programs, write them
+BOOST_AUTO_TEST_CASE( peakCsvFromSpreadsheet )
+{
+  set_data_dir();
+  const shared_ptr<const SpecUtils::Measurement> meas = make_flat_spectrum();
+
+  stringstream csv( "\xEF\xBB\xBF" "Centroid,Net_Area,Net_Area,FWHM,ROI_Lower_Energy,ROI_Upper_Energy,User_Label,File,Nuclide,Photopeak_Energy\r\n"
+                    "keV,Counts,Uncertainty,keV,keV,keV,,Name,,keV\r\n"
+                    "661.70,1000,40,1.5,655,668,plain,C:\\data\\new.n42,137Cs,661.66\r\n"
+                    "\"1173.20\",\"900\",\"30\",\"1.9\",\"1166\",\"1180\",\"a, \"\"b\"\"\",f,,\r\n"
+                    "1332.5,800,,2.0,,,no uncert.,f,,\r\n" );
+  const vector<PeakDef> peaks = PeakModel::csv_to_candidate_fit_peaks( meas, csv );
+  BOOST_REQUIRE_EQUAL( peaks.size(), size_t(3) );
+  BOOST_CHECK_CLOSE( peaks[0].mean(), 661.7, 1.0E-3 );
+  BOOST_CHECK_EQUAL( peaks[0].sourceName(), "Cs137" );
+  BOOST_CHECK_CLOSE( peaks[1].mean(), 1173.2, 1.0E-3 );
+  BOOST_CHECK_EQUAL( peaks[1].userLabel(), "a, \"b\"" );
+  BOOST_CHECK_CLOSE( peaks[1].amplitudeUncert(), 30.0, 1.0E-3 );
+  BOOST_CHECK_CLOSE( peaks[2].amplitude(), 800.0, 1.0E-3 );
+  BOOST_CHECK( peaks[2].amplitudeUncert() <= 0.0 );
+  BOOST_CHECK( (peaks[2].lowerX() < 1332.5) && (peaks[2].upperX() > 1332.5) );
+
+  // Something other than a number still is an error that gives the line
+  stringstream bad( "Centroid,Net_Area,Net_Area,FWHM\r\n661.70,1000,40,1.5\r\n1332.5,many,40,2.0\r\n" );
+  BOOST_CHECK_EXCEPTION( PeakModel::csv_to_candidate_fit_peaks( meas, bad ), std::exception,
+                         []( const std::exception &e ){ return SpecUtils::icontains( e.what(), "1332.5,many" ); } );
+
+  // As is a number that would only be read up to its comma
+  stringstream comma( "Centroid,Net_Area,Net_Area,FWHM\r\n661.70,\"12,345\",120,1.5\r\n" );
+  BOOST_CHECK_EXCEPTION( PeakModel::csv_to_candidate_fit_peaks( meas, comma ), std::exception,
+                         []( const std::exception &e ){ return SpecUtils::icontains( e.what(), "'12,345'" ); } );
+
+  for( const string bom : { "", "\xEF\xBB\xBF" } )
+  {
+    stringstream gadras( bom + "Energy(keV),sigma,Rate(cps),sigma,FWHM(keV),sigma,Leakage(1/s),Centroid,FileName\n"
+                         "661.7,0.1,3.5,0.1,1.5,0.1,0,661.7,\"a,b.pcf\"\n\"1332.5\",0.1,2.5,0.1,2.0,0.1,0,1332.5,c.pcf\n" );
+    vector<PeakDef> gadras_peaks;
+    BOOST_CHECK_NO_THROW( gadras_peaks = PeakModel::gadras_peak_csv_to_peaks( meas, gadras ) );
+    BOOST_REQUIRE_EQUAL( gadras_peaks.size(), size_t(2) );
+    BOOST_CHECK_CLOSE( gadras_peaks[0].amplitude(), 3.5*300, 1.0E-3 );
+    BOOST_CHECK_CLOSE( gadras_peaks[1].mean(), 1332.5, 1.0E-3 );
+  }
+}//BOOST_AUTO_TEST_CASE( peakCsvFromSpreadsheet )
+
+
+// "inf", "nan", or a number that is too large, does not get into a peak from a CSV
+BOOST_AUTO_TEST_CASE( peakCsvNotFinite )
+{
+  set_data_dir();
+  const shared_ptr<const SpecUtils::Measurement> meas = make_flat_spectrum();
+
+  const vector<string> good{ "661.7", "1000", "40", "1.5", "650", "670", "Linear", "Bortel", "661.7 10 0.01", "0.5" };
+  const vector<pair<size_t,string>> bad{ {1, "inf"}, {1, "1e39"}, {1, "nan"}, {3, "inf"}, {3, "1e39"}, {4, "nan"}, {5, "nan"},
+    {8, "661.7 nan 0.01"}, {8, "661.7 10 inf"}, {8, "661.7 1e39 0.01"}, {8, "nan 10 0.01"}, {9, "nan"}, {9, "inf"}
+  };
+  for( const pair<size_t,string> &b : bad )
+  {
+    vector<string> row = good;
+    row[b.first] = b.second;
+    string txt = "Centroid,Net_Area,Net_Area,FWHM,ROI_Lower_Energy,ROI_Upper_Energy,Continuum_Type,Skew_Type,Continuum_Coefficients,"
+                 "Skew_Coefficients\n1332.5,1000,40,1.5,1320,1340,Linear,Bortel,1332.5 10 0.01,0.5\n";
+    for( size_t i = 0; i < row.size(); ++i )
+      txt += (i ? "," : "") + row[i];
+
+    // Whether the row is left out, or the file is refused, is not checked
+    stringstream csv( txt );
+    vector<PeakDef> peaks;
+    try
+    {
+      peaks = PeakModel::csv_to_candidate_fit_peaks( meas, csv );
+    }catch( std::exception &e )
+    {
+      BOOST_TEST_MESSAGE( "Refused '" << b.second << "' in column " << b.first << ": " << e.what() );
+    }
+
+    for( const PeakDef &p : peaks )
+    {
+      bool finite = std::isfinite(p.mean()) && std::isfinite(p.sigma()) && std::isfinite(p.amplitude())
+                    && std::isfinite(p.lowerX()) && std::isfinite(p.upperX()) && std::isfinite(p.continuum()->referenceEnergy())
+                    && std::isfinite(p.coefficient(PeakDef::SkewPar0));
+      for( const double val : p.continuum()->parameters() )
+        finite = finite && std::isfinite(val);
+      BOOST_CHECK_MESSAGE( finite, "'" << b.second << "' in column " << b.first << " was used for the peak at " << p.mean() << " keV" );
+      BOOST_CHECK_MESSAGE( (p.mean() > 1000.0) || (p.lowerX() > 649.0), "'" << b.second << "' in column " << b.first << " gave a ROI from " << p.lowerX() );
+      BOOST_CHECK_MESSAGE( (p.mean() > 1000.0) || (p.upperX() < 671.0), "'" << b.second << "' in column " << b.first << " gave a ROI to " << p.upperX() );
+    }
+  }//for( loop over bad values )
+}//BOOST_AUTO_TEST_CASE( peakCsvNotFinite )
+
+
+// A skew in a CSV that no peak can have is refused; one without values gets values that can be drawn
+BOOST_AUTO_TEST_CASE( peakCsvSkewValues )
+{
+  set_data_dir();
+  const shared_ptr<const SpecUtils::Measurement> meas = make_flat_spectrum();
+  const auto read = [&meas]( const string &coefs ) -> vector<PeakDef> {
+    stringstream csv( "Centroid,Net_Area,Net_Area,FWHM,ROI_Lower_Energy,ROI_Upper_Energy,Skew_Type,Skew_Coefficients\n"
+                      "661.7,1000,40,1.5,650,670,CrystalBall," + coefs + "\n" );
+    return PeakModel::csv_to_candidate_fit_peaks( meas, csv );
+  };//read lambda
+
+  BOOST_CHECK_THROW( read( "500 2" ), std::exception );
+  BOOST_CHECK_THROW( read( "2 -3" ), std::exception );
+  BOOST_CHECK_CLOSE( read( "2.5 1.05" ).at(0).coefficient( PeakDef::SkewPar0 ), 2.5, 1.0E-3 );
+  
+  const PeakDef peak = read( "" ).at( 0 );
+  BOOST_CHECK( peak.skewType() == PeakDef::CrystalBall );
+  BOOST_CHECK( PeakDef::is_valid_skew_value( PeakDef::CrystalBall, PeakDef::SkewPar0, peak.coefficient( PeakDef::SkewPar0 ) ) );
+  BOOST_CHECK( PeakDef::is_valid_skew_value( PeakDef::CrystalBall, PeakDef::SkewPar1, peak.coefficient( PeakDef::SkewPar1 ) ) );
+}//BOOST_AUTO_TEST_CASE( peakCsvSkewValues )
+
+
+// The assistant, or an N42 file, can give a peak a label of more than one line
+BOOST_AUTO_TEST_CASE( peakCsvLabelWithLineBreak )
+{
+  set_data_dir();
+  const shared_ptr<const SpecUtils::Measurement> meas = make_flat_spectrum();
+
+  for( const string label : { "two\nlines", "two\r\nlines", "behind Pb,\n3 cm thick" } )
+  {
+    BOOST_TEST_CONTEXT( "Label '" << label << "'" )
+    {
+      const shared_ptr<PeakDef> peak = make_shared<PeakDef>( 661.7, 1.0, 1000.0 );
+      peak->continuum()->setType( PeakContinuum::Quadratic );
+      peak->continuum()->setRange( 650.0, 670.0 );
+      peak->continuum()->setParameters( 661.7, vector<double>{ 10.0, 0.01, 0.001 }, vector<double>{} );
+      peak->setSkewType( PeakDef::Bortel );
+      peak->set_coefficient( 0.5, PeakDef::SkewPar0 );
+      peak->setUserLabel( label );
+
+      stringstream csv;
+      PeakModel::write_peak_csv( csv, "a.n42", PeakModel::PeakCsvType::Full, { peak, make_source_peak( 1332.5, 1.0, "Co60 1332.49 keV" ) }, meas );
+      vector<PeakDef> peaks;
+      BOOST_CHECK_NO_THROW( peaks = PeakModel::csv_to_candidate_fit_peaks( meas, csv ) );
+      BOOST_CHECK_EQUAL( peaks.size(), size_t(2) );
+      if( peaks.size() != 2 )
+        continue;
+
+      BOOST_CHECK( peaks[0].skewType() == PeakDef::Bortel );
+      BOOST_CHECK( peaks[0].continuum()->type() == PeakContinuum::Quadratic );
+      string read_label = peaks[0].userLabel(), expected = label;  //a space for the line break is fine too
+      for( string * const txt : { &read_label, &expected } )
+      {
+        SpecUtils::ireplace_all( *txt, "\r\n", " " );
+        SpecUtils::ireplace_all( *txt, "\n", " " );
+      }
+      BOOST_CHECK_EQUAL( read_label, expected );
+      BOOST_CHECK_EQUAL( peaks[1].sourceName(), "Co60" );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over labels )
+}//BOOST_AUTO_TEST_CASE( peakCsvLabelWithLineBreak )
+
+
+// With a threshold for the shape of the peak, as the batch analysis uses, a ROI that goes to, or past, an end of the spectrum
+//  is fit for every type of energy calibration
+BOOST_AUTO_TEST_CASE( fitRoiToEndOfSpectrumWithThreshold )
+{
+  set_data_dir();
+
+  const shared_ptr<const SpecUtils::Measurement> flat = make_flat_spectrum();  //0 to 3000 keV
+  const shared_ptr<vector<float>> counts = make_shared<vector<float>>( *flat->gamma_counts() );
+  for( size_t i = 0; i < counts->size(); ++i )
+  {
+    for( const double mean : { 6.0, 2996.0 } )
+      (*counts)[i] += static_cast<float>( 5000.0/std::sqrt(2.0*3.14159265*4.0) * std::exp( -0.125*(i + 0.5 - mean)*(i + 0.5 - mean) ) );
+  }
+  const shared_ptr<SpecUtils::Measurement> poly_meas = make_shared<SpecUtils::Measurement>( *flat );
+  poly_meas->set_gamma_counts( counts, 300.0f, 300.0f );
+  const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_lower_channel_energy( 3000, *flat->channel_energies() );
+  const shared_ptr<SpecUtils::Measurement> edge_meas = make_shared<SpecUtils::Measurement>( *poly_meas );
+  edge_meas->set_energy_calibration( cal );
+
+  // {mean, ROI lower, ROI upper}; the shape is tested over +-2.5 sigma of the peak, or over all of the ROI for a step
+  const vector<std::array<double,3>> rois{ {6.0,0.0,21.0}, {6.0,-10.0,21.0}, {2996.0,2981.0,3000.0}, {2996.0,2981.0,3010.0} };
+  for( const std::array<double,3> &roi : rois )
+  {
+    for( const PeakContinuum::OffsetType type : { PeakContinuum::Linear, PeakContinuum::FlatStep } )
+    {
+      for( const shared_ptr<const SpecUtils::Measurement> &meas : { poly_meas, edge_meas } )
+      {
+        BOOST_TEST_CONTEXT( "ROI " << roi[1] << " to " << roi[2] << " keV, " << PeakContinuum::offset_type_str(type)
+                            << ((meas == edge_meas) ? ", channel edges" : ", polynomial") )
+        {
+          PeakDef peak( roi[0], 2.0, 4000.0 );
+          peak.continuum()->setRange( roi[1], roi[2] );
+          peak.continuum()->setType( type );
+          const vector<PeakDef> fit = fitPeaksInRange( 0.0, 3000.0, 0.0, 2.0, 1.0, { peak }, meas, {}, PeakFitUtils::CoarseResolutionType::High );
+          BOOST_CHECK_EQUAL( fit.size(), 1 );
+          if( fit.size() == 1 )
+            BOOST_CHECK_CLOSE( fit[0].amplitude(), 5000.0, 1.0 );
+        }//BOOST_TEST_CONTEXT
+      }//for( loop over energy calibration types )
+    }//for( loop over continuum types )
+  }//for( loop over ROIs )
+}//BOOST_AUTO_TEST_CASE( fitRoiToEndOfSpectrumWithThreshold )
+
+
+// An ROI can reach the end of the spectrum, for every type of energy calibration
+BOOST_AUTO_TEST_CASE( peakCsvRoiToEndOfSpectrum )
+{
+  set_data_dir();
+
+  const shared_ptr<const SpecUtils::Measurement> poly_meas = make_flat_spectrum();
+  const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_lower_channel_energy( 3000, *poly_meas->channel_energies() );
+  BOOST_REQUIRE( cal->type() == SpecUtils::EnergyCalType::LowerChannelEdge );
+  const shared_ptr<SpecUtils::Measurement> edge_meas = make_shared<SpecUtils::Measurement>( *poly_meas );
+  edge_meas->set_energy_calibration( cal );
+
+  vector<double> pars[2];
+  for( const shared_ptr<const SpecUtils::Measurement> &meas : { poly_meas, shared_ptr<const SpecUtils::Measurement>(edge_meas) } )
+  {
+    stringstream csv( "Centroid,Net_Area,FWHM,ROI_Lower_Energy,ROI_Upper_Energy\n"
+                      "661.7,1000,1.5,655,668\n2990,1000,3,2980,3100\n" );
+    vector<PeakDef> peaks;
+    BOOST_CHECK_NO_THROW( peaks = PeakModel::csv_to_candidate_fit_peaks( meas, csv ) );
+    BOOST_REQUIRE_EQUAL( peaks.size(), size_t(2) );
+    BOOST_CHECK_CLOSE( peaks[1].upperX(), 3000.0, 1.0E-6 );
+    pars[meas == edge_meas] = peaks[1].continuum()->parameters();
+  }
+  BOOST_REQUIRE( (pars[0].size() == 2) && (pars[1].size() == 2) );
+  BOOST_CHECK_SMALL( pars[0][0] - pars[1][0], 1.0E-3 );
+  BOOST_CHECK_SMALL( pars[0][1] - pars[1][1], 1.0E-3 );
+}//BOOST_AUTO_TEST_CASE( peakCsvRoiToEndOfSpectrum )
+
+
+// What a user can do to a peak must not stop the peaks of a SPE file from being read back
+BOOST_AUTO_TEST_CASE( speKeepsPeaks )
+{
+  set_data_dir();
+
+  const shared_ptr<const SpecUtils::Measurement> flat = make_flat_spectrum();
+  const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>( *flat );
+  meas->set_sample_number( 1 );
+
+  deque<shared_ptr<const PeakDef>> peaks;
+  const auto add_peak = [&peaks]( const double mean, const double lower, const double upper, const string &label ) -> shared_ptr<PeakDef> {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( mean, 1.0, 1000.0 );
+    peak->setAmplitudeUncert( 40.0 );
+    peak->continuum()->setType( PeakContinuum::Linear );
+    peak->continuum()->setRange( lower, upper );
+    peak->continuum()->setParameters( lower, vector<double>{ 10.0, 0.01 }, vector<double>{} );
+    peak->setUserLabel( label );
+    peak->setSkewType( PeakDef::Bortel );
+    peaks.push_back( peak );
+    return peak;
+  };//add_peak lambda
+
+  const string labels[] = { "Pu can 3\\B", "50/50\\mix", "ends in one\\", "Pu \"hot\" can", "a, \"b\"", "5\" can" };
+  double mean = 200.0;
+  for( const string &label : labels )
+  {
+    add_peak( mean, mean - 8.0, mean + 8.0, label );
+    mean += 100.0;
+  }
+  add_peak( 971.0, 950.0, 970.0, "mean above ROI" );
+  add_peak( 1049.0, 1050.0, 1070.0, "mean below ROI" );
+
+  // 200 of the 2000 counts are the peak.  Such a peak is not Gaussian, so its FWHM is not kept.
+  const shared_ptr<PeakDef> region = add_peak( 1500.0, 1400.0, 1600.0, "global continuum" );
+  region->setSkewType( PeakDef::NoSkew );
+  region->m_type = PeakDef::DataDefined;
+  region->set_coefficient( 200.0, PeakDef::GaussAmplitude );
+  region->set_uncertainty( 63.0, PeakDef::GaussAmplitude );
+  region->continuum()->setType( PeakContinuum::External );
+  region->continuum()->setExternalContinuum( flat );
+
+  SpecMeas orig;
+  orig.add_measurement( meas, true );
+  orig.setPeaks( peaks, { 1 } );
+
+  // A name that would make trouble in a CSV
+  orig.set_filename( "/some/path/my,\"file\\1.n42" );
+
+  stringstream spe;
+  BOOST_REQUIRE( orig.write_iaea_spe( spe, { 1 }, set<int>{} ) );
+  BOOST_CHECK_MESSAGE( spe.str().find( ",my--file-1.n42," ) != string::npos, "The CSV does not have the file name" );
+  BOOST_CHECK( spe.str().find( "some/path" ) == string::npos );
+
+  SpecMeas read;
+  BOOST_REQUIRE( read.load_from_iaea( spe ) );
+  for( const string &warning : read.parse_warnings() )
+    BOOST_CHECK_MESSAGE( !SpecUtils::icontains( warning, "peak" ), warning );
+  const shared_ptr<const deque<shared_ptr<const PeakDef>>> read_peaks
+                                         = static_cast<const SpecMeas &>(read).peaks( read.sample_numbers() );
+  BOOST_REQUIRE( read_peaks );
+  BOOST_REQUIRE_EQUAL( read_peaks->size(), peaks.size() );
+
+  for( size_t i = 0; i < peaks.size(); ++i )
+  {
+    const PeakDef &in = *peaks[i], &out = *(*read_peaks)[i];
+    BOOST_CHECK_EQUAL( out.userLabel(), in.userLabel() );
+    BOOST_CHECK_MESSAGE( out.type() == in.type(), in.userLabel() << ": type changed" );
+    BOOST_CHECK_MESSAGE( out.skewType() == in.skewType(), in.userLabel() << ": skew type changed" );
+    BOOST_CHECK_MESSAGE( out.continuum()->type() == in.continuum()->type(), in.userLabel() << ": continuum type changed" );
+    BOOST_CHECK_CLOSE( out.mean(), in.mean(), 1.0E-3 );
+    BOOST_CHECK_CLOSE( out.lowerX(), in.lowerX(), 1.0E-3 );
+    BOOST_CHECK_CLOSE( out.upperX(), in.upperX(), 1.0E-3 );
+    BOOST_CHECK_CLOSE( out.peakArea(), in.peakArea(), 0.1 );
+    BOOST_CHECK_CLOSE( out.peakAreaUncert(), in.peakAreaUncert(), 0.1 );
+  }//for( size_t i = 0; i < peaks.size(); ++i )
+
+  // The CSV does not have the global continuum, so it is estimated again
+  const shared_ptr<const SpecUtils::Measurement> global_cont = read_peaks->back()->continuum()->externalContinuum();
+  BOOST_REQUIRE( global_cont );
+  BOOST_CHECK_CLOSE( global_cont->gamma_integral( 1400.0f, 1600.0f ), 2000.0, 0.1 );
+}//BOOST_AUTO_TEST_CASE( speKeepsPeaks )
+
+
+// A label with a line break (e.g. from an N42 file, or the assistant) does not make the peaks of an SPE or CSV file unreadable;
+//  the line break may become a space.
+BOOST_AUTO_TEST_CASE( labelsWithLineBreaks )
+{
+  set_data_dir();
+
+  const shared_ptr<const SpecUtils::Measurement> flat = make_flat_spectrum();
+  const auto one_line = []( string label ) -> string {
+    for( const char * const eol : { "\r\n", "\n", "\r" } )
+      SpecUtils::ireplace_all( label, eol, " " );
+    return label;
+  };
+
+  const string all_labels[] = { "two\nlines", "two\n3 lines", "first\r\n-7, \"x\"\r\nlast" };
+  for( const string &label : all_labels )
+  {
+    BOOST_TEST_CONTEXT( "Label '" << one_line( label ) << "'" )
+    {
+      deque<shared_ptr<const PeakDef>> peaks;
+      for( const double mean : { 200.0, 300.0, 400.0 } )
+      {
+        const shared_ptr<PeakDef> peak = make_shared<PeakDef>( mean, 1.0, 1000.0 );
+        peak->setAmplitudeUncert( 40.0 );
+        peak->continuum()->setType( PeakContinuum::Quadratic );
+        peak->continuum()->setRange( mean - 8.0, mean + 8.0 );
+        peak->continuum()->setParameters( mean, vector<double>{ 10.0, 0.01, 0.0 }, vector<double>{} );
+        peak->setUserLabel( (mean == 300.0) ? label : string("plain") );
+        peak->setSkewType( PeakDef::Bortel );
+        peaks.push_back( peak );
+      }
+
+      const auto check_peaks = [&]( const vector<shared_ptr<const PeakDef>> &read ){
+        BOOST_REQUIRE_EQUAL( read.size(), peaks.size() );
+        for( size_t i = 0; i < peaks.size(); ++i )
+        {
+          BOOST_CHECK_EQUAL( one_line( read[i]->userLabel() ), one_line( peaks[i]->userLabel() ) );
+          BOOST_CHECK_CLOSE( read[i]->mean(), peaks[i]->mean(), 1.0E-3 );
+          BOOST_CHECK( read[i]->skewType() == PeakDef::Bortel );
+          BOOST_CHECK( read[i]->continuum()->type() == PeakContinuum::Quadratic );
+        }
+      };//check_peaks
+
+      stringstream csv;
+      PeakModel::write_peak_csv( csv, "file.n42", PeakModel::PeakCsvType::Full, peaks, flat );
+      vector<shared_ptr<const PeakDef>> csv_peaks;
+      BOOST_CHECK_NO_THROW( for( const PeakDef &p : PeakModel::csv_to_candidate_fit_peaks( flat, csv ) )
+                              csv_peaks.push_back( make_shared<PeakDef>( p ) ) );
+      check_peaks( csv_peaks );
+
+      const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>( *flat );
+      meas->set_sample_number( 1 );
+      SpecMeas orig;
+      orig.add_measurement( meas, true );
+      orig.setPeaks( peaks, { 1 } );
+      stringstream spe;
+      BOOST_REQUIRE( orig.write_iaea_spe( spe, { 1 }, set<int>{} ) );
+      SpecMeas read;
+      BOOST_REQUIRE( read.load_from_iaea( spe ) );
+      for( const string &warning : read.parse_warnings() )
+        BOOST_CHECK_MESSAGE( !SpecUtils::icontains( warning, "peak" ), warning );
+      const shared_ptr<const deque<shared_ptr<const PeakDef>>> spe_peaks
+                                         = static_cast<const SpecMeas &>(read).peaks( read.sample_numbers() );
+      BOOST_REQUIRE( spe_peaks );
+      check_peaks( { begin(*spe_peaks), end(*spe_peaks) } );
+    }//BOOST_TEST_CONTEXT
+  }//for( const string &label : all_labels )
+}//BOOST_AUTO_TEST_CASE( labelsWithLineBreaks )
+
+
+// The peaks that are fit when the user lets go of the edge of a ROI are the ones to keep, also for the background.
+BOOST_FIXTURE_TEST_CASE( dragBackgroundRoiEdge, SessionFixture )
+{
+  display_channel_edge_spectrum();
+  const shared_ptr<SpecMeas> background = make_shared<SpecMeas>();
+  background->uniqueCopyContents( *m_interspec->measurment( SpecUtils::SpectrumType::Foreground ) );
+  m_interspec->setSpectrum( background, { 1 }, SpecUtils::SpectrumType::Background, {} );
+
+  D3SpectrumDisplayDiv *chart = nullptr;
+  const std::function<void(Wt::WWidget *)> find_chart = [&]( Wt::WWidget * const w ){
+    if( !chart )
+      chart = dynamic_cast<D3SpectrumDisplayDiv *>( w );
+    for( Wt::WWidget * const child : w->children() )
+      find_chart( child );
+  };
+  find_chart( m_interspec );
+  BOOST_REQUIRE( chart );
+
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground, SpecUtils::SpectrumType::Background } )
+  {
+    // The peak has 5000 counts
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( 1000.0, 2.0, 4000.0 );
+    peak->continuum()->setRange( 985.0, 1015.0 );
+    peak->continuum()->calc_linear_continuum_eqn( m_interspec->displayedHistogram( type ), 1000.0, 985.0, 1015.0, 3, 3 );
+    m_interspec->peakModel()->setPeaks( { peak }, type );
+
+    const bool is_back = (type == SpecUtils::SpectrumType::Background);
+    chart->performExistingRoiEdgeDragWork( 985.0, 1020.0, 100.0, 985.0, (is_back ? "BACKGROUND" : "FOREGROUND"), true );
+
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = m_interspec->peakModel()->peaks( type );
+    BOOST_REQUIRE( peaks && (peaks->size() == 1) );
+    BOOST_CHECK_CLOSE( peaks->front()->amplitude(), 5000.0, 2.0 );
+    BOOST_CHECK_CLOSE( peaks->front()->upperX(), 1020.0, 0.1 );
+  }
+}//BOOST_FIXTURE_TEST_CASE( dragBackgroundRoiEdge, SessionFixture )
+
+
+// A color is written as it is into the JavaScript and CSS of the app, so a file must not be able to put script in it.
+BOOST_AUTO_TEST_CASE( colorsFromFiles )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const string script = "red\"}]}]}]);alert(1);//";
+
+  PeakDef peak( 661.66, 1.0, 1000.0 );
+  peak.continuum()->setRange( 655.0, 668.0 );
+  PeakModel::setNuclideXrayReaction( peak, "Cs137 661.657 keV", 4.0 );
+  BOOST_REQUIRE( peak.parentNuclide() == db->nuclide( "Cs137" ) );
+
+  // A peak in a N42 file, or saved state
+  const auto from_xml = [&peak]( const string &color ) -> string {
+    peak.setLineColor( Wt::WColor( Wt::WString::fromUTF8(color) ) );
+
+    rapidxml::xml_document<char> doc;
+    rapidxml::xml_node<char> * const peaks_node = doc.allocate_node( rapidxml::node_element, "Peaks" );
+    doc.append_node( peaks_node );
+    map<shared_ptr<PeakContinuum>,int> continuums;
+    rapidxml::xml_node<char> * const peak_node = peak.toXml( peaks_node, peaks_node, continuums );
+
+    map<int,shared_ptr<PeakContinuum>> continuum_ids;
+    for( const auto &c : continuums )
+      continuum_ids[c.second] = c.first;
+    PeakDef read;
+    read.fromXml( peak_node, continuum_ids );
+    BOOST_CHECK( read.parentNuclide() == peak.parentNuclide() );
+    return read.lineColor().isDefault() ? string() : read.lineColor().cssText( false );
+  };
+  for( const string color : { "red", "#aabbcc", "rgb(1,2,3)", "rgba(1, 2, 3, 0.5)" } )
+    BOOST_CHECK_EQUAL( from_xml( color ), color );
+  BOOST_CHECK_EQUAL( from_xml( script ), "" );
+
+  // Reference lines, in a saved state
+  const auto from_ref_line = []( const string &color ) -> string {
+    RefLineInput input;
+    input.m_input_txt = "Cs137";
+    input.m_color = Wt::WColor( Wt::WString::fromUTF8(color) );
+    rapidxml::xml_document<char> doc;
+    rapidxml::xml_node<char> * const parent = doc.allocate_node( rapidxml::node_element, "Parent" );
+    doc.append_node( parent );
+    input.serialize( parent );
+    RefLineInput read;
+    read.deSerialize( parent->first_node() );
+    BOOST_CHECK_EQUAL( read.m_input_txt, "Cs137" );
+    return read.m_color.isDefault() ? string() : read.m_color.cssText( false );
+  };
+  BOOST_CHECK_EQUAL( from_ref_line( "#aabbcc" ), "#aabbcc" );
+  BOOST_CHECK_EQUAL( from_ref_line( script ), "" );
+
+  // A peak CSV file
+  const shared_ptr<const SpecUtils::Measurement> meas = make_flat_spectrum();
+  for( const string color : { string("#aabbcc"), string("<script>alert(1)</script>") } )
+  {
+    stringstream csv( "Centroid,Net_Area,FWHM,ROI_Lower_Energy,ROI_Upper_Energy,Color\r\n"
+                      "661.66,1000,2.35,655,668," + color + "\r\n" );
+    const vector<PeakDef> peaks = PeakModel::csv_to_candidate_fit_peaks( meas, csv );
+    BOOST_REQUIRE_EQUAL( peaks.size(), 1 );
+    BOOST_CHECK_EQUAL( peaks[0].lineColor().isDefault(), (color[0] != '#') );
+  }
+
+  // The JSON of the relative efficiency chart stays valid, whatever the color is.
+  for( const string color : { string("#aabbcc"), script } )
+  {
+    peak.setLineColor( Wt::WColor( Wt::WString::fromUTF8(color) ) );
+
+    RelActCalcAuto::RelActAutoSolution::ObsEff eff;
+    eff.energy = 661.66;
+    eff.observed_efficiency = 0.5;
+    eff.observed_efficiency_uncert = 0.01;
+    eff.curve_num_sigma_significance = 100.0;
+    eff.within_roi = true;
+    eff.fit_peaks = { peak };
+
+    RelActCalcAuto::NuclideRelAct act;
+    act.source = db->nuclide( "Cs137" );
+    act.rel_activity = 10.0;
+
+    RelEffChart::ReCurveInfo info;
+    info.obs_eff_data = { eff };
+    info.rel_acts = { act };
+
+    const string json_txt = RelEffChart::jsonForData( vector<RelEffChart::ReCurveInfo>{ info } );
+    nlohmann::json json;
+    BOOST_REQUIRE_NO_THROW( json = nlohmann::json::parse( json_txt ) );
+    const nlohmann::json &src = json.at(0).at("data_vals").at(0).at("nuc_info").at(0);
+    BOOST_CHECK_EQUAL( src.at("nuc").get<string>(), "Cs137" );
+    BOOST_CHECK_EQUAL( src.at("color").get<string>(), color );
+    BOOST_CHECK_CLOSE( src.at("rel_act").get<double>(), 10.0, 0.001 );
+  }//for( loop over colors )
+}//BOOST_AUTO_TEST_CASE( colorsFromFiles )

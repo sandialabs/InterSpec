@@ -197,6 +197,10 @@ private:
 
   /** Whether the config `seedWorkingCopy()` loaded used env(...) references. */
   bool m_seededFromEnvReferences = false;
+
+  /** Whether there is a saved config that could not be read, so its settings are not shown; the user is
+   warned before it is overwritten. */
+  bool m_savedConfigUnreadable = false;
   std::string m_importConfigPath; // non-empty => seed from this file and warn before overwriting
 
   LlmConfig m_working;                       // authoritative working state (llmApi + mcpServer used)

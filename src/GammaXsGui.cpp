@@ -454,6 +454,8 @@ void GammaXsGui::updateDetectorCalc()
     // efficiency
     char buffer[32];
     const string energystr = m_energyEdit->text().toUTF8();
+    if( m_energyEdit->validate() != ValidationState::Valid )
+      throw runtime_error( "Invalid energy" );  // stod would take, e.g., "661,7" as 661
     const float energy = static_cast<float>( std::stod( energystr ) );
     if( m_detector->isFixedGeometry() )
     {
@@ -498,14 +500,14 @@ void GammaXsGui::updateDetectorCalc()
       m_intrinsicEfficiency->setText( buffer );
     }//if( fixed geometry ) / else
     
-  }catch( std::runtime_error & )
+  }catch( std::exception & )
   {
     //could not get all the measurements for the detector
     m_efficiency->setText( WString::tr("n/a") );
     m_intrinsicEfficiency->setText( WString::tr("n/a") );
     m_fractionalAngle->setText( WString::tr("n/a") );
     m_totalEfficiency->setText( WString::tr("n/a") );
-  }// try / catch(std::runtime_error& e)
+  }// try / catch
 }//updateDetectorCalc()
 
 
@@ -605,6 +607,7 @@ void GammaXsGui::handleAppUrl( std::string query_str )
             std::stod(value); 
             break;
           case 2: 
+            value = PhysicalUnits::savedDistanceText(value);
             PhysicalUnits::stringToDistance(value); 
             break;
         }
@@ -623,7 +626,11 @@ void GammaXsGui::handleAppUrl( std::string query_str )
   getField( "T", 2, m_thickness );
   getField( "R", 2, m_detectorDistance );
   
-  handleMaterialChange();
+  // Changing the material would set the density to its default one, instead of the one of the URL
+  if( m_density->text().empty() )
+    handleMaterialChange();
+  else
+    calculateCrossSections();
 }//void handleAppUrl( std::string query_str )
 
 

@@ -789,7 +789,7 @@
   background-color: var(--interspec-button-background);
 }
 
-.LlmErrorRetryInfo {
+.LlmErrorRetryInfo, .LlmCutOffNote {
   color: var(--interspec-text-color);
   background-color: var(--interspec-background-color);
   padding: 8px 10px;

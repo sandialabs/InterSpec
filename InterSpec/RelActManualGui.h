@@ -264,6 +264,9 @@ protected:
   
   std::shared_ptr<RelActCalcManual::RelEffSolution> m_currentSolution;
   
+  /** Incremented for each calculation started, so the result of an earlier one, of input since changed, can be ignored. */
+  size_t m_calc_number;
+  
   InterSpec *m_interspec;
   
   Wt::WGridLayout *m_layout;

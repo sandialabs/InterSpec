@@ -281,6 +281,11 @@ public:
   //  all share the same age
   void setUseSameAgeForIsotopes( bool useSame );
   
+  /** Makes the isotopes of each element share the age of the youngest; an element whose isotopes already share an age is
+   left as it is.  Done when the option is turned on with `setUseSameAgeForIsotopes(...)`, so only needed if the sources
+   were set to have separate ages after that. */
+  void shareAgesOfIsotopes();
+  
   //index(...): a shorthand method of getting an index for a specfici nuclide.
   //  Returns invalid index if nuclide passed in is not in this model
   Wt::WModelIndex index( const SandiaDecay::Nuclide *n, Columns column ) const;
@@ -335,6 +340,9 @@ protected:
   /** Emits `dataChanged()` for the age columns of all rows; call when the peaks used change, as that
    can change whether the age can be fit. */
   void emitAgeColumnsChanged();
+
+  /** Removes a nuclide; if it defined the age of others, one of those takes over the shared age. */
+  void removeNuclideRow( const int row );
 
   Wt::SortOrder m_sortOrder;
   Columns m_sortColumn;
@@ -456,6 +464,9 @@ public:
   std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> doModelFit( const bool fitInBackground,
                                                                       const bool checkForMissingBackPeaks,
                                                                       const bool autoTriggered = false );
+
+  /** The message showing above the "Perform Model Fit" button, such as why #doModelFit did not start a fit; empty if none. */
+  Wt::WString fitMessage() const;
 
   /** Returns whether "live"/auto-fit mode is enabled (the app-level AutoActShieldFit preference). */
   bool autoFitEnabled() const;
@@ -732,6 +743,13 @@ public:
   void deSerializePeaksToUse( const std::vector<ShieldingSourceDisplayState::Peak> &peaks );
   void deSerializeSourcesToFitFor( const std::vector<ShieldingSourceFitCalc::SourceFitDef> &sources );
   void deSerializeShieldings( const std::vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings );
+  
+  /** Puts back what the sources were before their shieldings were set from a saved state.
+   
+   Setting the shieldings does what is wanted when the user changes one: activities are calculated from the dimensions, and their
+   uncertainties are removed.  It also can briefly make a trace source of a nuclide that is not one.
+   */
+  void restoreSourceValues( const std::vector<ShieldingSourceFitCalc::SourceFitDef> &sources );
   
   void startModelUpload();
 

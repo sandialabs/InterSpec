@@ -37,7 +37,7 @@ using json = nlohmann::json;
 
 namespace
 {
-  /** Runs `code` as the browser sandbox's iframe does (see the `SANDBOX_HTML` bootstrap in
+  /** Runs `code` as the browser sandbox's worker does (see the `WORKER_JS` bootstrap in
    InterSpec_resources/LlmJsSandbox.js), and returns its payload as a JSON string.  Differences:
    `data` is passed as JSON text, and as QuickJS's `Error.stack` holds only the call stack,
    `errorMessage` is the error followed by its stack, and `errorLine` comes from the stack.
@@ -65,24 +65,36 @@ namespace
   var errorMessage = null, errorLine = null, errorName = null;
   try {
     var data = JSON.parse( dataJson );
-    // An expression gives its value; otherwise the code is a function body (ending in a `return`).
+    // An expression gives its value (if need be without its ending `;`, and the comments after it, which can
+    //  not be inside the parentheses); otherwise the code is a function body (ending in a `return`).
     var fn;
     try {
-      fn = new Function( 'data', 'return (' + code + ');' );
+      fn = new Function( 'data', 'return (' + code + '\n);' );
     } catch( exprErr ) {
-      fn = new Function( 'data', code );
+      var ending = /^(?:[;\s]|\/\/.*(?:[\r\n]|$)|\/\*(?:(?!\*\/)[^])*\*\/)*$/;
+      for( var i = code.indexOf(';'); !fn && (i >= 0); i = code.indexOf(';', i + 1) ){
+        if( ending.test( code.substring(i) ) ){
+          try { fn = new Function( 'data', 'return (' + code.substring(0, i) + '\n);' ); } catch( e ){}
+        }
+      }
+      if( !fn )
+        fn = new Function( 'data', code );
     }
     result = fn( data );
     resultType = (result === null) ? 'null' : (typeof result);
   } catch( e ){
-    errorMessage = String(e) + ((e && e.stack) ? ('\n' + String(e.stack)) : '');
+    // `new Function` puts two lines of its own before the code, which are not counted here.  The code's
+    //  frames are "(<input>:line:column)"; without the parentheses it is the place of a syntax error -
+    //  in the code if that did not compile, but else in text it had parsed (e.g., with JSON.parse).
+    var stack = String( (e && e.stack) || '' ).replace( fn ? /(\(<input>:)(\d+)/g : /(<input>:)(\d+)/g,
+      function( match, start, line ){
+        line = Math.max( line - 2, 1 );
+        if( errorLine === null )
+          errorLine = line;
+        return start + line;
+      } );
+    errorMessage = String(e) + (stack ? ('\n' + stack) : '');
     errorName = (e && e.name) ? String(e.name) : null;
-    if( e && (typeof e.lineNumber === 'number') )
-      errorLine = e.lineNumber;
-    else if( e && e.stack ){
-      var m = /:(\d+):\d+/.exec( String(e.stack) );
-      if( m ) errorLine = parseInt( m[1], 10 );
-    }
   }
 
   var resultJson = null, resultString = null;

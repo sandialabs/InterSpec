@@ -118,6 +118,17 @@ struct ColorTheme
    "red") gives the default colour (`isDefault()`) instead.
    */
   static Wt::WColor colorFromText( const std::string &text );
+
+  /** Returns the color with its red, green, blue and alpha filled in.
+
+   Wt only works these out for text like "#aabbcc" or "rgb(1,2,3)"; for a color given by name (e.g. "yellow"), or as
+   "hsl(60, 100%, 50%)", it gives zeros (i.e., black), although #Wt::WColor::cssText is right.  So call this before
+   using the components.  A color that has its components already, or whose text is not known, is returned as it is.
+   */
+  static Wt::WColor withRgb( const Wt::WColor &color );
+
+  /** Returns if two colors have the same red, green and blue, however they are written; alpha is ignored. */
+  static bool sameRgb( const Wt::WColor &lhs, const Wt::WColor &rhs );
   
   /** Not serialized to/from JSON, but used for saving to database.  Will be -1
       if not saved to DB.

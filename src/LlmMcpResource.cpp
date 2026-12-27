@@ -14,7 +14,8 @@
 #include <algorithm>
 #include <functional>
 
-#include <Wt/Utils.h>
+#include <boost/asio/steady_timer.hpp>
+
 #include <Wt/WServer.h>
 #include <Wt/WResource.h>
 #include <Wt/WIOService.h>
@@ -30,6 +31,7 @@
 
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/LlmMcpDispatcher.h"
 
 #if( BUILD_AS_MCP_HTTP_SERVER )
@@ -127,6 +129,13 @@ LlmMcpResource::~LlmMcpResource()
 {
   beingDeleted();
 }
+
+
+void LlmMcpResource::endWaiting()
+{
+  closing_ = true;
+  haveMoreData();  // Re-enters all of the suspended requests; see continue_deferred_impl(...)
+}//endWaiting()
 
 
 void LlmMcpResource::handleRequest( const Wt::Http::Request &request, Wt::Http::Response &response )
@@ -310,7 +319,7 @@ void LlmMcpResource::handle_jsonrpc( const Wt::Http::Request &request, Wt::Http:
     request_body.resize( length );
     request.in().read( &request_body[0], length );
 
-    message = json::parse( request_body );
+    message = LlmTools::parse_json( request_body );
   }catch( const std::exception &e )
   {
     response.setMimeType( "application/json" );
@@ -396,15 +405,20 @@ std::optional<LlmMcpDispatcher::Outcome> LlmMcpResource::handle_agent_tool( cons
       }
 
       const McpSessionManager::AgentSettings &settings = manager->settings();
-      const std::time_t expires = std::chrono::system_clock::to_time_t( info->expires );
-      char expires_str[32] = { '\0' };
-      std::strftime( expires_str, sizeof(expires_str), "%Y-%m-%dT%H:%M:%SZ", std::gmtime( &expires ) );
+      json expires_at;  // null if there is no maximum session lifetime
+      if( info->expires )
+      {
+        const std::time_t expires = std::chrono::system_clock::to_time_t( *info->expires );
+        char expires_str[32] = { '\0' };
+        std::strftime( expires_str, sizeof(expires_str), "%Y-%m-%dT%H:%M:%SZ", std::gmtime( &expires ) );
+        expires_at = expires_str;
+      }
 
       return rpc_result( id, json{
         {"userSession", handle},
         {"session_dir", info->dir_name},
         {"upload_url", base_url + "/mcp-api/files/" + info->upload_token},
-        {"expires_at", expires_str},
+        {"expires_at", expires_at},
         {"limits", {
           {"max_upload_bytes", settings.maxUploadBytes},
           {"max_session_bytes", settings.maxSessionBytes},
@@ -447,7 +461,7 @@ std::optional<LlmMcpDispatcher::Outcome> LlmMcpResource::handle_agent_tool( cons
     if( filename.empty() || base64.empty() )
       throw std::runtime_error( "upload_file needs 'filename' and 'base64Data'." );
 
-    std::istringstream in( Wt::Utils::base64Decode( base64 ) );
+    std::istringstream in( LlmTools::decode_base64_param( base64 ) );
     uint64_t num_bytes = 0;
     const std::string path = McpAgentTools::saveInputFile( user_session, filename, in, num_bytes );
     return reply_now( rpc_result( id, json{ {"path", path}, {"bytes", num_bytes} } ) );
@@ -770,9 +784,14 @@ void LlmMcpResource::continue_deferred_impl( Wt::Http::Response &response,
   }
 
   const bool deadline_passed = (std::chrono::steady_clock::now() >= call->deadline);
-  const std::optional<json> message = call->poll( deadline_passed );
+  std::optional<json> message = call->poll( deadline_passed );
+  if( !message && closing_ )
+    message = rpc_error( call->request_id, -32603, "InterSpec is closing, so the call was not finished." );
+
   if( message )
   {
+    call->wake_timer.reset();
+
     // No new continuation, so Wt completes the response.
     if( call->streaming )
       response.out() << "event: message\ndata: " << dump_message( *message ) << "\n\n";
@@ -815,10 +834,8 @@ void LlmMcpResource::suspend( Wt::Http::Response &response, const std::shared_pt
       wake();
   };
 
-  // And at the deadline, or sooner: in time to send a keepalive (SSE), and in any case at least every
-  //  LlmMcpDispatcher::sm_keepalive_ms - Wt's io_service does not finish stopping until every pending timer has
-  //  fired, so a long deadline must not become a long timer (a woken call that is not done just
-  //  suspends again).
+  // And at the deadline, or sooner, in time to send a keepalive (SSE).  Not with `WIOService::schedule()`, as that can not
+  //  be cancelled, and Wt's io_service does not finish stopping until every pending timer has fired.
   const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
   long long delay_ms = std::chrono::duration_cast<std::chrono::milliseconds>( call->deadline - now ).count();
   delay_ms = std::min<long long>( delay_ms, LlmMcpDispatcher::sm_keepalive_ms );
@@ -826,5 +843,16 @@ void LlmMcpResource::suspend( Wt::Http::Response &response, const std::shared_pt
 
   Wt::WServer * const server = Wt::WServer::instance();
   if( server )
-    server->ioService().schedule( std::chrono::milliseconds( delay_ms ), timer_wake );
+  {
+    const std::shared_ptr<boost::asio::steady_timer> timer = std::make_shared<boost::asio::steady_timer>( server->ioService() );
+    timer->expires_after( std::chrono::milliseconds( delay_ms ) );
+    timer->async_wait( [timer_wake]( const boost::system::error_code &ec ){
+      if( !ec )
+        timer_wake();
+    } );
+    call->wake_timer = timer;
+  }//if( server )
+
+  if( closing_ )
+    wake();  // endWaiting() may not have seen this request
 }//suspend(...)

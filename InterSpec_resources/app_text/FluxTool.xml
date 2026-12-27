@@ -63,7 +63,7 @@
     geometry-modeled response, its modeled endcap); that is added to this distance when computing
     the efficiency, while the Flux (ɣ/cm²/s) column is given at this distance.  Not used for
     fixed-geometry detector responses.
-    Number must be followed by units; valid units are: meters, m, cm, mm, km, feet,
+    A number without a unit is in cm; valid units are: meters, m, cm, mm, km, feet,
     ft, ', in, inches, or ".  You may also add multiple distances,
     such as '3ft 4in', or '3.6E-2 m 12 cm' which are equivalent to 
     40inches and 15.6cm respectively.

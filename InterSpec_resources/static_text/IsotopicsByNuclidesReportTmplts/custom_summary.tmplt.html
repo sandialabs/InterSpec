@@ -106,12 +106,13 @@
 {% endfor %}
 
 <h2>Per-Element Mass-Fraction Breakdown</h2>
-{% set any_multi_element = false %}
 {% for curve_acts in relative_activities %}
+  {% set have_table = false %}
   {% for nuc in curve_acts.nuclides %}
     {% if existsIn(nuc, "enrichment") %}
       {% if nuc.enrichment <= 0.999 %}
-        {% if loop.is_first %}
+        {% if not have_table %}
+          {% set have_table = true %}
           {% if have_multiple_rel_eff %}
 <h3>Curve {{ curve_acts.curve_index }}</h3>
           {% endif %}
@@ -130,13 +131,13 @@
         {% if nuc.has_enrichment_uncert %} &plusmn; {{ pct(nuc.enrichment_uncert, 3) }}%{% endif %}
       </td>
     </tr>
-        {% if loop.is_last %}
-  </tbody>
-</table>
-        {% endif %}
       {% endif %}
     {% endif %}
   {% endfor %}
+  {% if have_table %}
+  </tbody>
+</table>
+  {% endif %}
 {% endfor %}
 
 <h2>Fitted Peaks</h2>

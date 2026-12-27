@@ -144,7 +144,7 @@ void DecaySelectNuclide::setCurrentInfo( int a, int z, int iso,
   if( !el )
     return;
 
-  const string agestr = PhysicalUnitsLocalized::printToBestTimeUnits( age );
+  const string agestr = PhysicalUnitsLocalized::printToBestTimeUnits( age, PhysicalUnits::numDecimalsToKeepTime(age) );
   m_nuclideAgeEdit->setText( agestr );
 
   string actstr = activityStr;

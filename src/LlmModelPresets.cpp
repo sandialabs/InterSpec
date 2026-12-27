@@ -77,7 +77,7 @@ namespace
     string value = SpecUtils::xml_value_str( attrib );
     SpecUtils::trim( value );
     int result = 0;
-    if( SpecUtils::parse_int( value.c_str(), value.size(), result ) && (result > 0) )
+    if( XmlUtils::parse_number( value, result ) && (result > 0) )
       return result;
 
     cerr << "llm_model_presets.xml: invalid integer '" << value << "' for " << name << "; ignoring." << endl;
@@ -106,7 +106,7 @@ namespace
     }else if( v.is_string() )
     {
       const string str = v.get<string>();
-      if( !SpecUtils::parse_int( str.c_str(), str.size(), value ) )
+      if( !XmlUtils::parse_number( str, value ) )
         return std::nullopt;
     }
 

@@ -27,6 +27,7 @@
 #include <vector>
 #include <memory>
 #include <limits>
+#include <fstream>
 #include <iostream>
 
 
@@ -264,3 +265,77 @@ BOOST_AUTO_TEST_CASE( TableAxesNotExtrapolated )
                       / (PhysicalUnits::cm2 / PhysicalUnits::g);
   BOOST_CHECK_CLOSE( transmitted, std::exp( -10.0 * mu_h ), 1.0E-3 );
 }//BOOST_AUTO_TEST_CASE( TableAxesNotExtrapolated )
+
+
+// A damaged file must be refused, rather than read (or later interpolated on) out of bounds.
+namespace
+{
+  /** Writes a file whose header has the given counts, followed by `num_after` zeros; returns if it can be loaded. */
+  bool loads_with_counts( const int groups, const int energies, const int ans, const int ads, const int hs,
+                          const size_t num_after )
+  {
+    const string path = SpecUtils::temp_file_name( "shieldscatter", SpecUtils::temp_dir() );
+    {
+      ofstream out( path.c_str(), ios::out | ios::binary );
+      const auto write_int = [&out]( const int val ){ out.write( reinterpret_cast<const char *>(&val), sizeof(val) ); };
+      const auto write_floats = [&out]( const size_t num, const float first ){
+        for( size_t i = 0; i < num; ++i )
+        {
+          const float val = (first > 0.0f) ? first*(i + 1) : 0.0f;
+          out.write( reinterpret_cast<const char *>(&val), sizeof(val) );
+        }
+      };
+
+      write_int( groups );
+      write_int( energies );
+      write_floats( energies, 100.0f );
+      write_int( ans );
+      write_floats( ans, 6.0f );
+      write_floats( 6*ans, 0.0f );  //the edge energies, and the ends of their regions
+      write_int( ads );
+      write_floats( ads, 1.0f );
+      write_int( hs );
+      write_floats( hs, 0.0f );
+      write_int( 1 );  //log scaled
+      write_floats( num_after, 0.0f );
+    }
+
+    bool loaded = false;
+    try
+    {
+      const GadrasShieldScatter db( path );
+      loaded = true;
+    }catch( std::exception & )
+    {
+    }
+    SpecUtils::remove_file( path );
+    return loaded;
+  }//loads_with_counts(...)
+}//namespace
+
+
+BOOST_AUTO_TEST_CASE( DamagedFileIsRefused )
+{
+  const auto num_values = []( const int groups, const int energies, const int ans, const int ads, const int hs ) -> size_t {
+    return size_t(3)*groups*energies*ans*ads*hs + size_t(3)*ans*ads;
+  };
+
+  BOOST_CHECK( loads_with_counts( 3, 2, 2, 2, 2, num_values( 3, 2, 2, 2, 2 ) ) );
+  BOOST_CHECK( loads_with_counts( 1, 2, 2, 2, 2, num_values( 1, 2, 2, 2, 2 ) ) );
+
+  // Interpolating needs two values
+  BOOST_CHECK( !loads_with_counts( 3, 1, 2, 2, 2, num_values( 3, 1, 2, 2, 2 ) ) );
+  BOOST_CHECK( !loads_with_counts( 3, 2, 1, 2, 2, num_values( 3, 2, 1, 2, 2 ) ) );
+  BOOST_CHECK( !loads_with_counts( 3, 2, 2, 1, 2, num_values( 3, 2, 2, 1, 2 ) ) );
+  BOOST_CHECK( !loads_with_counts( 3, 2, 2, 2, 1, num_values( 3, 2, 2, 2, 1 ) ) );
+
+  // More values than are in the file
+  BOOST_CHECK( !loads_with_counts( 4, 2, 2, 2, 2, num_values( 3, 2, 2, 2, 2 ) ) );
+}//BOOST_AUTO_TEST_CASE( DamagedFileIsRefused )
+
+
+// The product of these counts is 2^32, which is zero as a 32-bit integer.
+BOOST_AUTO_TEST_CASE( OverflowingCountsAreRefused )
+{
+  BOOST_CHECK( !loads_with_counts( 4096, 1024, 32, 16, 2, 3*32*16 ) );
+}//BOOST_AUTO_TEST_CASE( OverflowingCountsAreRefused )

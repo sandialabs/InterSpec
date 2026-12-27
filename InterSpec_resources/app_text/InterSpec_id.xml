@@ -117,17 +117,17 @@
     (you can leave the whole element out, to default to English, but if you put in a localized
     element, the node must hav a value)
   -->
-  <message id="units-labels-second">detik|det|d|DETIK|DET|D</message>
+  <message id="units-labels-second">detik|det|dtk|DETIK|DET|DTK</message>
   <message id="units-labels-minute">menit|mnt|m</message>
   <message id="units-labels-hours">jam|j</message>
-  <message id="units-labels-days">hari|h</message>
+  <message id="units-labels-days">hari</message>
   <message id="units-labels-year">tahun|thn|t</message>
   <message id="units-labels-half-lives">hl|waktuparuh|waktu-paruh|waktu paruh</message>
   <!-- Units to use when writing a time duration out -->
-  <message id="units-label-seconds-short">d</message>
+  <message id="units-label-seconds-short">det</message>
   <message id="units-label-minutes-short">m</message>
   <message id="units-label-hours-short">j</message>
-  <message id="units-label-days-short">h</message>
+  <message id="units-label-days-short">hari</message>
   <message id="units-label-years-short">t</message>
 
 

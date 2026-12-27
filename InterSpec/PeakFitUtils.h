@@ -38,6 +38,7 @@ struct PeakFitDetPrefs;
 namespace SpecUtils
 {
   class Measurement;
+  struct EnergyCalibration;
   enum class DetectorType : int;
 }
 
@@ -240,6 +241,14 @@ std::shared_ptr<const PeakFitDetPrefs> prefs_with_effective_det_type(
 bool find_spectroscopic_extent( std::shared_ptr<const SpecUtils::Measurement> meas,
                                size_t &lower_channel,
                                size_t &upper_channel );
+
+
+/** The channel of an energy, for the limits of a ROI, which can be at, or past, an end of the spectrum.
+
+ `EnergyCalibration::channel_for_energy(...)` throws for these if the calibration is given by its channel edges, so they are
+ put at the end of the spectrum then; the other types of calibration extrapolate, which is left as it is.
+ */
+double channel_for_energy_in_spectrum( const SpecUtils::EnergyCalibration &cal, const double energy );
 }//namespace PeakFitUtils
 
 #endif //PeakFitUtils_h

@@ -18,11 +18,10 @@ if( UNIX AND NOT APPLE )
           "Install with the RPM/DEB layout (opt/InterSpec + usr/share, relative to the prefix) instead of one relocatable app directory"
           OFF )
 
-  # glibc stays dynamic, and so must its libm and librt: their static archives need glibc's static
-  #  libc.  TRY_TO_STATIC_LINK makes find_library() prefer `.a` files, which distributions that ship
-  #  glibc's static archives (Debian/Ubuntu always do) would then pick for muparserx's
-  #  find_library( M_LIBRARY m ) and InterSpecLib's find_library( RT_LIB rt ); so name them up front.
-  set( M_LIBRARY "m" CACHE STRING "The C math library; linked dynamically, as glibc is" FORCE )
+  # glibc stays dynamic, and so must its librt: its static archive needs glibc's static libc.
+  #  TRY_TO_STATIC_LINK makes find_library() prefer `.a` files, which distributions that ship
+  #  glibc's static archives (Debian/Ubuntu always do) would then pick for InterSpecLib's
+  #  find_library( RT_LIB rt ); so name it up front.
   set( RT_LIB "rt" CACHE STRING "The POSIX realtime library; linked dynamically, as glibc is" FORCE )
 endif( UNIX AND NOT APPLE )
 

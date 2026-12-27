@@ -944,7 +944,7 @@ int main( int argc, char **argv )
     json message;
     try
     {
-      message = json::parse( line );
+      message = LlmTools::parse_json( line );
     }catch( std::exception &e )
     {
       send( LlmMcpDispatcher::rpcError( nullptr, -32700, std::string( "Parse error: " ) + e.what() ) );

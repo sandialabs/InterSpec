@@ -101,13 +101,6 @@ IT &quot;AS IS.&quot;
     </li>
 
 
-    <li><b><a href="https://github.com/beltoforion/muparserx/" target="_blank">muparserx</a> 4.0.7:</b> c++ Math Parser Library.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>muparserx</b> is used to evaluate user entered detector efficiencies, and to help evaluate expressions for the <em>TerminalWidget</em> (not all builds of <b>InterSpec</b> contain this tool).
-        <b>muparserx</b> is licensed under the <a href="https://opensource.org/licenses/BSD-3-Clause" target="_blank">BSD License</a>.
-      </div>
-    </li>
-
     <li><b><a href="https://electronjs.org/" target="_blank">Electron</a>:</b> Package based on the Chromium web browser to build cross platform desktop apps with JavaScript, HTML, and CSS.
       <div style="margin-left: 1em; font-size: small;">
         <b>Electron</b> is used to display app contents on standalone Windows and Linux versions of <b>InterSpec</b>.

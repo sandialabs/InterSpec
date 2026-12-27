@@ -150,18 +150,30 @@ namespace
   class MaxRuntimeTimer : public wxTimer 
   {
     InterSpecWxApp *m_app;
+    long m_seconds_left;
+
+    void start_next()
+    {
+      // A wxTimer can wait at most about 24.8 days (an int of milliseconds), so wait a day at a time.
+      const long num_seconds = (std::min)( m_seconds_left, 24L*60L*60L );
+      m_seconds_left -= num_seconds;
+      StartOnce( static_cast<int>( 1000 * num_seconds ) );
+    }
 
   public:
-    MaxRuntimeTimer( InterSpecWxApp *app, int num_seconds )
+    MaxRuntimeTimer( InterSpecWxApp *app, long num_seconds )
       : wxTimer(),
-      m_app( app )
+      m_app( app ),
+      m_seconds_left( num_seconds )
     {
-      StartOnce( 1000 * num_seconds );
+      start_next();
     }
 
     virtual void Notify() override
     {
-      if( m_app )
+      if( m_seconds_left > 0 )
+        start_next();
+      else if( m_app )
         m_app->close_all_windows_and_exit();
     }
   };//class MaxRuntimeTimer
@@ -721,7 +733,8 @@ InterSpecWxApp::InterSpecWxApp() :
 
       if( connection )
       {
-        connection->Execute( message.c_str(), message.size() + 1 );
+        // A `const char *` would be taken to be in the computer's code page, and garble non-ASCII paths.
+        connection->Execute( wxString::FromUTF8( message ) );
         connection->Disconnect();
         delete connection;
 
@@ -954,24 +967,28 @@ InterSpecWxApp::InterSpecWxApp() :
 
     const bool no_restore = ((!sm_try_restore) || (num_load_attempts >= 2));
 
+    // The first file (or URI) is opened as the session is created, the others once it has started.
     wxString file_to_open;
+    nlohmann::json other_files = nlohmann::json::array();
     for( size_t i = 0; i < m_command_line_args.size(); ++i )
     {
+      wxString to_open;
       wxFileName fname = wxFileName::FileName(m_command_line_args[i]);
+      std::string arg = m_command_line_args[i].utf8_string();
       if (fname.IsOk() && fname.FileExists())
       {
-        file_to_open = fname.GetAbsolutePath();
-        wxLogMessage("Will open file: '%s'", file_to_open.utf8_string().c_str() );
-        break;
-      }
-      
-      std::string arg = m_command_line_args[i].utf8_string();
-      if( SpecUtils::istarts_with( arg, "interspec://" )
+        to_open = fname.GetAbsolutePath();
+        wxLogMessage("Will open file: '%s'", to_open.utf8_string().c_str() );
+      }else if( SpecUtils::istarts_with( arg, "interspec://" )
         || SpecUtils::istarts_with( arg, "raddata://g" ) )
       {
-        file_to_open = m_command_line_args[i];
-          break;
+        to_open = m_command_line_args[i];
       }
+
+      if( file_to_open.empty() )
+        file_to_open = to_open;
+      else if( !to_open.empty() )
+        other_files.push_back( to_open.utf8_string() );
     }//for( size_t i = 0; i < m_command_line_args.size(); ++i )
 
 
@@ -993,6 +1010,9 @@ InterSpecWxApp::InterSpecWxApp() :
     m_frames.push_back(frame);
     m_active_frame = frame;
     frame->Show();
+
+    if( !other_files.empty() )
+      InterSpecServer::open_file_in_session( frame->app_token().utf8_string().c_str(), other_files.dump().c_str() );
 
     wxLogMessage("Serving InterSpec at: %s", m_url.c_str());
 

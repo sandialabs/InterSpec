@@ -100,7 +100,7 @@ namespace UserLibrary
   struct Validation
   {
     Status status = Status::Unreadable;
-    std::string message;              ///< why, for NeedsNewer or Unreadable (English, plain text)
+    std::string message;              ///< why, for NeedsNewer or Unreadable, or what of an Ok item could not be read (English, plain text)
     std::vector<std::string> names;   ///< the identity names the item defines (a DRF table: many)
   };//struct Validation
 

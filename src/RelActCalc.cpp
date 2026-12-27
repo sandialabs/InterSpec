@@ -866,12 +866,8 @@ void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent
       upper_fit_areal_density = XmlUtils::get_float_node_value( parent, "UpperFitArealDensity" );
       
       // Wont require AD if we are fitting it
-      try
-      {
+      if( XML_FIRST_NODE(parent, "ArealDensity") )
         areal_density = XmlUtils::get_float_node_value( parent, "ArealDensity" );
-      }catch( std::exception & )
-      {
-      }
     }else
     {
       // We wont really require AD limits if we are not fitting AD
@@ -957,14 +953,12 @@ void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent
           throw runtime_error( "lower atomic number is larger than upper atomic number." );
       }//if( fit_atomic_number )
       
+      // Zero is for a starting value not being given; see `check_valid()`
+      if( (atomic_number == 0.0) && fit_atomic_number )
+        atomic_number = 0.5*(lower_fit_atomic_number + upper_fit_atomic_number);
+      
       if( (atomic_number < 1.0) || (atomic_number > 98.0) )
-      {
-        assert( atomic_number == 0.0 );
-        if( fit_atomic_number )
-          atomic_number = 0.5*(lower_fit_atomic_number + upper_fit_atomic_number);
-        else
-          atomic_number = 26.0;
-      }//
+        throw runtime_error( "atomic number must be between 1 and 98 (or 0, to not give a starting value when it is fit)." );
     }// if( material_node ) / else
 
     // Optional areal-density regularization prior (absent -> off).  Mirrors the RelActCalcAuto biasing
@@ -981,13 +975,18 @@ void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent
       if( val_attr && val_attr->value_size() )
       {
         double v;
-        if( !SpecUtils::parse_double( val_attr->value(), val_attr->value_size(), v ) )
-          throw runtime_error( "Invalid 'value' attribute on 'ArealDensityBias'" );
+        const string val_str = SpecUtils::xml_value_str( val_attr );
+        if( !XmlUtils::parse_number( val_str, v ) )
+          throw runtime_error( "Invalid 'value' attribute, '" + val_str + "', on 'ArealDensityBias'" );
         ad_bias.value = v;
       }
       if( !ad_bias.use && ad_bias.value.has_value() && (*ad_bias.value != 0.0) )
         throw runtime_error( "Invalid config: 'ArealDensityBias' specifies a non-zero value but is disabled" );
     }//if( ad_bias_node )
+  }catch( XmlUtils::FormatTooNew &e )
+  {
+    // Kept as is, so a caller can tell "written by a newer InterSpec" from "unreadable".
+    throw XmlUtils::FormatTooNew( "PhysicalModelShieldInput::fromXml(): " + string(e.what()) );
   }catch( std::exception &e )
   {
     throw runtime_error( "PhysicalModelShieldInput::fromXml(): " + string(e.what()) );

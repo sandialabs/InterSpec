@@ -75,7 +75,7 @@ Not for items behind steel or other shielding, which removes this energy region;
 							<ArealDensityBias remark="Weak prior pulling this shield's fitted areal density toward 0 g/cm^2.">true</ArealDensityBias>
 						</PhysicalModelShield>
 					</ExtAtten>
-					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (default Hoerl if absent).">Hoerl</CorrectionFcnType>
+					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (None if absent).">Hoerl</CorrectionFcnType>
 				</PhysicalModelOptions>
 			</RelEffCurveInput>
 		</RelEffCurveInputs>

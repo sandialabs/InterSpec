@@ -88,7 +88,6 @@ namespace rapidxml
 
 
 //Forward declarations
-struct FormulaWrapper;
 class MeasuredDrfPoints;
 class DetectorEfficiencyCurve;
 class DetectorEfficiencyUncert;
@@ -427,9 +426,7 @@ public:
   //
   //Throws std::runtime_error if invalid expression, with a message that is
   //  valid HTML.
-  //Note, valid function names are:
-  //   abs min, max, sqrt, pow, sin, cos, tan, asin, acos, atan, atan2,
-  //    sinh, cosh, tanh, exp, log, ln (synonym for log), log10
+  //See #makeEfficiencyFunctionFromFormula for the syntax.
   void setIntrinsicEfficiencyFormula( const std::string &fcn,
                                       const float detector_diameter,
                                       const float eqnEnergyUnits,
@@ -439,13 +436,21 @@ public:
   
   /** Makes a callable function from the provided mathematical formula
    
-   @param fcn Mathematical formula to evaluate.  Example: "exp( 1.2 + 3.2*ln(x) + -2.1*ln(x)^2 )"
-   @param isMeV Whether units are in MeV, or keV
+   @param formula The formula to evaluate.  Example: "exp( 1.2 + 3.2*ln(x) + -2.1*ln(x)^2 )"
+   @returns The efficiency, as a function of energy in whichever units the formula is written for.
+            At energies the formula is undefined at (e.g., the log of a negative number), the
+            efficiency is zero.
    
-   Throws exception if formula is invalid.
+   Energy is normally `x`, but may have any name that isnt otherwise used (`energy`, `keV`, ...); see
+   #MathFormula::of_one_variable, including for `E`.  Upper and lower case are the same.
+   
+   What can be used: `+ - * / ^` (or `**`), parentheses, `== != < <= > >= && ||`, `a ? b : c`, and
+   the functions abs, min, max, sum, sqrt, pow, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh,
+   tanh, exp, log and ln (both the natural log), and log10; #MathFormula documents it completely.
+   
+   Throws std::runtime_error if the formula is invalid, with a message that is valid HTML.
    */
-  static std::function<float(float)> makeEfficiencyFunctionFromFormula( const std::string &formula,
-                                                                       const bool isMeV );
+  static std::function<float(float)> makeEfficiencyFunctionFromFormula( const std::string &formula );
   
   //fromGadrasDefinition(...): accepts the Efficiency.csv and Detector.dat
   //  files from GADRAS to define the detector.
@@ -516,7 +521,13 @@ public:
                                       const EffGeometryType geometry_type );
 
   
-  static std::shared_ptr<DetectorPeakResponse> parseSingleCsvLineRelEffDrf( std::string &line );
+  /** Parses one line of the format described for #parseMultipleRelEffDrfCsv.
+
+   Returns nullptr if the line is not a valid DRF.  If it looks like one, but has invalid values, and `notes` is not
+   null, a message for the user is appended to it.
+   */
+  static std::shared_ptr<DetectorPeakResponse> parseSingleCsvLineRelEffDrf( std::string &line,
+                                                            std::vector<std::string> *notes = nullptr );
   
   /** Parses CSV/TSV files that contain one or more Relative Efficiency DRFs, where each each line specifies a DRF via equation
    coefficients, or a DRF can be specified using its "app-url" encoded representation when
@@ -531,7 +542,8 @@ public:
               a fixed geometry); this is only used for reference, and may be empty, ex., "11%"
    Detector Description: Description of the detector crystal, ex., "2.5x1.5 Planar HPGe"
    c0 through c7: the coefficients that will be fed into #fromExpOfLogPowerSeries and are in MeV (not keV); it is not uncommon for
-              only the first 4 or five coefficients to be non-zero.  These coefficients are teh relative efficiency at a given distance.
+              only the first 4 or five coefficients to be non-zero, and the others may be blank.  These coefficients are teh relative
+              efficiency at a given distance.
    p0 through p2: unused. interaction depth coefficients
    Calib Distance: the distance, in cm, the relative efficiency coefficients (c0 through c7) are defined for; a value of zero means the
               coefficients are for the intrinsic efficiency (i.e., efficiency of gamma on detector face to be recorded at full-energy)
@@ -544,20 +556,27 @@ public:
    </pre>
    
    Lines starting with a '#' character are be ignored, unless it is a '#credit' line.
+
+   Files for #parseInterSpecRelEffCsv and #parseGammaQuantRelEffDrfCsv are not read, although they can have similar rows;
+   a table that only has a comment line copied from such a file is.
    
    @param input The input CSV or TSV file stream
    @param credits Lines in the file starting with '#credit:' will be added into this vector
    @param drfs The DRFs parsed from the file.  If empty after return, not DRFs could be parsed.
+   @param notes If not null, a message for the user is appended for each DRF that was left out because of invalid values, or
+          whose URL has a geometry that can not be used.
    */
   static void parseMultipleRelEffDrfCsv( std::istream &input,
                                         std::vector<std::string> &credits,
-                                        std::vector<std::shared_ptr<DetectorPeakResponse>> &drfs );
+                                        std::vector<std::shared_ptr<DetectorPeakResponse>> &drfs,
+                                        std::vector<std::string> *notes = nullptr );
   
   /** Parses detector efficiency function originating from GammaQuant.
    These detector efficiency functions are defined in a column format.
    A major limitation is that no CSV cell may have a new-line in it.
    
-   Throws std::exception on format error, or now det eff functions found
+   Throws std::exception on format error, or if no detector can be read, in which case `what()` is the reason for the first one;
+   it is a std::invalid_argument if the file does not start with "Detector ID", so is not from GammaQuant.
    */
   static void parseGammaQuantRelEffDrfCsv( std::istream &input,
                                           std::vector<std::shared_ptr<DetectorPeakResponse>> &drfs,
@@ -568,9 +587,12 @@ public:
    coefficient line, its "# 1 sigma Uncertainties" line, the geometry type, FWHM, and valid
    energy range.
 
-   Returns nullptr if the stream is not in this format.
+   Returns nullptr if the stream is not in this format, or the efficiency can not be read; for the latter, and for an FWHM,
+   uncertainty, covariance, setback, or geometry that can not be used and is left out, a message for the user is appended to
+   `notes`, if not null.
    */
-  static std::shared_ptr<DetectorPeakResponse> parseInterSpecRelEffCsv( std::istream &input );
+  static std::shared_ptr<DetectorPeakResponse> parseInterSpecRelEffCsv( std::istream &input,
+                                                            std::vector<std::string> *notes = nullptr );
 
   
   /** Creates a DetectorPeakResponse from "App URL" data.
@@ -579,9 +601,10 @@ public:
    
    String passed ins is assumed to have already been url-decoded.
    
-   Throws exception on failure, otherwise returns a valid DRF.
+   Throws exception on failure, otherwise returns a valid DRF; see #fromAppUrl for `notes`.
    */
-  static std::shared_ptr<DetectorPeakResponse> parseFromAppUrl( const std::string &url_query );
+  static std::shared_ptr<DetectorPeakResponse> parseFromAppUrl( const std::string &url_query,
+                                                               std::vector<std::string> *notes = nullptr );
   
   /** Converts this DRF to a string that can be used as the "query" portion of a URL.
    
@@ -591,6 +614,8 @@ public:
              uncertainties, FWHM info, and finally name
    - Admit failure and throw an exception.
    
+   The setback, like the diameter, is never removed: efficiencies would be wrong without it.
+
    An over-long description is trimmed to a quarter of the budget before any of the above, so
    that prose cannot cost the DRF its covariances.
    
@@ -621,9 +646,10 @@ public:
    
    String passed in is assumed to have already been url decoded.
    
-   If URL is not a valid DRF, throws exception.
+   If URL is not a valid DRF, throws exception.  A geometry that can not be used is left out, and if
+   `notes` is not null, a message for the user is appended to it.
    */
-  void fromAppUrl( std::string url_query );
+  void fromAppUrl( std::string url_query, std::vector<std::string> *notes = nullptr );
 
   std::shared_ptr<const PeakFitDetPrefs> peakFitDetPrefs() const;
   void setPeakFitDetPrefs( std::shared_ptr<const PeakFitDetPrefs> prefs );
@@ -746,23 +772,32 @@ public:
   {
     std::shared_ptr<DetectorPeakResponse> drf;
 
-    /** Whether the detected format was a GADRAS Efficiency.csv (has "(%" on line 2).
+    /** Whether the file is laid out like a GADRAS Efficiency.csv: energies in keV, then efficiencies in percent.
      If true, the dialog should offer optional Detector.dat upload for diameter/setback.
      */
     bool is_gadras_format;
+
+    /** Messages for the user about parts of the file that were not used. */
+    std::vector<std::string> notes;
   };//struct EffCsvParseResult
 
   /** Parses a CSV file containing energy-efficiency pairs.
 
-   Auto-detects three formats:
-   - GADRAS Efficiency.csv: Has "(%" on second line. Efficiency in column 2 as percentage.
-   - gamEff CSV: Header has "efficiency" (case-insensitive). 2-column fractional (0-1).
-   - Run_effoutput CSV: Multi-column with "Eff" column header. Fractional efficiency.
+   One of the first three lines (not counting comments and empty lines) must have the column titles, from which the
+   energy, efficiency, and efficiency uncertainty columns, and their units, are found; the other columns are ignored.
+   If these titles are not known, but the second one has a "(%", the first two columns are used.
+   The units may also be on their own line, right after the titles.  For example:
+   - GADRAS Efficiency.csv: "Energy,Peak,PCOM,...", and then "(keV),(%),(%),...".
+   - gamEff CSV: "energy_keV,efficiency_used".
+   - Run_effoutput CSV: "Energy[keV],Emitted,Peak,Eff,Eff. Unc".
+   Efficiencies are fractions, unless their column has a "%" in its title.  Uncertainties are in the units of the
+   efficiency, unless their title says they are relative, or in percent of an efficiency that is a fraction.
 
    Returns the DRF with FixedGeomTotalAct geometry and kEnergyEfficiencyPairs form
-   (caller should reinterpret geometry via dialog).
+   (caller should reinterpret geometry via dialog, and check the values with #checkEfficiencyValues).
 
-   Throws std::runtime_error if the file cannot be parsed as any supported format.
+   Throws std::runtime_error if the columns are not found, the energy or efficiency of a row can not be read, or if
+   numbers may have decimal commas.
    */
   static EffCsvParseResult parseEfficiencyCsvFile( std::istream &input );
 
@@ -1655,10 +1690,14 @@ public:
   /** 1-sigma uncertainty of #expOfLogPowerSeriesEfficiency at `energy` (same units as the
    coefficients), linearly propagated from the coefficients' row-major covariance:
    d(eff)/d(c_i) = eff*log(energy)^i.  Negative when it can't be computed (no or mis-sized
-   covariance, a non-positive energy, or a non-finite or negative variance). */
+   covariance, a non-positive energy, or a non-finite or negative variance).
+
+   The covariance may be of the same curve with its energies divided by `covEnergy`; see
+   #MakeDrfFit::EffFitResult::covRowMajor. */
   static double expOfLogPowerSeriesEfficiencyUncert( const float energy,
                                                      const std::vector<float> &coefs,
-                                                     const std::vector<float> &covariance );
+                                                     const std::vector<double> &covariance,
+                                                     const double covEnergy );
 
   /** The exp-of-log-power-series efficiency for a generic scalar type `T` (double, or a
    `ceres::Jet<>`) with coefficients of type `ParT`; evaluated by Horner's rule in log(energy).
@@ -1683,6 +1722,9 @@ public:
 
   /** Inverse of #drfExtraToXmlString; tolerant of an empty or unparsable
    string (clears the relevant fields, does not throw).
+
+   A part that this version of InterSpec can not read is left out, but #drfExtraToXmlString will still write it, as long as
+   the detector isnt changed.  If the #efficiencyMultiple can not be read, #isValid will be false.
    */
   void setDrfExtraFromXmlString( const std::string &xml );
 
@@ -1715,6 +1757,12 @@ public:
    */
   static bool nearlySameEnergy( const float lhs, const float rhs );
 
+  /** Throws std::runtime_error, with a message for the user, if any efficiency is too high to be the fraction of the gammas
+   that is detected.  Efficiencies per area or mass of the source can have any value.
+   */
+  static void checkEfficiencyValues( const std::vector<EnergyEfficiencyPair> &pairs,
+                                     const EffGeometryType geometry_type );
+
   /** Out-of-line helpers used by the (templated) #persist to marshal the
    #m_efficiency representation to/from the frozen database columns - kept
    out of the template so it only needs the forward-declared curve type.
@@ -1725,6 +1773,10 @@ public:
                              std::string &formula,
                              std::vector<float> &coefs,
                              std::vector<float> &coefUncerts ) const;
+
+  /** The numbers in a text column of the database, exactly as they were written (see #saveFloatVectorToDB); for text
+   that has something else in it, the ones before that. */
+  static std::vector<float> floatsFromDbText( const std::string &text );
 
   /** Builds #m_efficiency (representation only; preserves any current rich
    uncertainty) from the marshalled database fields; tolerant of a bad
@@ -1978,6 +2030,19 @@ protected:
    */
   std::shared_ptr<const MeasuredDrfPoints> m_measuredPoints;
 
+  /** What #setDrfExtraFromXmlString could not read of a database row, so that writing the row again, for example only to
+   update its last-used time, does not lose it.  Null if all was read, which is nearly always.
+   */
+  struct UnreadDrfExtra;
+  std::shared_ptr<const UnreadDrfExtra> m_unreadDrfExtra;
+
+  /** #m_unreadDrfExtra, or nullptr if there is none, or it does not go with the detector any more. */
+  const UnreadDrfExtra *unreadDrfExtra() const;
+
+  /** The efficiency the database row has: #m_efficiency, or if that is only empty because the #efficiencyMultiple could not
+   be read, the one of the row that was read. */
+  const DetectorEfficiencyCurve &efficiencyForDb() const;
+
   /** On 20230916 updated from version 0 to 1, to account for `m_fixedGeometry` - will still write version 0 if
    `m_geomType == EffGeometryType::FarFieldIntrinsic`.
 
@@ -2023,7 +2088,7 @@ public:
     std::string result;
     Wt::Dbo::field( a, result, dbname );
     
-    SpecUtils::split_to_floats( result.c_str(), result.size(), vFloat );
+    vFloat = floatsFromDbText( result );
   } //loadDBToFloatVector(std::vector<float> vFloat, std::string dbname, Action a)
   
   template<class Action>
@@ -2056,8 +2121,7 @@ public:
     std::string result;
     Wt::Dbo::field( a, result, dbname );
     
-    std::vector<float> vals;
-    SpecUtils::split_to_floats( result.c_str(), result.size(), vals );
+    const std::vector<float> vals = floatsFromDbText( result );
     
     if( (vals.size()%2) != 0 )
       throw std::runtime_error( dbname + " field of DetectorPeakResponse "
@@ -2095,6 +2159,11 @@ public:
 
     Wt::Dbo::field( a, m_name, "m_name", 255 );
     Wt::Dbo::field( a, m_description, "m_description", 255 );
+    if( a.setsValue() )
+    {
+      m_name = SpecUtils::cp1252_to_utf8( m_name );  //see fromAppUrl(...)
+      m_description = SpecUtils::cp1252_to_utf8( m_description );
+    }
     Wt::Dbo::field( a, m_detectorDiameter, "m_detectorDiameter" );
     Wt::Dbo::field( a, efficiencyEnergyUnits, "m_efficiencyEnergyUnits" );
     Wt::Dbo::field( a, m_resolutionForm, "m_resolutionForm" );

@@ -92,6 +92,7 @@
   </div>
   {% endif %}
 
+{% if exists("foreground") %}
   <div id="specchart" style="height: 30vw; width: 80vw; margin-left: auto; margin-right: auto;">
   </div>
 
@@ -114,12 +115,14 @@
       spec_chart_specchart.setData( spectrum_json );
       spec_chart_specchart.setLogY( true );
   </script>
+{% endif %} <!-- if exists("foreground") -->
 
   <div id="results" style="margin-top: 15px">
 
 
     <div id="GeneralInfo">
     <ul style="list-style-type: none; padding: 0; margin: 0;">
+{% if exists("foreground") %}
     <li>
         {% if exists("background") %} Foreground: {% endif %}
         <table class="InfoTable">
@@ -201,6 +204,7 @@
             {% endif %}
         </table>
     </li>
+{% endif %} <!-- if exists("foreground") -->
     {% if exists("background") %} 
     <li>
         Background:
@@ -237,10 +241,10 @@
             {% if background.HasNeutrons %}
             <tr>
                 <th>Neutron Count:</th>
-                <td> background.NeutronSum </td>
+                <td>{{ background.NeutronCounts }}</td>
 
                 <th>Neut. Live Time:</th>
-                <td> background.NeutronLiveTime </td>
+                <td>{{ printCompact(background.NeutronLiveTime,6) }} s</td>
 
                 <th>Neutron CPS:</th>
                 <td> {{ printFixed(background.NeutronCps,4) }} </td>
@@ -307,8 +311,8 @@
               <td>{{ peak.SourceName }}</td>
               <td>{{ peak.SourceType }}</td>
               <td>{{ printFixed(peak.SourceEnergy,3) }}</td>
-              <td style="background: {{ peak.PeakColor }};"></td>
-              <td>{{ peak.PeakUserLabel }}</td>
+              <td style="background: {{ htmlEscape(peak.PeakColor) }};"></td>
+              <td>{{ htmlEscape(peak.PeakUserLabel) }}</td>
               <td>{{ printFixed(peak.PeakMeanUncert,3) }}</td>
               <td>{{ printFixed(peak.PeakAmplitudeUncert,1) }}</td>
               <td>{{ printFixed(peak.PeakFwhmUncert,3) }}</td>
@@ -423,11 +427,11 @@
 
 <div style="margin-top: 20px">
 <ul style="list-style-type: none; padding: 0; margin: 0;">
-  <li>Exemplar File: {{ ExemplarFile }}{% if exists("ExemplarSampleNumbers") %}, exemplar samples: {{ ExemplarSampleNumbers }}{% endif %}</li>
+  <li>Exemplar File: {{ htmlEscape(ExemplarFile) }}{% if exists("ExemplarSampleNumbers") %}, exemplar samples: {{ ExemplarSampleNumbers }}{% endif %}</li>
   <li>Analysis Performed at: {{ AnalysisTime }}, 
-    from CWD=<code>{{CurrentWorkingDirectory}}</code>, 
+    from CWD=<code>{{ htmlEscape(CurrentWorkingDirectory) }}</code>, 
     with InterSpec compiled {{ InterSpecCompileDateIso }}{% if exists("InterSpecExecutablePath") %},
-    and executable at <code>{{ InterSpecExecutablePath }}</code> 
+    and executable at <code>{{ htmlEscape(InterSpecExecutablePath) }}</code> 
     {% endif %}
   </li>
 </ul>

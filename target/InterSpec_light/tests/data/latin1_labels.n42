@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<RadInstrumentData xmlns:DHS="https://github.com/sandialabs/InterSpec" xmlns="http://physics.nist.gov/N42/2011/N42" n42DocUUID="9a2b9b4c-58a5-4f3e-8c8f-000000000001">
+<RadInstrumentInformation id="Inst"><RadInstrumentManufacturerName>Acme</RadInstrumentManufacturerName><RadInstrumentModelName>Détecteur 3x3</RadInstrumentModelName><RadInstrumentClassCode>Other</RadInstrumentClassCode></RadInstrumentInformation>
+<RadDetectorInformation id="Aa1"><RadDetectorCategoryCode>Gamma</RadDetectorCategoryCode><RadDetectorKindCode>NaI</RadDetectorKindCode></RadDetectorInformation>
+<EnergyCalibration id="EnergyCal0"><CoefficientValues>0 3 0</CoefficientValues></EnergyCalibration>
+<RadMeasurement id="Sample1"><MeasurementClassCode>Foreground</MeasurementClassCode><StartDateTime>2020-01-01T00:00:00Z</StartDateTime><RealTimeDuration>PT60S</RealTimeDuration>
+<Spectrum id="Sample1Det0Spectrum" radDetectorInformationReference="Aa1" energyCalibrationReference="EnergyCal0"><LiveTimeDuration>PT59S</LiveTimeDuration><ChannelData>1000 992 983 975 967 959 951 943 936 928 920 912 905 897 890 882 875 868 861 854 846 839 832 826 819 812 805 799 792 785 779 772 766 760 753 747 741 735 729 723 717 711 705 699 693 687 682 676 670 665 659 654 648 643 638 632 627 622 617 612 607 601 597 592 587 582 577 572 567 563 558 553 549 544 540 535 531 526 522 518 513 509 505 501 497 492 488 484 480 476 472 468 465 461 457 453 450 448 446 447 452 463 482 510 550 600 656 712 760 791 800 784 746 692 629 567 510 464 428 403 385 374 366 361 357 353 350 347 344 341 338 336 333 330 327 325 322 319 317 314 311 309 306 304 301 299 296 294 291 289 287 284 282 279 277 275 273 270 268 266 264 261 259 257 255 253 251 249 247 245 243 241 239 237 235 233 231 229 227 225 223 221 219 218 216 214 212 210 209 207 205 204 202 200 199 197 195 194 192 190 189 188 186 185 185 185 186 190 197 209 227 254 290 336 393 459 529 600 664 715 748 759 745 710 656 589 516 443 375 315 266 227 198 177 163 153 147 142 139 137 136 134 133 132 131 130 129 128 127 126 125 123 122 121 120 119 118 117 116 116 115 114 113 112 111 110 109 108 107 106 105 105 104 103 102 101 100 100 99 98 98 98 99 100 102 106 112 120 131 146 164 186 211 239 268 298 325 349 367 379 382 377 365 345 320 291 260 229 200 174 150 131 115 102 93 86 80 77 74 72 71 70 69 68 67 67 66 66 65 64 64 63 63 62 62 61 61 60 60 59 59 58 58 57 57 56 56 55 55 55 54 54 53 53 52 52 51 51 51 50 50 49 49 49 48 48 47 47 47 46 46 45 45 45 44 44 44 43 43 42 42 42 41 41 41 40 40 40 39 39 39 38 38 38 38 37 37 37 36 36 36 35 35 35 35 34 34 34 33 33 33 33 32 32 32 31 31 31 31 30 30 30 30 29 29 29 29 28 28 28 28 28 27 27 27 27 26 26 26 26 26 25 25 25 25 25 24 24 24 24 24 23 23 23 23 23 22 22 22 22 22 21 21 21 21 21 21 20 20 20 20 20 20 19 19 19 19 19 19 18 18 18 18 18 18 18 17 17 17 17 17 17 17 16 16 16 16 16 16 16 16 15 15 15 15 15 15 15 15 14 14 14</ChannelData></Spectrum></RadMeasurement><DHS:InterSpec version="3">
+		<AllSampleNumbers>1</AllSampleNumbers>
+		<DisplayedSampleNumbers>1</DisplayedSampleNumbers>
+		<DisplayedDetectors>
+			<DetectorName>&quot;Aa1&quot;</DetectorName>
+		</DisplayedDetectors>
+		<DisplayType>Foreground</DisplayType>
+		<Peaks version="2">
+			<PeakContinuum version="0" id="1">
+				<Type>Linear</Type>
+				<LowerEnergy>2.77500000e+02</LowerEnergy>
+				<UpperEnergy>3.85500000e+02</UpperEnergy>
+				<ReferenceEnergy>2.77500000e+02</ReferenceEnergy>
+				<Coefficients>
+					<Values>1.54329200e+02 -3.71110663e-01</Values>
+					<Uncertainties>2.48258757e+00 3.47956083e-02</Uncertainties>
+					<Fittable>1 1</Fittable>
+				</Coefficients>
+			</PeakContinuum>
+			<Peak version="0.2" continuumID="1" forCalibration="true" useForEnergyCalibration="true" source="false" useForManualRelEff="true" id="1"><UserLabel>Pb\Cu shield</UserLabel>
+				<Type>GaussianDefined</Type>
+				<Skew>NoSkew</Skew>
+				<Centroid fit="true">3.31500328e+02 4.12772410e-01</Centroid>
+				<Width fit="true">1.18796371e+01 4.45053312e-01</Width>
+				<Amplitude fit="true">3.95686659e+03 1.19874874e+02</Amplitude>
+				<LandauAmplitude fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauAmplitude>
+				<LandauMode fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauMode>
+				<LandauSigma fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauSigma>
+				<Chi2 fit="false">1.21463153e-03 -1.00000000e+00</Chi2>
+			</Peak>
+			<PeakContinuum version="0" id="2">
+				<Type>Linear</Type>
+				<LowerEnergy>5.95500000e+02</LowerEnergy>
+				<UpperEnergy>7.39500000e+02</UpperEnergy>
+				<ReferenceEnergy>5.95500000e+02</ReferenceEnergy>
+				<Coefficients>
+					<Values>6.36477586e+01 -1.46582579e-01</Values>
+					<Uncertainties>1.43885628e+00 1.46867758e-02</Uncertainties>
+					<Fittable>1 1</Fittable>
+				</Coefficients>
+			</PeakContinuum>
+			<Peak version="0.2" continuumID="2" forCalibration="true" useForEnergyCalibration="true" source="false" useForManualRelEff="true" id="2"><UserLabel>5&quot; pipe</UserLabel>
+				<Type>GaussianDefined</Type>
+				<Skew>NoSkew</Skew>
+				<Centroid fit="true">6.64497670e+02 2.57529033e-01</Centroid>
+				<Width fit="true">1.49183393e+01 2.56320532e-01</Width>
+				<Amplitude fit="true">7.47413769e+03 1.16350126e+02</Amplitude>
+				<LandauAmplitude fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauAmplitude>
+				<LandauMode fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauMode>
+				<LandauSigma fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauSigma>
+				<Chi2 fit="false">1.77121335e-03 -1.00000000e+00</Chi2>
+			</Peak>
+			<PeakContinuum version="0" id="3">
+				<Type>Linear</Type>
+				<LowerEnergy>8.11500000e+02</LowerEnergy>
+				<UpperEnergy>9.91500000e+02</UpperEnergy>
+				<ReferenceEnergy>8.11500000e+02</ReferenceEnergy>
+				<Coefficients>
+					<Values>3.47756404e+01 -7.61971801e-02</Values>
+					<Uncertainties>9.20184978e-01 7.57338921e-03</Uncertainties>
+					<Fittable>1 1</Fittable>
+				</Coefficients>
+			</PeakContinuum>
+			<Peak version="0.2" continuumID="3" forCalibration="true" useForEnergyCalibration="true" source="false" useForManualRelEff="true" id="3"><UserLabel>café, 2 m</UserLabel>
+				<Type>GaussianDefined</Type>
+				<Skew>NoSkew</Skew>
+				<Centroid fit="true">9.01505888e+02 4.00508691e-01</Centroid>
+				<Width fit="true">1.78580394e+01 3.96012166e-01</Width>
+				<Amplitude fit="true">4.46589018e+03 8.98875436e+01</Amplitude>
+				<LandauAmplitude fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauAmplitude>
+				<LandauMode fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauMode>
+				<LandauSigma fit="true" remark="Deprecated element">0.00000000e+00 -1.00000000e+00</LandauSigma>
+				<Chi2 fit="false">2.35377932e-03 -1.00000000e+00</Chi2>
+			</Peak>
+			<PeakSet source="UserPeaks">
+				<SampleNumbers>1</SampleNumbers>
+				<PeakIds>1 2 3</PeakIds>
+			</PeakSet>
+		</Peaks>
+	</DHS:InterSpec>
+</RadInstrumentData>

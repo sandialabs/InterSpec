@@ -65,6 +65,7 @@
   <message id="dlt-err-distance-invalid">距离无效</message>
   <message id="dlt-err-min-rel-intensity">要显示的最小相对强度无效。</message>
   <message id="dlt-err-shielding">计算屏蔽效果错误</message>
+  <message id="dlt-err-state-shielding">无法使用已加载状态中的屏蔽，因此限值按无屏蔽计算：{1}</message>
   <message id="dlt-err-gamma-yields">伽马产额错误 - 所有强度为零。</message>
   <message id="dlt-err-no-peaks-selected">未选择峰</message>
   <message id="dlt-err-calculating-chi2">计算Chi2错误: {1}</message>

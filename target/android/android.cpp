@@ -30,6 +30,8 @@
 
 #include <boost/filesystem.hpp>
 
+#include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
+
 #include "SpecUtils/Filesystem.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/InterSpecServer.h"
@@ -362,6 +364,13 @@ JNIEXPORT jint JNICALL Java_gov_sandia_InterSpec_InterSpec_startServingInterSpec
 }
 
 
+JNIEXPORT jstring JNICALL Java_gov_sandia_InterSpec_InterSpec_startErrorMessage
+  ( JNIEnv* env, jclass /*cls*/, jint jerror )
+{
+  return env->NewStringUTF( InterSpecServer::start_server_error( jerror ).c_str() );
+}
+
+
 JNIEXPORT jint JNICALL Java_gov_sandia_InterSpec_InterSpec_openFile
   ( JNIEnv* env, jclass /*cls*/, jstring jsessionToken, jstring jfilepath )
 {
@@ -371,8 +380,11 @@ JNIEXPORT jint JNICALL Java_gov_sandia_InterSpec_InterSpec_openFile
   __android_log_write( ANDROID_LOG_INFO, "openFile",
                        ("Will open file '" + filepath + "' in session '" + sessionToken + "'").c_str() );
 
-  return InterSpecServer::open_file_in_session(
-            sessionToken.c_str(), ("[\"" + filepath + "\"]").c_str() );
+  // The path has the name the user gave the file, so may contain characters JSON needs escaped.
+  const std::string files_json = nlohmann::json::array( { filepath } )
+                                   .dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
+
+  return InterSpecServer::open_file_in_session( sessionToken.c_str(), files_json.c_str() );
 }
 
 
@@ -500,6 +512,13 @@ JNIEXPORT jint JNICALL Java_gov_sandia_InterSpec_InterSpec_removeSessionToken
                          ("Removed session token='" + token + "'").c_str() );
 
   return removed;
+}
+
+
+JNIEXPORT void JNICALL Java_gov_sandia_InterSpec_InterSpec_saveSessionState
+  ( JNIEnv* env, jclass /*cls*/, jstring jtoken )
+{
+  InterSpecApp::saveStateOfSession( JStringUtf(env, jtoken).str() );
 }
 
 

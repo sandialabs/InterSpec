@@ -28,6 +28,7 @@
 #include <atomic>
 #include <thread>
 #include <iostream>
+#include <algorithm>
 
 #include <boost/bind/bind.hpp>
 #include <boost/math/tools/roots.hpp>
@@ -77,6 +78,7 @@
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/MakeFwhmForDrf.h"
@@ -1061,8 +1063,6 @@ DetectionLimitWindow::DetectionLimitWindow( InterSpec *viewer )
   WPushButton *closeButton = addCloseButtonToFooter();
   closeButton->clicked().connect( this, &AuxWindow::hide );
   
-  finished().connect( this, [this](){ AuxWindow::deleteAuxWindow( this ); } );
-  
   show();
   
   const int screenW = viewer->renderedWidth();
@@ -1262,6 +1262,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
   m_distanceForActivityLimit = inputTable->addNew<WLineEdit>( "100 cm" );
   m_distanceForActivityLimit->addStyleClass( "GridSecondCol GridThirdRow" );
   label->setBuddy( m_distanceForActivityLimit );
+  WidgetUtils::addMissingDistanceUnit( m_distanceForActivityLimit );
   m_distanceForActivityLimit->changed().connect( this, &DetectionLimitTool::handleInputChange );
   m_distanceForActivityLimit->enterPressed().connect( this, &DetectionLimitTool::handleInputChange );
 
@@ -1357,6 +1358,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
   m_displayDistance->setValidator( distValidator );
   m_displayDistance->setTextSize( 10 );
   m_displayDistance->setText( "1m" );
+  WidgetUtils::addMissingDistanceUnit( m_displayDistance );
   m_displayDistance->enterPressed().connect( this, &DetectionLimitTool::updateShownPeaks );
   m_displayDistance->changed().connect( this, &DetectionLimitTool::updateShownPeaks );
   
@@ -1775,18 +1777,26 @@ void DetectionLimitTool::update_spectrum_for_currie_result( D3SpectrumDisplayDiv
     if( !theme )
       throw runtime_error( "Invalid color theme" );
     
+    // The regions are drawn over the grid and the peak, so must be translucent; but only the default theme gives its
+    //  highlight colors an opacity, as the time chart uses one of its own.
+    const auto region_color = []( const WColor &color, const int alpha ) -> WColor {
+      return (color.alpha() == 255) ? WColor( color.red(), color.green(), color.blue(), alpha ) : color;
+    };
+    const WColor peak_region_color = region_color( theme->timeHistoryForegroundHighlight, 155 );
+    const WColor side_region_color = region_color( theme->timeHistoryBackgroundHighlight, 75 );
+    
     if( !assertedNoSignal )
     {
       const string lower_txt = SpecUtils::printCompact( lower_continuum_counts_sum, lower_ndec );
       chart->addDecorativeHighlightRegion( lower_lower_energy, upper_lower_energy,
-                                          theme->timeHistoryBackgroundHighlight,
+                                          side_region_color,
                                           D3SpectrumDisplayDiv::HighlightRegionFill::BelowData,
                                           lower_txt );
     }//if( !assertedNoSignal )
     
     const string mid_txt = SpecUtils::printCompact( peak_region_counts_sum, mid_ndec );
     chart->addDecorativeHighlightRegion( upper_lower_energy, lower_upper_energy,
-                                        theme->timeHistoryForegroundHighlight,
+                                        peak_region_color,
                                         D3SpectrumDisplayDiv::HighlightRegionFill::BelowData,
                                         mid_txt );
     
@@ -1794,7 +1804,7 @@ void DetectionLimitTool::update_spectrum_for_currie_result( D3SpectrumDisplayDiv
     {
       const string upper_txt = SpecUtils::printCompact( upper_continuum_counts_sum, upper_ndec );
       chart->addDecorativeHighlightRegion( lower_upper_energy, upper_upper_energy,
-                                          theme->timeHistoryBackgroundHighlight,
+                                          side_region_color,
                                           D3SpectrumDisplayDiv::HighlightRegionFill::BelowData,
                                           upper_txt );
     }//if( !assertedNoSignal )
@@ -3087,7 +3097,7 @@ double DetectionLimitTool::currentPlanTimeSeconds() const
   if( txt.empty() )
     return 0.0;
 
-  const double t = PhysicalUnits::stringToTimeDuration( txt );  //throws on parse error
+  const double t = PhysicalUnitsLocalized::stringToTimeDuration( txt );  //throws on parse error
   if( t <= 0.0 )
     throw runtime_error( WString::tr("dl-err-bad-plan-time").toUTF8() );
 
@@ -3359,11 +3369,13 @@ vector<DetectionLimitTool::GammaLineInfo> DetectionLimitTool::gammaLines() const
     shielding_ad = m_shieldingSelect->arealDensity();
   }else
   {
+    // Without a material the thickness is not used, and may be blank, or not finished being entered
     shielding_material = m_shieldingSelect->material();
-    shielding_thickness = m_shieldingSelect->thickness();
-    
     if( shielding_material )
+    {
+      shielding_thickness = m_shieldingSelect->thickness();
       air_distance -= shielding_thickness;
+    }//if( shielding_material )
   }//if( generic shielding ) / else
   
   
@@ -3573,15 +3585,16 @@ void DetectionLimitTool::handleInputChange()
   }
 
   
-  setRefLinesAndGetLineInfo();
-  
   vector<GammaLineInfo> lines; //{energy, br, gammas_into_4pi, gammas_4pi_after_air_attenuation, air_transmission, shield_transmission}
 
   try
   {
+    // Both of these throw if the shielding thickness is blank, or not finished being entered
+    setRefLinesAndGetLineInfo();
     lines = gammaLines();
   }catch(...)
   {
+    m_chart->clearAllReferncePhotoPeakLines();
     m_errorMsg->setText( WString::tr("dlt-err-shielding") );
     m_errorMsg->show();
     return;
@@ -3654,7 +3667,20 @@ void DetectionLimitTool::handleInputChange()
     input.decon_cont_norm_method = DetectionLimitCalc::DeconContinuumNorm::Floating;
     input.decon_continuum_type = PeakContinuum::OffsetType::Linear;
     
-    const auto oldValPos = m_previousRoiValues.find( energy );
+    auto oldValPos = m_previousRoiValues.find( energy );
+    if( oldValPos == end(m_previousRoiValues) )
+    {
+      // Older URLs have the energy rounded to six digits, so use the values this line is the closest one to
+      oldValPos = std::find_if( begin(m_previousRoiValues), end(m_previousRoiValues),
+                    [energy,&lines]( const std::pair<const float,MdaPeakRowInput> &val ) -> bool {
+        const double diff = fabs( val.first - energy );
+        return (diff < 1.0E-5*energy)
+               && std::none_of( begin(lines), end(lines), [&val,diff]( const GammaLineInfo &other ) -> bool {
+                 return fabs( val.first - other.energy ) < diff;
+               } );
+      } );
+    }//if( no values for exactly this energy )
+    
     if( oldValPos != end(m_previousRoiValues) )
     {
       // We will re-use the old user-selectable quantities from the MdaPeakRow widget, but we do not
@@ -3940,7 +3966,7 @@ std::string DetectionLimitTool::encodeStateToUrl() const
   {
     try
     {
-      const double t = PhysicalUnits::stringToTimeDuration( m_planTimeEdit->text().toUTF8() );
+      const double t = PhysicalUnitsLocalized::stringToTimeDuration( m_planTimeEdit->text().toUTF8() );
       if( t > 0.0 )
         answer += "&SCALE=" + SpecUtils::printCompact( t / PhysicalUnits::second, 6 ) + "s";
     }catch( std::exception & )
@@ -3985,7 +4011,7 @@ std::string DetectionLimitTool::encodeStateToUrl() const
       continue;
 
     answer += "&ROW" + std::to_string(row_index++) + "=";
-    answer += "E:"  + SpecUtils::printCompact( in.energy, 6 );
+    answer += "E:"  + SpecUtils::printCompact( in.energy, 9 );  // 9 digits, to get back the same float
     answer += ",U:" + string( in.use_for_likelihood ? "1" : "0" );
     answer += ",L:" + SpecUtils::printCompact( in.roi_start, 6 );
     answer += ",H:" + SpecUtils::printCompact( in.roi_end, 6 );
@@ -4051,6 +4077,7 @@ void DetectionLimitTool::handleAppUrl( std::string query_str )
 
   // Collected while decoding, shown once at the end - never applied silently.
   bool migrated_deprecated_norm = false;
+  string shielding_error;
 
   // Tool-level settings; a migrated row token can move the model, so it is decoded before the rows.
   DetectionLimitCalc::DeconMeasurementModel decoded_model
@@ -4147,7 +4174,7 @@ void DetectionLimitTool::handleAppUrl( std::string query_str )
         m_shieldingSelect->handleAppUrl( shielding_uri );
       }catch( std::exception &e )
       {
-        cerr << "DetectionLimitTool::handleAppUrl: shielding decode failed: " << e.what() << endl;
+        shielding_error = e.what();
         m_shieldingSelect->setToNoShielding();
       }
     }
@@ -4187,6 +4214,8 @@ void DetectionLimitTool::handleAppUrl( std::string query_str )
   //  upcoming row rebuild (triggered by `handleNuclideChange`) picks them up automatically.
   //  Clearing `m_peaks` first prevents `handleInputChange`'s save-loop from overwriting our
   //  pre-populated entries with the (about-to-be-discarded) prior rows' state.
+  //  Rows at their defaults have no entry, so values from before must not be left for them.
+  m_previousRoiValues.clear();
   for( const auto &kv : values )
   {
     if( !SpecUtils::istarts_with(kv.first, "ROW") )
@@ -4329,6 +4358,10 @@ void DetectionLimitTool::handleAppUrl( std::string query_str )
   //  change what a saved number means without telling anyone, so this is never silent.
   if( migrated_deprecated_norm )
     passMessage( WString::tr("dl-migrate-nosig-notice"), WarningWidget::WarningMsgMedium );
+
+  if( !shielding_error.empty() )
+    passMessage( WString::tr("dlt-err-state-shielding").arg( Wt::Utils::htmlEncode(shielding_error) ),
+                 WarningWidget::WarningMsgHigh );
 }//void DetectionLimitTool::handleAppUrl( std::string query_str )
 
 
@@ -5058,11 +5091,13 @@ void DetectionLimitTool::setRefLinesAndGetLineInfo()
     shielding_ad = m_shieldingSelect->arealDensity();
   }else
   {
+    // Without a material the thickness is not used, and may be blank, or not finished being entered
     shielding_material = m_shieldingSelect->material();
-    shielding_thickness = m_shieldingSelect->thickness();
-    
     if( shielding_material )
+    {
+      shielding_thickness = m_shieldingSelect->thickness();
       air_distance -= shielding_thickness;
+    }//if( shielding_material )
   }//if( generic shielding ) / else
   
   auto theme = m_interspec->getColorTheme();
@@ -5112,7 +5147,7 @@ void DetectionLimitTool::setRefLinesAndGetLineInfo()
   {
     ref_input.m_shielding_an = m_shieldingSelect->atomicNumberEdit()->text().toUTF8();
     ref_input.m_shielding_ad = m_shieldingSelect->arealDensityEdit()->text().toUTF8();
-  }else
+  }else if( shielding_material )
   {
     ref_input.m_shielding_name = m_shieldingSelect->materialEdit()->text().toUTF8();
     ref_input.m_shielding_thickness = m_shieldingSelect->thicknessEdit()->text().toUTF8();

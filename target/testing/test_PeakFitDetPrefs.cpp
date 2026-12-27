@@ -21,6 +21,7 @@
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include <limits>
 #include <string>
 #include <memory>
 #include <sstream>
@@ -36,6 +37,7 @@
 #include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 
@@ -336,6 +338,33 @@ BOOST_AUTO_TEST_CASE( test_url_roundtrip_minimal )
 }//test_url_roundtrip_minimal
 
 
+BOOST_AUTO_TEST_CASE( test_url_roundtrip_roi_independent_skew )
+{
+  PeakFitDetPrefs orig;
+  orig.m_det_type = PeakFitUtils::CoarseResolutionType::High;
+  orig.m_peak_skew_type = PeakDef::ExpGaussExp;
+  orig.m_source = PeakFitDetPrefs::LoadingSource::Default;
+
+  for( const bool independent : { true, false } )
+  {
+    orig.m_roi_independent_skew = independent;
+    const string url_parts = orig.toUrlQueryParts();
+    BOOST_CHECK_EQUAL( (url_parts.find( "RI=" ) != string::npos), independent );  // only written when set
+
+    PeakFitDetPrefs parsed;
+    parsed.fromUrlQueryParts( AppUtils::query_str_key_values( url_parts ) );
+    BOOST_CHECK_EQUAL( parsed.m_roi_independent_skew, independent );
+    BOOST_CHECK( parsed == orig );
+  }//for( const bool independent : { true, false } )
+
+  // Values for the skew only apply if it is shared between ROIs, so, like for XML, they are not kept otherwise
+  PeakFitDetPrefs parsed;
+  parsed.fromUrlQueryParts( { {"DT", "HPGe"}, {"SK", "ExpGaussExp"}, {"RI", "1"}, {"LS0", "1.5"} } );
+  BOOST_CHECK( parsed.m_roi_independent_skew );
+  BOOST_CHECK( !parsed.m_lower_energy_skew[0].has_value() );
+}//test_url_roundtrip_roi_independent_skew
+
+
 BOOST_AUTO_TEST_CASE( test_default_for_detector_type )
 {
   using DT = SpecUtils::DetectorType;
@@ -473,6 +502,29 @@ BOOST_AUTO_TEST_CASE( test_apply_prefs_skew_handling )
     BOOST_CHECK( !peaks[0]->fitFor(PeakDef::CoefficientType::SkewPar0) );
   }
 }//test_apply_prefs_skew_handling
+
+
+// The preferences may come from a file or URL with values outside of what a skew can have; peaks get the nearest limit
+BOOST_AUTO_TEST_CASE( test_prefs_skew_outside_of_range )
+{
+  const shared_ptr<const SpecUtils::Measurement> null_data;
+  for( const double value : { -3.0, 500.0, std::numeric_limits<double>::quiet_NaN() } )
+  {
+    PeakFitDetPrefs prefs;
+    prefs.m_peak_skew_type = PeakDef::CrystalBall;
+    prefs.m_lower_energy_skew[0] = value;
+    prefs.m_lower_energy_skew[1] = value;
+
+    PeakDef peak( 661.7, 1.0, 1000.0 );
+    apply_prefs_skew_to_peak( peak, prefs, null_data, nullptr );
+    for( const PeakDef::CoefficientType coef : { PeakDef::CoefficientType::SkewPar0, PeakDef::CoefficientType::SkewPar1 } )
+    {
+      double lower, upper, starting, step;
+      BOOST_REQUIRE( PeakDef::skew_parameter_range( PeakDef::CrystalBall, coef, lower, upper, starting, step ) );
+      BOOST_CHECK( (peak.coefficient(coef) >= lower) && (peak.coefficient(coef) <= upper) );
+    }
+  }//for( const double value : ... )
+}//test_prefs_skew_outside_of_range
 
 
 // The spectrum-file metadata search for detector-type keywords must match whole words; "Original"

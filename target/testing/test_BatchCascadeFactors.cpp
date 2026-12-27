@@ -1665,6 +1665,16 @@ BOOST_AUTO_TEST_CASE( GivenWindowsParsing )
     BOOST_CHECK_EQUAL( in.windows[0].energy_keV, 1332.492 );
   }
 
+  // Spreadsheets start a "CSV UTF-8" file with a byte-order mark.
+  for( const string first_row : { "energy,fwhm\n", "" } )
+  {
+    const string bom_file = write_temp_file( "cascade_windows_bom.csv", "\xEF\xBB\xBF" + first_row + "1332.492,2.2\n" );
+    const BatchCascadeFactors::Inputs in = parse( with( { "--windows-file", bom_file } ) );
+    BOOST_REQUIRE_EQUAL( in.windows.size(), 1 );
+    BOOST_CHECK_EQUAL( in.windows[0].energy_keV, 1332.492 );
+    SpecUtils::remove_file( bom_file );
+  }
+
   // A DRF without FWHM needs none from the command line when every window gives its own.
   const string no_fwhm = modified_drf( "no_fwhm_drf2", { {"<ResolutionForm>SqrtPolynomial</ResolutionForm>",
                                                           "<ResolutionForm>Undefined</ResolutionForm>"},

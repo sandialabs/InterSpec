@@ -23,6 +23,8 @@
 
 #include "InterSpec_config.h"
 
+#include <algorithm>
+
 #include "rapidxml/rapidxml.hpp"
 #include "rapidxml/rapidxml_print.hpp"
 
@@ -62,6 +64,7 @@
 #include "SpecUtils/RapidXmlUtils.hpp"
 
 #include "InterSpec/SpecMeas.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
@@ -613,6 +616,7 @@ RelActManualGui::RelActManualGui( InterSpec *viewer )
 : WContainerWidget(),
   m_renderFlags(),
   m_currentSolution{},
+  m_calc_number( 0 ),
   m_interspec( viewer ),
   m_layout( nullptr ),
   m_optionsColumn( nullptr ),
@@ -993,7 +997,7 @@ void RelActManualGui::init()
   m_peakTable->setColumnWidth( PeakModel::kPhotoPeakEnergy, 94 );
 
   
-  auto dblDelagate = std::make_shared<WItemDelegate>();
+  auto dblDelagate = std::make_shared<SaveChangedOnBlurDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
   m_peakTable->setItemDelegateForColumn( PeakModel::kMean, dblDelagate );
 
@@ -2056,6 +2060,7 @@ void RelActManualGui::calculateSolution()
   m_currentSolution.reset();
   m_chart->setData( vector<RelActCalcManual::GenericPeakInfo>{}, {}, "", {}, "" );
   m_results->clear();
+  m_calc_number += 1;
   
   try
   {
@@ -2065,17 +2070,18 @@ void RelActManualGui::calculateSolution()
     // Wt4: the post-back below runs on the session thread later; this tool may have been closed by
     //  then.  Re-resolve via findById() instead of capturing a raw `this` -> avoids use-after-free.
     const string thisid = id();
+    const size_t calc_number = m_calc_number;
     auto solution = make_shared<RelActCalcManual::RelEffSolution>();
-    std::function<void()> updater = [thisid, solution](){
+    std::function<void()> updater = [thisid, solution, calc_number](){
       RelActManualGui *self = dynamic_cast<RelActManualGui *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
-      if( self )
+      if( self && (calc_number == self->m_calc_number) )
         self->updateGuiWithResults( solution );
     };
 
     auto errmsg = make_shared<WString>();
-    std::function<void()> err_updater = [thisid, errmsg](){
+    std::function<void()> err_updater = [thisid, errmsg, calc_number](){
       RelActManualGui *self = dynamic_cast<RelActManualGui *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
-      if( self )
+      if( self && (calc_number == self->m_calc_number) )
         self->updateGuiWithError( errmsg );
     };
     
@@ -2324,9 +2330,8 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
         {
           const double prev_ad = w->arealDensity();
           const double delta_ad = fabs(new_ad - prev_ad);
-          assert( delta_ad <= 0.0001*std::max(prev_ad, new_ad) );
           if( delta_ad > 0.0001*std::max(prev_ad, new_ad) )
-            w->setAtomicNumber( new_ad );
+            w->setArealDensity( new_ad );
         }//if( fit_areal_density ) / else
         
         if( input )
@@ -3426,7 +3431,7 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
   if( RelEffEqnOrder_node || (state.m_relEffEqnFormIndex != RelActCalc::RelEffEqnForm::FramPhysicalModel) )
   {
     const string rel_eff_order_str = SpecUtils::xml_value_str(RelEffEqnOrder_node);
-    if( !(stringstream(rel_eff_order_str) >> state.m_relEffEqnOrderIndex)
+    if( !XmlUtils::parse_number( rel_eff_order_str, state.m_relEffEqnOrderIndex )
        || (state.m_relEffEqnOrderIndex < 0) )
     {
       throw runtime_error( "RelActManualGui::deSerialize: '" + rel_eff_order_str + "' is invalid RelEffEqnOrder" );
@@ -3461,19 +3466,16 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
     throw runtime_error( "RelActManualGui::deSerialize: '" + data_src_str + "' is invalid NucDataSrc" );
   
   const string match_tol_str = SpecUtils::xml_value_str(MatchTolerance_node);
-  if( !(stringstream( match_tol_str ) >> state.m_matchToleranceValue)
-     || (state.m_matchToleranceValue < 0.0f)
-     || (state.m_matchToleranceValue > 5.0f)
-     || IsNan(state.m_matchToleranceValue))
-  {
+  double match_tolerance;
+  if( !XmlUtils::parse_number( match_tol_str, match_tolerance ) || (match_tolerance < 0.0) || (match_tolerance > 5.0) )
     throw runtime_error( "RelActManualGui::deSerialize: '" + match_tol_str + "' is invalid match tolerance" );
-  }
+  state.m_matchToleranceValue = static_cast<float>( match_tolerance );
   
   bool got_add_uncert = false;
-  state.m_addUncertIndex = RelActManualGui::AddUncert::FiftyPercent;
+  state.m_addUncertIndex = RelActManualGui::AddUncert::StatOnly;
   const string add_uncert_str = SpecUtils::xml_value_str(AddUncertainty_node);
   for( RelActManualGui::AddUncert uncert = RelActManualGui::AddUncert(0);
-      uncert <= RelActManualGui::AddUncert::NumAddUncert;
+      uncert < RelActManualGui::AddUncert::NumAddUncert;
       uncert = RelActManualGui::AddUncert(static_cast<int>(uncert) + 1) )
   {
     const char *test_str = RelActManualGui::to_str( uncert );
@@ -3486,8 +3488,7 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
   }//for( loop over AddUncert )
   
   if( !got_add_uncert )
-    cerr << "RelActManualGui::deSerialize: failed to decode '"
-         << add_uncert_str << "' into a AddUncert enum" << endl;
+    throw runtime_error( "RelActManualGui::deSerialize: '" + add_uncert_str + "' is invalid AddUncertainty" );
   
   state.m_resultTab = 0;
   const string tab_show_str = SpecUtils::xml_value_str(ResultTabShowing_node);
@@ -3522,11 +3523,8 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
     }
     
     double age;
-    if( !(stringstream(age_str) >> age) )
-    {
-      cerr << "RelActManualGui::deSerialize: Age '" << age_str << "'" << endl;
-      continue;
-    }
+    if( !XmlUtils::parse_number( age_str, age ) )
+      throw runtime_error( "RelActManualGui::deSerialize: '" + age_str + "' is invalid age for " + nuc );
     
     state.nucAge[nuc] = age;
     
@@ -3571,6 +3569,10 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
 
 bool RelActManualGui::GuiState::operator==( const RelActManualGui::GuiState &rhs ) const
 {
+  const auto same_shield = []( const unique_ptr<RelEffShieldState> &a, const unique_ptr<RelEffShieldState> &b ) -> bool {
+    return (!a || !b) ? (!a && !b) : (*a == *b);
+  };
+
   return (m_relEffEqnFormIndex == rhs.m_relEffEqnFormIndex)
     && (m_relEffEqnOrderIndex == rhs.m_relEffEqnOrderIndex)
     && (m_physModelUseHoerl == rhs.m_physModelUseHoerl)
@@ -3583,5 +3585,8 @@ bool RelActManualGui::GuiState::operator==( const RelActManualGui::GuiState &rhs
     && (nucAge == rhs.nucAge)
     && (nucDecayCorrect == rhs.nucDecayCorrect)
     && (nucProfileUncert == rhs.nucProfileUncert)
+    && same_shield( m_selfAttenShield, rhs.m_selfAttenShield )
+    && std::equal( begin(m_externalShields), end(m_externalShields),
+                   begin(rhs.m_externalShields), end(rhs.m_externalShields), same_shield )
   ;
 }//RelActManualGui::GuiState::GuiState::operator==

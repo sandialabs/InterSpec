@@ -742,7 +742,8 @@ void ReactionGamma::populate_reaction( const rapidxml::xml_node<char> *parent,
       else
         rctn->targetElement = db->element(nuclide_name);
 
-      if( !rctn->targetNuclide && !rctn->targetElement )
+      // (`db->element(...)` ignores the numbers, so would take an unknown isotope as the natural element)
+      if( !rctn->targetElement || (nucNameHasNumbers && !rctn->targetNuclide) )
         throw runtime_error( "ReactionGamma::populate_reaction(...) Couldn't "
                              "find a isotope or element by the name '" + nuclide_name
                               + "', for a target." );

@@ -53,6 +53,7 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/PhysicalUnits.h"
@@ -1699,8 +1700,8 @@ bool GenieLibraryModel::setData( const WModelIndex &index, const Wt::cpp17::any 
     if( ensureSingleKeyLine( source_index ) )
       dataChanged().emit( this->index( 0, 0, index.parent() ),
                           this->index( num_lines - 1, static_cast<int>(Column::NumColumns) - 1, index.parent() ) );
-    else
-      dataChanged().emit( index, index );
+    else // Only lines that are written have a key line check box
+      dataChanged().emit( this->index( line_index, static_cast<int>(Column::Key), index.parent() ), index );
 
     return true;
   }
@@ -2033,6 +2034,7 @@ GenieCnfOptionsWidget::GenieCnfOptionsWidget( InterSpec *viewer )
   distValidator->setMandatory( true );
   m_effDistanceEdit->setValidator( distValidator );
 
+  WidgetUtils::addMissingDistanceUnit( m_effDistanceEdit );
   m_effDistanceEdit->changed().connect( this, &GenieCnfOptionsWidget::handleEfficiencyOrEnergyCalChanged );
   m_effDistanceEdit->enterPressed().connect( this, &GenieCnfOptionsWidget::handleEfficiencyOrEnergyCalChanged );
   m_effDistanceEdit->blurred().connect( this, &GenieCnfOptionsWidget::handleEfficiencyOrEnergyCalChanged );

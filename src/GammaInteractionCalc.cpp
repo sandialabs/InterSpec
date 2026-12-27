@@ -276,7 +276,7 @@ void ShieldSourceConfig::deSerialize( const rapidxml::xml_node<char> *base_node 
   if( !dist_node || !dist_node->value() )
     throw runtime_error( "ShieldSourceConfig::deSerialize: missing Distance node" );
   const std::string dist_str( dist_node->value(), dist_node->value() + dist_node->value_size() );
-  distance = PhysicalUnits::stringToSignedDistance( dist_str );
+  distance = PhysicalUnits::stringToSignedDistance( PhysicalUnits::savedDistanceText( dist_str ) );
 
   source_offsets[0] = source_offsets[1] = 0.0;
   const rapidxml::xml_node<char> *offsets_node = base_node->first_node( "SourceOffsets", 13 );
@@ -302,11 +302,12 @@ void ShieldSourceConfig::deSerialize( const rapidxml::xml_node<char> *base_node 
   if( !shieldings_node )
     throw runtime_error( "ShieldSourceConfig::deSerialize: missing Shieldings node" );
   shieldings.clear();
+  std::map<const SandiaDecay::Nuclide *,double> scaled_nuclides;  //by how much old mass fractions had to be scaled down
   for( const rapidxml::xml_node<char> *shield_node = shieldings_node->first_node( "Shielding", 9 );
       shield_node; shield_node = shield_node->next_sibling( "Shielding", 9 ) )
   {
     ShieldingSourceFitCalc::ShieldingInfo info;
-    info.deSerialize( shield_node );
+    info.deSerialize( shield_node, &scaled_nuclides );
     shieldings.push_back( std::move(info) );
   }
 
@@ -319,6 +320,21 @@ void ShieldSourceConfig::deSerialize( const rapidxml::xml_node<char> *base_node 
   {
     ShieldingSourceFitCalc::SourceFitDef info;
     info.deSerialize( src_node );
+    
+    // The saved activity of a self-attenuating source is what its saved mass fraction gave.
+    const auto scale_pos = scaled_nuclides.find( info.nuclide );
+    if( (scale_pos != end(scaled_nuclides))
+       && (info.sourceType == ShieldingSourceFitCalc::ModelSourceType::Intrinsic) )
+    {
+      info.activity *= scale_pos->second;
+      if( info.activityUncertainty )
+        info.activityUncertainty = scale_pos->second * info.activityUncertainty.value();
+    }
+    
+    // From 20240415 to 20261224 the option was saved as off, unless the user changed it, although the ages were tied
+    //  together.  Turning it off unties them, so if any are, it was on.
+    options.same_age_isotopes |= (ShieldingSourceFitCalc::age_definer(info) != info.nuclide);
+    
     sources.push_back( std::move(info) );
   }
 }
@@ -2644,7 +2660,7 @@ ShieldingSourceChi2Fcn::ShieldingSourceChi2Fcn(
           hasElement += (p.first->atomicNumber == el->atomicNumber);
         
         for( const auto &p : material->nuclides )
-          hasElement += nuc ? (p.first == nuc) : 0;
+          hasElement += nuc ? (p.first == nuc) : (p.first->atomicNumber == el->atomicNumber);
         
         if( !hasElement )
           throw runtime_error( "ShieldingSourceChi2Fcn: self attenuating nuclide "
@@ -3600,6 +3616,25 @@ double ShieldingSourceChi2Fcn::massFractionOfElementUncertainty( const size_t ma
   massFractionOfElement( massfrac, uncert, material_index, nuc, el, pars, error );
   return uncert;
 }//massFractionUncert(...)
+
+
+double ShieldingSourceChi2Fcn::elementFractionOfShielding( const size_t material_index,
+                                                           const SandiaDecay::Nuclide *nuc ) const
+{
+  const shared_ptr<const Material> &mat = m_initial_shieldings.at(material_index).m_material;
+  assert( mat && nuc );
+  if( !mat || !nuc )
+    throw runtime_error( "ShieldingSourceChi2Fcn::elementFractionOfShielding: invalid input" );
+  
+  for( const auto &el_nucs : m_initial_shieldings[material_index].m_nuclideFractions_ )
+  {
+    if( el_nucs.first && (el_nucs.first->atomicNumber == nuc->atomicNumber) )
+      return mat->massFractionOfElementInMaterial( el_nucs.first );
+  }
+  
+  throw runtime_error( "ShieldingSourceChi2Fcn::elementFractionOfShielding: " + nuc->symbol
+                       + " is not a self-attenuating source of " + mat->name );
+}//double elementFractionOfShielding(...)
   
 
 size_t ShieldingSourceChi2Fcn::numExpectedFitParameters() const
@@ -4013,7 +4048,8 @@ double ShieldingSourceChi2Fcn::activityOfSelfAttenSource(
       massFrac = initial_frac;
     
     const double vol = volumeOfMaterial( material_index, params );
-    const double mass_grams = massFrac * mat->density * vol / PhysicalUnits::gram;
+    const double element_frac = elementFractionOfShielding( material_index, nuclide );
+    const double mass_grams = massFrac * element_frac * mat->density * vol / PhysicalUnits::gram;
     const double activity_per_gram = nuclide->activityPerGram();
     activity += mass_grams * activity_per_gram;
     
@@ -4237,7 +4273,8 @@ double ShieldingSourceChi2Fcn::activityUncertainty( const SandiaDecay::Nuclide *
           massFrac = initial_frac;
         
         
-        const double iso_density = massFrac * mat->density / PhysicalUnits::gram;
+        const double element_frac = elementFractionOfShielding( material_index, nuclide );
+        const double iso_density = massFrac * element_frac * mat->density / PhysicalUnits::gram;
         const double activity_per_gram = nuclide->activityPerGram();
         // A zero-thickness (zero-volume) self-attenuating shell yields zero mass -> zero activity
         //  by design; no division by volume here, so nothing to guard.
@@ -7607,10 +7644,16 @@ void ShieldingSourceChi2Fcn::log_source_info( const std::vector<double> &params,
       src.activityIsFit = fit_info.fitActivity;
       src.nuclideMass = (src.activity / nuc->activityPerGram()) * PhysicalUnits::gram;
       src.age = chi2Fcn->age( nuc, params );
-      src.ageUncertainty = chi2Fcn->age( nuc, errors );;
+      // If isotopes share an age, it is that of one of them that was fit, or not
+      const SandiaDecay::Nuclide * const age_nuc = ShieldingSourceFitCalc::age_definer( fit_info );
+      const auto age_pos = std::find_if( begin(fit_src_info), end(fit_src_info), [age_nuc]( const ShieldingSourceFitCalc::SourceFitDef &iso ) {
+        return iso.nuclide == age_nuc;
+      });
+      const ShieldingSourceFitCalc::SourceFitDef &age_info = (age_pos != end(fit_src_info)) ? *age_pos : fit_info;
+      src.ageUncertainty = chi2Fcn->age( age_info.nuclide, errors );
       src.ageIsSettable = !PeakDef::ageSetNotAllowed( nuc );
       src.ageIsFittable = !PeakDef::ageFitNotAllowed( nuc );
-      src.ageIsFit = fit_info.fitAge;
+      src.ageIsFit = age_info.fitAge;
       src.ageDefiningNuc = fit_info.ageDefiningNuc;
       src.ageLowerLimit = fit_info.ageLowerLimit;
       src.isTraceSource = chi2Fcn->isTraceSource(nuc);

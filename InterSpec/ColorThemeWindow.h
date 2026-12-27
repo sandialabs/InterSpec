@@ -65,7 +65,9 @@ class ColorThemeWindow : public AuxWindow
 public:
   virtual ~ColorThemeWindow();
   
-  /** Called when the user selects a new theme. */
+  /** Called when the user selects a new theme.  If the theme shown until then has unsaved edits, it stays
+   selected until the user has answered whether to save them.
+   */
   void themeSelected(Wt::WMenuItem *item);
   
   /** Saves the passed in color theme to the database, returning a pointer
@@ -119,6 +121,13 @@ protected:
    should be prompted to save anything.
    */
   void checkForSavesAndCleanUp();
+  
+  /** Asks whether to save the edits to the theme being shown (unless the user is already being asked), and
+   then selects the theme of `next`, or if that is null, deletes this window.
+   */
+  void askToSaveEdits( Wt::WMenuItem *next );
+  
+  /** Saves the edits and deletes this window; if they can not be saved, shows this window again instead. */
   void saveAndDelete();
   
   void saveCallback();
@@ -158,6 +167,9 @@ private:
   Wt::WMenu        *m_menu;
   ColorThemeWidget *m_edit;
   
+  /** The item of `m_menu` whose theme `m_edit` shows. */
+  Wt::WMenuItem    *m_shownItem;
+  
   Wt::WContainerWidget *m_removeIcn;
   Wt::WContainerWidget *m_addIcn;
   
@@ -175,7 +187,8 @@ private:
    */
   std::vector<Wt::Core::observing_ptr<AuxWindow>> m_childDialogs;
   
-  /** The "Save changes?" prompt shown when closing with unsaved edits, while it is pending. */
+  /** The "Save changes?" prompt shown when closing, or selecting another theme, with unsaved edits, while it
+   is pending. */
   Wt::Core::observing_ptr<SimpleDialog> m_savePrompt;
   
   Wt::WPushButton  *m_close;

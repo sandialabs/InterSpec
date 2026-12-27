@@ -121,7 +121,10 @@ public:
                 std::shared_ptr<SpecMeas> &Measurement,
                 SpecUtils::ParserType parseType = SpecUtils::ParserType::Auto );
 
-  static void displayInvalidFileMsg( std::string filename, std::string errormsg );
+  /** Tells the user a file could not be opened.  If `looks_like_drf`, then `errormsg` is what is wrong with it as a
+   detector efficiency file, and not as a spectrum file.
+   */
+  static void displayInvalidFileMsg( std::string filename, std::string errormsg, const bool looks_like_drf = false );
   
   //Adds measurment to the file model, and user database, returning a header for
   //  it.  The measurment is not checked to see if its appropriate for
@@ -133,22 +136,6 @@ public:
 
   static void fileTooLarge( const ::int64_t size_tried );
 
-  //The dataUploaded(..) with two arguments is to help keep from having to
-  //  parse file twice to display when SpectraHeader is not caching the
-  //  SpecMeas obj.
-  //XXX - The dataUploaded() with one argument is called whe a user uploads from
-  //      the 'File Manager' screen - when they will probably want to load the
-  //      file immediately - if SpectraHeader is not chaching, this class should
-  //      cache the SpecMeas untill the 'File Manager' is,
-  //      closed/minimized - w/ this modification I think it would be acceptable
-  //      to not cache files in SpectraHeader (except for its weak_ptr<>).
-
-  //Returns the row in m_fileModel of the new file, -1 on error
-  int dataUploaded2( Wt::WFileUpload *upload , SpecUtils::SpectrumType type);
-  int dataUploaded( Wt::WFileUpload *upload );
-  int dataUploaded( Wt::WFileUpload *upload,
-                    std::shared_ptr<SpecMeas> &meas_ptr );
-  
   //loadFromFileSystem(...) loads a file from disk, as if it were uploaded.
   //  Returns whether or not file was loaded.
   bool loadFromFileSystem( const std::string &filename, SpecUtils::SpectrumType type,
@@ -235,21 +222,27 @@ public:
    @param fileLocation The spool file location of the \p input stream; used for copying the file into the apps writable data
           directory if the user chooses to save it for later.
    
+   @param[out] error_msg Why there are no DRFs, if the file has some, but they could not be read; else not changed.
+   
    @returns True if file contained DRFs and option of selecting one will be presented to the user.
    */
   bool handleMultipleDrfCsv( std::istream &input,
                              const std::string &displayName,
-                             const std::string &fileLocation );
+                             const std::string &fileLocation,
+                             std::string &error_msg );
  
   /** Reads in GammaQuant CSV of detector efficiencies.
    
    The first cell must be "Detector ID", then rows through "Coefficient h".
    Each column is a different detector, with the first column being the labels ("Detector ID", "Calibration Geometry",
    "Comments", ..., "Coefficient h").
+   
+   See #handleMultipleDrfCsv for `error_msg`.
    */
   bool handleGammaQuantDrfCsv( std::istream &input,
                              const std::string &displayName,
-                             const std::string &fileLocation );
+                             const std::string &fileLocation,
+                             std::string &error_msg );
   
   /** Reads a CALp file from input stream and then either applies the CALp to current spectra, or prompts the user how to apply it.
    Function may return asynchronously to the CALp being applied, as the application may prompt user for options/input.
@@ -280,10 +273,11 @@ public:
   
   /** Shows the `DrfImportWidget` dialog for a dropped detector-efficiency file that has options to
    choose (an ISOCS .ecc, ANGLE file, efficiency CSV, GADRAS Detector.dat, or a .par grid or its
-   DETECTOR.txt).  Returns false, without closing any open dialog, if it is not such a file.
+   DETECTOR.txt).  Returns false, without closing any open dialog, if it can not be read as such a
+   file, and sets `error_msg` to the reason.
    */
   bool openDrfImportDialog( const std::string &displayName, std::shared_ptr<const std::string> data,
-                            std::ifstream &infile, SpecUtils::SpectrumType type );
+                            std::ifstream &infile, SpecUtils::SpectrumType type, std::string &error_msg );
 
   /** A file from #drfDragNDrop: added to the DRF import dialog if one is open (so both halves of
    a dropped pair end up in it), else opens one; anything that is not a DRF file is handled as a
@@ -478,6 +472,9 @@ public:
    */
   FileDragUploadResource *drfDragNDrop();
 
+  /** Whether the file starts like a ZIP archive does. */
+  static bool isZipFile( const std::string &path );
+
   //handleZippedFile:  presents the user with a dialog to extract and use one
   //  of the spectrum files in a zip archive.  Returns true if a valid zip file.
   //  'name' is the display name of the original file, while 'spoolName' is
@@ -548,7 +545,11 @@ public:
 #endif
 
 #if( USE_QR_CODES )
-  void handleSpectrumUrl( std::string &&url );
+  /** Opens the spectrum of a "RADDATA://G0/..." (or "interspec://G0/...") URI.
+   
+   The URI may be percent-encoded, or not: the text of some QR codes is not.
+   */
+  void handleSpectrumUrl( const std::string &url );
   void displaySpectrumQrCode( const SpecUtils::SpectrumType type );
   void multiSpectrumDialogDone();
 #endif
@@ -753,11 +754,13 @@ private:
   bool tryLoadPeakFitDetPrefsXml( std::ifstream &infile );
 
   /** Reads an InterSpec rel-eff CSV DRF or a `<DetectorPeakResponse>` XML and offers it to
-   the user as a DRF.  Returns true if a DRF was offered; false if parsing failed.
+   the user as a DRF.  Returns true if a DRF was offered; false if parsing failed, with the reason in `error_msg`,
+   if the file is a DRF.
    */
   bool tryLoadSingleDrf( NonSpecFileKind kind,
                          const std::string &fileLocation,
-                         std::ifstream &infile );
+                         std::ifstream &infile,
+                         std::string &error_msg );
 
   /** Opens the Batch Decay tool populated from a nuclide/activity CSV.  Returns false, having done
    nothing, if the whole file does not parse as batch-decay input (so the next candidate is tried).
@@ -835,6 +838,10 @@ protected:
 
   /** See #drfDragNDrop. */
   std::unique_ptr<FileDragUploadResource> m_drfDragNDrop;
+
+  /** ZIP files from #finishQuickUpload; kept until the session ends, since the user may still have to choose what to open
+   from them (the drag-n-drop resources also keep their files this long). */
+  std::vector<std::string> m_uploadedZipFiles;
 
   /** The widget of the open dialog from #openDrfImportDialog, if any. */
   Wt::Core::observing_ptr<DrfImportWidget> m_drfImportWidget;

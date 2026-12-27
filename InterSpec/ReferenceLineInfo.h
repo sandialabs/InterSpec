@@ -50,6 +50,7 @@ namespace ceelo{ struct DirectionMoments; }
 namespace ReferenceLinePredef
 {
   struct NucMix;
+  struct CustomSrcLines;
 }
 
 enum class OtherRefLineType
@@ -302,8 +303,15 @@ struct ReferenceLineInfo
    The returned answer will always be non-null, and the function shouldnt
    throw exception, however, you should check #ReferenceLineInfo::m_validity
    to determine success status of the call.
+   
+   @param input What to make the lines for.
+   @param mix If non-null, the lines are for this mixture, whatever `input.m_input_txt` is the name of.  The answer
+          will have a pointer to it (see #m_nuc_mix), so it must exist as long as the answer is used.
+   @param custom_lines If non-null, the lines are for this source, whatever `input.m_input_txt` is the name of.
    */
-  static std::shared_ptr<ReferenceLineInfo> generateRefLineInfo( RefLineInput input );
+  static std::shared_ptr<ReferenceLineInfo> generateRefLineInfo( RefLineInput input,
+                                        const ReferenceLinePredef::NucMix * const mix = nullptr,
+                                        const ReferenceLinePredef::CustomSrcLines * const custom_lines = nullptr );
 
   /** The shipped example HPGe response (a CeeLo full Monte Carlo response, with total efficiency)
    used where a calculation needs a detector and none is loaded: cascade summing, and the relative
@@ -314,6 +322,13 @@ struct ReferenceLineInfo
   
   /** The additional nuclide mixtures and one-off sources defined in `data/add_ref_line.xml` */
   static std::vector<std::string> additional_ref_line_sources();
+  
+  /** Returns if the text is the name of a nuclide mixture, or one-off source, from `data/add_ref_line.xml`, or the users
+   own files, so will be shown as that, and not as a nuclide, or background, that is part of its name (e.g., "Ra226 ore").
+   
+   Returns false for an exact nuclide, element, or reaction name, or "background", even if a custom source has that name.
+   */
+  static bool is_custom_source( const std::string &label );
   
   /** Loads nuclide mixtures  defined in `data/add_ref_line.xml` into memory.
    
@@ -645,7 +660,10 @@ std::shared_ptr<const std::vector<FissionLine>> fission_photons( const SandiaDec
 
  Returns false (leaving outputs unchanged) if the text does not contain "Fission", or the nuclide or
  fission type can not be determined; on success `buildup_time` is set (in `PhysicalUnits` time units)
- if a buildup was given, otherwise it is set to 0 (callers should pick a default for induced fission).
+ if a buildup was given, otherwise it is set to 0 (callers should pick a default for induced fission);
+ it is also set to 0 if it is not clear what buildup is meant, or only a part of it is understood, e.g., "1,5 d", "2 1 d", or
+ "1 week 3 d".
+ A time after the irradiation, e.g., the 5 hours of "1 d, 5 h decay" or "1 d, cooled for 5 h", is ignored.
  Does not check that fission-yield data exists for the nuclide (fission_photons(...) will throw).
  */
 bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nuclide *&nuc,

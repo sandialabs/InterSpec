@@ -39,6 +39,7 @@
 #include <boost/test/included/unit_test.hpp>
 
 #include <map>
+#include <set>
 #include <cmath>
 #include <ctime>
 #include <memory>
@@ -57,11 +58,13 @@
 #include "SpecUtils/Filesystem.h"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/DrfSelect.h"
 #include "InterSpec/DrfLibrary.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
 using namespace std;
@@ -568,13 +571,65 @@ BOOST_AUTO_TEST_CASE( isocs_folder_layout )
 }//isocs_folder_layout
 
 
+/** The database file can only be set once, so the tests that need one share it, each with its own user. */
+void use_test_database()
+{
+  static bool s_have_set = false;
+  if( !s_have_set )
+    DataBaseUtils::setPreferenceDatabaseFile( SpecUtils::append_path( make_temp_dir( "db" ), "test.db" ) );
+  s_have_set = true;
+}//use_test_database()
+
+
+#if( !defined(_WIN32) )
+// Folders behind a symbolic link are found, however the link gives the folder; only a link to a folder it is within is skipped.
+BOOST_AUTO_TEST_CASE( folders_behind_links )
+{
+  set_dirs();
+  namespace fs = std::filesystem;
+
+  const string work = make_temp_dir( "links" );
+  const fs::path my_dets = fs::path( work ) / "Detectors_new", other = fs::path( work ) / "Detectors";
+  fs::create_directories( my_dets / "versions" );
+  fs::create_directories( other );
+  fs::copy( generic_dir( "NaI 3x3" ), my_dets / "versions" / "v2", fs::copy_options::recursive );
+  fs::copy( generic_dir( "NaI 2x2" ), other / "NaI 2x2", fs::copy_options::recursive );
+
+  fs::create_directory_symlink( "versions/v2", my_dets / "plain" );  // As from `ln -s versions/v2 plain`
+  fs::create_directory_symlink( "./versions/v2", my_dets / "dot" );
+  fs::create_directory_symlink( fs::absolute( my_dets ) / "versions" / "v2", my_dets / "absolute" );
+  fs::create_directory_symlink( "../Detectors", my_dets / "beside" );  // A name that "Detectors_new" starts with
+  fs::create_directory_symlink( "..", my_dets / "parent" );
+  fs::create_directory_symlink( ".", my_dets / "self" );
+
+  set<string> names;
+  for( const string &dir : SpecUtils::ls_directories_in_directory( my_dets.string() ) )
+    names.insert( SpecUtils::filename( dir ) );
+  for( const char * const name : { "versions", "dot", "absolute", "plain", "beside" } )
+    BOOST_CHECK_MESSAGE( names.count( name ), "'" << name << "' was not listed" );
+  for( const char * const name : { "parent", "self" } )
+    BOOST_CHECK_MESSAGE( !names.count( name ), "'" << name << "' was listed" );
+
+  // The detector behind the link is in the list of detectors
+  clearCache();
+  ScanRequest request;
+  request.locations.push_back( folder_location( my_dets.string(), false ) );
+  const Snapshot snap = scan( request );
+  BOOST_CHECK( find_entry( snap.entries, "v2" ) );
+  BOOST_CHECK( find_entry( snap.entries, "NaI 2x2" ) );
+  clearCache();
+
+  fs::remove_all( work );
+}//folders_behind_links
+#endif
+
+
 BOOST_AUTO_TEST_CASE( database_rows_merge_and_cache )
 {
   set_dirs();
   clearCache();
 
-  const string dir = make_temp_dir( "db" );
-  DataBaseUtils::setPreferenceDatabaseFile( SpecUtils::append_path( dir, "test.db" ) );
+  use_test_database();
   auto sql = make_shared<DataBaseUtils::DbSession>();
 
   long long user_id = -1;
@@ -718,6 +773,218 @@ BOOST_AUTO_TEST_CASE( database_rows_merge_and_cache )
 
   sql.reset();
 }//database_rows_merge_and_cache
+
+
+/** Using a detector writes its database row again, with the new last-used time; what this version of InterSpec could not
+ read of the row (e.g., as a later version wrote it) must still be in there. */
+BOOST_AUTO_TEST_CASE( unreadable_parts_of_database_rows )
+{
+  set_dirs();
+
+  use_test_database();
+
+  long long user_id = -1;
+  {
+    DataBaseUtils::DbSession sql;
+    DataBaseUtils::DbTransaction transaction( sql );
+    Wt::Dbo::ptr<InterSpecUser> user = sql.session()->add(
+                       std::make_unique<InterSpecUser>( "drf-row-test", InterSpecDeviceType::Desktop ) );
+    transaction.commit();
+    user_id = user.id();
+  }
+  BOOST_REQUIRE_GE( user_id, 0 );
+
+  DetectorPeakResponse det( "Four elements", "An array" );
+  det.fromExpOfLogPowerSeries( { -1.2f, -0.61f, -0.053f }, { 0.01f, 0.02f, 0.003f }, 25.0*PhysicalUnits::cm,
+                               5.0f*static_cast<float>(PhysicalUnits::cm), static_cast<float>(PhysicalUnits::MeV),
+                               50.0f, 3000.0f, DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+  det.setEfficiencyMultiple( 4.0 );
+
+  // All that matters of a row, straight from the database
+  const auto row_content = []( const long long id, const bool with_hash = true ) -> string {
+    DataBaseUtils::DbSession sql;
+    DataBaseUtils::DbTransaction transaction( sql );
+    const string answer = sql.session()->query<string>( string("SELECT ") + (with_hash ? "Hash || ';' || " : "")
+          + "m_efficiencyForm || ';' || m_efficiencyEnergyUnits || ';' || m_energyEfficiencies || ';'"
+          " || m_efficiencyFormula || ';' || m_expOfLogPowerSeriesCoeffs || ';' || m_expOfLogPowerSeriesUncerts || ';'"
+          " || m_drfExtra FROM DetectorPeakResponse" ).where( "id = ?" ).bind( id ).resultValue();
+    transaction.commit();
+    return answer;
+  };//row_content
+
+  // The rows of the user, other than `not_id`
+  const auto other_rows = [user_id]( const long long not_id ) -> vector<long long> {
+    DataBaseUtils::DbSession sql;
+    DataBaseUtils::DbTransaction transaction( sql );
+    const auto rows = sql.session()->query<long long>( "SELECT id FROM DetectorPeakResponse" )
+                            .where( "InterSpecUser_id = ? AND id <> ?" ).bind( user_id ).bind( not_id ).resultList();
+    const vector<long long> answer( rows.begin(), rows.end() );
+    transaction.commit();
+    return answer;
+  };//other_rows
+
+  const string later_response = "<CeeLoResponse version=\"99\"><EfficiencyScale>4</EfficiencyScale>"
+                                "<New a=\"1 &lt; 2\">b &amp; c</New></CeeLoResponse>";
+  struct Extras{ string xml; bool usable; };
+  const vector<Extras> extras = {
+    { "<DrfExtra><EfficiencyMultiple>x4</EfficiencyMultiple></DrfExtra>", false },
+    { "<DrfExtra><CeeLoResponse version=\"99\"><EfficiencyScale/></CeeLoResponse></DrfExtra>", false },
+    { "<DrfExtra>" + later_response + "</DrfExtra>", true },
+    { "<DrfExtra><EfficiencyMultiple>4</EfficiencyMultiple><AddedLater>1</AddedLater></DrfExtra>", true },
+    { "<DrfExtra><EfficiencyMultiple>4</EfficiencyMultiple><CeeLoGeometry>abc</CeeLoGeometry>"
+      "<GeometryDisabled>1</GeometryDisabled></DrfExtra>", true }
+  };
+
+  for( const Extras &extra : extras )
+  {
+    BOOST_TEST_CONTEXT( extra.xml )
+    {
+      long long id = -1;
+      {
+        DataBaseUtils::DbSession sql;
+        DataBaseUtils::DbTransaction transaction( sql );
+        auto new_row = make_unique<DetectorPeakResponse>( det );
+        new_row->m_user = static_cast<int>( user_id );
+        const Wt::Dbo::ptr<DetectorPeakResponse> row = sql.session()->add( std::move(new_row) );
+        row.flush();
+        id = row.id();
+        sql.session()->execute( "UPDATE DetectorPeakResponse SET m_drfExtra = ? WHERE id = ?" ).bind( extra.xml ).bind( id );
+        transaction.commit();
+      }
+
+      const string original = row_content( id ), original_no_hash = row_content( id, false );
+      BOOST_REQUIRE( SpecUtils::contains( original, extra.xml.c_str() ) );
+      BOOST_REQUIRE( SpecUtils::contains( original, "-0.61" ) );
+
+      auto sql = make_shared<DataBaseUtils::DbSession>();
+      shared_ptr<DetectorPeakResponse> drf;
+      {
+        DataBaseUtils::DbTransaction transaction( *sql );
+        drf = make_shared<DetectorPeakResponse>( *sql->session()->find<DetectorPeakResponse>()
+                                                     .where( "id = ?" ).bind( id ).resultValue() );
+        transaction.commit();
+      }
+      BOOST_CHECK_EQUAL( drf->isValid(), extra.usable );
+      BOOST_CHECK_EQUAL( drf->hashValue(), det.hashValue() );
+      if( extra.usable )
+        BOOST_CHECK_CLOSE( drf->farFieldIntrinsicEfficiency( 661.7f ), det.farFieldIntrinsicEfficiency( 661.7f ), 1.0E-3 );
+
+      // The row is only marked as used
+      BOOST_REQUIRE( DrfSelect::updateLastUsedTimeOrAddToDb( drf, user_id, sql ) );
+      BOOST_CHECK_EQUAL( row_content( id ), original );
+      BOOST_CHECK( other_rows( id ).empty() );
+
+      // Renaming makes another detector of it.  Its row must not look like one that is fine, if it is not.
+      auto renamed = make_shared<DetectorPeakResponse>( *drf );
+      renamed->setName( "Renamed" );
+      BOOST_REQUIRE( DrfSelect::updateLastUsedTimeOrAddToDb( renamed, user_id, sql ) );
+      BOOST_CHECK_EQUAL( row_content( id ), original );
+      vector<long long> new_ids = other_rows( id );
+      BOOST_REQUIRE_EQUAL( new_ids.size(), 1u );
+      if( extra.usable )
+        BOOST_CHECK( SpecUtils::contains( row_content( new_ids[0] ), "<EfficiencyMultiple>4</EfficiencyMultiple>" ) );
+      else
+        BOOST_CHECK_EQUAL( row_content( new_ids[0], false ), original_no_hash );
+
+      // If the row is gone, or it is for another user, it is added with all it had
+      {
+        DataBaseUtils::DbTransaction transaction( *sql );
+        sql->session()->execute( "DELETE FROM DetectorPeakResponse WHERE InterSpecUser_id = ?" ).bind( user_id );
+        transaction.commit();
+      }
+      auto new_sql = make_shared<DataBaseUtils::DbSession>();
+      BOOST_REQUIRE( DrfSelect::updateLastUsedTimeOrAddToDb( drf, user_id, new_sql ) );
+      new_ids = other_rows( -1 );
+      BOOST_REQUIRE_EQUAL( new_ids.size(), 1u );
+      BOOST_CHECK_EQUAL( row_content( new_ids[0] ), original );
+      {
+        DataBaseUtils::DbTransaction transaction( *new_sql );
+        new_sql->session()->execute( "DELETE FROM DetectorPeakResponse WHERE InterSpecUser_id = ?" ).bind( user_id );
+        transaction.commit();
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( const Extras &extra : extras )
+}//unreadable_parts_of_database_rows
+
+
+/** The numbers of a detector must come back from the database exactly as they were, as they do from a file (see
+ `test_xml_numbers_are_exact` in test_DetectorPeakResponse.cpp); or a detector and its copy have different hashes, once
+ they are both renamed. */
+BOOST_AUTO_TEST_CASE( database_numbers_are_exact )
+{
+  set_dirs();
+
+  use_test_database();
+
+  DataBaseUtils::DbSession write_sql, read_sql;
+  long long user_id = -1;
+  {
+    DataBaseUtils::DbTransaction transaction( write_sql );
+    Wt::Dbo::ptr<InterSpecUser> user = write_sql.session()->add(
+                       std::make_unique<InterSpecUser>( "drf-numbers-test", InterSpecDeviceType::Desktop ) );
+    transaction.commit();
+    user_id = user.id();
+  }
+  BOOST_REQUIRE_GE( user_id, 0 );
+
+  size_t num_curves = 0, num_fwhm = 0, num_others = 0, num_hashes = 0;
+  const size_t num_detectors = 100;
+  for( size_t i = 0; i < num_detectors; ++i )
+  {
+    const float vary = 1.0f + 0.00123457f*i;
+    DetectorPeakResponse drf( "Det", "" );
+    if( i % 2 )
+    {
+      drf.fromExpOfLogPowerSeries( { -1.6789f*vary, -0.65432f*vary, -0.098765f*vary }, { 0.0123457f*vary, 0.0234568f*vary, 0.0345679f*vary },
+                                   254.321f*vary, 76.2f*vary, static_cast<float>(PhysicalUnits::MeV), 50.0f, 3000.0f,
+                                   DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+    }else
+    {
+      vector<DetectorPeakResponse::EnergyEffPoint> points( 5 );
+      for( size_t j = 0; j < points.size(); ++j )
+      {
+        points[j].energy = (59.541f + 321.987f*j)*vary;
+        points[j].efficiency = 0.312345f*vary / (j + 1);
+      }
+      drf.setEfficiencyPoints( points, 76.2f*vary, 0.0, DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+    }
+    drf.setFwhmCoefficients( { 1.54321f*vary, 0.254321f*vary, 0.512345f*vary }, DetectorPeakResponse::kGadrasResolutionFcn,
+                             { 0.0154321f*vary, 0.00254321f*vary, 0.00512345f*vary } );
+
+    long long id = -1;
+    {
+      DataBaseUtils::DbTransaction transaction( write_sql );
+      auto row = make_unique<DetectorPeakResponse>( drf );
+      row->m_user = static_cast<int>( user_id );
+      const Wt::Dbo::ptr<DetectorPeakResponse> ptr = write_sql.session()->add( std::move(row) );
+      transaction.commit();
+      id = ptr.id();
+    }
+
+    DetectorPeakResponse from_db;
+    {
+      DataBaseUtils::DbTransaction transaction( read_sql );
+      from_db = *read_sql.session()->find<DetectorPeakResponse>().where( "id = ?" ).bind( id ).resultValue();
+      transaction.commit();
+    }
+    BOOST_CHECK_EQUAL( from_db.hashValue(), drf.hashValue() );  //this is saved
+
+    num_curves += !(*from_db.efficiencyCurve() == *drf.efficiencyCurve());
+    num_fwhm += ((from_db.resolutionFcnCoefficients() != drf.resolutionFcnCoefficients())
+                 || (from_db.resolutionFcnUncertainties() != drf.resolutionFcnUncertainties()));
+    num_others += ((from_db.detectorDiameter() != drf.detectorDiameter())
+                   || (from_db.absoluteEfficiencyDistance() != drf.absoluteEfficiencyDistance()));
+
+    from_db.setName( "Renamed" );
+    drf.setName( "Renamed" );
+    num_hashes += (from_db.hashValue() != drf.hashValue());
+  }//for( size_t i = 0; i < num_detectors; ++i )
+
+  BOOST_CHECK_MESSAGE( num_curves == 0, num_curves << " of " << num_detectors << " detectors have another efficiency curve after they are read" );
+  BOOST_CHECK_MESSAGE( num_fwhm == 0, num_fwhm << " of " << num_detectors << " detectors have another FWHM after they are read" );
+  BOOST_CHECK_MESSAGE( num_others == 0, num_others << " of " << num_detectors << " detectors have another diameter or distance after they are read" );
+  BOOST_CHECK_MESSAGE( num_hashes == 0, num_hashes << " of " << num_detectors << " detectors have another hash after they are renamed" );
+}//database_numbers_are_exact
 
 
 BOOST_AUTO_TEST_CASE( merge_entries )

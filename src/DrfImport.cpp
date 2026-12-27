@@ -43,6 +43,7 @@
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/AngleOutxImport.h"
 #include "InterSpec/DetectorEffG2kPar.h"
+#include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/GadrasDetectorDat.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
@@ -189,9 +190,9 @@ namespace
 
       case FileKind::MakeDrfCsv:
       {
-        const shared_ptr<DetectorPeakResponse> drf = DetectorPeakResponse::parseInterSpecRelEffCsv( strm );
+        const shared_ptr<DetectorPeakResponse> drf = DetectorPeakResponse::parseInterSpecRelEffCsv( strm, &out.notes );
         if( !drf || !drf->isValid() )
-          throw runtime_error( "Not a Make Detector Response CSV file." );
+          throw runtime_error( out.notes.empty() ? string("Not a Make Detector Response CSV file.") : out.notes.back() );
         out.drfs.push_back( drf );
         break;
       }//case FileKind::MakeDrfCsv:
@@ -202,7 +203,7 @@ namespace
         vector<string> credits, warnings;
         vector<shared_ptr<DetectorPeakResponse>> drfs;
         if( kind == FileKind::MultiDrfCsv )
-          DetectorPeakResponse::parseMultipleRelEffDrfCsv( strm, credits, drfs );
+          DetectorPeakResponse::parseMultipleRelEffDrfCsv( strm, credits, drfs, &warnings );
         else
           DetectorPeakResponse::parseGammaQuantRelEffDrfCsv( strm, drfs, credits, warnings );
 
@@ -212,8 +213,10 @@ namespace
             out.drfs.push_back( drf );
         }
 
+        if( out.drfs.empty() && warnings.empty() )
+          throw std::invalid_argument( "No detector efficiency functions found in file." );
         if( out.drfs.empty() )
-          throw runtime_error( "No detector efficiency functions found in file." );
+          throw runtime_error( warnings.front() );
 
         for( const string &s : credits )
         {
@@ -274,6 +277,7 @@ namespace
           throw runtime_error( "Not an efficiency CSV file." );
         out.kind = result.is_gadras_format ? FileKind::GadrasEfficiencyCsv : FileKind::EfficiencyCsv;
         out.drfs.push_back( result.drf );
+        out.notes = result.notes;
         break;
       }//case FileKind::EfficiencyCsv / GadrasEfficiencyCsv:
 
@@ -464,10 +468,18 @@ shared_ptr<const ParsedFile> parseFile( const string &displayName,
   vector<FileKind> kinds = candidateKinds( reinterpret_cast<const uint8_t *>( data->data() ),
                                            headerLen, data->size() );
 
-  // The header only nominates; a CSV's column headings can be further in than it looks.
+  // A DETECTOR.txt can start with more comment lines than the header holds
+  if( DetEffG2kPar::startsWithDetectorTxtComment( *data )
+      && (std::find( begin(kinds), end(kinds), FileKind::ParDetectorTxt ) == end(kinds))
+      && DetEffG2kPar::isCandidateDetectorTxt( *data ) )
+    kinds.push_back( FileKind::ParDetectorTxt );
+
+  // The header only nominates; a CSV's column headings can be further in than it looks.  The first
+  //  kind is the one whose error message is used - but a GammaQuant file is first tried as a table of
+  //  detectors, because of its "Relative Efficiency" row, which only finds that it has none.
   if( anyTextAsCsv && (std::find( begin(kinds), end(kinds), FileKind::ParGrid ) == end(kinds)) )
   {
-    for( const FileKind kind : { FileKind::MakeDrfCsv, FileKind::EfficiencyCsv, FileKind::MultiDrfCsv } )
+    for( const FileKind kind : { FileKind::EfficiencyCsv, FileKind::MakeDrfCsv, FileKind::MultiDrfCsv } )
     {
       if( std::find( begin(kinds), end(kinds), kind ) == end(kinds) )
         kinds.push_back( kind );
@@ -475,6 +487,7 @@ shared_ptr<const ParsedFile> parseFile( const string &displayName,
   }
 
   string first_error;
+  bool other_format = false;  //if `first_error` only says that the file is not of that kind
   for( const FileKind kind : kinds )
   {
     auto answer = make_shared<ParsedFile>();
@@ -487,8 +500,12 @@ shared_ptr<const ParsedFile> parseFile( const string &displayName,
       return answer;
     }catch( std::exception &e )
     {
-      if( first_error.empty() )
+      const bool is_other_format = !!dynamic_cast<const std::invalid_argument *>( &e );
+      if( first_error.empty() || (other_format && !is_other_format && (kind == FileKind::GammaQuantCsv)) )
+      {
         first_error = e.what();
+        other_format = is_other_format;
+      }
     }
   }//for( const FileKind kind : kinds )
 
@@ -583,6 +600,7 @@ Source makeSource( shared_ptr<const ParsedFile> a, shared_ptr<const ParsedFile> 
         // A file describing the whole detector is best used as one - geometry-modeled, answering
         //  any source position - so that is the default when it can be built.
         shared_ptr<const ceelo::GeometryDescriptor> geometry;
+        string geometry_error;
         if( contents.hasGeometry && contents.modeASupported )
         {
           vector<string> warnings;
@@ -592,7 +610,8 @@ Source makeSource( shared_ptr<const ParsedFile> a, shared_ptr<const ParsedFile> 
                                         CeeLoUtils::buildAngleGeometry( contents, warnings ) );
           }catch( std::exception &e )
           {
-            src.notes.push_back( e.what() );
+            geometry_error = e.what();
+            src.notes.push_back( geometry_error );
           }
           src.notes.insert( end(src.notes), begin(warnings), end(warnings) );
         }else if( contents.hasGeometry && !contents.modeAObstruction.empty() )
@@ -652,7 +671,7 @@ Source makeSource( shared_ptr<const ParsedFile> a, shared_ptr<const ParsedFile> 
         }else
         {
           throw runtime_error( "The ANGLE file has neither efficiency results nor a usable detector"
-                               " description." );
+                               " description." + (geometry_error.empty() ? string() : ("  " + geometry_error)) );
         }
         break;
       }//case FileKind::Angle:
@@ -842,6 +861,10 @@ Result build( const Source &src, const Options &options )
     // The reinterpret* functions may hand back `base` itself when there is nothing to change.
     if( drf.get() == base.get() )
       drf = make_shared<DetectorPeakResponse>( *base );
+
+    // An efficiency CSV may have values that are only possible per area or mass of the source
+    if( interp != Interpretation::AsIs )
+      DetectorPeakResponse::checkEfficiencyValues( drf->efficiencyCurve()->energyEfficiencies(), drf->geometryType() );
 
     if( far_field && (options.setback >= 0.0) )
       drf->setDetectorSetback( options.setback );
@@ -1108,6 +1131,9 @@ std::shared_ptr<const ceelo::GeometryDescriptor> geometryFromFile( const std::st
       return geom;
     }
   }//for( base, generic )
+
+  // Why the geometry of an ANGLE file can not be used is only found when making the detector
+  notes.insert( begin(notes), begin(src.notes) + parsed->notes.size(), end(src.notes) );
 
   return nullptr;
 }//geometryFromFile(...)

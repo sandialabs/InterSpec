@@ -41,12 +41,15 @@
 
 #include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
+#include "rapidxml/rapidxml.hpp"
+
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 
 #include "SandiaDecay/SandiaDecay.h"
 
+#include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakFitUtils.h"
@@ -896,6 +899,34 @@ BOOST_AUTO_TEST_CASE( multi_curve_separation_block_renders )
     BOOST_CHECK_MESSAGE( rendered.find( "Evidence purity" ) == string::npos,
                          "Template '" << tmplt << "' still says 'Evidence purity'" );
   }
+
+  // The supplied text report is made without trimming the line breaks after "{% %}", but a copy of it with; the lines must be the same
+  const auto filled_lines = []( const string &text ) -> vector<string> {
+    vector<string> lines, answer;
+    SpecUtils::split( lines, text, "\n" );
+    for( string &line : lines )
+    {
+      SpecUtils::trim( line );
+      if( !line.empty() )
+        answer.push_back( line );
+    }
+    return answer;
+  };//filled_lines
+  nlohmann::json txt_data = data;
+  const nlohmann::json pair = { {"numerator", "U235"}, {"denominator", "U238"}, {"activity_ratio_str", "1.5"}, {"mass_ratio_str", "2.5"},
+                                {"activity_ratio_inv_str", "0.67"}, {"mass_ratio_inv_str", "0.4"} };
+  const nlohmann::json pu_row = { {"nuclide", "Pu242"}, {"is_by_corr", true}, {"correlation_extrapolated", true}, {"mass_frac", 0.01},
+                                  {"uncertainty_kind", "gaussian"}, {"has_primary_interval", false}, {"mass_frac_uncert", 0.001},
+                                  {"profile_95_lower", 0.008}, {"profile_95_upper", 0.012} };
+  const nlohmann::json curve_acts = { {"curve_index", 0}, {"nuclides", nlohmann::json::array()}, {"ratios", { {"pairs", {pair, pair}} }},
+                                      {"pu", { {"rows", {pu_row, pu_row}} }} };
+  txt_data["relative_activities"] = { curve_acts, curve_acts };
+  const nlohmann::json adjustment = { {"type", "offset"}, {"physical_value", 0.5}, {"units", "keV"} };
+  txt_data["energy_calibration"] = { {"was_fit", true}, {"deviation_pair_offsets", nlohmann::json::array()},
+                                     {"adjustments", nlohmann::json::array( { adjustment } )} };
+  const vector<string> txt_lines = filled_lines( RelActAutoReport::render_template( env, txt_data, "txt", "" ) );
+  const vector<string> copy_lines = filled_lines( RelActAutoReport::render_template( env, txt_data, "std_rel_eff_summary.tmplt.txt", "default" ) );
+  BOOST_CHECK_EQUAL_COLLECTIONS( begin(copy_lines), end(copy_lines), begin(txt_lines), end(txt_lines) );
 }//BOOST_AUTO_TEST_CASE( multi_curve_separation_block_renders )
 
 
@@ -911,3 +942,545 @@ BOOST_AUTO_TEST_CASE( shared_string_callbacks_registered )
   BOOST_CHECK_EQUAL( env.render( "{{ removeExtension(file) }} {{ nuclideUpper(nuc) }} {{ printExp(18910.0, 3) }}", data ),
                      string("dir/some_file U-235 1.891E+04") );
 }//BOOST_AUTO_TEST_CASE( shared_string_callbacks_registered )
+
+
+BOOST_AUTO_TEST_CASE( format_and_default_callbacks )
+{
+  set_data_dir();
+
+  inja::Environment env = RelActAutoReport::get_default_inja_env( "" );
+  nlohmann::json data;
+  data["dof"] = 12;
+  data["chi2"] = 1234.5678;
+  data["title"] = "A title";
+  data["empty_title"] = "";
+  data["r2"] = nullptr;
+  data["no_items"] = nlohmann::json::array();
+  data["zero"] = 0;
+
+  const auto render = [&env,&data]( const string &expression ) -> string {
+    return env.render( "{{ " + expression + " }}", data );
+  };
+
+  // What works with snprintf and a floating point number, still gives the same
+  const vector<pair<string,string>> formats = {
+    {"%.4f", "1234.5678"}, {"%5.2e", "1.23e+03"}, {"%G", "1234.57"}, {"%lf", "1234.567800"}, {"%.0f", "1235"},
+    {"%+10.1f|", "   +1234.6|"}, {"%-10.1f|", "1234.6    |"}, {"%010.1f", "00001234.6"}, {"%#.0f", "1235."},
+    {"chi2 = %.1f (100%%)", "chi2 = 1234.6 (100%)"}, {"no value", "no value"}, {"", ""}
+  };
+  for( const pair<string,string> &fmt : formats )
+    BOOST_CHECK_EQUAL( render( "format(\"" + fmt.first + "\", chi2)" ), fmt.second );
+
+  // Whole numbers
+  BOOST_CHECK_EQUAL( render( "format(\"%d\", dof)" ), "12" );
+  BOOST_CHECK_EQUAL( render( "format(\"%5i|\", dof)" ), "   12|" );
+  BOOST_CHECK_EQUAL( render( "format(\"%04ld\", dof)" ), "0012" );
+  BOOST_CHECK_EQUAL( render( "format(\"%u\", dof)" ), "12" );
+  BOOST_CHECK_EQUAL( render( "format(\"%d\", chi2)" ), "1234" );
+  BOOST_CHECK_EQUAL( render( "format(\"%d\", -9007199254740993)" ), "-9007199254740993" );
+
+  // Everything else is refused, and not given to snprintf
+  for( const string fmt : { "%", "%5", "%.", "abc %", "%y", "%x", "%c", "%p", "%Lf", "%*f", "%.*f", "%1$f", "%f %f", "%d%d",
+                            "%1000000000f", "%.1000000000f" } )
+    BOOST_CHECK_THROW( render( "format(\"" + fmt + "\", chi2)" ), std::exception );
+  data["big"] = 1.0E300;
+  BOOST_CHECK_THROW( render( "format(\"%d\", big)" ), std::exception );
+  BOOST_CHECK_EQUAL( render( "format(\"%.0f\", big)" ).size(), 301 );
+  for( const string fmt : { "%s", "%n", "%S", "%hhn" } )
+    BOOST_CHECK_THROW( render( "format(\"" + fmt + "\", chi2)" ), std::exception );
+
+  // Missing, null, and empty values are replaced
+  BOOST_CHECK_EQUAL( render( "default(title, \"Untitled\")" ), "A title" );
+  BOOST_CHECK_EQUAL( render( "default(zero, \"Untitled\")" ), "0" );
+  BOOST_CHECK_EQUAL( render( "default(no_title, \"Untitled\")" ), "Untitled" );
+  BOOST_CHECK_EQUAL( render( "default(empty_title, \"Untitled\")" ), "Untitled" );
+  BOOST_CHECK_EQUAL( render( "default(r2, \"n/a\")" ), "n/a" );
+  BOOST_CHECK_EQUAL( render( "default(no_items, \"none\")" ), "none" );
+  BOOST_CHECK_EQUAL( render( "r2 | default(\"n/a\") | upper" ), "N/A" );
+}//BOOST_AUTO_TEST_CASE( format_and_default_callbacks )
+
+
+// The peaks in the reports: with a source or without, with an amplitude of zero, and of sources without a rel. eff.
+BOOST_AUTO_TEST_CASE( peak_table_of_reports )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const cs137 = db->nuclide( "Cs137" );
+  const SandiaDecay::Element * const lead = db->element( "Pb" );
+  BOOST_REQUIRE( cs137 && lead );
+
+  RelActCalcAuto::RelActAutoSolution sol;
+  sol.m_status = RelActCalcAuto::RelActAutoSolution::Status::Success;
+  sol.m_options.rel_eff_curves.resize( 1 );
+  sol.m_fit_energy_cal = { false, false };
+  RelActCalcAuto::NuclideRelAct cs137_act, lead_act;
+  cs137_act.source = cs137;
+  cs137_act.rel_activity = 1.0;
+  cs137_act.rel_activity_uncertainty = 0.1;
+  cs137_act.gamma_energy_br = { {661.657, 0.85} };
+  lead_act.source = lead;
+  lead_act.rel_activity = 1.0;
+  lead_act.rel_activity_uncertainty = 0.1;
+  sol.m_rel_activities = { { cs137_act, lead_act } };
+
+  const auto make_peak = []( const double energy, const double amplitude, const double uncert ) -> PeakDef {
+    PeakDef peak( energy, 1.0, amplitude );
+    peak.setAmplitudeUncert( uncert );
+    peak.continuum()->setType( PeakContinuum::OffsetType::Quadratic );
+    peak.continuum()->setRange( energy - 5.0, energy + 5.0 );
+    return peak;
+  };//make_peak
+
+  PeakDef xray_peak = make_peak( 74.97, 100.0, 5.0 );
+  xray_peak.setXray( lead, 74.97f );
+  sol.m_fit_peaks = { xray_peak, make_peak( 200.0, 100.0, 5.0 ), make_peak( 300.0, 0.0, 2.0 ) };
+  sol.m_fit_peaks_for_each_curve = { { xray_peak } };
+
+  RelActCalcAuto::RoiRange roi;
+  roi.lower_energy = 60.0;
+  roi.upper_energy = 90.0;
+  roi.continuum_type = PeakContinuum::OffsetType::FlatStep;
+  sol.m_options.rois.push_back( roi );
+  sol.m_input_rois.push_back( roi );
+
+  const nlohmann::json data = RelActAutoReport::solution_to_json( sol );
+  BOOST_REQUIRE_EQUAL( data["peaks"].size(), 3 );
+  BOOST_CHECK_EQUAL( data["peaks"][0]["continuum"]["type"].get<string>(), "Quadratic" );
+  BOOST_REQUIRE_EQUAL( data["rois"].size(), 1 );
+  BOOST_CHECK_EQUAL( data["rois"][0]["continuum_type"].get<string>(), "FlatStep" );
+  BOOST_REQUIRE_EQUAL( data["input_rois"].size(), 1 );
+  BOOST_CHECK_EQUAL( data["input_rois"][0]["continuum_type"].get<string>(), "FlatStep" );
+
+  // Returns the cells of the row, of the table of peaks, that starts with `energy`
+  const auto cells_of_row = []( const string &html, const string &energy ) -> vector<string> {
+    vector<string> answer;
+    const size_t start = html.find( "<tr><td>" + energy + "</td>" );
+    const size_t end = (start == string::npos) ? start : html.find( "</tr>", start );
+    BOOST_REQUIRE_MESSAGE( end != string::npos, "No row for " << energy << " keV" );
+    for( size_t pos = html.find( "<td>", start ); pos < end; pos = html.find( "<td>", pos + 1 ) )
+      answer.push_back( html.substr( pos + 4, html.find( "</td>", pos ) - pos - 4 ) );
+    return answer;
+  };//cells_of_row
+
+  inja::Environment env = RelActAutoReport::get_default_inja_env( "" );
+  const auto check_rows = [&]( const nlohmann::json &json ){
+    string html;
+    try
+    {
+      html = RelActAutoReport::render_template( env, json, "html", "" );
+    }catch( std::exception &e )
+    {
+      BOOST_ERROR( "Failed to make the report: " << e.what() );
+      return;
+    }
+
+    // Energy, nuclide, yield, amplitude, amp. uncert, cps/yield, rel. eff, rel. eff uncert, continuum type and range
+    const auto check_row = [&]( const string &energy, const vector<string> &expected ){
+      const vector<string> cells = cells_of_row( html, energy );
+      BOOST_CHECK_EQUAL_COLLECTIONS( begin(cells), end(cells), begin(expected), end(expected) );
+    };
+    check_row( "200.00", { "200.00", "", "", "100", "5%", "", "", "", "Quadratic", "195.0-205.0" } );
+    check_row( "74.97", { "74.97", "Pb", "", "100", "5%", "", "", "", "Quadratic", "70.0-80.0" } );
+    if( json["peaks"].size() > 2 )
+      check_row( "300.00", { "300.00", "", "", "0", "0%", "", "", "", "Quadratic", "295.0-305.0" } );
+    if( json["peaks"].size() > 3 )
+    {
+      check_row( "661.66", { "661.66", "Cs137", "0.85", "100", "5%", "1.5", "0.75", "2%", "Linear", "650.0-670.0" } );
+      check_row( "800.00", { "800.00", "Cs137", "0.85", "100", "5%", "1.5", "0.75", "", "Linear", "790.0-810.0" } );
+    }
+  };//check_rows
+
+  nlohmann::json no_zero_amp = data;
+  no_zero_amp["peaks"].erase( 2 );
+  check_rows( no_zero_amp );
+  check_rows( data );
+
+  // A peak of a nuclide, with and without an uncertainty of the rel. eff.
+  nlohmann::json with_nuc = data;
+  nlohmann::json nuc_peak = data["peaks"][0];
+  nuc_peak["energy"] = 661.66;
+  nuc_peak["nuclide"] = "Cs137";
+  nuc_peak["source_type"] = "nuclide";
+  nuc_peak["yield"] = 0.85;
+  nuc_peak["cps_over_yield"] = 1.5;
+  nuc_peak["fit_rel_eff"] = 0.75;
+  nuc_peak["fit_rel_eff_uncert_pct"] = 2.0;
+  nuc_peak["continuum"] = { {"type", "Linear"}, {"lower_energy", 650.0}, {"upper_energy", 670.0} };
+  with_nuc["peaks"].push_back( nuc_peak );
+  nuc_peak["energy"] = 800.0;
+  nuc_peak["fit_rel_eff_uncert_pct"] = -1.0;
+  nuc_peak["continuum"] = { {"type", "Linear"}, {"lower_energy", 790.0}, {"upper_energy", 810.0} };
+  with_nuc["peaks"].push_back( nuc_peak );
+  check_rows( with_nuc );
+
+  // The older report, for the peaks of a source
+  if( html_report_resources_available() )
+  {
+    const SandiaDecay::Transition *transition = nullptr;
+    size_t transition_index = 0;
+    PeakDef::SourceGammaType gamma_type = PeakDef::NormalGamma;
+    PeakDef::findNearestPhotopeak( cs137, 661.657, 1.0, false, -1.0, transition, transition_index, gamma_type );
+    BOOST_REQUIRE( transition );
+
+    PeakDef cs137_peak = make_peak( 661.66, 100.0, 5.0 );
+    cs137_peak.setNuclearTransition( cs137, transition, static_cast<int>(transition_index), gamma_type );
+
+    RelActCalcAuto::RelActAutoSolution with_sources = sol;
+    with_sources.m_rel_eff_forms = { RelActCalc::RelEffEqnForm::LnY };
+    with_sources.m_rel_eff_coefficients = { { 1.0, 0.0 } };
+    with_sources.m_fit_peaks = { xray_peak, cs137_peak };
+    with_sources.m_fit_peaks_for_each_curve = { { xray_peak, cs137_peak } };
+    std::stringstream strm;
+    BOOST_REQUIRE_NO_THROW( with_sources.print_html_report( strm ) );
+    const vector<string> cs137_cells = cells_of_row( strm.str(), "661.66" );
+    BOOST_CHECK_EQUAL( cs137_cells[1], "Cs137" );
+    BOOST_CHECK_EQUAL( cs137_cells[3], "100" );
+    BOOST_CHECK_EQUAL( cs137_cells[4], "5%" );
+    BOOST_CHECK_EQUAL( cells_of_row( strm.str(), "74.97" )[4], "5%" );
+  }//if( html_report_resources_available() )
+
+  // The older report, for the peaks without a source
+  if( html_report_resources_available() )
+  {
+    sol.m_options.rel_eff_curves.clear();
+    sol.m_rel_activities.clear();
+    sol.m_fit_peaks_for_each_curve.clear();
+    for( const double energy : { 200.0, 300.0 } )
+    {
+      RelActCalcAuto::FloatingPeak floating;
+      floating.energy = energy;
+      sol.m_options.floating_peaks.push_back( floating );
+    }
+    std::stringstream strm;
+    BOOST_REQUIRE_NO_THROW( sol.print_html_report( strm ) );
+    BOOST_CHECK_EQUAL( cells_of_row( strm.str(), "200.00" )[4], "5%" );
+    BOOST_CHECK_EQUAL( cells_of_row( strm.str(), "300.00" )[4], "0%" );
+  }
+}//BOOST_AUTO_TEST_CASE( peak_table_of_reports )
+
+
+// The mass fractions in custom_summary.tmplt.html leave out nuclides that are nearly all of their element, elements, and reactions
+BOOST_AUTO_TEST_CASE( custom_summary_mass_fractions )
+{
+  set_data_dir();
+
+  RelActCalcAuto::RelActAutoSolution sol;
+  sol.m_status = RelActCalcAuto::RelActAutoSolution::Status::Success;
+  nlohmann::json data = RelActAutoReport::solution_to_json( sol );
+
+  const auto nuclide = []( const string &name, const double enrichment ) -> nlohmann::json {
+    nlohmann::json nuc = { {"name", name}, {"is_pu242_by_corr", false}, {"rel_activity", 1.0}, {"rel_activity_uncertainty", 0.1} };
+    if( enrichment >= 0.0 )
+    {
+      nuc["enrichment"] = enrichment;
+      nuc["has_enrichment_uncert"] = false;
+    }
+    return nuc;
+  };//nuclide
+  const nlohmann::json u238 = nuclide( "U238", 0.9995 ), u235 = nuclide( "U235", 0.0005 ), u234 = nuclide( "U234", 0.0001 ), lead = nuclide( "Pb", -1.0 );
+
+  // The nuclides of each curve, and how many tables there should be
+  typedef vector<nlohmann::json> Nuclides;
+  const vector<pair<vector<Nuclides>,size_t>> cases = {
+    { vector<Nuclides>{ Nuclides{u238, u235, u234} }, 1 }, { vector<Nuclides>{ Nuclides{u235, u234, u238} }, 1 },
+    { vector<Nuclides>{ Nuclides{lead, u235, lead} }, 1 }, { vector<Nuclides>{ Nuclides{u235, u234} }, 1 },
+    { vector<Nuclides>{ Nuclides{u238, lead} }, 0 },
+    { vector<Nuclides>{ Nuclides{u235, u234}, Nuclides{u238, lead}, Nuclides{u238, u234} }, 2 }
+  };
+
+  const auto count = []( const string &text, const string &part ) -> size_t {
+    size_t answer = 0;
+    for( size_t pos = text.find( part ); pos != string::npos; pos = text.find( part, pos + 1 ) )
+      ++answer;
+    return answer;
+  };//count
+
+  inja::Environment env = RelActAutoReport::get_default_inja_env( "" );
+  for( const pair<vector<Nuclides>,size_t> &c : cases )
+  {
+    data["relative_activities"] = nlohmann::json::array();
+    size_t num_rows = 0;
+    for( const Nuclides &nuclides : c.first )
+    {
+      data["relative_activities"].push_back( { {"curve_index", data["relative_activities"].size()}, {"nuclides", nuclides} } );
+      for( const nlohmann::json &nuc : nuclides )
+        num_rows += (nuc.value( "enrichment", 1.0 ) <= 0.999);
+    }
+
+    string html;
+    BOOST_REQUIRE_NO_THROW( html = RelActAutoReport::render_template( env, data, "custom_summary.tmplt.html", "" ) );
+    const size_t start = html.find( "Per-Element Mass-Fraction Breakdown" ), end = html.find( "Fitted Peaks" );
+    BOOST_REQUIRE( (start != string::npos) && (end != string::npos) );
+    const string part = html.substr( start, end - start );
+    BOOST_CHECK_MESSAGE( count( part, "<table>" ) == c.second, part );
+    BOOST_CHECK_MESSAGE( count( part, "</table>" ) == c.second, part );
+    BOOST_CHECK_MESSAGE( count( part, "<tr>" ) == (num_rows + c.second), part );
+    BOOST_CHECK_MESSAGE( (c.second == 0) || (part.find( "<table>" ) < part.find( "U23" )), part );
+  }//for( loop over cases )
+}//BOOST_AUTO_TEST_CASE( custom_summary_mass_fractions )
+
+
+// If the results of a file could not be put into JSON, the batch has just its name and error in the summary
+BOOST_AUTO_TEST_CASE( batch_summary_with_failed_file )
+{
+  set_data_dir();
+
+  RelActCalcAuto::RelActAutoSolution sol;
+  sol.m_status = RelActCalcAuto::RelActAutoSolution::Status::Success;
+  nlohmann::json good = RelActAutoReport::solution_to_json( sol );
+  const nlohmann::json assets = good["assets"];
+  good.erase( "assets" );
+  good["Filename"] = "a <b> & c.n42";
+  good["Success"] = true;
+  good["HasErrorMessage"] = good["HasWarnings"] = false;
+
+  const nlohmann::json bad = { {"Filename", "bad.n42"}, {"Success", false}, {"ResultCode", "UnknownStatus"}, {"HasWarnings", false},
+                               {"HasErrorMessage", true}, {"ErrorMessage", "Failed to create JSON of results"} };
+
+  inja::Environment env = RelActAutoReport::get_default_inja_env( "" );
+  for( const nlohmann::json &files : { nlohmann::json::array( { good, bad } ), nlohmann::json::array( { bad, good } ), nlohmann::json::array( { bad } ) } )
+  {
+    const size_t num_failed = 1, num_succeeded = files.size() - 1;
+    nlohmann::json summary = { {"Files", files}, {"NumFiles", files.size()}, {"NumSucceeded", num_succeeded}, {"NumFailed", num_failed} };
+    if( num_succeeded )
+      summary["assets"] = assets;
+
+    string html;
+    try
+    {
+      html = RelActAutoReport::render_template( env, summary, "html-summary", "" );
+    }catch( std::exception &e )
+    {
+      BOOST_ERROR( "Failed to make the summary: " << e.what() );
+    }
+    BOOST_CHECK( html.find( "<h2>bad.n42</h2>" ) != string::npos );
+    BOOST_CHECK( html.find( "UnknownStatus: Failed to create JSON of results" ) != string::npos );
+    BOOST_CHECK_EQUAL( (html.find( "<h2>a &lt;b&gt; &amp; c.n42</h2>" ) != string::npos), (num_succeeded > 0) );
+    BOOST_CHECK_EQUAL( (html.find( "Analysis performed" ) != string::npos), files[0]["Success"].get<bool>() );
+  }//for( loop over files in the summary )
+}//BOOST_AUTO_TEST_CASE( batch_summary_with_failed_file )
+
+
+// The rows of the table of peaks in the report that can be downloaded from the app
+BOOST_AUTO_TEST_CASE( older_html_report_peak_rows )
+{
+  set_data_dir();
+  if( !html_report_resources_available() )
+  {
+    BOOST_TEST_MESSAGE( "Skipping print_html_report(): 'InterSpec_resources' is not in the CWD." );
+    return;
+  }
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const cs137 = db->nuclide( "Cs137" );
+  const SandiaDecay::Element * const lead = db->element( "Pb" );
+  BOOST_REQUIRE( cs137 && lead );
+
+  const auto make_peak = []( const double energy ) -> PeakDef {
+    PeakDef peak( energy, 1.0, 100.0 );
+    peak.setAmplitudeUncert( 5.0 );
+    peak.continuum()->setType( PeakContinuum::OffsetType::Quadratic );
+    peak.continuum()->setRange( energy - 5.0, energy + 5.0 );
+    return peak;
+  };//make_peak
+
+  const SandiaDecay::Transition *transition = nullptr;
+  size_t transition_index = 0;
+  PeakDef::SourceGammaType gamma_type = PeakDef::NormalGamma;
+  PeakDef::findNearestPhotopeak( cs137, 661.657, 1.0, false, -1.0, transition, transition_index, gamma_type );
+  BOOST_REQUIRE( transition );
+  PeakDef cs137_peak = make_peak( 661.66 ), xray_peak = make_peak( 74.97 );
+  cs137_peak.setNuclearTransition( cs137, transition, static_cast<int>(transition_index), gamma_type );
+  xray_peak.setXray( lead, 74.97f );
+
+  RelActCalcAuto::NuclideRelAct cs137_act, lead_act;
+  cs137_act.source = cs137;
+  cs137_act.rel_activity = 1.0;
+  cs137_act.gamma_energy_br = { {661.657, 0.85} };
+  lead_act.source = lead;
+  lead_act.rel_activity = 1.0;
+  lead_act.gamma_energy_br = { {74.97, 1.0} };
+
+  for( const size_t num_curves : { size_t(1), size_t(2) } )
+  {
+    // A solution without a covariance matrix
+    RelActCalcAuto::RelActAutoSolution sol;
+    sol.m_status = RelActCalcAuto::RelActAutoSolution::Status::Success;
+    sol.m_options.rel_eff_curves.resize( num_curves );
+    sol.m_fit_energy_cal = { false, false };
+    sol.m_rel_eff_forms.assign( num_curves, RelActCalc::RelEffEqnForm::LnY );
+    sol.m_rel_eff_coefficients.assign( num_curves, { 1.0, 0.0 } );
+    sol.m_rel_activities.assign( num_curves, { cs137_act, lead_act } );
+    sol.m_fit_peaks = { xray_peak, cs137_peak };
+    sol.m_fit_peaks_for_each_curve.assign( num_curves, {} );
+    sol.m_fit_peaks_for_each_curve[0] = { xray_peak, cs137_peak };
+    BOOST_REQUIRE( sol.m_covariance.empty() );
+
+    std::stringstream strm;
+    BOOST_REQUIRE_NO_THROW( sol.print_html_report( strm ) );
+    const string html = strm.str();
+
+    const auto cells = []( const string &row, const string &tag ) -> vector<string> {
+      vector<string> answer;
+      for( size_t pos = row.find( "<" + tag ); pos != string::npos; pos = row.find( "<" + tag, pos + 1 ) )
+      {
+        const size_t start = row.find( ">", pos ) + 1;
+        answer.push_back( row.substr( start, row.find( "</" + tag + ">", start ) - start ) );
+      }
+      return answer;
+    };//cells
+    const auto row_from = [&html]( const string &start, const size_t after ) -> string {
+      const size_t pos = html.find( start, after ), end = (pos == string::npos) ? pos : html.find( "</tr>", pos );
+      BOOST_REQUIRE_MESSAGE( end != string::npos, "No row for '" << start << "'" );
+      return html.substr( pos, end - pos );
+    };//row_from
+
+    const size_t table = html.find( "<caption>Peaks fit in analysis.</caption>" );
+    BOOST_REQUIRE( table != string::npos );
+    const vector<string> heads = cells( row_from( "<tr>", table ), "th" );
+    const vector<string> nuc = cells( row_from( "<tr><td>661.66</td>", table ), "td" ), xray = cells( row_from( "<tr><td>74.97</td>", table ), "td" );
+    BOOST_REQUIRE_EQUAL( heads.size(), 9 + num_curves );
+    BOOST_CHECK_EQUAL( nuc.size(), heads.size() );
+    BOOST_CHECK_EQUAL( xray.size(), heads.size() );
+
+    for( size_t col = 0; col < heads.size(); ++col )
+    {
+      const string nuc_cell = (col < nuc.size()) ? nuc[col] : "missing", xray_cell = (col < xray.size()) ? xray[col] : "missing";
+      BOOST_TEST_CONTEXT( "Column '" << heads[col] << "' with " << num_curves << " curves" )
+      {
+        if( heads[col] == "Nuclide" )
+        {
+          BOOST_CHECK_EQUAL( nuc_cell, "Cs137" );
+          BOOST_CHECK_EQUAL( xray_cell, "Pb" );
+        }else if( heads[col] == "&Delta;Amp" )
+        {
+          BOOST_CHECK_EQUAL( nuc_cell, "5%" );
+          BOOST_CHECK_EQUAL( xray_cell, "5%" );
+        }else if( heads[col] == "&Delta;Rel Eff" )
+        {
+          BOOST_CHECK_EQUAL( nuc_cell, "" ); // Not known
+        }else if( heads[col] == "Cont. Type" )
+        {
+          BOOST_CHECK_EQUAL( xray_cell, nuc_cell );
+        }else if( heads[col] == "Cont. Range" )
+        {
+          BOOST_CHECK_EQUAL( nuc_cell, "656.7-666.7" );
+          BOOST_CHECK_EQUAL( xray_cell, "70.0-80.0" );
+        }
+      }
+    }//for( loop over columns )
+  }//for( const size_t num_curves : { 1, 2 } )
+}//BOOST_AUTO_TEST_CASE( older_html_report_peak_rows )
+
+
+// The name of a curve may be from a file someone else made, so must be shown as text, also within the <script> with the data of the chart
+BOOST_AUTO_TEST_CASE( curve_names_are_not_html )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const u235 = db->nuclide( "U235" );
+  const SandiaDecay::Nuclide * const u238 = db->nuclide( "U238" );
+  BOOST_REQUIRE( u235 && u238 );
+
+  // The name is read as it is from a saved configuration
+  RelActCalcAuto::RelEffCurveInput saved_curve;
+  saved_curve.name = "a</script><script>alert(1)</script>";
+  rapidxml::xml_document<char> doc;
+  rapidxml::xml_node<char> * const parent = doc.allocate_node( rapidxml::node_element, "Parent" );
+  doc.append_node( parent );
+  saved_curve.toXml( parent );
+  RelActCalcAuto::RelEffCurveInput read_curve;
+  read_curve.fromXml( parent->first_node() );
+
+  RelActCalcAuto::RelActAutoSolution sol;
+  sol.m_status = RelActCalcAuto::RelActAutoSolution::Status::Success;
+  sol.m_options.rel_eff_curves.resize( 2 );
+  sol.m_options.rel_eff_curves[0].name = read_curve.name;
+  sol.m_options.rel_eff_curves[1].name = "<img src=x onerror=alert(1)>";
+  sol.m_chi2_data = 571.0;
+  sol.m_dof_data = 383;
+  sol.m_r2 = 0.999;
+  sol.m_jacobian_condition_number = 148.0;
+  sol.m_fit_energy_cal = { false, false };
+  sol.m_rel_eff_forms.assign( 2, RelActCalc::RelEffEqnForm::LnY );
+  sol.m_rel_eff_coefficients.assign( 2, { 1.0, 0.0 } );
+  RelActCalcAuto::NuclideRelAct u235_act, u238_act;
+  u235_act.source = u235;
+  u238_act.source = u238;
+  u235_act.rel_activity = u238_act.rel_activity = 1.0;
+  sol.m_rel_activities.assign( 2, { u235_act, u238_act } );
+  sol.m_fit_peaks_for_each_curve.assign( 2, {} );
+
+  sol.m_evidence_purity = { { {u235, 0.011}, {u238, 0.46} }, { {u235, 0.94}, {u238, 0.54} } };
+  sol.m_source_model_counts = { { {u235, 500.0}, {u238, 30000.0} }, { {u235, 45000.0}, {u238, 35000.0} } };
+
+  RelActCalcAuto::RelActAutoSolution::EnrichmentDiffZ diff;
+  diff.curve_a = 0;
+  diff.curve_b = 1;
+  diff.nuclide = RelActCalcAuto::SrcVariant( u235 );
+  diff.enrichment_a = 0.775;
+  diff.sigma_a = 0.18;
+  diff.enrichment_b = 0.00896;
+  diff.sigma_b = 0.033;
+  diff.z = 4.2;
+  diff.reliable = true;
+  sol.m_enrichment_diff_z.push_back( diff );
+  sol.finalize_curve_separation_status();
+
+  const auto check_html = []( const string &name, const string &html ){
+    BOOST_CHECK_MESSAGE( html.size() > 1000, "No " << name );
+    for( const string bad : { "<script>alert(1)", "<img src=x" } )
+    {
+      const size_t pos = html.find( bad );
+      BOOST_CHECK_MESSAGE( pos == string::npos, "The " << name << " has '" << bad << "' in: "
+                           << html.substr( (pos < 60) ? size_t(0) : (std::min)(pos - 60, html.size()), (pos == string::npos) ? 0 : 160 ) );
+    }
+  };//check_html
+
+  // Without the chart, to see the names elsewhere in the report, and then the data of the chart
+  nlohmann::json data = RelActAutoReport::solution_to_json( sol );
+  const string chart = data.value( "rel_eff_chart_json", string() );
+  BOOST_CHECK( chart.find( "alert(1)" ) != string::npos );
+  BOOST_CHECK_MESSAGE( chart.find( "</script" ) == string::npos, "The data of the chart has: " << chart.substr( 0, 1000 ) );
+  data["rel_eff_chart_json"] = "[]";
+
+  inja::Environment env = RelActAutoReport::get_default_inja_env( "" );
+  string html;
+  BOOST_REQUIRE_NO_THROW( html = RelActAutoReport::render_template( env, data, "html", "" ) );
+  BOOST_CHECK( html.find( "alert(1)" ) != string::npos );
+  check_html( "report from the template", html );
+
+  if( html_report_resources_available() )
+  {
+    std::stringstream strm;
+    BOOST_REQUIRE_NO_THROW( sol.print_html_report( strm ) );
+    check_html( "report that can be downloaded in the app", strm.str() );
+  }
+
+  // The other sentences that have the names; only the ones for HTML have them escaped
+  const auto check_verdict = [&sol]( const string &what ){
+    sol.finalize_curve_separation_status();
+    const string text = sol.curve_separation_verdict( false ), html_text = sol.curve_separation_verdict( true );
+    BOOST_CHECK_MESSAGE( text.find( "'a</script><script>alert(1)</script>'" ) != string::npos, what << ": " << text );
+    BOOST_CHECK_MESSAGE( html_text.find( "'a&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;'" ) != string::npos, what << ": " << html_text );
+    BOOST_CHECK_MESSAGE( html_text.find( "script>" ) == string::npos, what << ": " << html_text );
+  };//check_verdict
+  sol.m_enrichment_diff_z.clear();
+  check_verdict( "A nuclide without peaks of its own on a curve" );
+  sol.m_evidence_purity[0][u238] = 0.05;
+  check_verdict( "A curve without peaks of its own" );
+
+  // A failed fit, with a message that has a name
+  sol.m_status = RelActCalcAuto::RelActAutoSolution::Status::FailToSolveProblem;
+  sol.m_error_message = "The physical model curve '" + read_curve.name + "' doesnt have any shielding defined.";
+  BOOST_REQUIRE_NO_THROW( html = RelActAutoReport::render_template( env, RelActAutoReport::solution_to_json( sol ), "html", "" ) );
+  check_html( "report of a failed fit from the template", html );
+  if( html_report_resources_available() )
+  {
+    std::stringstream strm;
+    BOOST_REQUIRE_NO_THROW( sol.print_html_report( strm ) );
+    check_html( "report of a failed fit that can be downloaded in the app", strm.str() );
+  }
+}//BOOST_AUTO_TEST_CASE( curve_names_are_not_html )

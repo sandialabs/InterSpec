@@ -32,6 +32,8 @@
 #include <utility>
 #include <functional>
 
+#include "SpecUtils/DateTime.h"
+
 
 namespace AppUtils
 {
@@ -89,10 +91,18 @@ namespace AppUtils
    */
   InterSpec_API std::vector<uint8_t> base32_decode( const std::string &input );
   
+  /** Reads a date, or a date and time, that someone typed in (or an LLM gave).
+
+   Like SpecUtils::time_from_string(...), which this uses, any time zone is ignored; but that function gives the start of the day
+   if it can not read the time of day (e.g., "2024-01-15T24:00:00", or "2024-01-15 noon"), while this function then returns
+   `time_point_t{}`, as for anything else that can not be read (see SpecUtils::is_special).
+   */
+  InterSpec_API SpecUtils::time_point_t time_from_user_text( const std::string &text );
+
   /** Sanatizes a string so it can be a CSS class name. */
   //std::string sanitize_css_class_name( const std::string &src_name );
   
-#if( USE_BATCH_CLI_TOOLS || BUILD_AS_LOCAL_SERVER || BUILD_FOR_WEB_DEPLOYMENT )
+#if( USE_BATCH_CLI_TOOLS || BUILD_AS_LOCAL_SERVER || BUILD_FOR_WEB_DEPLOYMENT || BUILD_AS_UNIT_TEST_SUITE )
   /** Returns the terminal character width */
   InterSpec_API unsigned terminal_width();
 #endif
@@ -151,6 +161,14 @@ namespace AppUtils
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
   
   InterSpec_API std::string file_contents( const std::string &filename );
+  
+  /** Returns, as UTF-8, the path of the copy that Wt made of an uploaded file, from `Wt::WFileUpload::spoolFileName()` or
+   `Wt::Http::UploadedFile::spoolFileName()`.
+   
+   On Windows, Wt gives it in the code page of the computer, while InterSpec and SpecUtils take all paths to be UTF-8; these
+   differ if the user's temporary folder has non-English characters.  On other systems, it is returned as it is.
+   */
+  InterSpec_API std::string utf8_spool_path( const std::string &spool_file_name );
   
   /** Finds a localized XML file based on the current locale.
    

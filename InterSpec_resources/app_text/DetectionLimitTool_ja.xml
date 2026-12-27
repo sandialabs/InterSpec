@@ -66,6 +66,7 @@
   <message id="dlt-err-distance-invalid">距離が無効です</message>
   <message id="dlt-err-min-rel-intensity">表示する最小相対強度が無効です。</message>
   <message id="dlt-err-shielding">遮蔽効果の計算エラー</message>
+  <message id="dlt-err-state-shielding">読み込んだ状態の遮蔽を使用できなかったため、限界値は遮蔽なしで計算されます: {1}</message>
   <message id="dlt-err-gamma-yields">ガンマ収量エラー - すべての強度がゼロです。</message>
   <message id="dlt-err-no-peaks-selected">ピークが選択されていません</message>
   <message id="dlt-err-calculating-chi2">Chi2の計算エラー: {1}</message>

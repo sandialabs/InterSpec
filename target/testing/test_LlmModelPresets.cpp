@@ -355,6 +355,11 @@ BOOST_AUTO_TEST_CASE( ModelsListingCapabilities )
   const nlohmann::json negative = nlohmann::json::parse( R"({ "id": "x", "context_length": -5, "max_tokens": -1.5 })" );
   BOOST_CHECK( LlmModelPresets::defaultsFromModelsListEntry( negative ).empty() );
 
+  // A number given as text is only used if it is all of the text (this is not a limit of 200).
+  const nlohmann::json text = nlohmann::json::parse( R"({ "id": "x", "context_length": "200k", "max_tokens": "32000" })" );
+  BOOST_CHECK( !LlmModelPresets::defaultsFromModelsListEntry( text ).contextLengthLimit.has_value() );
+  BOOST_CHECK_EQUAL( LlmModelPresets::defaultsFromModelsListEntry( text ).maxTokens.value_or(0), 32000 );
+
   // OpenAI-style entry: only an id, so nothing is known.
   const nlohmann::json openai = nlohmann::json::parse( R"({ "id": "gpt-5-mini", "object": "model", "owned_by": "openai" })" );
   BOOST_CHECK( LlmModelPresets::defaultsFromModelsListEntry( openai ).empty() );

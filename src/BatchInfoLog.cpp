@@ -26,6 +26,7 @@
 #include <set>
 #include <cmath>
 #include <ctime>
+#include <cctype>
 #include <chrono>
 #include <limits>
 #include <string>
@@ -34,6 +35,7 @@
 #include <fstream>
 #include <iostream>
 #include <exception>
+#include <filesystem>
 
 
 #include "external_libs/SpecUtils/3rdparty/inja/inja.hpp"
@@ -55,6 +57,7 @@
 #include "InterSpec/UserLibrary.h"
 #include "InterSpec/BatchSampleSelect.h"
 #include "InterSpec/BatchActivity.h"
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -73,6 +76,17 @@ namespace
 #else
   const char ns_path_sep = '/';
 #endif
+
+
+  /** Inja, and `std::filesystem::path`, would take a UTF-8 string to be in the code page of the computer on Windows. */
+  std::filesystem::path to_fs_path( const string &utf8 )
+  {
+#ifdef _WIN32
+    return std::filesystem::path( SpecUtils::convert_from_utf8_to_utf16( utf8 ) );
+#else
+    return std::filesystem::path( utf8 );
+#endif
+  }//to_fs_path(...)
 }//namespace
 
 
@@ -116,7 +130,7 @@ namespace BatchInfoLog
                           + "', doesnt look to be a valid directory - not performing analysis." );
     
     
-    inja::Environment env{ tmplt_dir };
+    inja::Environment env{ to_fs_path( tmplt_dir ) };
     env.set_trim_blocks( true ); // remove the first newline after a block
     //env.set_lstrip_blocks( true ); //strip the spaces and tabs from the start of a line to a block
     
@@ -144,49 +158,49 @@ namespace BatchInfoLog
       
       {
         const string def_txt_tmplt = SpecUtils::append_path( default_tmplt_dir, "std_fit_log.tmplt.txt" );
-        inja::Template txt_tmplt = sub_env.parse_template( def_txt_tmplt );
+        inja::Template txt_tmplt = sub_env.parse_template( to_fs_path( def_txt_tmplt ) );
         env.include_template( "default-act-fit-txt-results", txt_tmplt );
       }
       
       {
         const string def_html_tmplt = SpecUtils::append_path( default_tmplt_dir, "act_fit.tmplt.html" );
-        inja::Template html_tmplt = sub_env.parse_template( def_html_tmplt );
+        inja::Template html_tmplt = sub_env.parse_template( to_fs_path( def_html_tmplt ) );
         env.include_template( "default-act-fit-html-results", html_tmplt );
       }
       
       {
         const string def_csv_summary_tmplt = SpecUtils::append_path( default_tmplt_dir, "std_summary.tmplt.csv" );
-        inja::Template csv_sum_tmplt = sub_env.parse_template( def_csv_summary_tmplt );
+        inja::Template csv_sum_tmplt = sub_env.parse_template( to_fs_path( def_csv_summary_tmplt ) );
         env.include_template( "default-act-fit-csv-summary", csv_sum_tmplt );
       }
       
       {
         const string def_html_summary_tmplt = SpecUtils::append_path( default_tmplt_dir, "std_summary.tmplt.html" );
-        inja::Template html_sum_tmplt = sub_env.parse_template( def_html_summary_tmplt );
+        inja::Template html_sum_tmplt = sub_env.parse_template( to_fs_path( def_html_summary_tmplt ) );
         env.include_template( "default-act-fit-html-summary", html_sum_tmplt );
       }
       
       {
         const string tmplt_path = SpecUtils::append_path( default_tmplt_dir, "std_peak_fit_log.tmplt.txt" );
-        inja::Template tmplt = sub_env.parse_template( tmplt_path );
+        inja::Template tmplt = sub_env.parse_template( to_fs_path( tmplt_path ) );
         env.include_template( "default-peak-fit-txt-results", tmplt );
       }
       
       {
         const string tmplt_path = SpecUtils::append_path( default_tmplt_dir, "peak_fit.tmplt.html" );
-        inja::Template tmplt = sub_env.parse_template( tmplt_path );
+        inja::Template tmplt = sub_env.parse_template( to_fs_path( tmplt_path ) );
         env.include_template( "default-peak-fit-html-results", tmplt );
       }
       
       {
         const string tmplt_path = SpecUtils::append_path( default_tmplt_dir, "std_peak_fit_summary.tmplt.csv" );
-        inja::Template tmplt = sub_env.parse_template( tmplt_path );
+        inja::Template tmplt = sub_env.parse_template( to_fs_path( tmplt_path ) );
         env.include_template( "default-peak-fit-csv-summary", tmplt );
       }
       
       {
         const string tmplt_path = SpecUtils::append_path( default_tmplt_dir, "std_peak_fit_summary.tmplt.html" );
-        inja::Template tmplt = sub_env.parse_template( tmplt_path );
+        inja::Template tmplt = sub_env.parse_template( to_fs_path( tmplt_path ) );
         env.include_template( "default-peak-fit-html-summary", tmplt );
       }
     }catch( std::exception &e )
@@ -373,16 +387,20 @@ namespace BatchInfoLog
           dir += ns_path_sep;
         inja::Environment pkg_env = get_default_inja_env( dir );
         UserLibrary::confineTemplateIncludes( pkg_env, tmplt );
-        return pkg_env.render( pkg_env.parse_template( SpecUtils::filename( tmplt ) ), data );
+        return pkg_env.render( pkg_env.parse_template( to_fs_path( SpecUtils::filename( tmplt ) ) ), data );
       }//if( from a package )
 
       const string tmplt_dir = BatchInfoLog::template_include_dir( options );
       const bool is_in_inc = SpecUtils::is_file( SpecUtils::append_path(tmplt_dir, tmplt) );
       
-      inja::Template injatmplt;
       if( is_in_inc )
       {
-        injatmplt = env.parse_template( tmplt );
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+        // No include directory was given (as in the GUI), so files the template includes are looked for beside it
+        if( options.template_include_dir.empty() )
+          env.set_search_included_templates_in_files( true );
+#endif
+        rpt = env.render( env.parse_template( to_fs_path( tmplt ) ), data );
       }else
       {
         bool is_file = SpecUtils::is_file( tmplt );
@@ -405,17 +423,83 @@ namespace BatchInfoLog
           tmplt = tmplt_in_def_path;
         }
         
-
-        inja::Environment sub_env;
-        add_inja_callbacks( sub_env );
-        injatmplt = sub_env.parse_template( tmplt );
-      }//
-      
-      rpt = env.render( injatmplt, data );
+        inja::Environment file_env = env;
+        
+        // Line breaks after a "{% %}" have never been removed here (unlike for the other templates), and doing so would put
+        //  the rows of existing templates, such as copies of our CSV ones, on a single line.
+        file_env.set_trim_blocks( false );
+        
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+        // Files the template includes are looked for beside it, and then in the include directory
+        if( !tmplt_dir.empty() )
+        {
+          file_env.set_include_callback( [&file_env,&tmplt_dir]( const std::filesystem::path &, const string &name ) -> inja::Template {
+            if( !SpecUtils::is_file( SpecUtils::append_path( tmplt_dir, name ) ) )
+              throw runtime_error( "Could not find '" + name + "', which the template includes, beside it or in '" + tmplt_dir + "'." );
+            return file_env.parse_template( to_fs_path( name ) );
+          } );
+        }
+#endif
+        
+        // Inja takes an absolute path as it is, and others as relative to the include directory
+        rpt = file_env.render( file_env.parse_template( std::filesystem::absolute( to_fs_path( tmplt ) ) ), data );
+      }//if( is_in_inc ) / else
     }//if( default report format ) / else
     
     return rpt;
   };//render_template(...)
+  
+  
+  std::string report_name_from_template( const std::string &template_filename )
+  {
+    string name = template_filename;
+    
+    const string separators = "_.- ";
+    const string lower_name = SpecUtils::to_lower_ascii_copy( name );
+    for( const string word : { "tmplt", "template" } )
+    {
+      // The start of a longer word, like "templates", is not taken out
+      size_t pos = lower_name.find( word );
+      while( (pos != string::npos) && ((pos + word.size()) < name.size())
+             && isalpha( static_cast<unsigned char>(name[pos + word.size()]) ) )
+        pos = lower_name.find( word, pos + word.size() );
+      
+      if( pos == string::npos )
+        continue;
+      
+      string before = name.substr( 0, pos ), after = name.substr( pos + word.size() );
+      const string ext = SpecUtils::file_extension( after );
+      after.resize( after.size() - ext.size() );
+      
+      // One of the separators beside the word goes with it
+      if( !before.empty() && (separators.find( before.back() ) != string::npos) )
+        before.pop_back();
+      if( before.empty() && !after.empty() && (separators.find( after.front() ) != string::npos) )
+        after.erase( 0, 1 );
+      
+      // Else nothing would be left, like for "template.html", so the word is kept
+      if( !before.empty() || !after.empty() )
+        name = before + after + ext;
+      break;
+    }//for( const string word : { "tmplt", "template" } )
+    
+    if( SpecUtils::file_extension( name ).empty() )
+      name += ".txt";
+    
+    return name;
+  }//report_name_from_template(...)
+  
+  
+  std::string custom_report_filename( const std::string &spectrum_name, const std::string &template_filename )
+  {
+    string name = spectrum_name + (spectrum_name.empty() ? "" : "_") + report_name_from_template( template_filename );
+    
+    // Not case sensitive, as file systems may not be.
+    if( SpecUtils::iequals_ascii( name, template_filename ) )
+      name.insert( name.size() - SpecUtils::file_extension( name ).size(), "_report" );
+    
+    return name;
+  }//custom_report_filename(...)
   
   
   std::string suggested_output_report_filename( const std::string &filename,
@@ -432,8 +516,7 @@ namespace BatchInfoLog
     if( !file_ext.empty() )
       outname = outname.substr(0, outname.size() - file_ext.size());
 
-    string tmplt_name = SpecUtils::filename( tmplt );
-    string tmplt_ext = SpecUtils::file_extension(tmplt_name);
+    string tmplt_name, tmplt_ext;
     
     if( SpecUtils::iequals_ascii(tmplt, "txt")
        || SpecUtils::iequals_ascii(tmplt, "text")
@@ -461,30 +544,12 @@ namespace BatchInfoLog
       
       tmplt_ext = "." + tmplt;
       SpecUtils::to_lower_ascii( tmplt_ext );
-    }//if( template is "txt", "text", "csv", or "html" )
-    
-    
-    size_t pos = SpecUtils::ifind_substr_ascii(tmplt_name, "tmplt");
-    if( pos == string::npos )
-      pos = SpecUtils::ifind_substr_ascii(tmplt_name, "template");
-    if( pos != string::npos )
-      tmplt_name = tmplt_name.substr(0, pos);
-    if( SpecUtils::iends_with(tmplt_name, "_") 
-       || SpecUtils::iends_with(tmplt_name, ".")
-       || SpecUtils::iends_with(tmplt_name, "-") )
+      outname += (outname.empty() ? "" : "_") + tmplt_name + tmplt_ext;
+    }else
     {
-      tmplt_name = tmplt_name.substr(0, tmplt_name.size() - 1);
-    }
+      outname = custom_report_filename( outname, SpecUtils::filename( tmplt ) );
+    }//if( template is "txt", "text", "csv", or "html" ) / else
     
-    if( tmplt_ext.empty()
-       || SpecUtils::iequals_ascii(tmplt_ext, "tmplt" )
-       || SpecUtils::iequals_ascii(tmplt_ext, "template" ) )
-      tmplt_ext = SpecUtils::file_extension(tmplt_name);
-    
-    if( tmplt_ext.empty() )
-      tmplt_ext = ".txt";
-    
-    outname += (outname.empty() ? "" : "_") + tmplt_name + tmplt_ext;
     return SpecUtils::append_path(options.output_dir, outname );
   }//std::string suggested_output_report_filename(...)
   
@@ -723,6 +788,22 @@ namespace BatchInfoLog
   }//htmlEscape(...)
 
 
+  std::string csvField( std::vector<const nlohmann::json *> &args )
+  {
+    if( args.empty() || args[0]->is_null() )
+      return "";
+    string txt = args[0]->is_string() ? args[0]->get<string>() : args[0]->dump();
+
+    if( txt.find_first_of( ",\"\r\n" ) != string::npos )
+    {
+      SpecUtils::ireplace_all( txt, "\"", "\"\"" );
+      return "\"" + txt + "\"";
+    }
+
+    return ((args.size() > 1) && args[1]->is_string()) ? (args[1]->get<string>() + txt) : txt;
+  }//csvField(...)
+
+
   void add_inja_callbacks( inja::Environment &env )
   {
     env.add_callback( "printFixed", 2, &BatchInfoLog::printFixed );
@@ -731,6 +812,8 @@ namespace BatchInfoLog
     env.add_callback( "nuclideUpper", 1, &BatchInfoLog::nuclideUpper );
     env.add_callback( "removeExtension", 1, &BatchInfoLog::removeExtension );
     env.add_callback( "htmlEscape", 1, &BatchInfoLog::htmlEscape );
+    env.add_callback( "csvField", 1, &BatchInfoLog::csvField );
+    env.add_callback( "csvField", 2, &BatchInfoLog::csvField );
   }//add_inja_callbacks(...)
 
 
@@ -1437,9 +1520,17 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
 
     // Non-fatal fit warnings (poor average deviation, x-ray peaks, supplemental-info failures, ...).
     //  Templates render these under {% if HasWarnings %} / {{ Warnings }}; the GUI and batch both
-    //  reach this function, so populating them here covers every report.
-    data["HasWarnings"] = !results.warnings.empty();
-    data["Warnings"] = results.warnings;
+    //  reach this function, so populating them here covers every report.  The batch tool has already
+    //  put in its own warnings, usually together with those of the fit, so only add what is missing.
+    nlohmann::json &warnings_json = data["Warnings"];
+    if( !warnings_json.is_array() )
+      warnings_json = nlohmann::json::array();
+    for( const string &warning : results.warnings )
+    {
+      if( std::find( begin(warnings_json), end(warnings_json), warning ) == end(warnings_json) )
+        warnings_json.push_back( warning );
+    }
+    data["HasWarnings"] = !warnings_json.empty();
 
     // The automatic pull-trend interpretation (too much/little shielding, wrong effective atomic
     //  number, ...) as a dedicated field, so a template can place it under the chi chart (like the
@@ -1665,9 +1756,9 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
           shield_json["DensityStr"] = SpecUtils::printCompact(density, 5) + " g/cm3";
         }
         
-        if( shield.m_an > 0 )
+        if( shield.m_is_generic || (shield.m_an > 0) )
           shield_json["AN"] = SpecUtils::printCompact(shield.m_an, 4);
-        if( shield.m_ad > 0 )
+        if( shield.m_is_generic || (shield.m_ad > 0) )
           shield_json["AD"] = SpecUtils::printCompact(shield.m_ad*PhysicalUnits::cm2/PhysicalUnits::g, 4);
         
         if( shield.m_is_generic )
@@ -1875,8 +1966,8 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
           
           const vector<GammaInteractionCalc::SourceDetails> &srcs = *results.source_calc_details;
           auto pos = std::find_if( begin(srcs), end(srcs),
-            [&peak]( const GammaInteractionCalc::SourceDetails &src ){
-              return src.nuclide && (src.nuclide->symbol == peak.assignedNuclide);
+            [&pksrc]( const GammaInteractionCalc::SourceDetails &src ){
+              return (src.nuclide == pksrc.nuclide);
           } );
           assert( pos != end(srcs) );
           if( pos == end(srcs) )
@@ -2000,6 +2091,23 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
     }
 
   }//void shield_src_fit_results_to_json()
+  
+  
+  /** Converts all text that is not valid UTF-8, as JSON requires, from Windows-1252: some file formats
+   do not say what their text is, so it is kept as it is in the file.
+   */
+  static void text_to_utf8( nlohmann::json &data )
+  {
+    if( data.is_string() )
+    {
+      string &text = data.get_ref<string &>();
+      text = SpecUtils::cp1252_to_utf8( text );
+    }else if( data.is_structured() )
+    {
+      for( nlohmann::json &child : data )
+        text_to_utf8( child );
+    }
+  }//text_to_utf8(...)
   
   
   void add_hist_to_json( nlohmann::json &spec_obj,
@@ -2173,6 +2281,8 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
       if( spec_file->detectors_analysis() )
         spec_obj["InstrumentRidSummary"] = riidAnaSummary( spec_file );
     }//if( spec_file )
+    
+    text_to_utf8( spec_obj );
   }//add_hist_to_json(...)
   
   
@@ -2360,10 +2470,10 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
     peak_json["PeakMean"] = peak.mean();
     peak_json["PeakMeanUncert"] = peak.meanUncert();
     peak_json["PeakFwhm"] = peak.gausPeak() ? peak.fwhm() : (peak.upperX() - peak.lowerX());
-    peak_json["PeakAmplitude"] = peak.amplitude();
+    peak_json["PeakAmplitude"] = peak.peakArea();  //`amplitude()` throws for a region peak
     peak_json["PeakAmplitudeUncert"] = peak.amplitudeUncert();
     peak_json["PeakMeanStr"] = SpecUtils::printCompact( peak.mean(), 5 );
-    peak_json["PeakAmplitudeStr"] = SpecUtils::printCompact( peak.amplitude(), 4 );
+    peak_json["PeakAmplitudeStr"] = SpecUtils::printCompact( peak.peakArea(), 4 );
     peak_json["PeakAmplitudeUncertStr"] = SpecUtils::printCompact( peak.amplitudeUncert(), 4 );
 
     add_peak_source_info_to_json( peak, peak_json );
@@ -2510,7 +2620,8 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
           peak_json[prefix + "_uCi"] = activity / PhysicalUnits::microCi;
         };//add_activity lambda
 
-        add_activity( "ImpliedActivity", info.implied_activity );
+        // Zero or negative if the peak has fewer counts than expected from the other sources, or the background
+        add_activity_values( "ImpliedActivity", info.implied_activity, useBq, act_postfix, peak_json );
         add_activity( "ImpliedActivityUncert", info.implied_activity_uncert );
         add_activity( "FitActivity", info.fit_activity );
         add_activity( "FitActivityUncert", info.fit_activity_uncert );
@@ -2629,7 +2740,7 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
         double best_amp = std::numeric_limits<double>::lowest();
         for( const ShieldingSourceFitCalc::SupplementalPeakInfo * const info : candidates )
         {
-          const double amp = info->peak->amplitude();
+          const double amp = info->peak->peakArea();
           if( amp > best_amp )
           {
             best_amp = amp;
@@ -2722,7 +2833,7 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
     if( mda.peak_was_fit && mda.fit_peak )
     {
       mda_json["FitPeakMean"] = mda.fit_peak->mean();
-      mda_json["FitPeakFwhm"] = mda.fit_peak->fwhm();
+      mda_json["FitPeakFwhm"] = mda.fit_peak->gausPeak() ? mda.fit_peak->fwhm() : mda.fit_peak->roiWidth();
       mda_json["FitPeakArea"] = mda.fit_peak->peakArea();
       mda_json["FitPeakAreaUncert"] = mda.fit_peak->peakAreaUncert();
       mda_json["FitPeakMeanStr"] = SpecUtils::printCompact( mda.fit_peak->mean(), 5 );
@@ -2903,11 +3014,11 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
       stable_sort( begin(peaks_copy), end(peaks_copy), sortfcn );
       
       vector<int> indices;
-      for( const shared_ptr<const PeakDef> &p : peaks )
+      for( const shared_ptr<const PeakDef> &p : peaks_copy )
       {
-        const auto pos = std::find( begin(peaks_copy), end(peaks_copy), p );
-        assert( pos != end(peaks_copy) );
-        indices.push_back( static_cast<int>(pos - begin(peaks_copy)) );
+        const auto pos = std::find( begin(peaks), end(peaks), p );
+        assert( pos != end(peaks) );
+        indices.push_back( static_cast<int>(pos - begin(peaks)) );
       }
       return indices;
      };//sorted_indices lamda
@@ -2977,10 +3088,11 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
       if( spectrum && spectrum->energy_calibration() && spectrum->energy_calibration()->valid() )
       {
         const auto cal = spectrum->energy_calibration();
-        const double lower_channel = cal->channel_for_energy( cont->lowerEnergy() );
-        const double upper_channel = cal->channel_for_energy( cont->upperEnergy() );
+        const double lower_channel = PeakFitUtils::channel_for_energy_in_spectrum( *cal, cont->lowerEnergy() );
+        const double upper_channel = PeakFitUtils::channel_for_energy_in_spectrum( *cal, cont->upperEnergy() );
         const int lower_channel_int = static_cast<int>( std::round(lower_channel) );
-        const int upper_channel_int = static_cast<int>( std::round(upper_channel - 0.5) );
+        const int upper_channel_int = std::min( static_cast<int>( std::round(upper_channel - 0.5) ),
+                                                static_cast<int>( cal->num_channels() ) - 1 );
         const int num_channel = std::max( 0, 1 + upper_channel_int - lower_channel_int );
         
         cont_json["HasChannelRange"] = true;
@@ -3071,7 +3183,7 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
       peak_json["PeakMean"] = p->mean();
       peak_json["PeakMeanUncert"] = p->meanUncert();
       
-      peak_json["PeakAmplitude"] = p->amplitude();
+      peak_json["PeakAmplitude"] = p->peakArea();
       peak_json["PeakAmplitudeUncert"] = p->amplitudeUncert();
       
       peak_json["DataDefined"] = !p->gausPeak();
@@ -3114,10 +3226,11 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
       {
         peak_json["HasChannelRange"] = true;
         const auto cal = spectrum->energy_calibration();
-        const double lower_channel = cal->channel_for_energy( p->lowerX() );
-        const double upper_channel = cal->channel_for_energy( p->upperX() );
+        const double lower_channel = PeakFitUtils::channel_for_energy_in_spectrum( *cal, p->lowerX() );
+        const double upper_channel = PeakFitUtils::channel_for_energy_in_spectrum( *cal, p->upperX() );
         const int lower_channel_int = static_cast<int>( std::round(lower_channel) );
-        const int upper_channel_int = static_cast<int>( std::round(upper_channel - 0.5) );
+        const int upper_channel_int = std::min( static_cast<int>( std::round(upper_channel - 0.5) ),
+                                                static_cast<int>( cal->num_channels() ) - 1 );
         const int num_channel = std::max( 0, 1 + upper_channel_int - lower_channel_int );
         
         peak_json["LowerChannel"] = lower_channel;
@@ -3390,7 +3503,7 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
           json_copy["ShieldingSourceFitPlot_CSS"] = "/* Removed for brevity - this string will have a value of the contents of the file InterSpec_resource/ShieldingSourceFitPlot.css during analysis in InterSpec_batch. */";
   #endif // SpecUtils_ENABLE_D3_CHART
         
-        output_json << std::setw(4) << json_copy << std::endl;
+        output_json << json_copy.dump( 4, ' ', false, nlohmann::json::error_handler_t::replace ) << std::endl;
         cout << "Have written '" << out_json << "'" << endl;
       }
     }//if( SpecUtils::is_file( outcsv ) ) / else

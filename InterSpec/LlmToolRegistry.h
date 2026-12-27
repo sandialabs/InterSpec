@@ -31,6 +31,7 @@
 #include <vector>
 #include <cstdint>
 #include <variant>
+#include <optional>
 
 // Forward declarations
 class InterSpec;
@@ -118,6 +119,48 @@ struct SharedTool {
 InterSpec_API nlohmann::json compact_rate( const double value );
 
 
+/** Throws if `obj` has a field that is not one of `allowed` - so a misspelled name is said to be,
+ rather than its value quietly not used.  `what` says what `obj` is ("drf_fit", "a source", ...).
+ Names starting with an underscore are a client's own, and are let be, as are fields that are null. */
+void check_fields( const nlohmann::json &obj, const std::vector<const char *> &allowed, const std::string &what );
+
+
+/** Parses JSON written by an LLM, an MCP client, or in a file, like `nlohmann::json::parse(...)` does, but also refuses any with
+ arrays or objects nested more than 100 deep: a `json` is copied, and written, by recursion, so a few kB of "[[[[..." would
+ otherwise overflow the stack.
+
+ If not valid, throws a `nlohmann::json::parse_error`, or if `allow_exceptions` is false, returns a discarded value.
+ */
+nlohmann::json parse_json( const std::string &text, const bool allow_exceptions = true );
+
+
+/** If a field has a value: LLMs sometimes give null, or an empty string, for fields they do not use. */
+bool is_given( const nlohmann::json &parent, const std::string &name );
+
+/** Returns a field that is an array of objects; empty if not given.
+ Some LLMs give a single object, or a string holding the JSON, instead of an array.
+ */
+nlohmann::json get_object_array( const nlohmann::json &parent, const std::string &name );
+
+/** Returns the value of a (trimmed) string that is entirely a number, like "5" or "1.2E3"; empty if it is anything else. */
+std::optional<double> plain_number( const std::string &str );
+
+/** Returns the value of a number that some LLMs give as text; empty if the text has anything else in it, so that "1,460" is not
+ quietly taken as 1.  Only the units that numbers for the tools are in (keV, g/cm2, and seconds) may follow it, or MeV, which is
+ converted to keV.
+ */
+std::optional<double> number_from_text( const std::string &text );
+
+/** Parse a distance/length string with units (e.g., "100 cm", "3 ft", "1.5 m").
+ Returns value in PhysicalUnits (mm base unit).
+ If input is numeric without units, assumes cm.  Throws if negative.
+ */
+double parse_distance_string( const std::string &distance_str );
+
+/** Returns a length field, that is a string with units, or a number of cm; empty if not given. */
+std::optional<double> get_length( const nlohmann::json &parent, const std::string &name );
+
+
 /** `val` rounded to `n` significant figures, as a double that serializes to JSON without spurious
  trailing digits (e.g., "1.66", not "1.6600000000000001"); zero stays zero.
  */
@@ -170,6 +213,16 @@ std::string async_timeout_error_message( const std::string &toolName, const int 
  @throws std::runtime_error, with a generic message, if the path is not allowed.
  */
 std::string resolve_client_file_path( const std::string &path );
+
+/** Decodes the `base64Data` parameter of an MCP tool.
+
+ Accepts the standard and the URL-safe alphabet, with or without the `=` padding, line breaks and
+ spaces, and a "data:<type>;base64," prefix.
+
+ @throws std::runtime_error if `text` is not base64, or has no data.  (Wt::Utils::base64Decode()
+         instead skips what it does not know, which corrupts everything after it.)
+ */
+std::string decode_base64_param( const std::string &text );
 
 /** Reads the `images` parameter of an MCP prompt: an array of `{path | base64Data, mimeType,
  caption}`, where `path` is resolved with `resolve_client_file_path`.  Images must be PNG, JPEG, GIF,
@@ -366,14 +419,17 @@ public:
    @param sourceHint Source hint for where to search
    @param interspec InterSpec instance (may be null for some sources)
    @param loadedFrom Output parameter indicating where detector was loaded from
-   @returns Shared pointer to loaded detector, or nullptr if not found
+   @param notes If not null, messages about the parts of a file, or URI, that could not be used are added to this
+   @returns Shared pointer to loaded detector, or nullptr if not found.  Throws if the identifier is a file
+            with several detectors, and detectorName is not one of them; the message has their names.
    */
   static std::shared_ptr<DetectorPeakResponse> findDetectorByIdentifier(
     const std::string& identifier,
     const std::string& detectorName,
     const std::string& sourceHint,
     InterSpec* interspec,
-    std::string& loadedFrom
+    std::string& loadedFrom,
+    std::vector<std::string> *notes = nullptr
   );
 
 };

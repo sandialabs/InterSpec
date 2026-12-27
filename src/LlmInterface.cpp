@@ -25,6 +25,7 @@
 
 #include <regex>
 #include <stack>
+#include <tuple>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -2352,6 +2353,9 @@ static std::string resolveToolNameCaseInsensitive( const std::string &candidateN
 }//resolveToolNameCaseInsensitive
 
 
+static size_t find_closing_fence( const std::string &text, const size_t start );
+
+
 /** Extract JSON from a markdown code fence if one is present.
 
  LLMs frequently wrap their JSON output in triple-backtick blocks, e.g.:
@@ -2378,7 +2382,7 @@ static std::string extractFromMarkdown( const std::string &s )
     while( bodyStart < s.size() && (s[bodyStart] == '\r' || s[bodyStart] == '\n') )
       ++bodyStart;
 
-    const size_t closePos = s.find( "```", contentStart );
+    const size_t closePos = find_closing_fence( s, contentStart );
     if( closePos == std::string::npos )
       continue;
 
@@ -2791,8 +2795,104 @@ static std::string repairIncompleteJson( const std::string &jsonStr,
 static nlohmann::json parseLenientJson( const std::string &jsonStr )
 {
   const std::string sanitized = sanitizeJsonString( jsonStr );
-  return nlohmann::json::parse( sanitized );
+  return LlmTools::parse_json( sanitized );
 }//parseLenientJson(...)
+
+
+/** How far a JSON object or array, that is within some other text, goes; see json_extent(...). */
+struct JsonExtent
+{
+  size_t end = 0;         // One past its closing bracket; or if not closed, where it was found not to be
+  bool closed = false;
+  bool in_string = false; // If not closed, if the text ended within a string
+};//struct JsonExtent
+
+
+/** Finds the end of the object or array whose opening bracket is at `start` of `text`.
+
+ If it is never closed, it ends at the first `terminator` that is not in a string (by default a closing parenthesis, which
+ JSON can not have, but the call of a function does), or else at the end of the text.
+ */
+static JsonExtent json_extent( const std::string &text, const size_t start, const std::string &terminator = ")" )
+{
+  assert( (start < text.size()) && ((text[start] == '{') || (text[start] == '[')) );
+  assert( !terminator.empty() );
+
+  const char openChar  = text[start];
+  const char closeChar = (openChar == '{') ? '}' : ']';
+  size_t depth = 0;
+  bool escaped = false;
+
+  JsonExtent answer;
+  for( answer.end = start; answer.end < text.size(); ++answer.end )
+  {
+    const char c = text[answer.end];
+    if( escaped )
+    {
+      escaped = false;
+    }else if( answer.in_string )
+    {
+      if( c == '\\' )
+        escaped = true;
+      else if( c == '"' )
+        answer.in_string = false;
+    }else if( c == '"' )
+    {
+      answer.in_string = true;
+    }else if( c == openChar )
+    {
+      ++depth;
+    }else if( c == closeChar )
+    {
+      --depth;
+      if( depth == 0 )
+      {
+        ++answer.end;
+        answer.closed = true;
+        break;
+      }
+    }else if( (c == terminator[0]) && (text.compare( answer.end, terminator.size(), terminator ) == 0) )
+    {
+      break;
+    }
+  }//for( loop over characters )
+
+  return answer;
+}//json_extent(...)
+
+
+/** Finds the ``` that ends the code block whose contents (which may still have a "json" label) start at `start` of `text`;
+ returns npos if there is none.  If the block has JSON, a ``` within one of its strings is not the end of it, also if the
+ JSON lacks its closing bracket.
+ */
+static size_t find_closing_fence( const std::string &text, const size_t start )
+{
+  const bool labelled = SpecUtils::istarts_with( text.substr( start, 4 ), "json" );
+  const size_t body = text.find_first_not_of( " \t\r\n", start + (labelled ? 4 : 0) );
+  if( (body != std::string::npos) && ((text[body] == '{') || (text[body] == '[')) )
+  {
+    const JsonExtent extent = json_extent( text, body, "```" );
+    if( extent.closed || (extent.end < text.size()) )
+      return text.find( "```", extent.end );
+  }
+
+  return text.find( "```", start );
+}//find_closing_fence(...)
+
+
+/** If `json` stops part way through an object or array, right after a digit of a number - which then may be missing its
+ other digits.
+ */
+static bool stops_in_number( const std::string &json )
+{
+  const size_t start = json.find_first_of( "{[" );
+  const size_t last = json.find_last_not_of( " \t\r\n" );
+  if( (start == std::string::npos) || (json[last] < '0') || (json[last] > '9') )
+    return false;
+
+  const JsonExtent extent = json_extent( json, start );
+  return !extent.closed && !extent.in_string && (extent.end == json.size());
+}//stops_in_number(...)
 
 
 static nlohmann::json lenientlyParseJson( const std::string &jsonStr )
@@ -2800,7 +2900,7 @@ static nlohmann::json lenientlyParseJson( const std::string &jsonStr )
   // Phase 0: try as original string - this will catch most input
   try
   {
-    return nlohmann::json::parse( jsonStr );
+    return LlmTools::parse_json( jsonStr );
   }catch( std::exception & )
   {
     
@@ -2812,7 +2912,7 @@ static nlohmann::json lenientlyParseJson( const std::string &jsonStr )
   // Phase 2: Try parsing sanitized JSON (fast path)
   try
   {
-    return nlohmann::json::parse( sanitized );
+    return LlmTools::parse_json( sanitized );
   }catch( const nlohmann::json::parse_error &e )
   {
     // Phase 3: If the trimmed string starts with '{' or '[', strip any trailing
@@ -2823,54 +2923,14 @@ static nlohmann::json lenientlyParseJson( const std::string &jsonStr )
     if( (firstNonSpace != std::string::npos)
         && ((sanitized[firstNonSpace] == '{') || (sanitized[firstNonSpace] == '[')) )
     {
-      const char openChar  = sanitized[firstNonSpace];
-      const char closeChar = (openChar == '{') ? '}' : ']';
-      size_t depth = 0;
-      bool inString = false;
-      bool escaped = false;
-      size_t closePos = std::string::npos;
-      for( size_t i = firstNonSpace; i < sanitized.size(); ++i )
-      {
-        const char c = sanitized[i];
-        if( escaped )
-        {
-          escaped = false;
-          continue;
-        }
-        if( inString )
-        {
-          if( c == '\\' )
-            escaped = true;
-          else if( c == '"' )
-            inString = false;
-          continue;
-        }
-        if( c == '"' )
-        {
-          inString = true;
-        }
-        else if( c == openChar )
-        {
-          ++depth;
-        }
-        else if( c == closeChar )
-        {
-          --depth;
-          if( depth == 0 )
-          {
-            closePos = i;
-            break;
-          }
-        }
-      } //for( loop over sanitized chars )
-
-      if( closePos != std::string::npos && closePos + 1 < sanitized.size() )
+      const JsonExtent extent = json_extent( sanitized, firstNonSpace );
+      if( extent.closed && (extent.end < sanitized.size()) )
       {
         // There is trailing content after the closing bracket - try truncating it.
-        const std::string truncated = sanitized.substr( firstNonSpace, closePos - firstNonSpace + 1 );
+        const std::string truncated = sanitized.substr( firstNonSpace, extent.end - firstNonSpace );
         try
         {
-          return nlohmann::json::parse( truncated );
+          return LlmTools::parse_json( truncated );
         }
         catch( ... )
         {
@@ -2903,7 +2963,7 @@ static nlohmann::json lenientlyParseJson( const std::string &jsonStr )
     // Phase 6: Try parsing repaired JSON
     try
     {
-      return nlohmann::json::parse( repaired );
+      return LlmTools::parse_json( repaired );
     }
     catch( const nlohmann::json::parse_error &e2 )
     {
@@ -2913,6 +2973,267 @@ static nlohmann::json lenientlyParseJson( const std::string &jsonStr )
   }
 }
 
+
+
+/** A tool call written in the text of a reply, by a model that does not make tool calls of its own. */
+struct TextToolCall
+{
+  std::string name;
+  std::string arguments;      // JSON as the model wrote it, so it may need to be repaired
+  size_t begin = 0, end = 0;  // Where in the text it is
+  bool closed = true;         // False if the text ends before the arguments do
+};//struct TextToolCall
+
+
+/** Gets the tool and its arguments from the JSON of a call, like `{"name": "get_peaks", "arguments": {...}}`.
+ Returns false if it does not name a tool.
+ */
+static bool tool_call_from_json( const nlohmann::json &item, TextToolCall &call )
+{
+  const bool nested = item.is_object() && item.contains("function") && item["function"].is_object();
+  const nlohmann::json &def = nested ? item["function"] : item;
+  if( !def.is_object() )
+    return false;
+
+  // Of these keys, the last one there is gets used
+  for( const char * const key : { "tool", "name" } )
+  {
+    if( def.contains(key) && def[key].is_string() )
+      call.name = def[key].get<std::string>();
+  }
+
+  call.arguments = "{}";
+  for( const char * const key : { "parameters", "params", "arguments" } )
+  {
+    if( def.contains(key) )
+      call.arguments = def[key].is_string() ? def[key].get<std::string>() : def[key].dump();
+  }
+
+  return !call.name.empty();
+}//tool_call_from_json(...)
+
+
+/** If `item` is what a tool is, as opposed to a call of it, like `{"name": "get_peaks", "description": "...", "parameters": {...}}`.
+ A call can have a description too, but then next to its arguments.
+ */
+static bool is_tool_definition( const nlohmann::json &item )
+{
+  const auto has = [&item]( const char * const key ) -> bool {
+    return item.contains(key) || (item.contains("function") && item["function"].contains(key));
+  };
+
+  return has("description") && !has("arguments") && !has("params");
+}//is_tool_definition(...)
+
+
+/** Finds the calls of known tools in the ```json ... ``` blocks of `text`; some models (e.g., GPT-OSS) write them there. */
+static std::vector<TextToolCall> find_fenced_tool_calls( const std::string &text, const LlmTools::ToolRegistry &registry )
+{
+  std::vector<TextToolCall> calls;
+
+  size_t open = text.find( "```" );
+  while( open != std::string::npos )
+  {
+    const size_t close = find_closing_fence( text, open + 3 );
+    if( close == std::string::npos )
+      break;
+
+    const size_t end = close + 3;
+    const std::string block = text.substr( open, end - open );
+    const std::string body = extractFromMarkdown( block );
+    nlohmann::json items = nlohmann::json::array();
+    try
+    {
+      if( body != block )
+        items = lenientlyParseJson( body );
+    }catch( const std::exception & )
+    {
+      // Not JSON, so not a tool call
+    }
+
+    if( !items.is_array() )
+      items = nlohmann::json::array( { items } );
+
+    // If the reply ends within the text of an argument, then a ``` in that text is taken to end the block.
+    const size_t json_start = body.find_first_of( "{[" );
+    const bool ends_in_string = (json_start != std::string::npos) && json_extent( body, json_start ).in_string;
+
+    for( const nlohmann::json &item : items )
+    {
+      // An answer can have JSON of things with a name in it too, including of what the tools are.
+      TextToolCall call;
+      if( tool_call_from_json( item, call ) && !is_tool_definition( item )
+          && registry.getTool( resolveToolNameCaseInsensitive( sanitizeToolName( call.name ), registry ) ) )
+      {
+        call.begin = open;
+        call.end = end;
+        call.closed = !ends_in_string;
+        calls.push_back( std::move(call) );
+      }
+    }//for( const nlohmann::json &item : items )
+
+    // Not from `end`, as if there is a ``` without a partner, then `close` is what opens the next block.
+    open = close;
+  }//while( open != std::string::npos )
+
+  return calls;
+}//find_fenced_tool_calls(...)
+
+
+/** Finds the tool calls written in `text` in one of the other ways models do; see the comments within.
+
+ Not done with regular expressions, as they can not match nested brackets, and take a time that goes as the square of the
+ length of a word (and the ones of libstdc++ overflow the stack on a long match).
+ */
+static std::vector<TextToolCall> find_text_tool_calls( const std::string &text, const LlmTools::ToolRegistry &registry )
+{
+  const size_t npos = std::string::npos;
+  const char * const space = " \t\r\n";
+
+  const auto is_word_char = []( const char c ) -> bool {
+    return ((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')) || ((c >= '0') && (c <= '9')) || (c == '_');
+  };
+
+  // If `str` has a tools name at `pos`, followed by `label` and then an opening brace, sets the name and arguments of `call`.
+  const auto named_call_at = [&]( const std::string &str, const size_t pos, const std::string &label, TextToolCall &call ) -> bool {
+    const size_t name = str.find_first_not_of( space, pos );
+    size_t name_end = name;
+    while( (name_end < str.size()) && is_word_char( str[name_end] ) )
+      ++name_end;
+
+    size_t args = str.find_first_not_of( space, name_end );
+    if( (name_end == name) || (args == npos) || (str.compare( args, label.size(), label ) != 0) )
+      return false;
+
+    args = str.find_first_not_of( space, args + label.size() );
+    if( (args == npos) || (str[args] != '{') )
+      return false;
+
+    const JsonExtent extent = json_extent( str, args );
+    call.name = str.substr( name, name_end - name );
+    call.arguments = str.substr( args, extent.end - args );
+    call.closed = extent.closed;
+    call.end = extent.end;
+    return true;
+  };//named_call_at(...)
+
+  // Sets the name and arguments of `call` from what is between its opening and closing tags.
+  const auto set_from_tagged = [&]( const std::string &body, TextToolCall &call ){
+    // tool_name {"param": "value"}   or   tool_name({"param": "value"})
+    if( named_call_at( body, 0, "", call ) || named_call_at( body, 0, "(", call ) )
+    {
+      call.closed = true;  // by the tag
+      return;
+    }
+
+    // {"name": "tool_name", "arguments": {...}}
+    try
+    {
+      if( tool_call_from_json( lenientlyParseJson( body ), call ) )
+        return;
+    }catch( const std::exception & )
+    {
+      const std::regex namePattern( R"(["']?name["']?\s*:\s*["']([^"']{1,64})["'])" );
+      std::smatch match;
+      if( std::regex_search( body, match, namePattern ) )
+        call.name = match[1].str();
+    }//try / catch
+
+    // The call can not be made, but trying to will let the model know
+    call.arguments = body;
+    if( call.name.empty() )
+      call.name = "unknown_tool_parse_error";
+  };//set_from_tagged(...)
+
+  std::vector<TextToolCall> calls;
+  size_t pos = 0;
+  while( pos < text.size() )
+  {
+    TextToolCall call;
+    call.begin = pos;
+    bool found = false;
+
+    if( text.compare( pos, 14, "[TOOL_REQUEST]" ) == 0 )
+    {
+      // [TOOL_REQUEST] ... [END_TOOL_REQUEST]   or   [TOOL_REQUEST] ... [/TOOL_REQUEST]
+      const size_t body = pos + 14;
+      const size_t close = std::min( text.find( "[END_TOOL_REQUEST]", body ), text.find( "[/TOOL_REQUEST]", body ) );
+      if( close != npos )
+      {
+        found = true;
+        set_from_tagged( text.substr( body, close - body ), call );
+        call.end = text.find( ']', close ) + 1;
+      }
+    }else if( text.compare( pos, 10, "<tool_call" ) == 0 )
+    {
+      // <tool_call> ... </tool_call>   or   <tool_call name="tool_name">{"param": "value"}</tool_call>
+      const size_t tag_end = text.find( '>', pos );
+      const size_t close = (tag_end == npos) ? npos : text.find( "</tool_call>", tag_end );
+      if( close != npos )
+      {
+        std::string attribute = text.substr( pos + 10, tag_end - pos - 10 );
+        SpecUtils::trim( attribute );
+        std::string body = text.substr( tag_end + 1, close - tag_end - 1 );
+        SpecUtils::trim( body );
+
+        if( attribute.empty() )
+        {
+          found = true;
+          set_from_tagged( body, call );
+        }else if( SpecUtils::starts_with( attribute, "name=\"" ) && (attribute.size() > 7) && (attribute.back() == '"') )
+        {
+          found = true;
+          call.name = attribute.substr( 6, attribute.size() - 7 );
+          call.arguments = body.empty() ? std::string( "{}" ) : body;
+        }
+        call.end = close + 12;
+      }//if( close != npos )
+    }else if( text.compare( pos, 5, "Tool:" ) == 0 )
+    {
+      // Tool: tool_name Arguments: {"param": "value"}
+      found = named_call_at( text, pos + 5, "Arguments:", call );
+    }else if( text[pos] == '(' )
+    {
+      // tool_name({"param": "value"}), if it is a tool, as an answer could have this too
+      const size_t name_end = pos ? (text.find_last_not_of( space, pos - 1 ) + 1) : size_t(0);  // npos + 1 is 0
+      size_t name = name_end;
+      while( (name > 0) && is_word_char( text[name-1] ) )
+        --name;
+
+      if( (name != name_end) && registry.getTool( resolveToolNameCaseInsensitive( text.substr( name, name_end - name ), registry ) )
+          && named_call_at( text, name, "(", call ) )
+      {
+        const size_t close = text.find_first_not_of( space, call.end );
+        found = (close != npos) && (text[close] == ')');
+        call.closed = true;  // by the parenthesis
+        call.begin = name;
+        call.end = close + 1;
+      }
+    }//if( the different ways to write a call )
+
+    if( found )
+    {
+      pos = call.end;
+      calls.push_back( std::move(call) );
+    }else
+    {
+      ++pos;
+    }
+  }//while( pos < text.size() )
+
+  // The whole reply is `tool_name{"param": "value"}` (e.g., from Devstral)
+  TextToolCall call;
+  if( calls.empty() && named_call_at( text, 0, "", call )
+      && (text[text.find_last_not_of( space )] == '}')
+      && registry.getTool( resolveToolNameCaseInsensitive( call.name, registry ) ) )
+  {
+    call.arguments = text.substr( call.end - call.arguments.size() );
+    call.end = text.size();
+    calls.push_back( std::move(call) );
+  }
+
+  return calls;
+}//find_text_tool_calls(...)
 
 
 /** Manually serialize JSON request with specific field ordering for LLM provider caching.
@@ -3262,11 +3583,13 @@ void LlmInterface::handleApiResponse( const std::string &response,
   }
   
   size_t number_tool_calls = 0;
-  bool parseFailed = false;  // true if the response could not be parsed/recognized (M5)
+  bool failed = false;  // true if the response could not be parsed/recognized (M5), or has no answer and will not get one
   shared_ptr<LlmInteractionTurn> request_interaction, response_interaction;
   try
   {
     json responseJson = parseLenientJson( response );
+    if( !responseJson.is_object() )
+      throw runtime_error( "it is not a JSON object." );
 
     assert( m_protocol );
     const ParsedLlmResponse parsed = m_protocol->parseResponse( responseJson );
@@ -3344,15 +3667,17 @@ void LlmInterface::handleApiResponse( const std::string &response,
         j["function"]["arguments"] = tc.argsRaw;
         if( !tc.extra.is_null() )
           j["extra_content"] = tc.extra;
+        if( tc.cutOff )
+          j["cut_off"] = true;
         toolCallsJson.push_back( std::move(j) );
       }
 
-      call_interactions = executeToolCallsAndSendResults( toolCallsJson, conversation, requestId, response,
+      call_interactions = executeToolCallsAndSendResults( toolCallsJson, conversation, requestId, response, content,
         thinkingContent, thinkingSignature, reasoningContent, reasoningDetails, promptTokens, completionTokens );
     }else
     {
       // Parse the text content for tool requests (for models that don't emit structured tool calls).
-      call_interactions = parseContentForToolCallsAndSendResults( content, conversation, requestId, response,
+      call_interactions = parseContentForToolCallsAndSendResults( content, parsed.cutOff, conversation, requestId, response,
         thinkingContent, thinkingSignature, reasoningContent, reasoningDetails );
     }
 
@@ -3365,66 +3690,77 @@ void LlmInterface::handleApiResponse( const std::string &response,
       conversation->consecutiveNonFinalAutoReplies = 0;
     }
 
+    // If there is no answer, and the model will not be asked (again) to continue, the user is told so, and why.
+    const bool cutOff = (parsed.cutOff && !parsed.refused);
+    const bool noAnswer = (number_tool_calls == 0) && SpecUtils::trim_copy( content ).empty();
+    const bool onlyThinking = noAnswer && (parsed.hasThinking || !thinkingContent.empty());
+    string failure;
+    if( (number_tool_calls == 0) && parsed.refused )
+      failure = "The model, or its provider, refused to answer (the reply ended with '" + parsed.stopReason + "').";
+    else if( onlyThinking && (conversation->consecutiveNonFinalAutoReplies >= sm_max_consecutive_nonfinal_autoreplies) )
+      failure = "The model only gave its reasoning, and no answer, also after being asked to continue.";
+    else if( noAnswer && !onlyThinking && cutOff )
+      failure = "The reply of the model ended before there was any answer.";
+    if( !failure.empty() && cutOff )
+      failure += "  It reached the limit on the length of a reply, which includes the reasoning; the limit is 'Max tokens'"
+                 " of the model, in the settings of the LLM assistant.";
+
     // Add assistant message to history with thinking content - only if there were no tool calls.
-    if( number_tool_calls == 0 )
+    if( (number_tool_calls == 0) && (failure.empty() || !noAnswer || !thinkingContent.empty()) )
     {
-      request_interaction = m_history->addAssistantMessageWithThinking( content, thinkingContent, response, conversation );
+      request_interaction = m_history->addAssistantMessageWithThinking( content, thinkingContent, response, conversation, cutOff );
       if( request_interaction )
       {
         request_interaction->setThinkingSignature( thinkingSignature );
         request_interaction->setReasoningContent( reasoningContent );
         request_interaction->setReasoningDetails( reasoningDetails );
+        request_interaction->setExcludeFromHistory( !failure.empty() );  // A retry asks again, as if there was no reply
       }
+    }
+
+    if( !failure.empty() )
+    {
+      failed = true;
+      if( m_debug_stream )
+        (*m_debug_stream) << "No answer: " << failure << endl;
+      m_history->addErrorMessage( failure, response, conversation, LlmInteractionError::ErrorType::LlmApi );
     }
 
     // Sometimes a model might need a little prompting to continue....
     SpecUtils::trim( content );
-    if( (number_tool_calls == 0) && content.empty() && !thinkingContent.empty() )
+    if( onlyThinking && failure.empty() )
     {
-      // Bound this: a model that keeps returning thinking but no content/tool-calls would otherwise
-      // be re-prompted forever.  (The previous `lastWasAutoReply` guard was dead code - the empty
-      // FinalLlmResponse was pushed to `responses` just above, so responses.back() was never the
-      // AutoReply.)  Reuse the per-conversation auto-reply counter as the bound.
-      if( conversation->consecutiveNonFinalAutoReplies >= sm_max_consecutive_nonfinal_autoreplies )
-      {
-        cout << "LLM provided reasoning but no content/tool calls after "
-             << conversation->consecutiveNonFinalAutoReplies
-             << " auto-reply prompt(s). Ending conversation." << endl;
-        if( m_debug_stream )
-          (*m_debug_stream) << "Auto-reply limit reached for empty-content response - ending conversation." << endl;
-        // Fall through to the finish path below.
-      }else
-      {
-        // Add an auto-reply message to prompt the LLM to continue
-        const string autoReplyContent =
-        "Please continue the analysis - and retry any failed tool calls (please re-try liberally) and make any additional tool calls that would be helpful."
-        "Then applying careful reasoning at each step, and continuing to to working on the problem until you have"
-        " arrived at an answer, so you can provide a summary.";
-        cout << "LLM provided reasoning but no content/tool calls. Sending auto-reply prompt." << endl;
+      // Add an auto-reply message to prompt the LLM to continue.  `failure` being set above bounds this, as otherwise a
+      // model that keeps returning thinking but no content/tool-calls would be re-prompted forever.
+      const string autoReplyContent =
+      "Please continue the analysis - and retry any failed tool calls (please re-try liberally) and make any additional tool calls that would be helpful."
+      "Then applying careful reasoning at each step, and continuing to to working on the problem until you have"
+      " arrived at an answer, so you can provide a summary.";
+      cout << "LLM provided reasoning but no content/tool calls. Sending auto-reply prompt." << endl;
 
-        conversation->consecutiveNonFinalAutoReplies++;
-        conversation->totalNonFinalAutoReplies++;
+      conversation->consecutiveNonFinalAutoReplies++;
+      conversation->totalNonFinalAutoReplies++;
 
-        shared_ptr<LlmInteractionAutoReply> autoReply = m_history->addAutoReplyMessage( autoReplyContent, conversation );
+      shared_ptr<LlmInteractionAutoReply> autoReply = m_history->addAutoReplyMessage( autoReplyContent, conversation );
 
-        // Build API request with the auto-reply included
-        const json requestJson = buildMessagesArray( conversation );
+      // Build API request with the auto-reply included
+      const json requestJson = buildMessagesArray( conversation );
 
-        // Make tracked API call to continue the conversation
-        std::pair<int,std::string> request_id_content = makeTrackedApiCall( requestJson, conversation );
+      // Make tracked API call to continue the conversation
+      std::pair<int,std::string> request_id_content = makeTrackedApiCall( requestJson, conversation );
 
-        if( m_debug_stream )
-          (*m_debug_stream) << "Sent auto-reply prompt with request ID: " << request_id_content.first << endl;
+      if( m_debug_stream )
+        (*m_debug_stream) << "Sent auto-reply prompt with request ID: " << request_id_content.first << endl;
 
-        // Don't finish the conversation yet - we're waiting for the LLM to respond to our prompt
-        return;
-      }
-    }//if( (number_tool_calls == 0) && content.empty() && !reasoning.empty() )
+      // Don't finish the conversation yet - we're waiting for the LLM to respond to our prompt
+      return;
+    }//if( onlyThinking && failure.empty() )
 
     // For sub-agents with state machines: if the LLM responded with text but no tool calls,
     // and the current state is NOT a final state, auto-reply to prompt it to continue.
     if( (number_tool_calls == 0)
        && !content.empty()
+       && failure.empty()
        && (conversation->agent_type != AgentType::MainAgent)
        && conversation->state_machine
        && !conversation->state_machine->isFinalState( conversation->state_machine->getCurrentState() )
@@ -3559,7 +3895,7 @@ void LlmInterface::handleApiResponse( const std::string &response,
   {
     // A response we could not parse/recognize is a failure, NOT a successful empty turn.  Record an
     // error turn so the user sees it and the conversation can be retried/continued.
-    parseFailed = true;
+    failed = true;
     cerr << "Error parsing LLM response: " << e.what() << "\n\tresponse=" << response << endl << endl;
     if( m_debug_stream )
       (*m_debug_stream) << "Error parsing LLM response: " << e.what() << "\n\tresponse=" << response << endl << endl;
@@ -3575,7 +3911,7 @@ void LlmInterface::handleApiResponse( const std::string &response,
     finish_conversation( conversation );
 
   // Only emit an interface-level signal once there are no pending requests AND no deferred async
-  // tools still running.  A parse failure emits m_responseError (the error path); otherwise this is
+  // tools still running.  A failure emits m_responseError (the error path); otherwise this is
   // the success path and emits m_conversationFinished.
   if( m_terminalSignalCount != terminalSignals )
   {
@@ -3584,9 +3920,9 @@ void LlmInterface::handleApiResponse( const std::string &response,
   }else if( m_pendingRequests.empty() && m_deferredToolResults.empty() )
   {
     if( m_debug_stream )
-      (*m_debug_stream) << (parseFailed ? "Unparseable response - emitting error signal"
-                                        : "No pending requests or deferred tools, emitting response received signal") << endl;
-    if( parseFailed )
+      (*m_debug_stream) << (failed ? "Unparseable response, or no answer - emitting error signal"
+                                   : "No pending requests or deferred tools, emitting response received signal") << endl;
+    if( failed )
       emitResponseError();
     else
       emitConversationFinished();
@@ -3744,48 +4080,14 @@ void LlmInterface::handleSubAgentCompleted( const std::shared_ptr<LlmInteraction
       updatedResult["agentName"] = agentTypeToString( subAgent->agent_type );
     }else
     {
-      string last_response;
       // Extract content from the last response (should be an Assistant response)
       const LlmInteractionFinalResponse *llmResp = dynamic_cast<const LlmInteractionFinalResponse*>(subAgent->responses.back().get());
       if( llmResp )
-        last_response = llmResp->content();
-      if( m_debug_stream )
-        (*m_debug_stream) << "--- about to parse subAgent->responses='" << last_response << "'" << endl;
+        std::tie( subAgentSummary, subAgentThinkingContent ) = extractThinkingAndContent( llmResp->content() );
 
-      nlohmann::json responseJson = nlohmann::json::object();
-      try
-      {
-        if( !last_response.empty() )
-          responseJson = parseLenientJson( last_response );
-        if( m_debug_stream )
-          (*m_debug_stream) << "--- Done parsing subAgent->responses" << endl;
-        
-        if( responseJson.contains("choices") && !responseJson["choices"].empty() )
-        {
-          const json &choice = responseJson["choices"][0];
-          if( choice.contains("message") && choice["message"].contains("content") )
-          {
-            const string content = choice["message"]["content"].get<string>();
-            // Extract clean content (strip thinking tags if present)
-            auto [cleanContent, thinkingContent] = extractThinkingAndContent(content);
-            subAgentSummary = cleanContent;
-            subAgentThinkingContent = thinkingContent;
-          }
-        }
-        
-        if( m_debug_stream )
-          (*m_debug_stream) << "--- Done extracting JSON subAgentSummary='" << subAgentSummary << "'\n\n" << endl;
-      }catch( std::exception &e )
-      {
-        // `LlmConversationResponse::content` may not / likely is not, JSON
-        auto [cleanContent, thinkingContent] = extractThinkingAndContent(last_response);
-        subAgentSummary = cleanContent;
-        subAgentThinkingContent = thinkingContent;
-        if( m_debug_stream )
-          (*m_debug_stream) << "--- Done extracting non-JSON subAgentSummary='" << subAgentSummary << "'\n\n" << endl;
-      }
-      
-      
+      if( llmResp && llmResp->cutOff() )
+        updatedResult["note"] = LlmInteractionFinalResponse::sm_cut_off_note;
+
       // Sanitize UTF-8 before adding to JSON (nlohmann::json requires valid UTF-8)
       subAgentSummary = sanitizeUtf8( subAgentSummary );
       subAgentThinkingContent = sanitizeUtf8( subAgentThinkingContent );
@@ -3934,6 +4236,7 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
                                     const std::shared_ptr<LlmInteraction> &convo,
                                     const int parentRequestId,
                                     const std::string &rawResponseContent,
+                                    const std::string &content,
                                     const std::string &thinkingContent,
                                     const std::string &thinkingSignature,
                                     const std::string &reasoningContent,
@@ -3976,9 +4279,26 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
   std::vector<LlmToolCall> toolCallRequests;
   std::vector<LlmToolCall> toolCallResults;
 
+  // Results are matched to their calls by id, but some providers leave the id empty, or use the same one again.
+  const auto id_is_used = [&toolCallResults, &convo]( const string &id ) -> bool {
+    const auto has_id = [&id]( const LlmToolCall &call ) -> bool { return (call.invocationId == id); };
+    if( std::any_of( begin(toolCallResults), end(toolCallResults), has_id ) )
+      return true;
+    for( const shared_ptr<LlmInteractionTurn> &turn : convo->responses )
+    {
+      const LlmToolResults * const results = dynamic_cast<const LlmToolResults *>( turn.get() );
+      if( results && std::any_of( begin(results->toolCalls()), end(results->toolCalls()), has_id ) )
+        return true;
+    }
+    return false;
+  };//id_is_used(...)
+
   for( const nlohmann::json &toolCall : toolCalls )
   {
-    const string callId = toolCall.value("id", "");
+    string callId = toolCall.value("id", "");
+    if( callId.empty() || id_is_used( callId ) )
+      callId = generateToolCallId();
+
     string toolName;
     string rawArguments;  // Keep raw string before parsing
 
@@ -4003,6 +4323,18 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
 
       if( m_debug_stream )
         (*m_debug_stream) << "Calling tool: " << toolName << " with ID: " << callId << endl;
+
+      // The JSON could be completed, but with only part of a value; e.g., an energy of 14 keV instead of 1460.8 keV.
+      if( toolCall.value("cut_off", false) || stops_in_number( rawArguments ) )
+      {
+        toolCallRequests.emplace_back( toolName, callId, json::object() );
+        if( toolCall.contains("extra_content") )
+          toolCallRequests.back().extra_content = toolCall["extra_content"];
+
+        throw runtime_error( "The arguments were cut off before they were complete (possibly by the limit on the length of"
+                             " a reply), so the tool was not run.  Please make the call again; if its arguments are long,"
+                             " or there were many calls, split them up over several replies." );
+      }//if( the arguments are not complete )
 
       // Check if this is an invoke_* tool (sub-agent invocation) - handle specially
       if( SpecUtils::istarts_with(toolName, "invoke_") && (toolName.length() > 7) )
@@ -4171,9 +4503,12 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
         if( m_debug_stream )
           (*m_debug_stream) << "--- about to parse normal tool arguments for toolName=" << toolName << endl;
         
+        // Some models give nothing, or null, for a tool without arguments
         json arguments;
         if( !rawArguments.empty() )
           arguments = lenientlyParseJson( rawArguments );
+        if( arguments.is_null() )
+          arguments = json::object();
         
         if( m_debug_stream )
           (*m_debug_stream) << "--- done parsing normal tool arguments for toolName=" << toolName << endl;
@@ -4296,7 +4631,7 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
                 if( const string *error = std::get_if<string>( &result_or_error ) )
                 {
                   json errJson;
-                  errJson["error"] = "Tool call failed: " + *error;
+                  errJson["error"] = "Tool call failed: " + sanitizeUtf8( *error );
                   errJson["success"] = false;
                   pendingResult->status = LlmToolCall::CallStatus::Error;
                   pendingResult->content = errJson.dump();
@@ -4455,7 +4790,7 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
               LlmToolCall &pendingEntry = toolCallResults.back();
               assert( pendingEntry.invocationId == callId );
               nlohmann::json errJson;
-              errJson["error"] = "Tool call failed: " + std::string( e.what() );
+              errJson["error"] = "Tool call failed: " + sanitizeUtf8( e.what() );
               errJson["success"] = false;
               pendingEntry.status = LlmToolCall::CallStatus::Error;
               pendingEntry.content = errJson.dump();
@@ -4616,15 +4951,16 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
 #endif
 
       // Create placeholder arguments with error info for tracking
+      const string msg = sanitizeUtf8( e.what() );
       json arguments = json::object();
       arguments["_raw"] = rawArguments;
-      arguments["_parse_error"] = e.what();
+      arguments["_parse_error"] = msg;
 
       // Note: toolCallRequests was already populated before the parse attempt for normal tools,
       // or before the sub-agent branch for invoke_* tools - so no need to add it here.
 
       json result;
-      result["error"] = "Tool call failed due to JSON parsing: " + string(e.what());
+      result["error"] = "Tool call failed due to JSON parsing: " + msg;
 
       result["success"] = false;
       
@@ -4658,15 +4994,16 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
 #endif
       
       // Create placeholder arguments with error info for tracking
+      const string msg = sanitizeUtf8( e.what() );
       json arguments = json::object();
       arguments["_raw"] = rawArguments;
-      arguments["_json_error"] = e.what();
+      arguments["_json_error"] = msg;
       
       // Note: Do NOT add to toolCallRequests here - it was already added before execution
       // (line 1104 for sub-agents, line 1384 for normal tools)
       
       json result;
-      result["error"] = "Tool call failed due to JSON parsing: " + string(e.what());
+      result["error"] = "Tool call failed due to JSON parsing: " + msg;
       
       result["success"] = false;
       
@@ -4677,7 +5014,8 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
       toolCallResults.push_back( std::move(toolResult) );
     }catch( const std::exception &e )
     {
-      const string msg = e.what();
+      // The error can have text from a file, that is not valid UTF-8, which would make `result.dump()` throw
+      const string msg = sanitizeUtf8( e.what() );
       if( m_debug_stream )
         (*m_debug_stream) << "Tool execution error: " << msg << endl;
 
@@ -4701,13 +5039,13 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
       // Create placeholder arguments with error info for tracking
       json arguments = json::object();
       arguments["_raw"] = rawArguments;
-      arguments["_execution_error"] = e.what();
+      arguments["_execution_error"] = msg;
 
       // Note: Do NOT add to toolCallRequests here - it was already added before execution
       // (line 1104 for sub-agents, line 1384 for normal tools)
 
       json result;
-      result["error"] = "Tool call failed: " + string(e.what());
+      result["error"] = "Tool call failed: " + msg;
 
       result["success"] = false;
       
@@ -4734,8 +5072,10 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
   shared_ptr<LlmToolRequest> tool_request;
   if( !toolCallRequests.empty() )
   {
+    string trimmed_content = content;
+    SpecUtils::trim( trimmed_content );
     tool_request = m_history->addToolCalls( std::move(toolCallRequests), rawResponseContent, convo,
-                                            roundDuration );
+                                            roundDuration, trimmed_content );
 
     // Set reasoning details on the tool request BEFORE sendToolResultsToLLM is called
     // These must be set now so they can be included when building the messages array
@@ -4809,6 +5149,7 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
 
 std::pair<std::shared_ptr<LlmToolRequest>, std::shared_ptr<LlmToolResults>>
 LlmInterface::parseContentForToolCallsAndSendResults( const std::string &content,
+                                                            const bool cutOff,
                                                             const std::shared_ptr<LlmInteraction> &convo,
                                                             const int requestId,
                                                             const std::string &rawResponseContent,
@@ -4817,295 +5158,40 @@ LlmInterface::parseContentForToolCallsAndSendResults( const std::string &content
                                                             const std::string &reasoningContent,
                                                             const std::string &reasoningDetails )
 {
+  assert( m_tool_registry );
+  std::vector<TextToolCall> textCalls = find_fenced_tool_calls( content, *m_tool_registry );
+  if( textCalls.empty() )
+    textCalls = find_text_tool_calls( content, *m_tool_registry );
+
   if( m_debug_stream )
-    (*m_debug_stream) << "Parsing content for text-based tool calls..." << endl;
-  
-  nlohmann::json tool_calls = nlohmann::json::array();
-  // We will add entries to this array that look like:
+    (*m_debug_stream) << "=== Found " << textCalls.size() << " text-based tool calls ===" << endl;
+
+  // Entries of this array look like:
   // { "id": "call_abc123", "type": "function", "function": { "name": "get_gamma_spectrum", "arguments": "{\"energy_range\": [0, 3000], \"detector\": \"HPGe\"}" }
-
-  // Pre-regex: try to extract tool calls from markdown JSON code blocks.
-  //  Some providers (e.g., GPT-OSS) return tool calls inside ```json ... ``` blocks
-  //  with a "tool" or "name" key.
+  nlohmann::json tool_calls = nlohmann::json::array();
+  std::string otherContent;  // `content`, without the calls
+  size_t contentPos = 0;
+  for( const TextToolCall &call : textCalls )
   {
-    const std::string stripped = extractFromMarkdown( content );
-    if( stripped != content )
-    {
-      try
-      {
-        json obj = lenientlyParseJson( stripped );
+    if( call.begin > contentPos )
+      otherContent += content.substr( contentPos, call.begin - contentPos );
+    contentPos = call.end;
 
-        // Handle a single JSON object with "tool" or "name" key
-        auto extractToolCallFromJson = [&]( const json &item ) -> bool
-        {
-          if( !item.is_object() )
-            return false;
+    // The arguments are passed on as they were written, for `executeToolCallsAndSendResults(...)` to repair, or to let the
+    //  model know what is wrong with them.
+    nlohmann::json call_def = nlohmann::json::object();
+    call_def["id"] = generateToolCallId();
+    call_def["type"] = "function";
+    call_def["function"]["name"] = resolveToolNameCaseInsensitive( sanitizeToolName( call.name ), *m_tool_registry );
+    call_def["function"]["arguments"] = call.arguments;
+    if( cutOff && !call.closed )
+      call_def["cut_off"] = true;
+    tool_calls.push_back( std::move(call_def) );
+  }//for( const TextToolCall &call : textCalls )
+  otherContent += content.substr( contentPos );
 
-          std::string toolName;
-          if( item.contains("name") && item["name"].is_string() )
-            toolName = item["name"].get<std::string>();
-          else if( item.contains("tool") && item["tool"].is_string() )
-            toolName = item["tool"].get<std::string>();
-          else
-            return false;
-
-          json arguments = json::object();
-          if( item.contains("arguments") )
-            arguments = item["arguments"];
-          else if( item.contains("params") )
-            arguments = item["params"];
-          else if( item.contains("parameters") )
-            arguments = item["parameters"];
-
-          toolName = sanitizeToolName( toolName );
-          if( m_tool_registry )
-            toolName = resolveToolNameCaseInsensitive( toolName, *m_tool_registry );
-
-          const auto epoch_ticks = chrono::duration_cast<chrono::milliseconds>(
-            chrono::system_clock::now().time_since_epoch() ).count();
-          const std::string invocationId = "md_call_" + std::to_string( epoch_ticks );
-
-          json function_def = json::object();
-          function_def["name"] = toolName;
-          function_def["arguments"] = arguments.dump();
-
-          json call_def = json::object();
-          call_def["id"] = invocationId;
-          call_def["type"] = "function";
-          call_def["function"] = std::move( function_def );
-
-          tool_calls.push_back( std::move( call_def ) );
-
-          if( m_debug_stream )
-            (*m_debug_stream) << "Extracted tool call from markdown code block: " << toolName << endl;
-
-          return true;
-        };//extractToolCallFromJson lambda
-
-        if( obj.is_object() )
-        {
-          extractToolCallFromJson( obj );
-        }
-        else if( obj.is_array() )
-        {
-          for( const auto &item : obj )
-            extractToolCallFromJson( item );
-        }
-      }catch( const std::exception & )
-      {
-        // Not valid JSON in code block - fall through to regex patterns
-      }
-    }//if( stripped != content ) -- i.e., content had a markdown code fence
-  }
-
-  // If we found tool calls from markdown code blocks, skip regex patterns
-  if( !tool_calls.empty() )
-  {
-    if( m_debug_stream )
-      (*m_debug_stream) << "=== Found " << tool_calls.size() << " tool calls from markdown code blocks ===" << endl;
-
-    return executeToolCallsAndSendResults( tool_calls, convo, requestId, rawResponseContent,
-      thinkingContent, thinkingSignature, reasoningContent, reasoningDetails );
-  }
-
-  // Look for various tool call patterns
-  std::vector<std::regex> toolCallPatterns = {
-    // Pattern: [TOOL_REQUEST] {"name": "tool_name", "arguments": {...}} [END_TOOL_REQUEST]
-    std::regex("\\[TOOL_REQUEST\\]\\s*([^\\[]+)\\s*\\[END_TOOL_REQUEST\\]"),
-    // Pattern: [TOOL_REQUEST] tool_name {"param": "value"} [/TOOL_REQUEST]
-    std::regex("\\[TOOL_REQUEST\\]\\s*(\\w+)\\s*(\\{[^}]*\\})\\s*\\[/TOOL_REQUEST\\]"),
-    // Pattern: <tool_call name="tool_name">{"param": "value"}</tool_call>
-    std::regex("<tool_call\\s+name=\"([^\"]+)\">([^<]*)</tool_call>"),
-    // Pattern: <tool_call>{"name": "tool_name", "arguments": {...}}</tool_call>
-    std::regex("<tool_call>\\s*([^<]+)\\s*</tool_call>"),
-    // Pattern: Tool: tool_name Arguments: {"param": "value"}
-    std::regex("Tool:\\s*(\\w+)\\s*Arguments:\\s*(\\{[^}]*\\})"),
-    // Pattern: detected_peaks({"specType": "Foreground"})
-    std::regex("(\\w+)\\s*\\(\\s*(\\{[^}]*\\})\\s*\\)")
-  };
-  
-  std::smatch match;
-  for( size_t patIdx = 0; patIdx < toolCallPatterns.size(); ++patIdx )
-  {
-    const std::regex &pattern = toolCallPatterns[patIdx];
-    std::sregex_iterator iter(content.begin(), content.end(), pattern);
-    std::sregex_iterator end;
-    
-    for( ; iter != end; ++iter )
-    {
-      const std::smatch& match = *iter;
-      
-      if( match.size() < 2 )
-        continue;
-      
-      // Generate a unique invocation ID for this tool call (OpenAI-compatible format)
-      const string invocationId = generateToolCallId();
-      
-      string toolName;
-      json arguments = json::object();
-      
-      try
-      {
-        if( match.size() == 2 )
-        {
-          // Single capture group - JSON object with name and arguments fields
-          string toolCallJson = match[1].str();
-          if( m_debug_stream )
-            (*m_debug_stream) << "Found JSON tool call: " << toolCallJson << " -- and about to parse" << endl;
-
-          json toolCallObj = lenientlyParseJson( toolCallJson );
-          if( m_debug_stream )
-            (*m_debug_stream) << "Done parsing tool call JSON" << endl;
-
-          if( toolCallObj.contains("name") )
-            toolName = toolCallObj["name"];
-          else if( toolCallObj.contains("tool") )
-            toolName = toolCallObj["tool"];
-          else
-            throw std::runtime_error( "Invalid tool call JSON format - missing name" );
-
-          if( toolCallObj.contains("arguments") )
-            arguments = toolCallObj["arguments"];
-          else if( toolCallObj.contains("params") )
-            arguments = toolCallObj["params"];
-          else if( toolCallObj.contains("parameters") )
-            arguments = toolCallObj["parameters"];
-        }else
-        {
-          assert( match.size() >= 3 );
-
-          // Two capture groups - tool name and arguments separately
-          toolName = match[1].str();
-          string argumentsStr = match[2].str();
-
-          // Parse arguments JSON
-          if( !argumentsStr.empty() && (argumentsStr != "{}") )
-          {
-            if( m_debug_stream )
-              (*m_debug_stream) << "About to parse alone tool call JSON" << endl;
-
-            arguments = lenientlyParseJson( argumentsStr );
-
-            if( m_debug_stream )
-              (*m_debug_stream) << "Done parsing alone tool call JSON" << endl;
-          }
-        }
-
-        if( m_debug_stream )
-          (*m_debug_stream) << "Found text-based tool call: " << toolName << " with args: " << arguments.dump() << endl;
-      }catch( const std::exception &e )
-      {
-        if( m_debug_stream )
-          (*m_debug_stream) << "Error parsing text-based tool call: " << e.what() << endl;
-
-        // Try to extract tool name from the matched content as a fallback
-        if( toolName.empty() )
-        {
-          // Try to extract name from JSON-like content in the match
-          // Pattern: look for "name": "tool_name" or \"name\": \"tool_name\"
-          const string matchStr = match[0].str();
-          std::regex namePattern( R"(["']?name["']?\s*:\s*["']([^"']+)["'])" );
-          std::smatch nameMatch;
-
-          if( std::regex_search( matchStr, nameMatch, namePattern ) && nameMatch.size() > 1 )
-          {
-            toolName = nameMatch[1].str();
-            if( m_debug_stream )
-              (*m_debug_stream) << "Extracted tool name from fallback pattern: " << toolName << endl;
-          }else
-          {
-            // Last resort - use a descriptive error placeholder
-            toolName = "unknown_tool_parse_error";
-            if( m_debug_stream )
-              (*m_debug_stream) << "Failed to extract tool name from match, using placeholder: " << toolName << endl;
-          }
-        }
-      }//try / catch
-
-      // Sanitize and resolve tool name case-insensitively
-      toolName = sanitizeToolName( toolName );
-      if( m_tool_registry )
-        toolName = resolveToolNameCaseInsensitive( toolName, *m_tool_registry );
-
-      // For aggressive patterns (function-call syntax), validate that the tool name
-      //  is actually a known tool to avoid false positives
-      if( (patIdx >= 5) && m_tool_registry && !m_tool_registry->getTool( toolName ) )
-      {
-        if( m_debug_stream )
-          (*m_debug_stream) << "Skipping false-positive match for unknown tool: " << toolName << endl;
-        continue;
-      }
-
-      // Add an entry to `tool_calls` that look like:
-      // { "id": "call_abc123", "type": "function", "function": { "name": "get_gamma_spectrum", "arguments": "{...}" }
-      // (note, adding function call, even if we got an exception extracting the tool call - we will let
-      //  `executeToolCallsAndSendResults(...)` deal with errors).
-      //
-      // IMPORTANT: arguments must be stored as a STRING (JSON serialized), not as a JSON object,
-      // because executeToolCallsAndSendResults expects to parse it from a string
-      nlohmann::json function_def = nlohmann::json::object();
-      function_def["name"] = toolName;
-      function_def["arguments"] = arguments.dump();  // Serialize to string, not move as object
-
-      nlohmann::json call_def = nlohmann::json::object();
-      call_def["id"] = invocationId;
-      call_def["type"] = "function";
-      call_def["function"] = std::move(function_def);
-
-      tool_calls.push_back( std::move(call_def) );
-    }//for( ; iter != end; ++iter )
-  }//for( size_t patIdx = 0; patIdx < toolCallPatterns.size(); ++patIdx )
-
-  // Post-regex: if no tool calls found yet, check if the entire content is a bare
-  //  tool call like "tool_name{json}" (e.g., Devstral returning
-  //  `add_analysis_peaks_for_source{"source": "Eu152"}`).
-  //  Only match when this IS the entire content to avoid false positives.
-  if( tool_calls.empty() && m_tool_registry )
-  {
-    std::regex entireContentPattern( R"(^\s*(\w+)\s*(\{[\s\S]*\})\s*$)" );
-    std::smatch entireMatch;
-    if( std::regex_match( content, entireMatch, entireContentPattern ) && (entireMatch.size() >= 3) )
-    {
-      std::string toolName = sanitizeToolName( entireMatch[1].str() );
-      toolName = resolveToolNameCaseInsensitive( toolName, *m_tool_registry );
-
-      if( m_tool_registry->getTool( toolName ) )
-      {
-        try
-        {
-          const json arguments = lenientlyParseJson( entireMatch[2].str() );
-          const std::string invocationId = generateToolCallId();
-
-          json function_def = json::object();
-          function_def["name"] = toolName;
-          function_def["arguments"] = arguments.dump();
-
-          json call_def = json::object();
-          call_def["id"] = invocationId;
-          call_def["type"] = "function";
-          call_def["function"] = std::move( function_def );
-
-          tool_calls.push_back( std::move( call_def ) );
-
-          if( m_debug_stream )
-            (*m_debug_stream) << "Extracted bare tool call from entire content: " << toolName << endl;
-        }catch( const std::exception &e )
-        {
-          if( m_debug_stream )
-            (*m_debug_stream) << "Failed to parse bare tool call JSON: " << e.what() << endl;
-        }
-      }//if( tool name is a known tool )
-    }//if( entire content matches tool_name{json} pattern )
-  }//if( no tool calls found yet and we have a tool registry )
-
-  if( m_debug_stream )
-    (*m_debug_stream) << "=== Complete extracting " << tool_calls.size() << " text-based tool calls ===" << endl;
-
-  pair<shared_ptr<LlmToolRequest>,shared_ptr<LlmToolResults>> result
-        = executeToolCallsAndSendResults( tool_calls, convo, requestId, rawResponseContent,
+  return executeToolCallsAndSendResults( tool_calls, convo, requestId, rawResponseContent, otherContent,
             thinkingContent, thinkingSignature, reasoningContent, reasoningDetails );
-
-  return result;
 }//parseContentForToolCallsAndSendResults
 
 
@@ -5174,19 +5260,8 @@ static std::string sanitizeUtf8( const std::string &str )
       break;
     }
 
-    // Validate continuation bytes (10xxxxxx)
-    bool valid = true;
-    for( size_t j = 1; j < seqLen; ++j )
-    {
-      const unsigned char contByte = static_cast<unsigned char>(str[i + j]);
-      if( (contByte & 0xC0) != 0x80 )
-      {
-        valid = false;
-        break;
-      }
-    }
-
-    if( valid )
+    // Also rejects what `nlohmann::json` does not take, such as overlong encodings
+    if( SpecUtils::valid_utf8( str.data() + i, seqLen ) )
     {
       // Copy the valid UTF-8 sequence
       for( size_t j = 0; j < seqLen; ++j )
@@ -5223,66 +5298,54 @@ static std::string sanitizeUtf8( const std::string &str )
   return result;
 }
 
-std::string LlmInterface::stripThinkingContent(const std::string& content) {
-  std::string result = content;
-  
-  // Remove <think>...</think> blocks (case insensitive, supports nested and multiline)
-  // Use [\s\S] instead of . to match any character including newlines
-  std::regex thinkRegex("<think[^>]*>[\\s\\S]*?</think>", 
-    std::regex_constants::icase | std::regex_constants::ECMAScript);
-  
-  // Keep removing think blocks until no more are found (handles nested cases)
-  std::string prevResult;
-  do {
-    prevResult = result;
-    result = std::regex_replace(result, thinkRegex, "");
-  } while (result != prevResult);
-  
-  // Clean up extra whitespace that may be left after removing think blocks
-  // Replace multiple newlines with at most two newlines
-  std::regex multiNewlineRegex("\n\n\n+");
-  result = std::regex_replace(result, multiNewlineRegex, "\n\n");
-  
-  // Trim leading and trailing whitespace
-  result = std::regex_replace(result, std::regex("^\\s+"), "");
-  result = std::regex_replace(result, std::regex("\\s+$"), "");
-  
-  return result;
-}
-
 std::pair<std::string, std::string> LlmInterface::extractThinkingAndContent(const std::string& content) {
-  std::string thinkingContent;
-
-  // 1) Collect thinking text from every well-formed <think>...</think> block (case-insensitive,
-  //    multiline; [\s\S] matches newlines).
-  const std::regex thinkRegex("<think[^>]*>([\\s\\S]*?)</think>",
-    std::regex_constants::icase | std::regex_constants::ECMAScript);
-  for( std::sregex_iterator it(content.begin(), content.end(), thinkRegex), end; it != end; ++it )
-  {
+  // Note: this is not done with std::regex, as the one of libstdc++ (i.e., on Linux) uses some stack for each character it
+  //  matches, so crashes on a few tens of kB of thinking.
+  std::string thinkingContent, cleanContent;
+  const auto addThinking = [&thinkingContent]( const std::string &thinking ){
     if( !thinkingContent.empty() )
       thinkingContent += "\n";
-    thinkingContent += (*it)[1].str();
-  }
+    thinkingContent += thinking;
+  };
 
-  // 2) Remove all well-formed blocks to get the visible content.  (Previously the orphaned-tag
-  //    heuristic below ran against the RAW content and matched a valid block's closing tag, which
-  //    discarded visible text before the first </think> and left later blocks un-stripped.)
-  std::string cleanContent = stripThinkingContent(content);
+  // 1) Separate the text of every well-formed <think>...</think> block (case-insensitive) from the visible content.
+  const std::string lowered = SpecUtils::to_lower_ascii_copy( content );
+  size_t pos = 0;
+  while( true )
+  {
+    const size_t open = lowered.find( "<think", pos );
+    const size_t openEnd = (open == std::string::npos) ? open : lowered.find( '>', open );
+    const size_t close = (openEnd == std::string::npos) ? openEnd : lowered.find( "</think>", openEnd );
+    if( close == std::string::npos )
+      break;
+
+    cleanContent += content.substr( pos, open - pos );
+    addThinking( content.substr( openEnd + 1, close - openEnd - 1 ) );
+    pos = close + 8;
+  }//while( true )
+  cleanContent += content.substr( pos );
+
+  // 2) Clean up extra whitespace that may be left: at most two newlines in a row, and none at the ends.
+  std::string untrimmed;
+  untrimmed.swap( cleanContent );
+  for( const char c : untrimmed )
+  {
+    const size_t len = cleanContent.size();
+    if( (c != '\n') || (len < 2) || (cleanContent[len-1] != '\n') || (cleanContent[len-2] != '\n') )
+      cleanContent += c;
+  }
+  SpecUtils::trim( cleanContent );
 
   // 3) Handle a genuine leading orphaned </think>: some reasoning models emit their reasoning
-  //    followed by a bare </think> with no opening <think>.  After step 2 removed every well-formed
+  //    followed by a bare </think> with no opening <think>.  After step 1 removed every well-formed
   //    block, any remaining </think> is truly orphaned, so the text before it is reasoning.
-  std::smatch orphanedMatch;
-  if( std::regex_search(cleanContent, orphanedMatch, std::regex("</think>", std::regex_constants::icase)) )
+  const size_t closePos = SpecUtils::to_lower_ascii_copy( cleanContent ).find( "</think>" );
+  if( closePos != std::string::npos )
   {
-    const size_t closePos = static_cast<size_t>( orphanedMatch.position() );
     const std::string orphanedThinking = cleanContent.substr( 0, closePos );
     if( orphanedThinking.find_first_not_of(" \t\n\r") != std::string::npos )
-    {
-      if( !thinkingContent.empty() )
-        thinkingContent += "\n";
-      thinkingContent += orphanedThinking;
-    }
+      addThinking( orphanedThinking );
+
     // Drop everything up to and including this </think> (8 chars) from the visible content.
     cleanContent = cleanContent.substr( closePos + 8 );
 
@@ -6144,13 +6207,18 @@ int rate_limit_wait_ms( const std::string &retryAfterHeader, const std::string &
 {
   int waitMs = sm_default_rate_limit_wait_ms;
 
+  // Limited before it is made an int, as it could be anything (e.g., a time since 1970, instead of how long to wait).
+  const auto to_wait_ms = []( const double ms ) -> int {
+    return static_cast<int>( std::ceil( std::min( ms, static_cast<double>(sm_max_rate_limit_wait_ms) ) ) );
+  };
+
   if( !retryAfterHeader.empty() )
   {
     try
     {
       const double seconds = std::stod( retryAfterHeader );
       if( seconds > 0.0 )
-        waitMs = static_cast<int>( std::ceil( seconds * 1000.0 ) );
+        waitMs = to_wait_ms( seconds * 1000.0 );
     }catch( const std::exception & )
     {
       // Retry-After may be an HTTP-date rather than a delta; fall through to the default.
@@ -6172,12 +6240,12 @@ int rate_limit_wait_ms( const std::string &retryAfterHeader, const std::string &
 
       if( std::regex_search( msg, m, msRe ) )
       {
-        const int parsedMs = static_cast<int>( std::ceil( std::stod(m[1].str()) ) );
+        const int parsedMs = to_wait_ms( std::stod(m[1].str()) );
         if( parsedMs > 0 )
           waitMs = parsedMs;
       }else if( std::regex_search( msg, m, secRe ) )
       {
-        const int parsedMs = static_cast<int>( std::ceil( std::stod(m[1].str()) * 1000.0 ) );
+        const int parsedMs = to_wait_ms( std::stod(m[1].str()) * 1000.0 );
         if( parsedMs > 0 )
           waitMs = parsedMs;
       }
@@ -6186,9 +6254,6 @@ int rate_limit_wait_ms( const std::string &retryAfterHeader, const std::string &
   {
     // Non-JSON body, or an unparsable number; keep whatever we have.
   }
-
-  if( waitMs > sm_max_rate_limit_wait_ms )
-    waitMs = sm_max_rate_limit_wait_ms;
 
   return waitMs + 1500;
 }//rate_limit_wait_ms(...)
@@ -6318,11 +6383,8 @@ void LlmInterface::startNativeRequest( const std::string &endpoint,
       pos->second = kv.second;
   }
 
-  // The browser path caps a request at 300 s; keep that, and add an idle timeout so a connection
-  //  silently reaped by a proxy is noticed rather than waited out.  Both stay under the 600 s
+  // The default timeouts are kept: 300 s, as the browser path has, which is under the 600 s
   //  conversation watchdog, so a transport failure is reported as one.
-  req.idleTimeout = std::chrono::seconds( 120 );
-  req.totalTimeout = std::chrono::seconds( 300 );
 
   const LlmConfig::LlmApi &api = m_config->llmApi;
   req.proxyUrl = api.httpProxyUrl;
@@ -6391,16 +6453,30 @@ void LlmInterface::startNativeRequest( const std::string &endpoint,
     // One automatic retry on a transport failure, matching the browser path.  Deliberately not
     //  retried for a certificate or proxy-auth problem: those are configuration, not transience,
     //  and retrying only delays a message the user needs to see.
-    const bool worthRetrying = transportFailed
+    bool worthRetrying = transportFailed
         && (result.ec != NativeHttp::Error::TlsCertificateUntrusted)
         && (result.ec != NativeHttp::Error::ProxyAuthRequired)
         && (result.ec != NativeHttp::Error::OptionUnsupported)
         && (result.ec != NativeHttp::Error::BackendUnavailable)
         && (result.ec != NativeHttp::Error::ResponseTooLarge);
 
+    // Not every backend can tell that a chunked response is missing its end, so a successful one
+    //  that is not JSON is taken to be cut off by the connection dropping, and is also retried.
+    if( !transportFailed && (result.status >= 200) && (result.status < 300) && (attempt == 0) )
+    {
+      try
+      {
+        parseLenientJson( *body );
+      }catch( const std::exception & )
+      {
+        worthRetrying = true;
+      }
+    }//if( a successful first attempt )
+
     if( worthRetrying && (attempt == 0) )
     {
-      cerr << "LLM native request " << requestId << " failed (" << result.ec.message()
+      cerr << "LLM native request " << requestId << " failed ("
+           << (transportFailed ? result.ec.message() : std::string("the response is not complete JSON"))
            << "); retrying once" << endl;
       scheduleNativeRetry( endpoint, headers, requestStr, requestId, attempt + 1,
                           rateLimitRetry, sm_network_retry_delay_ms );
@@ -6433,6 +6509,7 @@ void LlmInterface::scheduleNativeRetry( const std::string &endpoint,
     if( m_pendingRequests.find(requestId) == m_pendingRequests.end() )
       return;
 
+    armWatchdog();  // as for any request sent; two that time out do not fit in one watchdog interval
     startNativeRequest( endpoint, headers, requestStr, requestId, attempt, rateLimitRetry );
   } );
   timer->setSingleShot( true );
@@ -6472,11 +6549,11 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
   const ActivityBatch batch( *this );
 
   std::shared_ptr<LlmInteraction> convo;
+  PendingRequest pendingRequest;
 
   try
   {
     // Find and remove the pending request
-    PendingRequest pendingRequest;
     if( m_pendingRequests.find(requestId) != m_pendingRequests.end() )
     {
       pendingRequest = std::move(m_pendingRequests[requestId]);
@@ -6543,7 +6620,8 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
                                 && responseJson["choices"][0].is_object()
                                 && responseJson["choices"][0].contains("error")
                                 && !responseJson["choices"][0]["error"].is_null();
-    if( (responseJson.contains("error") && !responseJson["error"].is_null()) || choiceHasError )
+    const bool hasError = (responseJson.contains("error") && !responseJson["error"].is_null());
+    if( hasError || choiceHasError )
     {
 #if( PERFORM_DEVELOPER_CHECKS && BUILD_AS_LOCAL_SERVER )
       const auto now = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
@@ -6580,9 +6658,11 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
       LlmInteractionError::ErrorType errorType = LlmInteractionError::ErrorType::Unknown;
       bool retryAttempted = false;
 
-      if( responseJson.contains("error") && responseJson["error"].is_object() )
+      const json &errorObj = hasError ? responseJson["error"] : responseJson["choices"][0]["error"];
+      string errorMsg = "LLM API Error: " + errorObj.dump(2);
+
+      if( errorObj.is_object() )
       {
-        const json &errorObj = responseJson["error"];
         /* Example `errorObj`:
          {
            "code": 401,
@@ -6596,11 +6676,11 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
            && ((errorObj["code"].is_number() && errorObj["code"] == 401)
                || (errorObj["code"].is_string() && errorObj["code"] == "401")) )
         {
-
           string msg = "Response code 401 (Unauthorized).";
-          if( errorObj["message"] && errorObj["message"].is_string() )
+          if( errorObj.contains("message") && errorObj["message"].is_string() )
             msg += " Message: " + errorObj["message"].get<string>();
-          throw runtime_error( msg );
+          errorMsg = msg + "\n" + errorMsg;
+          errorType = LlmInteractionError::ErrorType::LlmApi;
         }
 
         // Check for error type field from JavaScript
@@ -6620,7 +6700,6 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
           retryAttempted = errorObj["retry_attempted"].get<bool>();
       }
 
-      string errorMsg = "LLM API Error: " + responseJson["error"].dump(2);
       cerr << errorMsg << endl;
       if( m_debug_stream )
         (*m_debug_stream) << errorMsg << endl;
@@ -6707,7 +6786,7 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
       {
         cerr << "Error extracting summary from LLM response: " << e.what() << endl;
       }
-      const string &summaryText = parsed.content;
+      const auto [summaryText, summaryThinking] = extractThinkingAndContent( parsed.content );
 
       // Count the compaction call's tokens/cost on its own (visible) conversation - before any turn
       //  is added, so the display picks them up.  But its prompt carried the whole pre-compaction
@@ -6727,7 +6806,7 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
           (*m_debug_stream) << "Applying summary (" << summaryText.size() << " chars)" << endl;
 
         // Add the summary response to the summarization conversation (visible in the widget)
-        m_history->addAssistantMessageWithThinking( summaryText, "", response, convo );
+        m_history->addAssistantMessageWithThinking( summaryText, summaryThinking, response, convo, parsed.cutOff );
 
         // Apply the summary to replace older conversations
         m_history->applySummary( summaryText );
@@ -6779,6 +6858,9 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
     if( m_history && convo )
       m_history->addErrorMessage( errorMsg, response, convo, LlmInteractionError::ErrorType::JsonParse );
 
+    if( pendingRequest.isSummarizationRequest )
+      flushSummarizationQueue();  // As for the errors above: send what was waiting on the summary
+
     const size_t terminalSignals = m_terminalSignalCount;
     handleSubAgentError( convo );
     emitResponseErrorIfDone( terminalSignals );
@@ -6792,6 +6874,9 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
 
     if( m_history && convo )
       m_history->addErrorMessage( errorMsg, response, convo, LlmInteractionError::ErrorType::Unknown );
+
+    if( pendingRequest.isSummarizationRequest )
+      flushSummarizationQueue();  // As for the errors above: send what was waiting on the summary
 
     const size_t terminalSignals = m_terminalSignalCount;
     handleSubAgentError( convo );

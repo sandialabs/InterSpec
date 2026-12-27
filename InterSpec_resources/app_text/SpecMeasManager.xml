@@ -11,6 +11,10 @@
   <message id="smm-tt-upload-file">Import spectrum from file</message>
 
   <message id="smm-err-zip">Error extracting file from zip</message>
+  <message id="smm-err-zip-limits">This ZIP file was not opened: {1}.
+    <br />
+    Uncompressed, each file in it can be at most {2} MB, and all of them together {3} MB.
+  </message>
   <message id="smm-zip-sel-file-no-name">
     Uploaded file is a ZIP file.
     <br />
@@ -33,7 +37,7 @@
   <message id="smm-failed-reading-nonspec-file">Failed to read non-spectrum file.</message>
   <message id="smm-not-spec-file">Not a spectrum file</message>
   <message id="smm-llm-config-invalid-title">Invalid LLM configuration file</message>
-  <message id="smm-llm-config-invalid-msg">This file looks like an LLM assistant configuration, but it could not be read. It may be malformed or from an incompatible version.</message>
+  <message id="smm-llm-config-invalid-msg">This file looks like an LLM assistant configuration, but it could not be read. It may be malformed or from an incompatible version.<br />{1}</message>
   <message id="smm-image-file">Image File Selected</message>
   <message id="smm-icd2">This looks to be an N42 ICD2 file that contains analysis results
     rather than raw spectra.
@@ -53,6 +57,8 @@
   </message>
   <message id="smm-unsupported-document">This file looks to be a document file, and not supported by InterSpec.</message>
   <message id="smm-invalid-peak-csv">Uploaded file looked like a Peak CSV file, but was invalid.</message>
+  <message id="smm-peak-csv-no-fore">This looks to be a Peak CSV file; please load a foreground spectrum before using it.</message>
+  <message id="smm-rel-act-no-fore">This looks to be a configuration for the <em>Isotopics by nuclides</em> tool; please load a foreground spectrum before using it.</message>
   <message id="smm-saved-drf-conf">
     Saved '{1}' for later use, and will be available in the
     "<em>Rel. Eff.</em>" portion of the "<em>Detector Response Function Select</em>" tool.
@@ -70,6 +76,7 @@
       unreadable or incompatible with the data
     </p>
   </message>
+  <message id="smm-CALp-invalid-cal"><p>Problem with calibration number {1} in the file: {2}</p></message>
   <message id="smm-CALp-contains-energy-cal">
     <p style="white-space: nowrap;">This file looks to contain an energy calibration.</p>
   </message>
@@ -154,6 +161,13 @@
   <message id="smm-err-parse-spec">
     <p>Sorry, I couldnt parse the file {1}:</p>
   <p>Error: <em>{2}</em></p>
+  <p>If you think this is a valid spectrum file, please send it to 
+  <a href="mailto:interspec@sandia.gov" target="_blank">interspec@sandia.gov</a>, and
+   we'll try to fix this issue.</p>
+  </message>
+  <message id="smm-err-parse-drf">
+    <p>Sorry, I couldn't parse the file {1}.</p>
+  <p>It looks like a detector efficiency file, but there is a problem with it: <em>{2}</em></p>
   <p>If you think this is a valid spectrum file, please send it to 
   <a href="mailto:interspec@sandia.gov" target="_blank">interspec@sandia.gov</a>, and
    we'll try to fix this issue.</p>

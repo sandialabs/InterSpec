@@ -68,7 +68,7 @@ public:
   void showDialog();
 
 private:
-  /** Called when the LlmInterface signals a finished conversation. */
+  /** Called when the LlmInterface signals a finished conversation, or one that ended with an error. */
   void handleConversationFinished();
 
   /** Show a dialog with the LLM response text and another question input. */

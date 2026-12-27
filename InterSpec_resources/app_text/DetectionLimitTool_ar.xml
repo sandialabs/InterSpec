@@ -66,6 +66,7 @@
   <message id="dlt-err-distance-invalid">المسافة غير صالحة</message>
   <message id="dlt-err-min-rel-intensity">الحد الأدنى للشدة النسبية للعرض غير صالح.</message>
   <message id="dlt-err-shielding">خطأ في حساب تأثيرات التدريع</message>
+  <message id="dlt-err-state-shielding">تعذّر استخدام التدريع الموجود في الحالة المحمّلة، لذا تُحسب الحدود بدون أي تدريع: {1}</message>
   <message id="dlt-err-gamma-yields">خطأ في عوائد جاما - جميع الشدات صفر.</message>
   <message id="dlt-err-no-peaks-selected">لا توجد ذروات محددة</message>
   <message id="dlt-err-calculating-chi2">خطأ في حساب Chi2: {1}</message>

@@ -1103,6 +1103,7 @@ public:
         if( color.isDefault() && theme )
           color = theme->defaultPeakLine;
         
+        color = ColorTheme::withRgb( color );
         color.setRgb( color.red(), color.green(), color.blue(), 50 );
         new_peak->setLineColor( color );
       }//if( peak_index != i )
@@ -2501,6 +2502,8 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
     updated_peaks->insert( end(*updated_peaks), begin(replacement_peaks), end(replacement_peaks) );
     std::sort( begin(*updated_peaks), end(*updated_peaks), &PeakDef::lessThanByMeanShrdPtr );
     
+    // `InterSpec::searchForSinglePeak(...)` adds the undo step, for this and for the new peak below
+    UndoRedoManager::BlockUndoRedoInserts undo_blocker;
     interspec->setPeaks( spec_type, updated_peaks );
   }else
   {
@@ -4827,15 +4830,6 @@ void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &m
     }//if( !peak )
     
     
-    if( peak->type() == PeakDef::DefintionType::DataDefined )
-    {
-      PeakDef newpeak = *peak;
-      newpeak.continuum()->setType(type);
-      model->updatePeak( peak, newpeak );
-      return;
-    }//if( peak->type() == PeakDef::DefintionType::DataDefined )
-    
-    
     const shared_ptr<const PeakContinuum> oldContinuum = peak->continuum();
     assert( oldContinuum );
     if( oldContinuum->type() == type )
@@ -4882,6 +4876,19 @@ void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &m
       assert( 0 );
       throw std::runtime_error( "Somehow no input/starting peaks???" );
     }
+    
+    if( peak->type() == PeakDef::DefintionType::DataDefined )
+    {
+      // A region peak is not fit: only the continuum of its ROI, and its area, change; as in `PeakModel::setData(...)`
+      vector<PeakDef> newPeaks;
+      for( const auto &p : newCandidatePeaks )
+      {
+        newPeaks.push_back( *p );
+        newPeaks.back().setAreaFromData( data );
+      }
+      model->updatePeaks( oldPeaksInRoi, newPeaks );
+      return;
+    }//if( peak->type() == PeakDef::DefintionType::DataDefined )
     
     if( newCandidatePeaks.size() > 1 )
     {
@@ -5233,12 +5240,55 @@ void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
 }//change_skew_type_from_right_click(...)
   
 
+namespace
+{
+/** Makes the continuum of `peak` a line through the data on either side of its ROI.
+
+ The peak may be from another spectrum, or program, so only the part of its ROI that is in the range of `data`
+ is kept.  Returns false, without changing the peak, if its mean, or all of its ROI, is outside of this range.
+ */
+bool estimate_linear_continuum( PeakDef &peak, const shared_ptr<const SpecUtils::Measurement> &data )
+{
+  const double min_energy = data->gamma_energy_min(), max_energy = data->gamma_energy_max();
+  const double roi_lower = std::max( peak.lowerX(), min_energy );
+  const double roi_upper = std::min( peak.upperX(), max_energy );
+  if( !(peak.mean() > min_energy) || !(peak.mean() < max_energy) || !(roi_lower < roi_upper) )
+    return false;
+  
+  // The mean of a peak can be outside of its ROI
+  const double mean_in_roi = std::min( std::max( peak.mean(), roi_lower ), roi_upper );
+  peak.continuum()->calc_linear_continuum_eqn( data, mean_in_roi, roi_lower, roi_upper, 2, 2 );
+  
+  return true;
+}//estimate_linear_continuum(...)
+
+
+/** Tells the user that peaks from a file, or the previous spectrum, could not be fit; can be called from any thread. */
+void post_template_fit_error( const string &sessionid, const string &error )
+{
+  cerr << "Failed to fit template peaks: " << error << endl;
+  
+  WServer::instance()->post( sessionid, [error](){
+    InterSpec * const interspec = InterSpec::instance();
+    if( !interspec )
+      return;
+    
+    interspec->useMessageResourceBundle( "PeakSearchGuiUtils" );
+    passMessage( WString::tr("psgu-err-fitting-template-peaks").arg( error ), WarningWidget::WarningMsgHigh );
+    wApp->triggerUpdate();
+  } );
+}//post_template_fit_error(...)
+}//namespace
+
+
+// The `try` is around the whole function, as it runs in a background thread, where an exception ends the program.
 void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
                          std::vector<PeakDef> input_peaks,
                          std::vector<PeakDef> orig_peaks,
                          const PeakTemplateFitSrc fitsrc,
                          shared_ptr<const PeakFitDetPrefs> fitPrefs,
                          const string sessionid )
+try
 {
   if( !data )
   {
@@ -5260,14 +5310,16 @@ void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
   {
     if( !peak.gausPeak() )
     {
-      auto externalcont = peak.continuum()->externalContinuum();
-      
-      //Update peak area for new data.  I dont think anything else needs updating
-      //  (but not 100% sure ATM)
-      double peak_area = data->gamma_integral( peak.lowerX(), peak.upperX() );
-      if( externalcont )
-        peak_area -= externalcont->gamma_integral( peak.lowerX(), peak.upperX() );
-      peak.setPeakArea( peak_area );
+      // The continuum of a peak from the previous spectrum has to be estimated for this one; the one from a CSV was read for
+      //  this spectrum already (see `PeakModel::csv_to_candidate_fit_peaks(...)`).
+      const PeakContinuum::OffsetType type = peak.continuum()->type();
+      if( (fitsrc == PeakTemplateFitSrc::PreviousSpectrum) && peak.continuum()->isPolynomial() )
+      {
+        if( !estimate_linear_continuum( peak, data ) )
+          continue;
+        peak.continuum()->setType( type );
+      }
+      peak.setAreaFromData( data );
       
       data_def_peaks.push_back( peak );
       continue;
@@ -5283,10 +5335,13 @@ void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
       continue;
     
     const PeakContinuum::OffsetType type = peak.continuum()->type();
-    peak.continuum()->calc_linear_continuum_eqn( data, centroid, peak.lowerX(), peak.upperX(), 2, 2 );
+    if( !estimate_linear_continuum( peak, data ) )
+      continue;
     
-    const double lowerx = std::max( peak.lowerX(), peak.mean() - 3*peak.sigma() );
-    const double upperx = std::min( peak.upperX(), peak.mean() + 3*peak.sigma() );
+    // The mean of a peak can be outside of its ROI
+    const double mean_in_roi = std::min( std::max( centroid, peak.lowerX() ), peak.upperX() );
+    const double lowerx = std::max( peak.lowerX(), mean_in_roi - 3*peak.sigma() );
+    const double upperx = std::min( peak.upperX(), mean_in_roi + 3*peak.sigma() );
     const double dataarea = data->gamma_integral( lowerx, upperx );
 
     assert( peak.continuum()->type() == PeakContinuum::Linear );
@@ -5358,6 +5413,9 @@ void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
 
     wApp->triggerUpdate();
   } );
+}catch( std::exception &e )
+{
+  post_template_fit_error( sessionid, e.what() );
 }//fit_template_peaks( ... )
   
 
@@ -5367,6 +5425,7 @@ void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement>
                                   shared_ptr<const PeakFitDetPrefs> fitPrefs,
                                   shared_ptr<const DetectorPeakResponse> drf,
                                   const std::string sessionid )
+try
 {
   //cout << "prepare_and_add_gadras_peaks:" << endl;
   //for( const auto &p : gadras_peaks )
@@ -5413,7 +5472,8 @@ void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement>
       continue;
     
     peak.continuum()->setType( PeakContinuum::Linear );
-    peak.continuum()->calc_linear_continuum_eqn( data, centroid, peak.lowerX(), peak.upperX(), 2, 2 );
+    if( !estimate_linear_continuum( peak, data ) )
+      continue;
     
     peak.setFitFor( PeakDef::GaussAmplitude, false );
     peak.setFitFor( PeakDef::Mean, false );
@@ -5525,6 +5585,9 @@ void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement>
     
     wApp->triggerUpdate();
   } );
+}catch( std::exception &e )
+{
+  post_template_fit_error( sessionid, e.what() );
 }//void prepare_and_add_gadras_peaks(...)
 
 

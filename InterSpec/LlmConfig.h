@@ -534,8 +534,8 @@ public:
     struct AgentServer
     {
       size_t maxSessions = 8;
-      int sessionIdleTimeoutSeconds = 1800;
-      int sessionMaxLifetimeSeconds = 14400;
+      int sessionIdleTimeoutSeconds = 1800;   ///< Zero for no limit.
+      int sessionMaxLifetimeSeconds = 14400;  ///< Zero for no limit.
 
       /** Root that holds one `<YYYY-MM-DD>_<session>/{input,output,logs}` directory per session. */
       std::string exchangeDirectory = "/exchange";
@@ -590,6 +590,7 @@ public:
    Only a value that is entirely such a reference (ignoring surrounding whitespace) is resolved; any
    other value is returned unchanged, with `wasReference` set false.  NAME must start with
    "INTERSPEC_" (so a shared config file can not read unrelated secrets from the environment).
+   Whitespace around the value of the variable (e.g., a newline at its end) is not part of the result.
 
    @throws std::runtime_error if the reference names a disallowed variable, or the variable is unset
            and no default is given.

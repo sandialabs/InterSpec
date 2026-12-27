@@ -50,6 +50,7 @@
 #include "SpecUtils/ParseUtils.h"
 #include "SpecUtils/StringAlgo.h"
 
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/AuxWindow.h"
@@ -134,7 +135,7 @@ namespace
 
 
   /** Parses a latitude or longitude, either decimal ("35.1234") or degrees-minutes-seconds with
-   a N/S/E/W designator ("35 7' 24.24\" N").  Returns -999.9 on failure.
+   a N/S/E/W designator ("35 7' 24.24\" N", or "35-07-24.24 N").  Returns -999.9 on failure.
    */
   double coordVal( const Wt::WString &instr )
   {
@@ -146,16 +147,25 @@ namespace
 
     double answer = -999.9f;
 
+    // The "S" of "35.5degS" is South, but the "s" of "degs" and "degrees" is a plural; "DEGS" could be either
+    boost::algorithm::replace_all(input, L"egS", L"eg S");
+    boost::algorithm::replace_all(input, L"eeS", L"ee S");
+    const bool maybe_south = boost::algorithm::contains(input, L"DEGS");
+
     boost::algorithm::to_lower( input );
     boost::algorithm::replace_all(input, L"\x00B0", L" ");
     boost::algorithm::replace_all(input, L"'", L" ");
     boost::algorithm::replace_all(input, L"\"", L" ");
     boost::algorithm::replace_all(input, L"\t", L" ");
+    boost::algorithm::replace_all(input, L"degrees", L" ");  //plurals first, as an "s" that is left would be South
     boost::algorithm::replace_all(input, L"degree", L" ");
+    boost::algorithm::replace_all(input, L"degs.", L" ");
+    boost::algorithm::replace_all(input, L"degs", L" ");
     boost::algorithm::replace_all(input, L"deg.", L" ");
     boost::algorithm::replace_all(input, L"deg", L" ");
 
     double sign = 1.0f;
+    bool has_direction = false;
 
     //Go through and look for n s e w to determine sign
 #ifndef WT_NO_STD_WSTRING
@@ -171,28 +181,52 @@ namespace
       {
         input.erase( pos, 1 );
         sign = std::pow( -1.0, double(i) );
+        has_direction = true;
         break;
       }
     }//for( size_t i = 0; i < 4; ++i )
 
+    if( maybe_south && !has_direction )
+      return answer;
+
     //At this point, we should have nothing besides digits, spaces, decimals, and signs
     for( size_t i = 0; i < input.size(); ++i )
-      if( !isdigit(input[i]) && input[i]!=' ' && input[i]!= '.' && input[i]!= '-' )
+      if( (input[i] < '0' || input[i] > '9') && input[i]!=' ' && input[i]!= '.' && input[i]!= '-' )
         return answer;
 
     boost::algorithm::trim( input );
+
+    // "-106.62 W" would be a double negative, that is, East, which is not likely what was meant
+    if( (sign < 0.0) && !input.empty() && (input[0] == '-') )
+      return answer;
+
+    // A dash after a number separates the degrees, minutes, and seconds, e.g., "35-07-24"
+    for( size_t i = 1; i < input.size(); ++i )
+    {
+      if( (input[i] == '-') && (input[i-1] != ' ') && (input[i-1] != '-') )
+        input[i] = ' ';
+    }
+
     vector<std::wstring> fields;
     boost::algorithm::split( fields, input, boost::is_any_of( L" " ),
                             boost::token_compress_on );
 
     const size_t nfields = fields.size();
 
+    // Throws unless the whole field is a number
+    const auto to_number = []( const std::wstring &field ) -> double {
+      size_t nchars = 0;
+      const double value = std::stod( field, &nchars );
+      if( nchars != field.size() )
+        throw runtime_error( "Not a number" );
+      return value;
+    };
+
     if( nfields == 1 )
     {
       try
       {
-        answer = std::stod( fields[0] );
-        return sign * answer;
+        return sign * to_number( fields[0] );
       }catch(...){}
     }//if( nfields == 1 )
 
@@ -201,9 +235,11 @@ namespace
     {
       try
       {
-        const double deg = std::stod( fields[0] );
-        const double min = std::stod( fields[1] );
-        const double sec = std::stod( fields[2] );
+        const double deg = to_number( fields[0] );
+        const double min = to_number( fields[1] );
+        const double sec = to_number( fields[2] );
+        if( (min < 0.0) || (sec < 0.0) )
+          throw runtime_error( "Negative minutes or seconds" );
         // A negative degree value (e.g., "-35 7 24") applies to the whole value
         answer = std::fabs(deg) + (min/60.0) + (sec/3600.0);
         return (std::signbit(deg) ? -sign : sign) * answer;
@@ -268,7 +304,7 @@ namespace
     if( text.empty() )
       return SpecUtils::time_point_t{};
 
-    const SpecUtils::time_point_t answer = SpecUtils::time_from_string( text );
+    const SpecUtils::time_point_t answer = AppUtils::time_from_user_text( text );
     if( SpecUtils::is_special(answer) )
       throw runtime_error( WString::tr("sfs-err-time-format").arg(text).toUTF8() );
     return answer;

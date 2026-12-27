@@ -8,12 +8,27 @@ function()
   var urlIdFromName = function(name)
   {
     var str = name.toLowerCase();
-    if( str.indexOf('i-')===0 || str.indexOf('fore')>-1 || str.indexOf('item')>-1
-        || str.indexOf('ipc')>-1 || str.indexOf('unk')>-1 || str.indexOf('inter')>-1 || str.indexOf('ioi')>-1  )
+
+    // Prefixes, and words that say what the file is, come before the hints below, which may be part of another word
+    //  (e.g., the "inter" of "Interceptor" and "winter").  "backpack", "backscatter", and "unknown" do not count as
+    //  such words, nor do nuclides, such as "I-131" and "K-40", as a prefix.  Of the words, only "fore" comes before the
+    //  prefixes "b-" and "k-" (e.g., "B-DetForeground.n42"), but not the one in "before", "foreign", "forensic", or "forest".
+    const prefix = /^(b-|i-(?!1[23][0-9](?![0-9]))|k-(?!4[0-9](?![0-9])))/.test(str) ? str[0] : '';
+    if( prefix === 'i' || (prefix ? /([^e]|[^b]e|[a-z]be)fore(?!ign|nsic|sts?(?![a-z]))/ : /fore/).test(str) )
       return 'ForegroundUpUrl';
-    if( str.indexOf('b-') === 0 || str.indexOf('back')>-1 || str.indexOf('bkg')>-1 || str.indexOf('bgd')>-1 || str.indexOf('bg')>-1 )
+    if( prefix === 'b' || (!prefix && /back(?!pack|scatter)|bkg|bgd|(^|[^a-z])bg(?![a-z])/.test(str)) )
       return 'BackgroundUpUrl';
-    if( str.indexOf('k-') === 0  || str.indexOf('kwn') > -1  || str.indexOf('known')>-1 || str.indexOf('cal')>-1 || str.indexOf('check')>-1 )
+    if( /^k-(?!40(?![0-9]))|kwn|(^|[^n])known/.test(str) )
+      return 'SecondUpUrl';
+
+    // "I-131.n42" can also be item 131
+    if( str.indexOf('item')>-1 || str.indexOf('ipc')>-1 || str.indexOf('unk')>-1
+        || str.indexOf('inter')>-1 || str.indexOf('ioi')>-1
+        || (str.indexOf('i-') === 0 && !/[^a-z](cal|check)/.test(str)) )
+      return 'ForegroundUpUrl';
+    if( str.indexOf('back')>-1 || str.indexOf('bg')>-1 )
+      return 'BackgroundUpUrl';
+    if( str.indexOf('k-') === 0 || str.indexOf('cal')>-1 || str.indexOf('check')>-1 )
       return 'SecondUpUrl';
     return null;
   };
@@ -141,7 +156,7 @@ function()
         window._IS.UploadCoverTimer = coverTimer;
       };
       
-      function errfcn(){
+      function errfcn( xhr ){
         removeUploading();
         alert( "Error uploading file:" + "\n\t" + xhr.statusText + "\n\tResponse code " + xhr.status + "\n\t" + xhr.responseText );
       }
@@ -178,10 +193,8 @@ function()
           }else{
             const fns = window._IS.dragOverFilePaths;
             if( fns && Array.isArray(fns.filenames) && fns.time && (Math.abs(fns.time - (new Date())) < 30000) ){
-              const filename_uri = encodeURIComponent(file.name);
-              
               for( let i = 0; i < fns.filenames.length; ++i ) {
-                if( encodeURIComponent(fns.filenames[i]).endsWith(filename_uri) ){
+                if( fns.filenames[i].endsWith('/' + file.name) ){
                   fspath = fns.filenames[i];
                   //remove this filename from the array, incase there are multiple files with same leaf-name, but diff paths
                   fns.filenames.splice(i,1);
@@ -190,7 +203,7 @@ function()
                   if( fns.filenames.length === 0 )
                     window._IS.dragOverFilePaths = null;
                   break;
-                }//if( native fn ends with browsers fn )
+                }//if( leaf-name of native fn is browsers fn )
               }//for( loop over fns.filenames.length )
             }//if( we have 'dragOverFilePaths' object, and its valid )
           }//if( we have `file.path` available ) else if( we have 'dragOverFilePaths' avaiable )
@@ -231,11 +244,11 @@ function()
           }//if( have full path on Electron or macOS build )
         }
         
-        xhr.onerror = errfcn;
+        xhr.onerror = function(){ errfcn( xhr ); };
         xhr.onload = function(){
           //console.log( 'xhr.readyState=' + xhr.readyState + ', xhr.status=' + xhr.status );
           if( (xhr.readyState === 4) && (xhr.status !== 200) )
-            errfcn();
+            errfcn( xhr );
             
           if( xhr.readyState === 4 )
             uploadNextFile();

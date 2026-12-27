@@ -21,6 +21,7 @@
 
 #include <Wt/Utils.h>
 #include <Wt/WDialog.h>
+#include <Wt/WLocale.h>
 #include <Wt/WTextArea.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WPushButton.h>
@@ -42,6 +43,7 @@
 
 
 
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/EnergyCal.h"
 #include "InterSpec/EnergyCalTool.h"
 #include "InterSpec/PeakModel.h"
@@ -126,6 +128,157 @@ json compact_rate( const double value )
     return static_cast<int64_t>( rounded );  // "3", rather than "3.0"
   return rounded;
 }//compact_rate(...)
+
+
+void check_fields( const json &obj, const vector<const char *> &allowed, const string &what )
+{
+  if( !obj.is_object() )
+    return;
+
+  for( json::const_iterator iter = obj.begin(); iter != obj.end(); ++iter )
+  {
+    const string &key = iter.key();
+    if( key.empty() || (key[0] == '_') || iter->is_null() )
+      continue;
+
+    const bool known = std::any_of( begin(allowed), end(allowed),
+                                    [&key]( const char * const name ){ return key == name; } );
+    if( known )
+      continue;
+
+    string all;
+    for( const char * const name : allowed )
+      all += (all.empty() ? "" : ", ") + string( name );
+    throw runtime_error( "'" + key + "' is not a field of " + what + "; its fields are: " + all + "." );
+  }//for( loop over the fields of obj )
+}//check_fields(...)
+
+
+json parse_json( const string &text, const bool allow_exceptions )
+{
+  const auto check_depth = []( const int depth, const json::parse_event_t event, json & ) -> bool {
+    if( (depth >= 100) && ((event == json::parse_event_t::object_start) || (event == json::parse_event_t::array_start)) )
+      throw json::parse_error::create( 101, size_t(0), "arrays and objects are nested too deeply", nullptr );
+    return true;
+  };
+
+  try
+  {
+    return json::parse( text, check_depth, allow_exceptions );
+  }catch( const json::parse_error & )
+  {
+    if( allow_exceptions )
+      throw;
+    return json( json::value_t::discarded );
+  }
+}//json parse_json( const string &text, const bool allow_exceptions )
+
+
+bool is_given( const json &parent, const string &name )
+{
+  if( !parent.contains(name) || parent[name].is_null() )
+    return false;
+
+  return !parent[name].is_string() || !SpecUtils::trim_copy( parent[name].get<string>() ).empty();
+}//bool is_given( const json &parent, const string &name )
+
+
+json get_object_array( const json &parent, const string &name )
+{
+  json answer = json::array();
+  if( !is_given( parent, name ) )
+    return answer;
+
+  json val = parent[name];
+  if( val.is_string() )
+    val = parse_json( val.get<string>(), false );
+
+  if( val.is_array() )
+    answer = std::move( val );
+  else
+    answer.push_back( std::move(val) );
+
+  for( const json &element : answer )
+  {
+    if( !element.is_object() )
+      throw runtime_error( "'" + name + "' must be a JSON object, or an array of them." );
+  }
+
+  return answer;
+}//json get_object_array( const json &parent, const string &name )
+
+
+std::optional<double> plain_number( const string &str )
+{
+  if( str.empty() || (str.find_first_not_of( "0123456789.eE+-" ) != string::npos) )
+    return std::nullopt;
+
+  try
+  {
+    size_t num_used = 0;
+    const double val = std::stod( str, &num_used );
+    if( num_used == str.size() )
+      return val;
+  }catch( std::exception & )
+  {
+    // Not a number, or too large to be one
+  }
+
+  return std::nullopt;
+}//std::optional<double> plain_number( const string &str )
+
+
+double parse_distance_string( const string &distance_str )
+{
+  const string trimmed = SpecUtils::trim_copy( distance_str );
+  const std::optional<double> number_cm = plain_number( trimmed );
+
+  try
+  {
+    const double distance = number_cm ? (*number_cm * PhysicalUnits::cm) : PhysicalUnits::stringToDistance( trimmed );
+    if( distance >= 0.0 )
+      return distance;
+  }catch( std::exception & )
+  {
+  }
+
+  throw runtime_error( "Could not use distance '" + distance_str + "': it must be a non-negative number, with units"
+                       " like '1.5 m' (without units, cm is assumed)." );
+}//parse_distance_string(...)
+
+
+std::optional<double> get_length( const json &parent, const string &name )
+{
+  if( !is_given( parent, name ) )
+    return std::nullopt;
+
+  const json &val = parent[name];
+  if( !val.is_string() && !val.is_number() )
+    throw runtime_error( "'" + name + "' must be a length with units, or a number of cm." );
+
+  return parse_distance_string( val.is_string() ? val.get<string>() : val.dump() );
+}//std::optional<double> get_length( const json &parent, const string &name )
+
+
+std::optional<double> number_from_text( const string &text )
+{
+  string number = SpecUtils::trim_copy( text );
+  double multiple = 1.0;
+
+  for( const string unit : { "keV", "MeV", "g/cm2", "g/cm^2", "g/cm\xC2\xB2", "seconds", "sec", "s" } )
+  {
+    if( !SpecUtils::iends_with( number, unit ) )
+      continue;
+
+    number = SpecUtils::trim_copy( number.substr( 0, number.size() - unit.size() ) );
+    if( unit == "MeV" )
+      multiple = 1000.0;
+    break;
+  }//for( loop over units )
+
+  const std::optional<double> value = plain_number( number );
+  return value ? std::optional<double>( *value * multiple ) : std::nullopt;
+}//number_from_text(...)
 }//namespace LlmTools
 
 
@@ -254,14 +407,12 @@ namespace {
 
     if( parent[key].is_string() )
     {
-      string strval = parent.at(key).get<string>();
-      double val;
-      if( !(stringstream(strval) >> val) )
-        throw runtime_error( "'" + name + "' parameter must be a number." );
-      return val;
+      const std::optional<double> val = LlmTools::number_from_text( parent.at(key).get<string>() );
+      if( val )
+        return *val;
     }//if( parent[key].is_string() )
 
-    throw runtime_error( "'" + name + "' parameter must be a number." );
+    throw runtime_error( "'" + name + "' parameter must be a number (received " + parent.at(key).dump() + ")." );
   }//double get_number( const json& parent, const string &name )
 
 
@@ -325,10 +476,10 @@ namespace {
     if( val.is_string() )
     {
       const string strval = val.get<string>();
-      double result;
-      if( !(stringstream(strval) >> result) )
+      const std::optional<double> result = LlmTools::number_from_text( strval );
+      if( !result )
         throw runtime_error( "Value must be a number (received '" + strval + "')." );
-      return result;
+      return *result;
     }//if( val.is_string() )
 
     throw runtime_error( "Value must be a number." );
@@ -351,6 +502,60 @@ namespace {
 
     return get_number( parent, key );
   }//double get_number( const json& parent, const string &name, const double default_value )
+
+
+  /** A whole number, like the maximum number of entries to return; one that is too large for an int gives the largest int. */
+  int get_count( const json &parent, const string &name, const int default_value )
+  {
+    const double val = std::round( get_number( parent, name, static_cast<double>(default_value) ) );
+    return static_cast<int>( std::max( static_cast<double>( std::numeric_limits<int>::min() ),
+                                       std::min( static_cast<double>( std::numeric_limits<int>::max() ), val ) ) );
+  }//int get_count( const json &parent, const string &name, const int default_value )
+
+
+  /** The energies, or times, between two fields; without a limit on the side of one that is not given, and empty if neither is. */
+  std::optional<pair<double,double>> get_range( const json &parent, const string &lower_name, const string &upper_name )
+  {
+    const bool has_lower = LlmTools::is_given( parent, find_case_insensitive_key( lower_name, parent ) );
+    const bool has_upper = LlmTools::is_given( parent, find_case_insensitive_key( upper_name, parent ) );
+    if( !has_lower && !has_upper )
+      return std::nullopt;
+
+    const double no_limit = std::numeric_limits<float>::max();
+    const double lower = has_lower ? get_number( parent, lower_name ) : -no_limit;
+    const double upper = has_upper ? get_number( parent, upper_name ) : no_limit;
+    if( !(lower < upper) )
+      throw runtime_error( "'" + upper_name + "' must be larger than '" + lower_name + "'." );
+
+    return make_pair( lower, upper );
+  }//std::optional<pair<double,double>> get_range( ... )
+
+
+  /** Returns an age given with units, like "20 years" or "5 half-lives", in PhysicalUnits; empty if it is not given.
+   Throws if half-lives are given, but `half_life` is not larger than zero.
+   */
+  std::optional<double> get_age( const json &parent, const string &name, const double half_life )
+  {
+    const string key = find_case_insensitive_key( name, parent );
+    if( !LlmTools::is_given( parent, key ) )
+      return std::nullopt;
+
+    double age = -1.0;
+    string reason = "it must be text with units, like '20 years', and not negative.";
+    try
+    {
+      if( parent[key].is_string() )
+        age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( parent[key].get<string>(), half_life );
+    }catch( const std::exception &e )
+    {
+      reason = e.what();
+    }
+
+    if( !(age >= 0.0) )
+      throw runtime_error( "Could not use the '" + name + "' of " + parent[key].dump() + ": " + reason );
+
+    return age;
+  }//std::optional<double> get_age( ... )
 
 
   /** Overload of get_boolean that returns a default value if the field is not present.
@@ -409,7 +614,7 @@ namespace {
     // Try to parse as JSON
     try
     {
-      json parsed = json::parse( str_value );
+      json parsed = LlmTools::parse_json( str_value );
       params[field_name] = std::move(parsed);
     }catch( const json::parse_error &e )
     {
@@ -419,6 +624,147 @@ namespace {
       cerr << endl;
     }
   }//void normalize_json_field( json& params, const string& field_name )
+
+
+  /** Returns an optional array, that some LLMs give as text; empty if it is not given, and throws if it is something else. */
+  std::optional<json> get_array( const json &params, const string &name )
+  {
+    if( !LlmTools::is_given( params, name ) )
+      return std::nullopt;
+
+    json value = params[name];
+    if( value.is_string() )
+      value = LlmTools::parse_json( value.get<string>(), false );
+    if( !value.is_array() )
+      throw runtime_error( "'" + name + "' must be an array (received " + params[name].dump() + ")." );
+
+    return value;
+  }//std::optional<json> get_array( const json &params, const string &name )
+
+
+  /** Returns the arguments a tool was called with, using the names in `names` (whatever the case they were given with), and without
+   the ones that are null, as LLMs give null for arguments they do not use (but for the two where null is a value: it removes the
+   attenuation from an isotopics configuration).
+
+   Throws if there is an argument that is not in `names`, as it would otherwise quietly not be used; except if it is an object that
+   only has arguments of the tool in it, as LLMs sometimes make up (e.g., `{"image_range": {"energy_range": {...}}}`).
+   */
+  json checked_arguments( const json &params, const vector<string> &names, const string &tool_name )
+  {
+    if( !params.is_object() )
+      return params;
+
+    // Returns the name in `names` for a name that was given; empty if there is none.
+    const auto known_name = [&names]( const string &given ) -> string {
+      const string trimmed = SpecUtils::trim_copy( given );
+      for( const string &name : names )
+      {
+        if( SpecUtils::iequals_ascii( name, trimmed ) )
+          return name;
+      }
+      return "";
+    };//known_name
+
+    json given = params;
+    for( const auto &item : params.items() )
+    {
+      const json &inside = item.value();
+      if( !inside.is_object() || inside.empty() || SpecUtils::starts_with( item.key(), "_" ) || !known_name( item.key() ).empty() )
+        continue;
+
+      bool has_arguments = true;
+      for( const auto &field : inside.items() )
+        has_arguments = has_arguments && !known_name( field.key() ).empty() && !given.contains( field.key() );
+
+      if( has_arguments )
+      {
+        given.erase( item.key() );
+        given.update( inside );
+      }
+    }//for( loop over arguments given )
+
+    json answer = json::object();
+    for( const auto &item : given.items() )
+    {
+      const string name = known_name( item.key() );
+      if( item.value().is_null() && (name != "self_attenuation") && (name != "external_attenuation") )
+        continue;
+
+      const bool rename = !name.empty() && !given.contains( name );
+      answer[rename ? name : item.key()] = item.value();
+    }//for( loop over arguments given )
+
+    vector<const char *> allowed;
+    for( const string &name : names )
+      allowed.push_back( name.c_str() );
+    LlmTools::check_fields( answer, allowed, tool_name );
+
+    return answer;
+  }//json checked_arguments(...)
+
+
+  /** Has a tool check the names of its arguments, see #checked_arguments, whether an LLM of ours or an MCP client calls it.
+   (The one tool with a streaming executor in the tools configuration, `drf_generate_mc_response`, does it itself for that executor.)
+   */
+  void check_argument_names( LlmTools::SharedTool &tool, const LlmConfig &config )
+  {
+    // Names that are understood besides the ones in the description of the tool.
+    static const map<string,vector<string>> s_other_names = {
+      { "add_analysis_peak", { "energies", "nuclide", "element", "xray", "x-ray", "reaction" } },
+      { "add_analysis_peaks_for_source", { "fitSrcPeaksOptions", "doNotAddPeaksToUserSession" } },
+      { "photopeak_detection_efficiency", { "IncludeAirAttenuation" } },
+      { "search_sources_by_energy", { "energy", "window" } },
+      { "set_workflow_state", { "new_state", "newState", "name" } }
+    };
+
+    vector<string> names;
+    const auto add_names = [&names]( const json &schema ){
+      if( schema.contains( "properties" ) )
+      {
+        for( const auto &property : schema["properties"].items() )
+          names.push_back( property.key() );
+      }
+    };//add_names
+
+    add_names( tool.parameters_schema );
+
+    // A tool without arguments has nothing to get wrong, and some clients always give an argument
+    if( names.empty() )
+      return;
+
+    const map<string,vector<string>>::const_iterator other_names = s_other_names.find( tool.name );
+    if( other_names != end(s_other_names) )
+      names.insert( end(names), begin(other_names->second), end(other_names->second) );
+
+    // These two take the same arguments, and only have different descriptions.
+    if( (tool.name == "edit_analysis_peak") || (tool.name == "set_peak_shape") )
+    {
+      for( const LlmConfig::ToolConfig &other : config.tools )
+      {
+        if( (other.name == "edit_analysis_peak") || (other.name == "set_peak_shape") )
+          add_names( other.parametersSchema );
+      }
+    }//if( a tool to edit a peak )
+
+    const string tool_name = tool.name;
+    if( tool.executor )
+    {
+      tool.executor = [names, tool_name, executor = tool.executor]( const json &params, InterSpec *interspec,
+                                                shared_ptr<LlmInteraction> convo, LlmConversationHistory *history ) -> json {
+        return executor( checked_arguments( params, names, tool_name ), interspec, convo, history );
+      };
+    }//if( tool.executor )
+
+    if( tool.asyncExecutor )
+    {
+      tool.asyncExecutor = [names, tool_name, executor = tool.asyncExecutor]( const json &params, InterSpec *interspec,
+                                                shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
+                                                LlmTools::SharedTool::AsyncCallback callback ) {
+        executor( checked_arguments( params, names, tool_name ), interspec, convo, history, std::move(callback) );
+      };
+    }//if( tool.asyncExecutor )
+  }//void check_argument_names( LlmTools::SharedTool &tool, const LlmConfig &config )
+
 
   void from_json(const json& j, AnalystChecks::DetectedPeaksOptions& p) {
     std::string specTypeStr = j.at("specType").get<std::string>();
@@ -1888,7 +2234,9 @@ namespace {
     int sampleNumber;
     double startTime;       // seconds since measurement start (cumulative real-time, matching D3TimeChart)
     double duration;        // real-time of this sample
+    double endTime;         // startTime + duration, except zero for a leading background, whose time before zero is shortened
     double gammaCounts;     // raw gamma counts for this sample (across all displayed detectors)
+    double normCounts;      // gamma counts in the normalization energy range, if there is one
     double gammaLiveTime;   // live-time for gamma
     double neutronCounts;   // raw neutron counts (NaN if no neutron)
     double neutronLiveTime; // neutron live-time
@@ -1910,15 +2258,13 @@ namespace {
 
    @param meas The SpecFile to build the map from.
    @param detectors The list of detector names to include.
-   @param energyMin If >= 0 and energyMax > 0, use gamma_integral instead of gamma_count_sum.
-   @param energyMax If > 0 and energyMin >= 0, use gamma_integral instead of gamma_count_sum.
-   @param normEnergyMin If >= 0 and normEnergyMax > 0, store the ratio of counts/normCounts.
-   @param normEnergyMax If > 0 and normEnergyMin >= 0, store the ratio of counts/normCounts.
+   @param energyRange If given, the energies to count gammas in; otherwise all of them are.
+   @param normRange If given, the energies to sum SampleTimeInfo::normCounts over.
    */
   vector<SampleTimeInfo> buildSampleTimeMap( const shared_ptr<const SpecMeas> &meas,
                                              const vector<string> &detectors,
-                                             const double energyMin, const double energyMax,
-                                             const double normEnergyMin, const double normEnergyMax )
+                                             const std::optional<pair<double,double>> &energyRange = std::nullopt,
+                                             const std::optional<pair<double,double>> &normRange = std::nullopt )
   {
     if( !meas )
       throw runtime_error( "No measurement available." );
@@ -1926,9 +2272,6 @@ namespace {
     const set<int> &allSamples = meas->sample_numbers();
     if( allSamples.empty() )
       throw runtime_error( "Measurement has no samples." );
-
-    const bool useEnergyFilter = (energyMin >= 0.0) && (energyMax > 0.0) && (energyMax > energyMin);
-    const bool useNormFilter = (normEnergyMin >= 0.0) && (normEnergyMax > 0.0) && (normEnergyMax > normEnergyMin);
 
     // First pass: gather real-times and source types to compute mean foreground interval
     // (matching D3TimeChart.js getMeanIntervalTime)
@@ -1998,6 +2341,7 @@ namespace {
       SampleTimeInfo info;
       info.sampleNumber = sampleNum;
       info.gammaCounts = 0.0;
+      info.normCounts = 0.0;
       info.gammaLiveTime = 0.0;
       info.neutronCounts = 0.0;
       info.neutronLiveTime = 0.0;
@@ -2016,10 +2360,13 @@ namespace {
           continue;
 
         // Gamma counts
-        if( useEnergyFilter )
-          info.gammaCounts += m->gamma_integral( static_cast<float>( energyMin ), static_cast<float>( energyMax ) );
+        if( energyRange )
+          info.gammaCounts += m->gamma_integral( static_cast<float>( energyRange->first ), static_cast<float>( energyRange->second ) );
         else
           info.gammaCounts += m->gamma_count_sum();
+
+        if( normRange )
+          info.normCounts += m->gamma_integral( static_cast<float>( normRange->first ), static_cast<float>( normRange->second ) );
 
         if( m->live_time() > 0.0f )
           info.gammaLiveTime = std::max( info.gammaLiveTime, static_cast<double>( m->live_time() ) );
@@ -2043,27 +2390,11 @@ namespace {
         }
       }//for( detectors )
 
-      // Normalization: if normalization energy range is specified, compute the ratio
-      if( useNormFilter && useEnergyFilter )
-      {
-        double normCounts = 0.0;
-        for( const string &detName : detectors )
-        {
-          const shared_ptr<const SpecUtils::Measurement> m = meas->measurement( sampleNum, detName );
-          if( m )
-            normCounts += m->gamma_integral( static_cast<float>( normEnergyMin ), static_cast<float>( normEnergyMax ) );
-        }
-
-        if( normCounts > 0.0 )
-          info.gammaCounts = info.gammaCounts / normCounts;
-        else
-          info.gammaCounts = std::numeric_limits<double>::quiet_NaN();
-      }
-
       if( !info.hasNeutron )
         info.neutronCounts = std::numeric_limits<double>::quiet_NaN();
 
       // Compute start time, matching D3TimeChart.js getRealTimeIntervals()
+      bool is_lead_in = false;
       if( idx == 0 )
       {
         if( info.sourceType == SpecUtils::SourceType::Background )
@@ -2078,6 +2409,7 @@ namespace {
             const double leadTime = std::max( -info.duration,
                                                -meanFgInterval * static_cast<double>( sampleRealTimesAndTypes.size() ) * 0.12 );
             info.startTime = leadTime;
+            is_lead_in = true;
           }
         }
         else
@@ -2090,7 +2422,8 @@ namespace {
         info.startTime = currentTime;
       }
 
-      currentTime = info.startTime + info.duration;
+      info.endTime = is_lead_in ? 0.0 : (info.startTime + info.duration);
+      currentTime = info.endTime;
 
       result.push_back( info );
       idx += 1;
@@ -2101,7 +2434,9 @@ namespace {
 
 
   /** Convert a time range [startTime, endTime) to sample numbers.
-   A sample is included if its interval [startTime, startTime+duration) overlaps the query range.
+   A sample is included if its interval [startTime, endTime) overlaps the query range by more than 1 ms, or 1% of the
+   sample: sample times are sums of measured times, that we also round when giving them, so the edges of samples are not exactly
+   at the times we, or an analyst, call them.
    */
   set<int> timeRangeToSamples( const vector<SampleTimeInfo> &timeMap,
                                 const double queryStart, const double queryEnd )
@@ -2109,9 +2444,10 @@ namespace {
     set<int> samples;
     for( const SampleTimeInfo &info : timeMap )
     {
-      const double sampleEnd = info.startTime + info.duration;
+      const double length = info.endTime - info.startTime;
+      const double tolerance = std::min( std::max( 0.001, 0.01*length ), 0.25*std::min( length, queryEnd - queryStart ) );
       // Overlap test: sample interval overlaps [queryStart, queryEnd)
-      if( (info.startTime < queryEnd) && (sampleEnd > queryStart) )
+      if( (info.startTime < (queryEnd - tolerance)) && (info.endTime > (queryStart + tolerance)) )
         samples.insert( info.sampleNumber );
     }
     return samples;
@@ -2134,36 +2470,21 @@ namespace {
       if( part.empty() )
         continue;
 
-      // Find the dash separator; handle negative start values like "-3.5-0"
-      // Strategy: find the last '-' that is not at position 0
-      size_t dashPos = string::npos;
-      for( size_t i = part.size() - 1; i > 0; --i )
+      // The dash between the times is the one with a number on each side; the times can have one too, like in "-3.5--1" or "1e-3-5"
+      std::optional<double> startVal, endVal;
+      for( size_t pos = part.find( '-', 1 ); (pos != string::npos) && !(startVal && endVal); pos = part.find( '-', pos + 1 ) )
       {
-        if( part[i] == '-' )
-        {
-          dashPos = i;
-          break;
-        }
+        startVal = LlmTools::number_from_text( part.substr( 0, pos ) );
+        endVal = LlmTools::number_from_text( part.substr( pos + 1 ) );
       }
 
-      if( dashPos == string::npos )
-        throw runtime_error( "Invalid time range format: '" + part + "'. Expected 'start-end'." );
+      if( !startVal || !endVal )
+        throw runtime_error( "Invalid time range '" + part + "': it must be 'start-end', in seconds, like '5-7.5'." );
 
-      string startStr = part.substr( 0, dashPos );
-      string endStr = part.substr( dashPos + 1 );
-      SpecUtils::trim( startStr );
-      SpecUtils::trim( endStr );
-
-      double startVal = 0.0, endVal = 0.0;
-      if( !(stringstream( startStr ) >> startVal) )
-        throw runtime_error( "Invalid start time in range: '" + startStr + "'." );
-      if( !(stringstream( endStr ) >> endVal) )
-        throw runtime_error( "Invalid end time in range: '" + endStr + "'." );
-
-      if( endVal <= startVal )
+      if( *endVal <= *startVal )
         throw runtime_error( "End time must be greater than start time in range: '" + part + "'." );
 
-      ranges.push_back( {startVal, endVal} );
+      ranges.push_back( {*startVal, *endVal} );
     }//for( parts )
 
     return ranges;
@@ -2196,7 +2517,7 @@ namespace {
 
       if( isIncluded )
       {
-        const double sampleEnd = timeMap[i].startTime + timeMap[i].duration;
+        const double sampleEnd = timeMap[i].endTime;
 
         if( !inRun )
         {
@@ -2336,7 +2657,7 @@ static SharedTool::AsyncCallback save_chart_image_callback( const json &params, 
 
   string format = "png";
   const string format_key = find_case_insensitive_key( "format", params );
-  if( !format_key.empty() && params[format_key].is_string() )
+  if( params.contains( format_key ) && params[format_key].is_string() )
     format = params[format_key].get<string>();
   const bool is_png = (format != "jpeg");
 
@@ -2406,7 +2727,7 @@ static SharedTool::AsyncCallback save_chart_image_callback( const json &params, 
         if( !result_json->contains( "_image" ) || !(*result_json)["_image"].contains( "base64Data" ) )
           throw runtime_error( "No image was made, so nothing was saved." );
 
-        // In case 'format' was read differently by the tool (e.g., from a wrapper object).
+        // In case 'format' was read differently by the tool.
         const string mime = (*result_json)["_image"].value( "mimeType", string() );
         if( SpecUtils::icontains( mime, "png" ) != is_png )
           throw runtime_error( "The image made is '" + mime + "', which does not match the 'save_path'"
@@ -2430,6 +2751,55 @@ static SharedTool::AsyncCallback save_chart_image_callback( const json &params, 
   };
 }//save_chart_image_callback(...)
 #endif //#if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
+
+
+std::string decode_base64_param( const std::string &text )
+{
+  size_t pos = 0;
+  if( SpecUtils::istarts_with( text, "data:" ) )
+  {
+    const size_t comma = text.find( ',' );
+    if( (comma == string::npos) || !SpecUtils::iends_with( text.substr( 0, comma ), ";base64" ) )
+      throw runtime_error( "The data URL given as 'base64Data' is not base64 encoded." );
+    pos = comma + 1;
+  }
+
+  string base64;
+  base64.reserve( text.size() - pos + 3 );
+  size_t num_pad = 0;
+  for( ; pos < text.size(); ++pos )
+  {
+    char c = text[pos];
+    if( (c == ' ') || (c == '\n') || (c == '\r') || (c == '\t') )
+      continue;
+
+    if( c == '=' )
+    {
+      ++num_pad;
+      continue;
+    }
+
+    if( c == '-' )
+      c = '+';
+    else if( c == '_' )
+      c = '/';
+
+    const bool in_alphabet = ((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z'))
+                             || ((c >= '0') && (c <= '9')) || (c == '+') || (c == '/');
+    if( !in_alphabet || num_pad )
+      throw runtime_error( "'base64Data' is not base64 encoded: unexpected character at position "
+                           + std::to_string( pos + 1 ) + "." );
+    base64 += c;
+  }//for( ; pos < text.size(); ++pos )
+
+  // Four characters hold three bytes; the last group may have only two or three, before padding.
+  const size_t num_missing = (4 - (base64.size() % 4)) % 4;
+  if( base64.empty() || (num_missing == 3) || (num_pad && (num_pad != num_missing)) )
+    throw runtime_error( "'base64Data' is empty, or is missing characters." );
+  base64.append( num_missing, '=' );
+
+  return Wt::Utils::base64Decode( base64 );
+}//decode_base64_param(...)
 
 
 std::vector<LlmToolCall::ImageContent> images_from_mcp_param( const nlohmann::json &images,
@@ -2473,7 +2843,7 @@ std::vector<LlmToolCall::ImageContent> images_from_mcp_param( const nlohmann::js
       if( ((base64_in.size() / 4) * 3) > (max_bytes + 3) )
         throw runtime_error( "An image is larger than the " + std::to_string(max_bytes)
                              + " byte limit; please downsize it." );
-      bytes = Wt::Utils::base64Decode( base64_in );
+      bytes = decode_base64_param( base64_in );
     }else
     {
       throw runtime_error( "Each image needs a 'path' or 'base64Data'." );
@@ -3284,6 +3654,8 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
       tool.parameters_schema = LlmPromptTemplate::renderSchemaDescriptions( tool.parameters_schema,
                                                                             agentCtx( AgentType::MainAgent ) );
 
+      check_argument_names( tool, config );
+
       registerTool(tool);
     }catch( const std::exception &e )
     {
@@ -3943,9 +4315,7 @@ nlohmann::json ToolRegistry::executeGetPeaks( const nlohmann::json &params, Inte
     // Resolve the requested max (default 5, matching executeGetUnidentifiedDetectedPeaks).
     const string max_key = find_case_insensitive_key( "maxResults", params );
     const bool has_max = params.contains(max_key) && !params[max_key].is_null();
-    size_t requested_max = 5;
-    if( has_max )
-      requested_max = static_cast<size_t>( std::max( 1.0, std::round( get_number( params, max_key ) ) ) );
+    const size_t requested_max = static_cast<size_t>( std::max( 1, get_count( params, max_key, 5 ) ) );
 
     json legacy = json::object();
     // With energy bounds we must fetch a broad, amplitude-sorted set and filter to the
@@ -4063,15 +4433,10 @@ nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann
     throw std::runtime_error("No InterSpec session available.");
 
   // Parse max_results parameter (default: 5)
-  size_t max_results = 5;
-  if( params.contains("max_results") && !params["max_results"].is_null() )
-  {
-
-    const double max_val = get_number( params, "max_results" );
-    if( max_val < 1 )
-      throw std::runtime_error("max_results must be at least 1");
-    max_results = static_cast<size_t>( std::round(max_val) );
-  }
+  const int max_val = get_count( params, "max_results", 5 );
+  if( max_val < 1 )
+    throw std::runtime_error("max_results must be at least 1");
+  const size_t max_results = static_cast<size_t>( max_val );
 
   // Parse verbose parameter (default: false)
   const bool verbose = get_boolean( params, "verbose", false );
@@ -5702,82 +6067,28 @@ void ToolRegistry::executeGetSpectrumImageAsync( const nlohmann::json &params, I
 
   // We access the spectrum chart via InterSpec::captureSpectrumImage() since m_spectrum is private
 
-  // Parse parameters - use a flattened view that unwraps any spurious wrapper objects
-  //  (e.g., LLMs sometimes nest parameters inside an "image_range" wrapper)
-  json effectiveParams = params;
-  if( effectiveParams.is_object() )
-  {
-    const string er_key = find_case_insensitive_key( "energy_range", effectiveParams );
-    if( er_key.empty() )
-    {
-      // Look for a single object-valued key that might be a wrapper
-      for( auto it = effectiveParams.begin(); it != effectiveParams.end(); ++it )
-      {
-        if( it.value().is_object()
-            && !find_case_insensitive_key( "energy_range", it.value() ).empty() )
-        {
-          // Merge the wrapper's contents into effectiveParams (preserving top-level keys)
-          const json wrapper = it.value();
-          effectiveParams.erase( it );
-          for( auto wit = wrapper.begin(); wit != wrapper.end(); ++wit )
-          {
-            if( !effectiveParams.contains( wit.key() ) )
-              effectiveParams[wit.key()] = wit.value();
-          }
-          break;
-        }
-      }
-    }
-  }
-
+  // Parse parameters
   string format = "png";
-  int maxSize = 0;
+  const int maxSize = get_count( params, "max_size", 0 );
   std::optional<std::pair<double,double>> energyRange;
   std::optional<bool> yAxisLog;
   std::optional<bool> backgroundSubtract;
 
-  const string bg_sub_key = find_case_insensitive_key( "background_subtract", effectiveParams );
-  if( !bg_sub_key.empty() && effectiveParams.contains( bg_sub_key )
-      && effectiveParams.at( bg_sub_key ).is_boolean() )
-    backgroundSubtract = effectiveParams.at( bg_sub_key ).get<bool>();
+  if( LlmTools::is_given( params, find_case_insensitive_key( "background_subtract", params ) ) )
+    backgroundSubtract = get_boolean( params, "background_subtract" );
 
-  const string format_key = find_case_insensitive_key( "format", effectiveParams );
-  if( !format_key.empty() && effectiveParams.contains( format_key ) )
+  const string format_key = find_case_insensitive_key( "format", params );
+  if( params.contains( format_key ) )
   {
-    format = effectiveParams.at( format_key ).get<string>();
+    format = params.at( format_key ).get<string>();
     if( format != "png" && format != "jpeg" )
       throw runtime_error( "Invalid format '" + format + "'. Must be 'png' or 'jpeg'." );
   }
 
-  const string max_size_key = find_case_insensitive_key( "max_size", effectiveParams );
-  if( !max_size_key.empty() && effectiveParams.contains( max_size_key ) )
-    maxSize = effectiveParams.at( max_size_key ).get<int>();
-
-  const string energy_range_key = find_case_insensitive_key( "energy_range", effectiveParams );
-  if( !energy_range_key.empty() && effectiveParams.contains( energy_range_key ) )
+  const string y_axis_key = find_case_insensitive_key( "y_axis_scale", params );
+  if( params.contains( y_axis_key ) )
   {
-    const json &rangeObj = effectiveParams.at( energy_range_key );
-    const string min_key = find_case_insensitive_key( "min_keV", rangeObj );
-    const string max_key = find_case_insensitive_key( "max_keV", rangeObj );
-
-    double eMin = -1.0, eMax = -1.0;
-    if( !min_key.empty() && rangeObj.contains( min_key ) )
-      eMin = rangeObj.at( min_key ).get<double>();
-
-    if( !max_key.empty() && rangeObj.contains( max_key ) )
-      eMax = rangeObj.at( max_key ).get<double>();
-
-    if( (eMin >= 0.0) && (eMax > 0.0) && (eMax <= eMin) )
-      throw runtime_error( "energy_range max_keV must be greater than min_keV." );
-
-    if( (eMin >= 0.0) && (eMax > eMin) )
-      energyRange = std::make_pair( eMin, eMax );
-  }//if( energy_range specified )
-
-  const string y_axis_key = find_case_insensitive_key( "y_axis_scale", effectiveParams );
-  if( !y_axis_key.empty() && effectiveParams.contains( y_axis_key ) )
-  {
-    const string yval = effectiveParams.at( y_axis_key ).get<string>();
+    const string yval = params.at( y_axis_key ).get<string>();
     if( yval == "log" )
       yAxisLog = true;
     else if( yval == "linear" )
@@ -5786,7 +6097,7 @@ void ToolRegistry::executeGetSpectrumImageAsync( const nlohmann::json &params, I
       throw runtime_error( "Invalid y_axis_scale '" + yval + "'. Must be 'log' or 'linear'." );
   }//if( y_axis_scale specified )
 
-  // Get the current visible range for the description text
+  // Get the current visible range, for the description text, and for an end of the energy range that is not given
   double curMinE = 0, curMaxE = 0, curMinY = 0, curMaxY = 0;
   interspec->displayedSpectrumRange( curMinE, curMaxE, curMinY, curMaxY );
   if( curMaxE <= curMinE )
@@ -5800,6 +6111,32 @@ void ToolRegistry::executeGetSpectrumImageAsync( const nlohmann::json &params, I
       curMaxE = fore->gamma_energy_max();
     }
   }//if( no displayed range )
+
+  const string energy_range_key = find_case_insensitive_key( "energy_range", params );
+  if( LlmTools::is_given( params, energy_range_key ) )
+  {
+    json rangeObj = params.at( energy_range_key );
+    if( rangeObj.is_string() )
+      rangeObj = parse_json( rangeObj.get<string>(), false );
+    if( !rangeObj.is_object() )
+      throw runtime_error( "'energy_range' must be an object with 'min_keV' and/or 'max_keV'." );
+
+    rangeObj = checked_arguments( rangeObj, { "min_keV", "max_keV" }, "energy_range" );
+    if( !rangeObj.empty() )
+    {
+      energyRange = std::make_pair( std::max( 0.0, get_number( rangeObj, "min_keV", curMinE ) ),
+                                    get_number( rangeObj, "max_keV", curMaxE ) );
+      if( energyRange->second <= energyRange->first )
+      {
+        char msg[256];
+        snprintf( msg, sizeof(msg), "energy_range max_keV must be greater than min_keV, but they are %.1f and %.1f keV (%.1f to"
+                  " %.1f keV is displayed, and used for the one that is not given).",
+                  energyRange->second, energyRange->first, curMinE, curMaxE );
+        throw runtime_error( msg );
+      }
+    }//if( !rangeObj.empty() )
+  }//if( energy_range specified )
+
   const double descMinE = energyRange ? energyRange->first : curMinE;
   const double descMaxE = energyRange ? energyRange->second : curMaxE;
 
@@ -5856,33 +6193,22 @@ nlohmann::json ToolRegistry::executeGetTimeHistoryCountRates( const nlohmann::js
   if( detectors.empty() )
     throw runtime_error( "No detectors selected for display." );
 
-  // Parse optional energy filter (parameter names match XML schema: energyMin, energyMax)
-  const double energyMin = get_number( params, "energyMin", -1.0 );
-  const double energyMax = get_number( params, "energyMax", -1.0 );
-
-  // Parse optional normalization energy range
-  const double normEnergyMin = get_number( params, "normEnergyMin", -1.0 );
-  const double normEnergyMax = get_number( params, "normEnergyMax", -1.0 );
-
-  // Parse optional time range (startTime/endTime from XML schema)
-  const double startTime = get_number( params, "startTime", -1.0 );
-  const double endTime = get_number( params, "endTime", -1.0 );
+  // Parse optional energy filter, normalization energy range, and time range (times may be negative, as a leading background
+  //  sample is before zero)
+  const std::optional<pair<double,double>> energyRange = get_range( params, "energyMin", "energyMax" );
+  const std::optional<pair<double,double>> normRange = get_range( params, "normEnergyMin", "normEnergyMax" );
+  const std::optional<pair<double,double>> timeRange = get_range( params, "startTime", "endTime" );
 
   // Parse optional maxEntries
-  int maxEntries = static_cast<int>( get_number( params, "maxEntries", 50 ) );
+  const int maxEntries = get_count( params, "maxEntries", 50 );
 
   // Build the full sample time map
-  vector<SampleTimeInfo> timeMap = buildSampleTimeMap( meas, detectors,
-                                                       energyMin, energyMax,
-                                                       normEnergyMin, normEnergyMax );
+  vector<SampleTimeInfo> timeMap = buildSampleTimeMap( meas, detectors, energyRange, normRange );
 
   // Filter by time range if startTime/endTime specified
-  if( (startTime >= 0.0) || (endTime >= 0.0) )
+  if( timeRange )
   {
-    const double filterStart = (startTime >= 0.0) ? startTime : -std::numeric_limits<double>::max();
-    const double filterEnd = (endTime >= 0.0) ? endTime : std::numeric_limits<double>::max();
-
-    const set<int> includedSamples = timeRangeToSamples( timeMap, filterStart, filterEnd );
+    const set<int> includedSamples = timeRangeToSamples( timeMap, timeRange->first, timeRange->second );
 
     vector<SampleTimeInfo> filtered;
     filtered.reserve( includedSamples.size() );
@@ -5911,22 +6237,47 @@ nlohmann::json ToolRegistry::executeGetTimeHistoryCountRates( const nlohmann::js
       binned.sampleNumber = timeMap[i].sampleNumber;
       binned.startTime = timeMap[i].startTime;
       binned.duration = 0.0;
+      binned.endTime = timeMap[end - 1].endTime;
       binned.gammaCounts = 0.0;
+      binned.normCounts = 0.0;
       binned.gammaLiveTime = 0.0;
       binned.neutronCounts = 0.0;
       binned.neutronLiveTime = 0.0;
       binned.hasNeutron = false;
       binned.sourceType = timeMap[i].sourceType;
       binned.occupancy = timeMap[i].occupancy;
-      binned.latitude = timeMap[i].latitude;
-      binned.longitude = timeMap[i].longitude;
-      binned.hasGps = timeMap[i].hasGps;
+      binned.latitude = 0.0;
+      binned.longitude = 0.0;
+      binned.hasGps = false;
+
+      size_t numGps = 0;
+      double firstLongitude = 0.0;
 
       for( size_t j = i; j < end; ++j )
       {
         binned.duration += timeMap[j].duration;
         binned.gammaCounts += timeMap[j].gammaCounts;
+        binned.normCounts += timeMap[j].normCounts;
         binned.gammaLiveTime += timeMap[j].gammaLiveTime;
+
+        // The row is foreground if any of its samples are, and only background if all of them are
+        if( timeMap[j].sourceType != binned.sourceType )
+        {
+          const bool foreground = (timeMap[j].sourceType == SpecUtils::SourceType::Foreground)
+                                  || (binned.sourceType == SpecUtils::SourceType::Foreground);
+          binned.sourceType = foreground ? SpecUtils::SourceType::Foreground : SpecUtils::SourceType::Unknown;
+        }
+
+        if( timeMap[j].hasGps )
+        {
+          // Average the position; the longitude relative to the first one, as it jumps by 360 degrees at the date line
+          if( !numGps )
+            firstLongitude = timeMap[j].longitude;
+          numGps += 1;
+          binned.latitude += (timeMap[j].latitude - binned.latitude) / numGps;
+          binned.longitude += (std::remainder( timeMap[j].longitude - firstLongitude, 360.0 ) - binned.longitude) / numGps;
+        }
+
         if( timeMap[j].hasNeutron )
         {
           binned.hasNeutron = true;
@@ -5937,6 +6288,9 @@ nlohmann::json ToolRegistry::executeGetTimeHistoryCountRates( const nlohmann::js
 
       if( !binned.hasNeutron )
         binned.neutronCounts = std::numeric_limits<double>::quiet_NaN();
+
+      binned.hasGps = (numGps > 0);
+      binned.longitude = std::remainder( firstLongitude + binned.longitude, 360.0 );
 
       reduced.push_back( binned );
     }//for( i step binSize )
@@ -5981,9 +6335,12 @@ nlohmann::json ToolRegistry::executeGetTimeHistoryCountRates( const nlohmann::js
     row.push_back( rount_to_hundredth( info.startTime ) );
     row.push_back( rount_to_hundredth( info.duration ) );
 
-    // Compute and round gamma CPS
+    // Compute and round gamma CPS; or its ratio to the CPS in the normalization range, which is the ratio of the counts
     const double glt = (info.gammaLiveTime > 0.0) ? info.gammaLiveTime : info.duration;
-    row.push_back( (glt > 0.0) ? LlmTools::compact_rate( info.gammaCounts / glt ) : json( 0 ) );
+    if( normRange )
+      row.push_back( (info.normCounts > 0.0) ? LlmTools::compact_rate( info.gammaCounts / info.normCounts ) : json( nullptr ) );
+    else
+      row.push_back( (glt > 0.0) ? LlmTools::compact_rate( info.gammaCounts / glt ) : json( 0 ) );
 
     // Include neutron CPS only if any sample has neutrons
     if( anyNeutron )
@@ -6039,98 +6396,73 @@ nlohmann::json ToolRegistry::executeSetDisplayedTimeRanges( const nlohmann::json
     throw runtime_error( "No detectors selected for display." );
 
   // Build time map from the foreground measurement
-  const vector<SampleTimeInfo> timeMap = buildSampleTimeMap( fgMeas, detectors,
-                                                              -1.0, -1.0, -1.0, -1.0 );
+  const vector<SampleTimeInfo> timeMap = buildSampleTimeMap( fgMeas, detectors );
 
-  json result;
+  // The samples asked for of a type; an empty set to clear it, and not set if the type was not given
+  const auto requested_samples = [&params, &timeMap]( const string &name ) -> std::optional<set<int>> {
+    const string key = find_case_insensitive_key( name, params );
+    if( !params.contains( key ) || params[key].is_null() )
+      return std::nullopt;
 
-  // Parse foreground time ranges
-  const string fg_key = find_case_insensitive_key( "foreground", params );
-  if( params.contains( fg_key ) && params[fg_key].is_string() && !params[fg_key].get<string>().empty() )
-  {
-    const string fgRangeStr = params[fg_key].get<string>();
-    const vector<pair<double, double>> fgRanges = parseTimeRanges( fgRangeStr );
+    if( !params[key].is_string() )
+      throw runtime_error( "'" + name + "' must be text with time ranges, like \"0-1.2,5-7\"." );
 
-    set<int> fgSamples;
-    for( const pair<double, double> &range : fgRanges )
+    const string rangeStr = SpecUtils::trim_copy( params[key].get<string>() );
+    const bool is_foreground = (name == "foreground");  // which can not be cleared
+    if( rangeStr.empty() && is_foreground )
+      return std::nullopt;
+
+    set<int> samples;
+    if( rangeStr.empty() || ((rangeStr == "clear") && !is_foreground) )
+      return samples;
+
+    for( const pair<double, double> &range : parseTimeRanges( rangeStr ) )
     {
       const set<int> rangeSamples = timeRangeToSamples( timeMap, range.first, range.second );
-      fgSamples.insert( rangeSamples.begin(), rangeSamples.end() );
+      samples.insert( rangeSamples.begin(), rangeSamples.end() );
     }
 
-    if( fgSamples.empty() )
-      throw runtime_error( "No samples found in the specified foreground time range(s): " + fgRangeStr );
+    if( samples.empty() )
+      throw runtime_error( "No samples found in the specified " + name + " time range(s): " + rangeStr );
 
-    interspec->changeDisplayedSampleNums( fgSamples, SpecUtils::SpectrumType::Foreground );
-    result["foreground"] = samplesToTimeRanges( fgSamples, timeMap );
-    result["foregroundNumSamples"] = static_cast<int>( fgSamples.size() );
-  }//if( foreground_time_ranges )
+    return samples;
+  };//requested_samples
 
-  // Parse background time ranges
-  const string bg_key = find_case_insensitive_key( "background", params );
-  if( params.contains( bg_key ) && params[bg_key].is_string() )
+  // Understand everything asked for, before changing anything
+  const std::optional<set<int>> fgSamples = requested_samples( "foreground" );
+  const std::optional<set<int>> bgSamples = requested_samples( "background" );
+  const std::optional<set<int>> secSamples = requested_samples( "secondary" );
+  if( !fgSamples && !bgSamples && !secSamples )
+    throw runtime_error( "At least one of 'foreground', 'background', or 'secondary' must be given." );
+
+  json result;
+  if( fgSamples )
   {
-    const string bgRangeStr = params[bg_key].get<string>();
+    interspec->changeDisplayedSampleNums( *fgSamples, SpecUtils::SpectrumType::Foreground );
+    result["foreground"] = samplesToTimeRanges( *fgSamples, timeMap );
+    result["foregroundNumSamples"] = static_cast<int>( fgSamples->size() );
+  }//if( fgSamples )
 
-    if( bgRangeStr.empty() || (bgRangeStr == "clear") )
+  // The background and secondary are from the same file as the foreground
+  const auto display_samples = [&]( const string &name, const SpecUtils::SpectrumType type, const std::optional<set<int>> &samples ){
+    if( !samples )
+      return;
+
+    const Wt::WFlags<InterSpec::SetSpectrumOptions> options{};
+    if( samples->empty() )
     {
-      // Clear background
-      interspec->setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, Wt::WFlags<InterSpec::SetSpectrumOptions>{} );
-      result["background"] = "cleared";
-    }
-    else
+      interspec->setSpectrum( nullptr, {}, type, options );
+      result[name] = "cleared";
+    }else
     {
-      const vector<pair<double, double>> bgRanges = parseTimeRanges( bgRangeStr );
-
-      set<int> bgSamples;
-      for( const pair<double, double> &range : bgRanges )
-      {
-        const set<int> rangeSamples = timeRangeToSamples( timeMap, range.first, range.second );
-        bgSamples.insert( rangeSamples.begin(), rangeSamples.end() );
-      }
-
-      if( bgSamples.empty() )
-        throw runtime_error( "No samples found in the specified background time range(s): " + bgRangeStr );
-
-      // Set background from the same foreground file
-      interspec->setSpectrum( fgMeas, bgSamples, SpecUtils::SpectrumType::Background, Wt::WFlags<InterSpec::SetSpectrumOptions>{} );
-      result["background"] = samplesToTimeRanges( bgSamples, timeMap );
-      result["backgroundNumSamples"] = static_cast<int>( bgSamples.size() );
+      interspec->setSpectrum( fgMeas, *samples, type, options );
+      result[name] = samplesToTimeRanges( *samples, timeMap );
+      result[name + "NumSamples"] = static_cast<int>( samples->size() );
     }
-  }//if( background_time_ranges )
+  };//display_samples
 
-  // Parse secondary time ranges
-  const string sec_key = find_case_insensitive_key( "secondary", params );
-  if( params.contains( sec_key ) && params[sec_key].is_string() )
-  {
-    const string secRangeStr = params[sec_key].get<string>();
-
-    if( secRangeStr.empty() || (secRangeStr == "clear") )
-    {
-      // Clear secondary
-      interspec->setSpectrum( nullptr, {}, SpecUtils::SpectrumType::SecondForeground, Wt::WFlags<InterSpec::SetSpectrumOptions>{} );
-      result["secondary"] = "cleared";
-    }
-    else
-    {
-      const vector<pair<double, double>> secRanges = parseTimeRanges( secRangeStr );
-
-      set<int> secSamples;
-      for( const pair<double, double> &range : secRanges )
-      {
-        const set<int> rangeSamples = timeRangeToSamples( timeMap, range.first, range.second );
-        secSamples.insert( rangeSamples.begin(), rangeSamples.end() );
-      }
-
-      if( secSamples.empty() )
-        throw runtime_error( "No samples found in the specified secondary time range(s): " + secRangeStr );
-
-      // Set secondary from the same foreground file
-      interspec->setSpectrum( fgMeas, secSamples, SpecUtils::SpectrumType::SecondForeground, Wt::WFlags<InterSpec::SetSpectrumOptions>{} );
-      result["secondary"] = samplesToTimeRanges( secSamples, timeMap );
-      result["secondaryNumSamples"] = static_cast<int>( secSamples.size() );
-    }
-  }//if( secondary_time_ranges )
+  display_samples( "background", SpecUtils::SpectrumType::Background, bgSamples );
+  display_samples( "secondary", SpecUtils::SpectrumType::SecondForeground, secSamples );
 
   result["status"] = "success";
   return result;
@@ -6153,8 +6485,7 @@ nlohmann::json ToolRegistry::executeGetDisplayedTimeRanges( const nlohmann::json
   if( detectors.empty() )
     throw runtime_error( "No detectors selected for display." );
 
-  const vector<SampleTimeInfo> timeMap = buildSampleTimeMap( fgMeas, detectors,
-                                                              -1.0, -1.0, -1.0, -1.0 );
+  const vector<SampleTimeInfo> timeMap = buildSampleTimeMap( fgMeas, detectors );
 
   json result;
 
@@ -6199,7 +6530,7 @@ nlohmann::json ToolRegistry::executeGetDisplayedTimeRanges( const nlohmann::json
   if( !timeMap.empty() )
   {
     const double totalStart = timeMap.front().startTime;
-    const double totalEnd = timeMap.back().startTime + timeMap.back().duration;
+    const double totalEnd = timeMap.back().endTime;
     result["total_time_range_start"] = rount_to_hundredth( totalStart );
     result["total_time_range_end"] = rount_to_hundredth( totalEnd );
     result["total_num_samples"] = static_cast<int>( timeMap.size() );
@@ -6218,7 +6549,7 @@ void ToolRegistry::executeGetTimeChartImageAsync( const nlohmann::json &params, 
 
   // Parse parameters
   string format = "png";
-  int maxSize = 0;
+  const int maxSize = get_count( params, "max_size", 0 );
 
   const string format_key = find_case_insensitive_key( "format", params );
   if( !format_key.empty() && params.contains( format_key ) )
@@ -6227,10 +6558,6 @@ void ToolRegistry::executeGetTimeChartImageAsync( const nlohmann::json &params, 
     if( format != "png" && format != "jpeg" )
       throw runtime_error( "Invalid format '" + format + "'. Must be 'png' or 'jpeg'." );
   }
-
-  const string max_size_key = find_case_insensitive_key( "max_size", params );
-  if( !max_size_key.empty() && params.contains( max_size_key ) )
-    maxSize = static_cast<int>( get_number( params, max_size_key ) );
 
   // Get highlight colors before the async call so we can describe them in the result
   string fgHighlightColor = "yellow";
@@ -6840,13 +7167,14 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
     const string startStr = params[startKey].get<string>();
     const string endStr = params[endKey].get<string>();
 
-    const SpecUtils::time_point_t startTime = SpecUtils::time_from_string( startStr );
-    const SpecUtils::time_point_t endTime = SpecUtils::time_from_string( endStr );
+    const SpecUtils::time_point_t startTime = AppUtils::time_from_user_text( startStr );
+    const SpecUtils::time_point_t endTime = AppUtils::time_from_user_text( endStr );
 
+    const string expected = "'; it must be like 2024-01-15, or 2024-01-15T10:30:00, with a time from 00:00:00 to 23:59:59.";
     if( SpecUtils::is_special( startTime ) )
-      throw runtime_error( "Could not parse start_date: '" + startStr + "'." );
+      throw runtime_error( "Could not parse start_date: '" + startStr + expected );
     if( SpecUtils::is_special( endTime ) )
-      throw runtime_error( "Could not parse end_date: '" + endStr + "'." );
+      throw runtime_error( "Could not parse end_date: '" + endStr + expected );
 
     const auto duration = endTime - startTime;
     timeSpan = chrono::duration<double>( duration ).count() * PhysicalUnits::second;
@@ -7080,7 +7408,7 @@ nlohmann::json ToolRegistry::executeGetCountsInEnergyRange( const nlohmann::json
   if( upperEnergy < lowerEnergy )
     throw runtime_error( "lowerEnergy is larger than upperEnergy" );
 
-  const int maxChannels = static_cast<int>( get_number( params, "maxChannels", 1.0 ) );
+  const int maxChannels = get_count( params, "maxChannels", 1 );
 
   const AnalystChecks::SpectrumCountsInEnergyRange result
     = AnalystChecks::get_counts_in_energy_range( lowerEnergy, upperEnergy, maxChannels, interspec );
@@ -7301,8 +7629,11 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
   bool has_shielding = false;
 
   const string nuclide_key = find_case_insensitive_key( "nuclide", params );
-  if( params.contains(nuclide_key) && params[nuclide_key].is_string() )
+  if( LlmTools::is_given( params, nuclide_key ) )
   {
+    if( !params[nuclide_key].is_string() )
+      throw runtime_error( "'nuclide' must be text, like 'Cs137' (received " + params[nuclide_key].dump() + ")." );
+
     string nuclide_str = params[nuclide_key].get<string>();
     SpecUtils::trim( nuclide_str );
     if( !nuclide_str.empty() )
@@ -7319,18 +7650,11 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
     }
   }
 
-  const string distance_key = find_case_insensitive_key( "distance", params );
-  if( params.contains(distance_key) && params[distance_key].is_string() )
+  const std::optional<double> given_distance = LlmTools::get_length( params, find_case_insensitive_key( "distance", params ) );
+  if( given_distance )
   {
-    string distance_str = params[distance_key].get<string>();
-    SpecUtils::trim( distance_str );
-    if( !distance_str.empty() )
-    {
-      distance = PhysicalUnits::stringToDistance( distance_str );
-      if( distance < 0.0 )
-        throw runtime_error( "Distance must be non-negative, got '" + distance_str + "'." );
-      has_distance = true;
-    }
+    distance = *given_distance;
+    has_distance = true;
   }
 
   // Get expected FWHM for the energy (needed for ROI width and branch ratio calculation)
@@ -7372,29 +7696,9 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
 
   if( has_nuclide )
   {
-    // Parse age if provided
-    const string age_key = find_case_insensitive_key( "age", params );
-    if( params.contains(age_key) && params[age_key].is_string() )
-    {
-      string age_str = params[age_key].get<string>();
-      SpecUtils::trim( age_str );
-      if( !age_str.empty() )
-      {
-        try
-        {
-          age = PhysicalUnits::stringToTimeDuration( age_str );
-          if( age < 0.0 )
-            throw runtime_error( "Age must be non-negative, got '" + age_str + "'." );
-        }catch( std::exception &e )
-        {
-          throw runtime_error( "Could not interpret '" + age_str + "' as a time duration for nuclide age: " + e.what() );
-        }
-      }
-    }
-    
     // If age not provided, use default age for the nuclide
-    if( age < 0.0 )
-      age = PeakDef::defaultDecayTime( nuclide );
+    const std::optional<double> given_age = get_age( params, "age", nuclide->halfLife );
+    age = given_age ? *given_age : PeakDef::defaultDecayTime( nuclide );
 
     // Calculate branch ratio for the specified energy
     const double dummy_activity = 0.001 * SandiaDecay::curie;
@@ -7443,12 +7747,10 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
   }
 
   // Parse shielding if provided
-  const string shielding_key = find_case_insensitive_key( "shielding", params );
-  if( params.contains(shielding_key) && params[shielding_key].is_object() )
+  for( const json &shielding_json : LlmTools::get_object_array( params, find_case_insensitive_key( "shielding", params ) ) )
   {
     has_shielding = true;
-    const json &shielding_json = params[shielding_key];
-    
+
     const bool has_ad = shielding_json.contains("AD");
     const bool has_an = shielding_json.contains("AN");
     const bool has_material = shielding_json.contains("Material");
@@ -7468,7 +7770,7 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
       
       const double mu = GammaInteractionCalc::transmition_coefficient_generic( atomic_number, areal_density,
                                                                                energy * PhysicalUnits::keV );
-      shield_transmission = exp( -mu );
+      shield_transmission *= exp( -mu );
     }
     else if( has_material && has_thickness && !has_ad && !has_an )
     {
@@ -7490,7 +7792,7 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
       
       const double mu = GammaInteractionCalc::transmition_coefficient_material( material.get(),
                                                                                 energy * PhysicalUnits::keV, thickness );
-      shield_transmission = exp( -mu );
+      shield_transmission *= exp( -mu );
     }
     else
     {
@@ -7775,6 +8077,10 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     areal_density *= static_cast<float>( gram / cm2 );
     atomic_number = static_cast<float>( get_number( params, atomic_number_key ) );
     shield = DoseCalc::ShieldMaterial::generic( atomic_number );
+  }else if( LlmTools::is_given( params, thickness_key ) || LlmTools::is_given( params, atomic_number_key ) )
+  {
+    throw runtime_error( "The shielding is not completely specified: give 'material' with 'thickness', or 'arealDensity' with"
+                         " 'atomicNumber'." );
   }
 
   // 9. Get scatter table (using helper function)
@@ -7907,33 +8213,14 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
   if( !nuc && !el && !rctn && !fission_nuc )
     throw runtime_error( "Could not interpret '" + src + "' as a nuclide, x-ray, reaction, or fission source." );
 
-  const string age_key = find_case_insensitive_key( "age", params );
-  
-  double age_in_seconds = 0.0;
-  bool interpreted_age = false;
-  const bool has_age = params.contains(age_key);
+  if( !nuc && !fission_nuc && LlmTools::is_given( params, find_case_insensitive_key( "age", params ) ) )
+    throw runtime_error( "You can only specify 'age' for a nuclide or fission source" );
 
-  if( has_age && !params[age_key].is_null() )
-  {
-    const string &age_str = params[age_key];
-
-    if( !nuc && !fission_nuc && !age_str.empty() )
-      throw runtime_error( "You can only specify 'age' for a nuclide or fission source" );
-
-    if( nuc || fission_nuc )
-    {
-      try
-      {
-        age_in_seconds = PhysicalUnits::stringToTimeDuration(age_str) / PhysicalUnits::second;
-        if( age_in_seconds < 0.0 )
-          throw runtime_error( "Nuclide age ('" + age_str + "') must be larger than zero." );
-        interpreted_age = true;
-      }catch( std::exception &e )
-      {
-        throw runtime_error( "Could not interpret '" + age_str + "' as a time duration for nuclide age." );
-      }
-    }//if( nuc )
-  }//if( has_age )
+  // The cool-off time of an induced-fission source has nothing to do with the half-life of what fissioned
+  const SandiaDecay::Nuclide * const aged_nuc = (fission_type == FissionType::Spontaneous) ? fission_nuc : nuc;
+  const std::optional<double> given_age = get_age( params, "age", aged_nuc ? aged_nuc->halfLife : -1.0 );
+  const bool interpreted_age = given_age.has_value();
+  double age_in_seconds = given_age.value_or( 0.0 ) / PhysicalUnits::second;
 
   if( nuc && !interpreted_age )
     age_in_seconds = PeakDef::defaultDecayTime( nuc, nullptr ) / PhysicalUnits::second;
@@ -7945,7 +8232,7 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
   
   const string max_results_key = find_case_insensitive_key( "maxResults", params );
   
-  const int max_results = static_cast<int>( get_number( params, max_results_key, 125.0 ) );
+  const int max_results = get_count( params, max_results_key, 125 );
   if( max_results < 1 )
     throw runtime_error( "'maxResults' must be 1 or larger." );
 
@@ -7966,10 +8253,10 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
   const string min_energy_key = find_case_insensitive_key( "minEnergy", params );
   const string max_energy_key = find_case_insensitive_key( "maxEnergy", params );
 
-  const std::optional<double> min_energy = params.contains(min_energy_key)
-    ? std::optional<double>( get_number( params, min_energy_key, 0.0 ) ) : std::nullopt;
-  const std::optional<double> max_energy = params.contains(max_energy_key)
-    ? std::optional<double>( get_number( params, max_energy_key, 0.0 ) ) : std::nullopt;
+  const std::optional<double> min_energy = LlmTools::is_given( params, min_energy_key )
+    ? std::optional<double>( get_number( params, min_energy_key ) ) : std::nullopt;
+  const std::optional<double> max_energy = LlmTools::is_given( params, max_energy_key )
+    ? std::optional<double>( get_number( params, max_energy_key ) ) : std::nullopt;
 
   if( min_energy.has_value() && max_energy.has_value() && (*min_energy > *max_energy) )
     throw runtime_error( "'minEnergy' must be less than or equal to 'maxEnergy'." );
@@ -8324,7 +8611,7 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
       answer["coolOffTime"] = PhysicalUnits::printToBestTimeUnits( age_in_seconds * PhysicalUnits::second, 4 );
       answer["note"] = string("Induced fission products: constant-rate irradiation for 'buildup', then decay for")
                        + " 'coolOffTime' (the 'age' parameter); intensities are relative to the strongest line."
-                       + (default_fission_buildup ? " No buildup time was given, so 1 day was assumed." : "")
+                       + (default_fission_buildup ? " No buildup time was given, or it could not be interpreted, so 1 day was assumed." : "")
                        + (interpreted_age ? "" : " No 'age' (cool-off time) was given, so 1 day was assumed.");
     }
   }
@@ -8501,7 +8788,7 @@ nlohmann::json ToolRegistry::executeGetMaterials( InterSpec * /*interspec*/ )
 
   // To keep from overwhelming the context, we will just return a subset of possbile shieldings; this
   //  must include every material the shipped isotopics presets (data/rel_act/) use.
-  nlohmann::json materials_array = nlohmann::json{ "acetone", "adipose tissue", "air", "aluminum oxide",
+  nlohmann::json materials_array = nlohmann::json{ "acetone", "adipose_tissue_icrp", "air", "aluminum oxide",
     "amber", "ammonia", "bakelite", "baratol high explosive",
     "benzene", "beryllium oxide", "bgo", "blood",
     "bone", "boracitol high explosive", "borax",  "brass",
@@ -8512,7 +8799,7 @@ nlohmann::json ToolRegistry::executeGetMaterials( InterSpec * /*interspec*/ )
     "fiberglass", "glass_lead", "glass_plate", "glucose",
     "glycerol", "granite", "graphite", "gypsum",
     "Jet fuel", "kapton", "kevlar",  "lipoly",
-    "mock he", "Monocalcium phosphate", "muscle", "mylar",
+    "Mock HE 905-03", "Monocalcium phosphate", "muscle", "mylar",
     "nylon 6,6", "nylon-8062", "nylon-6-10", "paraffin", "PBX-9404 high explosive", "PBX-9501 high explosive",
     "pine wood", "plastic_sc_vinyltoluene", "plexiglass", "Plutonium dioxide", "plutonium_dioxide",
     "plywood", "polyacrylonitrile", "polycarbonate",
@@ -8733,18 +9020,9 @@ nlohmann::json ToolRegistry::executePhotopeakDetectionCalc(nlohmann::json params
 
   // Parse Distance (optional)
   const string distance_key = find_case_insensitive_key( "Distance", params );
-  double distance = 0.0;
-  bool has_distance = false;
-  if( params.contains(distance_key) && params[distance_key].is_string() )
-  {
-    string distance_str = params[distance_key].get<string>();
-    SpecUtils::trim( distance_str );
-    if( !distance_str.empty() )
-    {
-      distance = PhysicalUnits::stringToDistance( distance_str );
-      has_distance = true;
-    }//if( !distance_str.empty() )
-  }//if( params.contains("Distance") && params["Distance"].is_string() )
+  const std::optional<double> given_distance = LlmTools::get_length( params, distance_key );
+  const bool has_distance = given_distance.has_value();
+  const double distance = given_distance.value_or( 0.0 );
 
   // Parse IncludeAirAttenuation (optional, default false)
   const bool include_air = get_boolean( params, find_case_insensitive_key("IncludeAirAttenuation", params), false );
@@ -9194,7 +9472,8 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
   const std::string& detectorName,
   const std::string& sourceHint,
   InterSpec* interspec,
-  std::string& loadedFrom
+  std::string& loadedFrom,
+  std::vector<std::string> *notes
 )
 {
   std::shared_ptr<DetectorPeakResponse> drf;
@@ -9257,7 +9536,7 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
           try
           {
             std::shared_ptr<DetectorPeakResponse> det = std::make_shared<DetectorPeakResponse>();
-            det->fromAppUrl( contents );
+            det->fromAppUrl( contents, notes );
             if( det->isValid() )
             {
               loadedFrom = "FilePath";
@@ -9291,6 +9570,8 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
     {
     }
 
+    string choose_detector_msg;  // Which detectors the file has, if the one to use is not known
+
     // Try as RelEff CSV file
     try
     {
@@ -9306,7 +9587,9 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
 
       if( input.is_open() )
       {
-        DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs );
+        DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs, notes );
+        if( notes && drfs.empty() )
+          notes->clear();  // it is another kind of file
 
         if( !detectorName.empty() )
         {
@@ -9326,25 +9609,39 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
           loadedFrom = "FilePath";
           return drfs[0];
         }
-        else if( drfs.size() > 1 )
+
+        // List available DRF names so the caller can retry with the correct detectorName
+        for( const auto &det : drfs )
         {
-          // List available DRF names so the caller can retry with the correct detectorName
-          string msg = "File contains " + to_string( drfs.size() )
-            + " detectors. Please specify 'detectorName' parameter. Available detectors: ";
-          bool first = true;
-          for( const auto &det : drfs )
+          if( det && det->isValid() )
           {
-            if( det && det->isValid() )
-            {
-              if( !first ) msg += ", ";
-              first = false;
-              msg += "'" + det->name() + "'";
-              if( !det->description().empty() )
-                msg += " (" + det->description() + ")";
-            }
+            choose_detector_msg += (choose_detector_msg.empty() ? "'" : ", '") + det->name() + "'";
+            if( !det->description().empty() )
+              choose_detector_msg += " (" + det->description() + ")";
           }
-          throw std::runtime_error( msg );
         }
+
+        if( !choose_detector_msg.empty() )
+        {
+          choose_detector_msg = (detectorName.empty()
+              ? ("File contains " + to_string( drfs.size() ) + " detectors.")
+              : ("File does not contain a detector named '" + detectorName + "'."))
+            + " Please specify the 'detectorName' parameter of load_detector_efficiency_function. Available detectors: "
+            + choose_detector_msg;
+        }
+      }
+    }catch( std::exception & )
+    {
+    }
+
+    // Try as a CSV file from the Make Detector Response tool
+    try
+    {
+      const std::shared_ptr<DetectorPeakResponse> det = DrfSelect::parseInterSpecRelEffCsvFile( path, notes );
+      if( det && det->isValid() )
+      {
+        loadedFrom = "FilePath";
+        return det;
       }
     }catch( std::exception & )
     {
@@ -9373,6 +9670,9 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
     }catch( std::exception & )
     {
     }
+
+    if( !choose_detector_msg.empty() )
+      throw std::runtime_error( choose_detector_msg );
 
     return nullptr;
   };
@@ -9463,14 +9763,27 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
                            .where( "InterSpecUser_id = ?" ).bind( interspec->user().id() )
                            .where( "m_name = ?" ).bind( identifier );
 
+        Wt::Dbo::ptr<DetectorPeakResponse> det_ptr;
         if( det_effs.size() > 0 )
+          det_ptr = *det_effs.begin();
+
+        // A name earlier versions saved as something else than UTF-8 is only converted when it is read
+        const bool non_ascii = std::any_of( begin(identifier), end(identifier), []( const char c ){ return (static_cast<unsigned char>(c) > 127); } );
+        if( !det_ptr && non_ascii )
         {
-          Wt::Dbo::ptr<DetectorPeakResponse> det_ptr = *det_effs.begin();
-          if( det_ptr )
+          const Wt::Dbo::collection<Wt::Dbo::ptr<DetectorPeakResponse>> all_effs
+            = sql->session()->find<DetectorPeakResponse>().where( "InterSpecUser_id = ?" ).bind( interspec->user().id() );
+          for( const Wt::Dbo::ptr<DetectorPeakResponse> &det : all_effs )
           {
-            drf = std::make_shared<DetectorPeakResponse>( *det_ptr );
-            loadedFrom = "UserPreviouslyUsed";
+            if( !det_ptr && (det->name() == identifier) )
+              det_ptr = det;
           }
+        }//if( might be stored differently )
+
+        if( det_ptr )
+        {
+          drf = std::make_shared<DetectorPeakResponse>( *det_ptr );
+          loadedFrom = "UserPreviouslyUsed";
         }
         transaction.commit();
       }
@@ -9491,7 +9804,7 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
     try
     {
       std::shared_ptr<DetectorPeakResponse> det = std::make_shared<DetectorPeakResponse>();
-      det->fromAppUrl( identifier );
+      det->fromAppUrl( identifier, notes );
       if( det->isValid() )
       {
         drf = det;
@@ -9553,6 +9866,7 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
 
   shared_ptr<DetectorPeakResponse> drf;
   string loadedFrom;
+  vector<string> notes;
 
   // Check which creation method is being used: formula, energyEfficiencyPairs, or identifier
   const string formula_key = find_case_insensitive_key( "formula", params );
@@ -9585,37 +9899,30 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
   // Helper to parse detector diameter
   auto parseDiameter = [&]() -> float {
     const string diam_key = find_case_insensitive_key( "detectorDiameter", params );
-    if( !params.contains( diam_key ) )
-      return 0.0f;
-    if( params[diam_key].is_number() )
-      return static_cast<float>( PhysicalUnits::cm * params[diam_key].get<double>() ); // assume cm
-    if( params[diam_key].is_string() )
-      return static_cast<float>( PhysicalUnits::stringToDistance( params[diam_key].get<string>() ) );
-    return 0.0f;
+    return static_cast<float>( LlmTools::get_length( params, diam_key ).value_or( 0.0 ) );
   };
 
-  // Helper to parse characterization distance
-  auto parseCharDist = [&]() -> double {
+  // Helper to parse characterization distance, which an absolute efficiency can not do without
+  auto parseCharDist = [&]( const DetectorPeakResponse::EffGeometryType geomType ) -> double {
     const string dist_key = find_case_insensitive_key( "characterizationDistance", params );
-    if( !params.contains( dist_key ) )
-      return 0.0;
-    if( params[dist_key].is_number() )
-      return PhysicalUnits::cm * params[dist_key].get<double>(); // assume cm
-    if( params[dist_key].is_string() )
-      return PhysicalUnits::stringToDistance( params[dist_key].get<string>() );
-    return 0.0;
+    const double distance = LlmTools::get_length( params, dist_key ).value_or( 0.0 );
+    if( (geomType == DetectorPeakResponse::EffGeometryType::FarFieldAbsolute) && (distance <= 0.0) )
+      throw std::runtime_error( "characterizationDistance is required for the FarFieldAbsolute geometry type." );
+    return distance;
   };
 
   // Helper to get energy units multiplier (keV vs MeV)
   auto parseEnergyUnits = [&]() -> float {
     const string units_key = find_case_insensitive_key( "energyUnits", params );
-    if( params.contains( units_key ) && params[units_key].is_string() )
-    {
-      const string units = params[units_key].get<string>();
-      if( (units == "MeV") || (units == "mev") )
-        return 1000.0f;
-    }
-    return 1.0f; // keV default
+    if( !LlmTools::is_given( params, units_key ) )
+      return 1.0f; // keV default
+
+    const json &units = params[units_key];
+    if( units.is_string() && SpecUtils::iequals_ascii( units.get<string>(), "MeV" ) )
+      return 1000.0f;
+    if( units.is_string() && SpecUtils::iequals_ascii( units.get<string>(), "keV" ) )
+      return 1.0f;
+    throw std::runtime_error( "Invalid energyUnits: " + units.dump() + "; it must be 'keV' or 'MeV'." );
   };
 
   // Helper to get optional DRF name
@@ -9628,16 +9935,10 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
 
   // Helper to parse lower/upper energy bounds
   auto parseLowerEnergy = [&]() -> float {
-    const string key = find_case_insensitive_key( "lowerEnergy", params );
-    if( params.contains( key ) && params[key].is_number() )
-      return static_cast<float>( params[key].get<double>() );
-    return 0.0f;
+    return static_cast<float>( get_number( params, "lowerEnergy", 0.0 ) );
   };
   auto parseUpperEnergy = [&]() -> float {
-    const string key = find_case_insensitive_key( "upperEnergy", params );
-    if( params.contains( key ) && params[key].is_number() )
-      return static_cast<float>( params[key].get<double>() );
-    return 0.0f;
+    return static_cast<float>( get_number( params, "upperEnergy", 0.0 ) );
   };
 
 
@@ -9650,6 +9951,7 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
     const float energyUnits = parseEnergyUnits();
     const float lowerEnergy = parseLowerEnergy();
     const float upperEnergy = parseUpperEnergy();
+    const double charDist = parseCharDist( geomType );
 
     const bool isFarField = (geomType == DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic)
                             || (geomType == DetectorPeakResponse::EffGeometryType::FarFieldAbsolute);
@@ -9674,8 +9976,14 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
         else if( c == '>' ) inTag = false;
         else if( !inTag ) cleaned += c;
       }
+      SpecUtils::ireplace_all( cleaned, "&lt;", "<" );
+      SpecUtils::ireplace_all( cleaned, "&gt;", ">" );
+      SpecUtils::ireplace_all( cleaned, "&amp;", "&" );
       throw std::runtime_error( "Invalid efficiency formula: " + cleaned );
     }
+
+    if( geomType == DetectorPeakResponse::EffGeometryType::FarFieldAbsolute )
+      drf->setAbsoluteEfficiencyDistance( charDist );
 
     const string drfName = parseDrfName();
     drf->setName( drfName.empty() ? "Formula DRF" : drfName );
@@ -9691,7 +9999,8 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
 
     const DetectorPeakResponse::EffGeometryType geomType = parseGeometryType();
     const float diameter = parseDiameter();
-    const double charDist = parseCharDist();
+    const float energyUnits = parseEnergyUnits();
+    const double charDist = parseCharDist( geomType );
 
     const bool isFarField = (geomType == DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic)
                             || (geomType == DetectorPeakResponse::EffGeometryType::FarFieldAbsolute);
@@ -9702,7 +10011,14 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
     for( const auto &p : pairsArray )
     {
       DetectorPeakResponse::EnergyEffPoint pt;
-      pt.energy = static_cast<float>( get_number( p, "energy" ) );
+
+      // The energy is in `energyUnits`, except text with its own units, like "0.662 MeV", which get_number gives in keV
+      double energy = get_number( p, "energy" );
+      const json &given = p[find_case_insensitive_key( "energy", p )];
+      if( !given.is_string() || LlmTools::plain_number( SpecUtils::trim_copy( given.get<string>() ) ) )
+        energy *= energyUnits;
+
+      pt.energy = static_cast<float>( energy );
       pt.efficiency = static_cast<float>( get_number( p, "efficiency" ) );
       points.push_back( pt );
     }
@@ -9726,7 +10042,7 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
     const string sourceHint = params.contains( source_hint_key )
       ? params[source_hint_key].get<string>() : string( "AnySource" );
 
-    drf = ToolRegistry::findDetectorByIdentifier( identifier, detectorName, sourceHint, interspec, loadedFrom );
+    drf = ToolRegistry::findDetectorByIdentifier( identifier, detectorName, sourceHint, interspec, loadedFrom, &notes );
 
     if( !drf || !drf->isValid() )
     {
@@ -9810,6 +10126,8 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
   json result = buildDrfInfoJson( drf );
   result["success"] = true;
   result["source"] = loadedFrom;
+  if( !notes.empty() )
+    result["warnings"] = notes;
 
   return result;
 }//nlohmann::json executeLoadDetectorEfficiency(const nlohmann::json& params, InterSpec* interspec)
@@ -9925,7 +10243,7 @@ nlohmann::json ToolRegistry::buildDrfInfoJson( const std::shared_ptr<DetectorPea
   if( (geomType == DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic)
      || (geomType == DetectorPeakResponse::EffGeometryType::FarFieldAbsolute) )
   {
-    result["detectorDiameter"] = drf->detectorDiameter();
+    result["detectorDiameter"] = PhysicalUnits::printToBestLengthUnits( drf->detectorDiameter(), 4 );
 
     // Where the active crystal sits: distances are always given from the detector face, and the
     //  active crystal face (less side and front dead layers) is this far behind it - for a
@@ -10143,16 +10461,24 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
   }//for( loop over energies_array )
 
   // Parse optional parameters
+  // Something else than text is not one of the values, so it is refused below
+  const auto text_value = [&params]( const string &key, const string &default_value ) -> string {
+    if( !LlmTools::is_given( params, key ) )
+      return default_value;
+    return params[key].is_string() ? params[key].get<string>() : params[key].dump();
+  };
+
   // Use i18n key as default since translations may not be available in all environments
-  const string category_key = find_case_insensitive_key( "source_category", params );
-  std::string category_str = "isbe-category-nuc-xray";  // "Nuclides + X-rays"
-  if( params.contains(category_key) && params[category_key].is_string() )
-    category_str = params[category_key].get<std::string>();
+  const std::string category_str = text_value( find_case_insensitive_key( "source_category", params ), "isbe-category-nuc-xray" );  // "Nuclides + X-rays"
 
   const string min_half_life_key = find_case_insensitive_key( "min_half_life", params );
   std::string min_half_life_str = "100 m";
-  if( params.contains(min_half_life_key) && params[min_half_life_key].is_string() )
-    min_half_life_str = params[min_half_life_key].get<std::string>();
+  if( LlmTools::is_given( params, min_half_life_key ) )
+  {
+    // A number is only understood if it is zero, which needs no units
+    const json &val = params[min_half_life_key];
+    min_half_life_str = val.is_string() ? val.get<std::string>() : val.dump();
+  }
 
   const string min_br_key = find_case_insensitive_key( "min_branching_ratio", params );
   double min_br = 0.0;
@@ -10160,18 +10486,11 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
     min_br = get_number( params, min_br_key );
 
   const string max_results_key = find_case_insensitive_key( "max_results", params );
-  int max_results = 10;
-  if( params.contains(max_results_key) && !params[max_results_key].is_null() )
-    max_results = static_cast<int>( get_number( params, max_results_key ) );
-
+  const int max_results = get_count( params, max_results_key, 10 );
   if( max_results <= 0 )
     throw std::runtime_error( "max_results must be positive." );
 
-  const string sort_by_key = find_case_insensitive_key( "sort_by", params );
-  std::string sort_by = "ProfileScore";
-  if( params.contains(sort_by_key) && params[sort_by_key].is_string() )
-    sort_by = params[sort_by_key].get<std::string>();
-
+  const std::string sort_by = text_value( find_case_insensitive_key( "sort_by", params ), "ProfileScore" );
   if( (sort_by != "ProfileScore") && (sort_by != "SumEnergyDifference") )
     throw std::runtime_error( "sort_by must be either 'ProfileScore' or 'SumEnergyDifference'." );
 
@@ -10196,14 +10515,17 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
     throw std::runtime_error( std::string("Failed to initialize search categories: ") + e.what() );
   }
 
-  // Find the matching category
+  // Find the matching category, by the name in the language of the session, or the English one the LLM is told
+  interspec->useMessageResourceBundle( "IsotopeSearchByEnergy" );
   const IsotopeSearchByEnergy::NucSearchCategory *selected_category = nullptr;
   for( const auto& cat : categories )
   {
     std::string cat_name = cat.m_name.toUTF8();
     std::string cat_key = cat.m_name.key();
+    const Wt::LocalizedString english_name = wApp->messageResourceBundle().resolveKey( Wt::WLocale(), cat_key );
 
-    if( (cat_name == category_str) || (cat_key == category_str) )
+    if( (cat_name == category_str) || (cat_key == category_str)
+       || (english_name.success && (english_name.value == category_str)) )
     {
       selected_category = &cat;
       break;
@@ -11187,14 +11509,7 @@ json ToolRegistry::executeFitEnergyCalibration( const json& params, InterSpec* i
 
   vector<double> peak_energies;
   for( const json &e : peak_energies_json )
-  {
-    if( e.is_number() )
-      peak_energies.push_back( e.get<double>() );
-    else if( e.is_string() )
-      peak_energies.push_back( stod( e.get<string>() ) );
-    else
-      throw runtime_error( "Each entry in 'peak_energies' must be a number." );
-  }
+    peak_energies.push_back( get_double( e ) );
 
   // Look up analysis peaks for the spectrum type
   const std::shared_ptr<PeakModel> peak_model = interspec->peakModel();
@@ -11227,6 +11542,15 @@ json ToolRegistry::executeFitEnergyCalibration( const json& params, InterSpec* i
     {
       throw runtime_error( "No analysis peak found within 15 keV of " + to_string( target_energy )
         + " keV. Closest peak is " + to_string( best_dist ) + " keV away." );
+    }
+
+    // The same peak twice would count as two when choosing what to fit, but it can not determine two coefficients
+    for( const EnergyCal::RecalPeakInfo &used : recal_peaks )
+    {
+      if( used.peakMean == best_peak->mean() )
+        throw runtime_error( "The analysis peak closest to " + to_string( target_energy ) + " keV is at "
+          + to_string( best_peak->mean() ) + " keV, which another of the 'peak_energies' already uses."
+            " Give each peak once; if a different peak was meant, it is not an analysis peak yet." );
     }
 
     // Get the photopeak energy from the source assignment
@@ -11263,9 +11587,10 @@ json ToolRegistry::executeFitEnergyCalibration( const json& params, InterSpec* i
 
   vector<bool> fitfor( coefs.size(), false );
 
-  if( params.contains( "fit_coefficients" ) && params["fit_coefficients"].is_array() )
+  const std::optional<json> fit_coefficients = get_array( params, "fit_coefficients" );
+  if( fit_coefficients )
   {
-    const json &fc = params["fit_coefficients"];
+    const json &fc = *fit_coefficients;
     for( size_t i = 0; i < fc.size() && i < fitfor.size(); ++i )
     {
       if( fc[i].is_boolean() )
@@ -11344,9 +11669,10 @@ json ToolRegistry::executeFitEnergyCalibration( const json& params, InterSpec* i
   apply_to_types.push_back( spec_type );
 
   // Add propagate_to targets
-  if( params.contains( "propagate_to" ) && params["propagate_to"].is_array() )
+  const std::optional<json> propagate_to = get_array( params, "propagate_to" );
+  if( propagate_to )
   {
-    for( const json &pt : params["propagate_to"] )
+    for( const json &pt : *propagate_to )
     {
       string pt_str = pt.get<string>();
       SpecUtils::trim( pt_str );
@@ -11358,7 +11684,7 @@ json ToolRegistry::executeFitEnergyCalibration( const json& params, InterSpec* i
       else if( SpecUtils::iequals_ascii( pt_str, "Secondary" ) )
         pt_type = SpectrumType::SecondForeground;
       else
-        continue;
+        throw runtime_error( "'propagate_to' may only have 'Foreground', 'Background', or 'Secondary' (received '" + pt_str + "')." );
 
       // Dont add the primary type again
       if( pt_type != spec_type )

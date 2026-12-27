@@ -48,6 +48,7 @@
 
 
 #include "SpecUtils/Filesystem.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/FileDragUploadResource.h"
 
@@ -208,7 +209,7 @@ void FileDragUploadResource::handleRequest( const Http::Request& request,
     if( !file.clientFileName().empty() )
     {
       const string &clientFileName = file.clientFileName();
-      const string &spoolFileName = file.spoolFileName();
+      const string spoolFileName = AppUtils::utf8_spool_path( file.spoolFileName() );
       file.stealSpoolFile(); //Take ownership of this file
       m_spooledFiles.emplace_back( clientFileName, spoolFileName, true );
       m_fileDrop.emit( clientFileName, spoolFileName );

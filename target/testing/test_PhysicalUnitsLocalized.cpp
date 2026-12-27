@@ -621,3 +621,52 @@ BOOST_AUTO_TEST_CASE( testLocalizedRegexs ) {
     
   }//begin block to check duration with possible HL and negative regex
 }//BOOST_AUTO_TEST_CASE( printToBestTimeUnitsLocalized ) {
+
+
+// Times in files and from tools are in English, and times that can be read as English are saved as they are.  So an
+//  English unit must not mean something else in another language (in Indonesian, "d" was seconds, and "h" days).
+BOOST_AUTO_TEST_CASE( englishUnitsMeanTheSameInAllLanguages )
+{
+  set_app_text_dir();
+
+  const pair<const char *,double> english_units[] = {
+    {"years", year}, {"year", year}, {"yr", year}, {"y", year}, {"days", day}, {"day", day}, {"d", day},
+    {"hrs", hour}, {"hours", hour}, {"hour", hour}, {"h", hour}, {"minutes", minute}, {"minute", minute},
+    {"min", minute}, {"m", minute}, {"seconds", second}, {"second", second}, {"sec", second}, {"s", second},
+    {"ms", millisecond}, {"us", microsecond}, {"ns", nanosecond}
+  };
+  const double times[] = { 120.5*day, 5.0*hour, 30.0*day, 2.0*year, 3.0*minute, 45.0*second, 3.0*millisecond };
+
+  for( const char *lang : { "ar", "bn", "es", "fr", "hi", "hu", "id", "ja", "pt", "ru", "zh" } )
+  {
+    const string path = SpecUtils::append_path( g_app_text_dir, string("InterSpec_") + lang );
+    BOOST_REQUIRE_MESSAGE( SpecUtils::is_file( path + ".xml" ), "No translation at " << path );
+    WMessageResourceBundle bundle;
+    bundle.use( path, true );
+
+    for( const pair<const char *,double> &unit : english_units )
+    {
+      const string txt = string("3 ") + unit.first;
+      double parsed = -1.0;
+      BOOST_CHECK_NO_THROW( parsed = stringToTimeDurationPossibleHalfLife( txt, -1.0, second, bundle ) );
+      BOOST_CHECK_MESSAGE( fabs(parsed - 3.0*unit.second) < 1.0E-6*unit.second,
+                          lang << ": '" << txt << "' is read as " << parsed/second << " s" );
+    }//for( loop over English units )
+
+    for( const double time : times )
+    {
+      const string txt = printToBestTimeUnits( time, 2, second, bundle );
+      double parsed = -1.0;
+      BOOST_CHECK_NO_THROW( parsed = stringToTimeDurationPossibleHalfLife( txt, -1.0, second, bundle ) );
+      BOOST_CHECK_MESSAGE( fabs(parsed - time) < 0.01*time,
+                          lang << ": " << time/second << " s is printed as '" << txt << "', which is read as "
+                          << parsed/second << " s" );
+
+      double as_english = time; //if not English, it is converted to it
+      try{ as_english = PhysicalUnits::stringToTimeDuration( txt ); }catch( std::exception & ){}
+      BOOST_CHECK_MESSAGE( fabs(as_english - time) < 0.01*time,
+                          lang << ": " << time/second << " s is printed as '" << txt << "', which in English is "
+                          << as_english/second << " s" );
+    }//for( const double time : times )
+  }//for( loop over languages )
+}//BOOST_AUTO_TEST_CASE( englishUnitsMeanTheSameInAllLanguages )

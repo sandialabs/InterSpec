@@ -89,6 +89,10 @@
 #include "InterSpec/RemoteRid.h"
 #endif
 
+#if( USE_MCP_SERVER )
+#include "InterSpec/LlmMcpDispatcher.h"
+#endif
+
 #if( BUILD_AS_MCP_HTTP_SERVER )
 #include "target/mcp_http/McpSessionManager.h"
 #endif
@@ -182,11 +186,9 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   if( !checkExternalTokenFromUrl() )
   {
-#if( BUILD_AS_MCP_HTTP_SERVER )
     // The token may belong to a live session (this is then a duplicate), which the destructor
     //  must not mark as ended.
     m_externalToken.clear();
-#endif
     setTitle( "Error loading" );
     root()->addNew<WText>( "Invalid 'apptoken' specified, not loading" );
     WApplication::quit( "InterSpec is configured to not allow arbitrary sessions" );
@@ -198,6 +200,17 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
   setupDomEnvironment();
   setupWidgets( true );
 
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+  // Open what the user asked us to while we were starting.
+  for( const string &to_open : InterSpecServer::session_started( m_externalToken ) )
+  {
+    if( !SpecUtils::istarts_with( to_open, "interspec:" ) && !SpecUtils::istarts_with( to_open, "raddata:" ) )
+      userOpenFromFileSystem( to_open );
+    else if( m_viewer )
+      handleAppUrl( to_open );
+  }
+#endif
+
   Wt::log("debug") << "Done in InterSpecApp constructor.";
 }//InterSpecApp constructor
 
@@ -205,6 +218,13 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
 InterSpecApp::~InterSpecApp()
 {
   Wt::log("debug") << "Entering ~InterSpecApp() destructor.";
+
+  // ~WApplication would destroy these after the page is gone, which crashes, as Wt then has no application any more.
+  while( !m_widgetsToDestroy.empty() )
+  {
+    const std::unique_ptr<Wt::WWidget> widget = std::move( m_widgetsToDestroy.back() );
+    m_widgetsToDestroy.pop_back();
+  }
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   if( !m_externalToken.empty() )
@@ -217,6 +237,10 @@ InterSpecApp::~InterSpecApp()
     if( manager && !m_externalToken.empty() )
       manager->appEnded( m_externalToken, sessionId() );
   }
+#endif
+
+#if( USE_MCP_SERVER )
+  LlmMcpDispatcher::sessionEnded( sessionId() );
 #endif
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
@@ -793,8 +817,9 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
   // Allow having an "internal" path where URI data is represented as part of the URL, for
   //   example https://interspec.example.com/?_=/G0/3000/eNrV...
   //  It probably doesnt make sense to support "drf", "specsum", "flux", "specexport", "detection-limit", and "simple-mda" here.
+  //  (Not after "Clear Session", when `attemptStateLoad` is false, as the path is still the original one.)
   const string &internal_path = environment().internalPath();
-  if( !loadedSpecFile
+  if( attemptStateLoad && !loadedSpecFile
      && (SpecUtils::istarts_with(internal_path, "/G0/")
          || SpecUtils::istarts_with(internal_path, "/decay/")
          || SpecUtils::istarts_with(internal_path, "/decaybatch/")
@@ -1350,6 +1375,20 @@ std::set<InterSpecApp *> InterSpecApp::runningInstances()
   return AppInstances;
 }//set<InterSpecApp *> runningInstances()
 
+
+void InterSpecApp::saveStateOfSession( const std::string &externalToken )
+{
+  WServer * const server = WServer::instance();
+  if( !server || externalToken.empty() )
+    return;
+  
+  server->postAll( [externalToken](){
+    InterSpecApp * const app = dynamic_cast<InterSpecApp *>( WApplication::instance() );
+    if( app && (app->m_externalToken == externalToken) )
+      app->prepareForEndOfSession();
+  } );
+}//void saveStateOfSession( const std::string &externalToken )
+
 #endif //#if( !BUILD_FOR_WEB_DEPLOYMENT )
 
 #if( defined(WIN32) && BUILD_AS_ELECTRON_APP )
@@ -1859,7 +1898,7 @@ const set<string> &InterSpecApp::languagesAvailable()
   
   static bool s_have_inited = false;
   static set<string> s_languages;
-  std::mutex s_languages_mutex;
+  static std::mutex s_languages_mutex;
   
   std::lock_guard<std::mutex> lock( s_languages_mutex );
   
@@ -1944,6 +1983,12 @@ bool InterSpecApp::removeGlobalCssRule( const std::string &rulename )
 
   return true;
 }//bool removeGlobalCssRule(...)
+
+
+std::vector<std::unique_ptr<Wt::WWidget>> &InterSpecApp::widgetsToDestroy()
+{
+  return m_widgetsToDestroy;
+}//widgetsToDestroy()
 
 
 #if( USING_ELECTRON_NATIVE_MENU )

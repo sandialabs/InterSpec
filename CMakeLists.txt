@@ -12,11 +12,11 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "13.3" CACHE STRING "macOS deployment target")
 endif()
 # CMake 4.0 made `cmake_minimum_required` below 3.5 a hard error.  Several projects we build as
-#  sub-projects still declare less than that - the fetched zlib 1.2.12, plus
-#  vendored/submoduled muparserx and SandiaDecay - so configuring with CMake 4 fails
-#  without this.  Raising the floor to 3.5 for those sub-projects is what the variable is for,
-#  and lets us fix it in one place rather than patching each dependency (some are submodules we
-#  cannot change from here).  The variable is new in CMake 3.31 and simply ignored before that.
+#  sub-projects still declare less than that - the fetched zlib 1.2.12, plus the submoduled
+#  SandiaDecay - so configuring with CMake 4 fails without this.  Raising the floor to 3.5 for
+#  those sub-projects is what the variable is for, and lets us fix it in one place rather than
+#  patching each dependency (some are submodules we cannot change from here).  The variable is
+#  new in CMake 3.31 and simply ignored before that.
 set( CMAKE_POLICY_VERSION_MINIMUM 3.5 )
 
 project(InterSpec VERSION 1.0.14)
@@ -431,6 +431,7 @@ set(sources
     src/PhysicalUnits.cpp
     src/PhysicalUnitsLocalized.cpp
     src/MassAttenuationTool.cpp
+    src/MathFormula.cpp
     src/DetectorEfficiency.cpp
     src/DetectorPeakResponse.cpp
     src/DetectorEffG2kPar.cpp
@@ -610,6 +611,7 @@ set(headers
     InterSpec/PhysicalUnitsLocalized.h
     InterSpec/MassAttenuationTool.h
     InterSpec/MassAttenuationTool_imp.hpp
+    InterSpec/MathFormula.h
     InterSpec/DetectorEfficiency.h
     InterSpec/DetectorPeakResponse.h
     InterSpec/DetectorEffG2kPar.h
@@ -1125,7 +1127,6 @@ set(SpecUtils_FLT_PARSE_METHOD "boost" CACHE STRING "")
 #add in all the subdirectories the project will always use
 add_subdirectory(external_libs/SpecUtils)
 add_subdirectory(external_libs/SandiaDecay)
-add_subdirectory(external_libs/muparserx-4.0.7)
 add_subdirectory(external_libs/VoigtDistribution)
 
 # CeeLo Monte-Carlo detector-response library (MC-parameterized DRFs).
@@ -1214,7 +1215,6 @@ target_link_libraries(
     Threads::Threads
     SpecUtils
     SandiaDecay
-    muparserx
     Boost::thread
     Boost::date_time
     $<TARGET_NAME_IF_EXISTS:Boost::system>

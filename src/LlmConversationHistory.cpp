@@ -19,6 +19,7 @@
 
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/XmlUtils.hpp"
+#include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/LlmConversationHistory.h"
 
 
@@ -309,7 +310,8 @@ std::shared_ptr<LlmInteraction> LlmConversationHistory::addSystemMessageToMainCo
 std::shared_ptr<LlmInteractionFinalResponse> LlmConversationHistory::addAssistantMessageWithThinking(const std::string& message,
                                                              const std::string& thinkingContent,
                                                              const std::string &rawContent,
-                                                             std::shared_ptr<LlmInteraction> conversation )
+                                                             std::shared_ptr<LlmInteraction> conversation,
+                                                             const bool cutOff )
 {
   assert( conversation );
   if( !conversation )
@@ -320,6 +322,7 @@ std::shared_ptr<LlmInteractionFinalResponse> LlmConversationHistory::addAssistan
   
   // Add message as a follow-up to an existing conversation
   auto response = std::make_shared<LlmInteractionFinalResponse>( message, conversation );
+  response->setCutOff( cutOff );
   response->setThinkingContent( thinkingContent );
   response->setRawContent( rawContent );
   conversation->responses.push_back(response);
@@ -332,7 +335,8 @@ std::shared_ptr<LlmInteractionFinalResponse> LlmConversationHistory::addAssistan
 shared_ptr<LlmToolRequest> LlmConversationHistory::addToolCalls( std::vector<LlmToolCall> &&toolCalls,
                                                                 const std::string &rawResponseContent,
                                            const std::shared_ptr<LlmInteraction> &convo,
-                                           const std::optional<std::chrono::milliseconds> &callDuration )
+                                           const std::optional<std::chrono::milliseconds> &callDuration,
+                                           const std::string &content )
 {
   assert( convo );
   if( !convo )
@@ -349,6 +353,7 @@ shared_ptr<LlmToolRequest> LlmConversationHistory::addToolCalls( std::vector<Llm
 
   auto response = std::make_shared<LlmToolRequest>( convo );
   response->setToolCalls( std::move(toolCalls) );
+  response->setContent( content );
   response->setRawContent( rawResponseContent );
   if( callDuration.has_value() )
     response->setCallDuration( callDuration.value() );
@@ -515,6 +520,25 @@ size_t LlmConversationHistory::size() const {
 }
 
 
+/** The content of an assistant message in the OpenAI chat format: `text`, after any thinking that an API of this format gave
+ along with it, which has to be sent back; see ParsedLlmResponse::reasoningDetails.
+
+ Thinking from Anthropic's own API is left out, as APIs of this format do not know its blocks.
+ */
+static json chat_message_content( const LlmInteractionTurn &turn, const json &text )
+{
+  const json details = LlmTools::parse_json( turn.reasoningDetails(), false );
+  if( !details.is_array() || details.empty() || !details[0].is_object() || !details[0].contains("type")
+      || (details[0]["type"] != "chat_thinking") || !details[0].contains("blocks") || !details[0]["blocks"].is_array() )
+    return text;
+
+  json content = details[0]["blocks"];
+  if( text.is_string() && !text.get<string>().empty() )
+    content.push_back( json{ {"type", "text"}, {"text", text} } );
+  return content;
+}//chat_message_content(...)
+
+
 void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteraction &conv, nlohmann::json &messages )
 {
   assert( messages.is_array() );
@@ -597,37 +621,9 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
         }
         responseMsg["role"] = "assistant";
 
-        const std::string &thinkingSig = llmResp->thinkingSignature();
-        const std::string &thinkingText = llmResp->thinkingContent();
-
-        if( !thinkingSig.empty() && !thinkingText.empty() )
-        {
-          // Claude extended thinking - emit content block array
-          json contentArray = json::array();
-
-          json thinkingBlock;
-          thinkingBlock["type"] = "thinking";
-          thinkingBlock["thinking"] = thinkingText;
-          thinkingBlock["signature"] = thinkingSig;
-          contentArray.push_back( thinkingBlock );
-
-          if( !llmResp->content().empty() )
-          {
-            json textBlock;
-            textBlock["type"] = "text";
-            textBlock["text"] = llmResp->content();
-            contentArray.push_back( textBlock );
-          }
-
-          responseMsg["content"] = contentArray;
-        }
-        else
-        {
-          // Standard string format
-          responseMsg["content"] = llmResp->content();
-          // Note: reasoning_details is NOT included for FinalLlmResponse - it's only needed
-          // during tool call sequences, not for final responses
-        }
+        // Note: reasoning_details is NOT included for FinalLlmResponse - it's only needed
+        // during tool call sequences, not for final responses
+        responseMsg["content"] = chat_message_content( *llmResp, llmResp->content() );
         break;
       }
 
@@ -642,34 +638,11 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
         }
         responseMsg["role"] = "assistant";
 
-        const std::string &thinkingSig = toolReq->thinkingSignature();
-        const std::string &thinkingText = toolReq->thinkingContent();
+        // With no text, some LLM providers need this to be null, notably asksage.
+        responseMsg["content"] = chat_message_content( *toolReq, toolReq->content().empty() ? json() : json( toolReq->content() ) );
+
         const std::string &reasoningText = toolReq->reasoningContent();
-
-        if( !thinkingSig.empty() && !thinkingText.empty() )
-        {
-          // Claude extended thinking with tool use - emit content block array
-          json contentArray = json::array();
-
-          json thinkingBlock;
-          thinkingBlock["type"] = "thinking";
-          thinkingBlock["thinking"] = thinkingText;
-          thinkingBlock["signature"] = thinkingSig;
-          contentArray.push_back( thinkingBlock );
-
-          // Add tool_use blocks to the content array (Claude format)
-          for( const LlmToolCall &toolCall : toolReq->toolCalls() )
-          {
-            json toolUseBlock;
-            toolUseBlock["type"] = "tool_use";
-            toolUseBlock["id"] = toolCall.invocationId;
-            toolUseBlock["name"] = toolCall.toolName;
-            toolUseBlock["input"] = toolCall.toolParameters;
-            contentArray.push_back( toolUseBlock );
-          }
-
-          responseMsg["content"] = contentArray;
-        }else if( !reasoningText.empty() )
+        if( !reasoningText.empty() )
         {
           // Some models MUST include reasoning_content during tool calls
           // Check if this tool call is followed by a tool result (same turn)
@@ -684,7 +657,6 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
               isFollowedByToolResult = ((*it)->type() == LlmInteractionTurn::Type::ToolResult);
           }
 
-          responseMsg["content"] = nlohmann::json::value_t::null;
           if( isFollowedByToolResult )
             responseMsg["reasoning_content"] = reasoningText;
 
@@ -703,7 +675,6 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
         }else
         {
           // Standard OpenAI format with tool_calls array
-          responseMsg["content"] = nlohmann::json::value_t::null; //Some LLM providers need this, notably asksage.
           responseMsg["tool_calls"] = json::array();
 
           // Iterate through all tool calls in this response (batched tool calls)
@@ -734,7 +705,10 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
             {
               try
               {
-                responseMsg["reasoning_details"] = json::parse( reasoningDetailsJson );
+                // A conversation started with the Anthropic API has its thinking blocks here instead
+                const json details = LlmTools::parse_json( reasoningDetailsJson );
+                if( details.empty() || !SpecUtils::icontains( details[0].value("type",""), "thinking" ) )
+                  responseMsg["reasoning_details"] = details;
               }catch( const std::exception &e )
               {
                 // If parsing fails, skip reasoning_details
@@ -1024,6 +998,8 @@ void LlmConversationHistory::toXml( const vector<shared_ptr<LlmInteraction>> &co
           const LlmInteractionFinalResponse *llmResp = dynamic_cast<const LlmInteractionFinalResponse*>(response.get());
           if( llmResp && !llmResp->content().empty() )
             XmlUtils::append_string_node( responseNode, "Content", llmResp->content() );
+          if( llmResp && llmResp->cutOff() )
+            XmlUtils::append_attrib( responseNode, "cutOff", "true" );
           break;
         }
 
@@ -1036,6 +1012,8 @@ void LlmConversationHistory::toXml( const vector<shared_ptr<LlmInteraction>> &co
           if( response->type() == LlmInteractionTurn::Type::ToolCall )
           {
             const LlmToolRequest *toolReq = dynamic_cast<const LlmToolRequest*>(response.get());
+            if( toolReq && !toolReq->content().empty() )
+              XmlUtils::append_string_node( responseNode, "Content", toolReq->content() );
             if( toolReq && !toolReq->toolCalls().empty() )
             {
               toolCalls = toolReq->toolCalls().data();
@@ -1249,8 +1227,20 @@ void LlmConversationHistory::fromXml( const rapidxml::xml_node<char> *node, std:
     // Read agent type
     if( rapidxml::xml_attribute<char> *agentTypeAttrib = XML_FIRST_ATTRIB(convNode,"agentType") )
     {
-      const string agent_type = SpecUtils::xml_value_str(agentTypeAttrib);
-      conv->agent_type = stringToAgentType(agent_type);
+      string agent_type = SpecUtils::xml_value_str(agentTypeAttrib);
+      if( agent_type == "DeepResearch" )  // What the KnowledgeBase agent was called before 20261014
+        agent_type = agentTypeToString( AgentType::KnowledgeBase );
+
+      try
+      {
+        conv->agent_type = stringToAgentType(agent_type);
+      }catch( const std::exception & )
+      {
+        // Probably an agent of a newer InterSpec.  Throwing would lose all the conversations, so use the type that is not of an
+        //  actual agent; not MainAgent, since only the conversations of sub-agents have other names.
+        cerr << "LlmConversationHistory: unknown agent type '" << agent_type << "'" << endl;
+        conv->agent_type = AgentType::McpServer;
+      }
     }
     
     // Read timestamp
@@ -1360,8 +1350,10 @@ void LlmConversationHistory::fromXml( const rapidxml::xml_node<char> *node, std:
           }
         }
 
-        // Read response timestamp (common to all types, but protected, so we can't set it directly - will use current time from constructor)
-        // TODO: Add a setter or make timestamp accessible for deserialization
+        // Read response timestamp (common to all types)
+        const string response_time = SpecUtils::xml_value_str( XML_FIRST_ATTRIB(responseNode, "timestamp") );
+        const long long convo_time = chrono::system_clock::to_time_t( conv->timestamp );
+        response->setTimestamp( chrono::system_clock::from_time_t( static_cast<time_t>( parse_ll_or(response_time, convo_time) ) ) );
 
         // Read thinking content (common to all types)
         if( rapidxml::xml_node<char>* thinkingContentNode = XML_FIRST_NODE(responseNode,"ThinkingContent") )
@@ -1444,6 +1436,7 @@ void LlmConversationHistory::fromXml( const rapidxml::xml_node<char> *node, std:
             {
               if( rapidxml::xml_node<char>* responseContentNode = XML_FIRST_NODE(responseNode,"Content") )
                 llmResp->setContent( SpecUtils::xml_value_str(responseContentNode) );
+              llmResp->setCutOff( SpecUtils::xml_value_str( XML_FIRST_ATTRIB(responseNode, "cutOff") ) == "true" );
             }
             break;
           }
@@ -1459,7 +1452,8 @@ void LlmConversationHistory::fromXml( const rapidxml::xml_node<char> *node, std:
               XML_FOREACH_CHILD( toolCallNode, toolCallsNode, "ToolCall" )
               {
                 string toolName, invocationId, toolContent;
-                nlohmann::json toolParameters, extraContent;
+                nlohmann::json toolParameters = json::object(); // It is not written, if there are no parameters
+                nlohmann::json extraContent;
                 std::optional<std::chrono::milliseconds> executionDuration;
                 LlmToolCall::CallStatus status = LlmToolCall::CallStatus::Success; // Default for backward compatibility
 
@@ -1477,7 +1471,7 @@ void LlmConversationHistory::fromXml( const rapidxml::xml_node<char> *node, std:
                 {
                   try
                   {
-                    extraContent = json::parse( SpecUtils::xml_value_str(extraContentNode) );
+                    extraContent = LlmTools::parse_json( SpecUtils::xml_value_str(extraContentNode) );
                   }catch( const std::exception &e )
                   {
                     cout << "Failed to parse extra_content: " << e.what() << endl;
@@ -1491,7 +1485,7 @@ void LlmConversationHistory::fromXml( const rapidxml::xml_node<char> *node, std:
                 {
                   try
                   {
-                    toolParameters = json::parse( SpecUtils::xml_value_str(paramsNode) );
+                    toolParameters = LlmTools::parse_json( SpecUtils::xml_value_str(paramsNode) );
                   }catch( const std::exception &e )
                   {
                     cout << "Failed to parse tool parameters: " << e.what() << endl;
@@ -1530,7 +1524,11 @@ void LlmConversationHistory::fromXml( const rapidxml::xml_node<char> *node, std:
               {
                 LlmToolRequest *toolReq = dynamic_cast<LlmToolRequest*>(response.get());
                 if( toolReq )
+                {
                   toolReq->setToolCalls( std::move(toolCalls) );
+                  if( const rapidxml::xml_node<char> *contentNode = XML_FIRST_NODE(responseNode, "Content") )
+                    toolReq->setContent( SpecUtils::xml_value_str(contentNode) );
+                }
               }else
               {
                 LlmToolResults *toolRes = dynamic_cast<LlmToolResults*>(response.get());
@@ -1760,6 +1758,7 @@ size_t LlmConversationHistory::estimateTokenCount() const
           const LlmToolRequest *toolReq = dynamic_cast<const LlmToolRequest *>( turn.get() );
           if( toolReq )
           {
+            total_chars += toolReq->content().size();
             for( const LlmToolCall &tc : toolReq->toolCalls() )
               total_chars += tc.toolName.size() + tc.toolParameters.dump().size();
           }
@@ -1918,6 +1917,12 @@ std::string LlmConversationHistory::buildSummarizationPrompt( const size_t keepR
           const LlmToolRequest *toolReq = dynamic_cast<const LlmToolRequest *>( turn.get() );
           if( toolReq )
           {
+            const string &content = toolReq->content();
+            if( content.size() > 500 )
+              prompt += "Assistant: " + content.substr( 0, 500 ) + "...\n";
+            else if( !content.empty() )
+              prompt += "Assistant: " + content + "\n";
+
             prompt += "Tools called: ";
             for( size_t j = 0; j < toolReq->toolCalls().size(); ++j )
             {

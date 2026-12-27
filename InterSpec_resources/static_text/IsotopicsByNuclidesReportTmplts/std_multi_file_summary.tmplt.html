@@ -7,6 +7,7 @@
   {# Heavy JS/CSS asset blobs are stored once at the top level of summary_json
      (lifted out of per-file JSON by BatchRelActAuto::run_in_files - see
      §11.1 of README.md). #}
+{% if exists("assets") %}
   <script>
 {{ assets.D3_JS }}
   </script>
@@ -22,6 +23,7 @@
   <script>
 {{ assets.RelEffPlot_JS }}
   </script>
+{% endif %}
 
   <style>
     body {
@@ -152,7 +154,7 @@
   </thead>
   <tbody>
 {% for file in Files %}
-    <tr class="file-row"><td colspan="8">{{ file.Filename }}</td></tr>
+    <tr class="file-row"><td colspan="8">{{ safe_html(file.Filename) }}</td></tr>
 {% if file.Success %}
 {% if file.status.usable_with_warnings %}
     <tr><td class="file-status-warning" colspan="8"><strong>Usable with warnings.</strong>{% if file.HasWarnings %}<ul>{% for w in file.Warnings %}<li>{{ safe_html(w) }}</li>{% endfor %}</ul>{% endif %}</td></tr>
@@ -187,7 +189,7 @@
    ============================================================ #}
 {% for file in Files %}
 <div class="per-file-section">
-  <h2>{{ file.Filename }}</h2>
+  <h2>{{ safe_html(file.Filename) }}</h2>
 
 {% if not file.Success %}
   <div class="file-status-fail">
@@ -274,9 +276,11 @@
 </div>
 {% endfor %}
 
+{% if existsIn(Files.0, "timestamps") %}
 <div class="anatime">
   Analysis performed {{ Files.0.timestamps.local }} ({{ Files.0.timestamps.utc }} UTC)
 </div>
+{% endif %}
 
 </body>
 </html>

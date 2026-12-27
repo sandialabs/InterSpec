@@ -2897,6 +2897,51 @@ BOOST_AUTO_TEST_CASE( lowTailCalibrationRoundTrips )
 }//BOOST_AUTO_TEST_CASE( lowTailCalibrationRoundTrips )
 
 
+// The low-tail values of the shape calibration used to be read as more terms of the FWHM
+BOOST_AUTO_TEST_CASE( lowTailCalibrationIsNotFwhm )
+{
+  set_data_dir();
+
+  auto m = make_shared<SpecUtils::Measurement>();
+  m->set_gamma_counts( make_shared<vector<float>>( 4096, 10.0f ), 300.0f, 300.0f );
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( 4096, {0.0f, 0.7f}, {} );
+  m->set_energy_calibration( cal );
+  SpecMeas meas;
+  meas.add_measurement( m, true );
+
+  CAMInputOutput::CnfGenieExtras extras;
+  extras.shape_cal.set( 1.0f, 0.035f );
+  extras.eff_model = CAMInputOutput::CAMIO::EfficiencyModel::DUAL;
+  for( const pair<float,float> &energy_eff : vector<pair<float,float>>{ {60,0.02f}, {122,0.04f}, {344,0.02f}, {662,0.012f}, {1332,0.007f} } )
+  {
+    CAMInputOutput::EfficiencyPoint point;
+    point.Index = static_cast<int>( extras.eff_points.size() );
+    point.Energy = energy_eff.first;
+    point.Efficiency = energy_eff.second;
+    point.EfficiencyUncertainty = 0.05f*energy_eff.second;
+    extras.eff_points.push_back( point );
+  }
+
+  for( const pair<float,float> &tail : vector<pair<float,float>>{ {0.0f, 0.0f}, {0.85f, 0.0012f}, {0.85f, 0.0f} } )
+  {
+    BOOST_TEST_CONTEXT( "Low tail {" << tail.first << ", " << tail.second << "}" )
+    {
+      extras.low_tail_cal.set( tail.first, tail.second );
+      stringstream strm;
+      BOOST_REQUIRE( meas.write_cnf( strm, {}, {}, &extras ) );
+
+      SpecMeas read;
+      BOOST_REQUIRE( read.load_from_cnf( strm ) );
+      const shared_ptr<const DetectorPeakResponse> det = read.detector();
+      BOOST_REQUIRE( det && det->hasResolutionInfo() );
+      for( const float energy : { 122.0f, 661.7f, 2614.5f } )
+        BOOST_CHECK_CLOSE( det->peakResolutionFWHM( energy ), 1.0f + 0.035f*std::sqrt(energy), 0.5 );
+    }
+  }//for( loop over low tails )
+}//BOOST_AUTO_TEST_CASE( lowTailCalibrationIsNotFwhm )
+
+
 /** Writes the set of CNF variants used to work out, in real GENIE, which of the PEAK-record
  fields it actually keys on - none of which can be settled here, since GENIE is not available to
  the test suite.

@@ -350,6 +350,8 @@ BOOST_AUTO_TEST_CASE( detector_geometry )
 
   // A diameter with no units, or both ways of describing the detector at once
   BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "63.5"} } ).find( "units" ) != string::npos );
+  BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "63.5 mm"}, {"efficiency_multiple", "1,5"} } )
+                 .find( "'efficiency_multiple' must be a number" ) != string::npos );
   BOOST_CHECK( !session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "6 cm"}, {"shape", "cylinder"} } ).empty() );
   // The diameter-only image
   BOOST_CHECK( session.error_of( "drf_geometry_image", json::object() ).find( "diameter only" ) != string::npos );
@@ -447,6 +449,18 @@ BOOST_AUTO_TEST_CASE( detector_geometry )
   BOOST_CHECK_EQUAL( field_origin( result, "front_edge_radius" ), "assumed_default" );
   BOOST_CHECK_EQUAL( field_origin( result, "efficiency_multiple" ), "assumed_default" );
   BOOST_CHECK( !result.contains( "seeded_from" ) );  //none of it is from anywhere else
+
+  // A dead layer on the back is said only when there is one, and is not lost when something else is changed
+  BOOST_CHECK( !ws->geometry().descriptor->dead_layer || (ws->geometry().descriptor->dead_layer->back == 0.0) );
+  for( const json &dead : { json{ {"back", "0.6 mm"} }, json{ {"side", "0.9 mm"} } } )
+  {
+    result = session.call( "drf_set_detector_geometry", { {"seed_from", { {"source", "workspace"} }}, {"dead_layer", dead} } );
+    BOOST_REQUIRE_MESSAGE( result.at( "applied" ).get<bool>(), result.dump() );
+    BOOST_CHECK_EQUAL( field_origin( result, "dead_layer.back" ), "given" );
+    BOOST_CHECK_CLOSE( length_of( result, "dead_layer.back" ), 0.6*PhysicalUnits::mm, 1.0E-4 );
+    BOOST_REQUIRE( ws->geometry().descriptor && ws->geometry().descriptor->dead_layer );
+    BOOST_CHECK_CLOSE( ws->geometry().descriptor->dead_layer->back, 0.06, 1.0E-4 );
+  }
 
   // The same of the bore, and a collimator
   result = session.call( "drf_set_detector_geometry", { {"seed_from", { {"source", "workspace"} }},
@@ -600,6 +614,14 @@ BOOST_AUTO_TEST_CASE( add_update_fit_remove )
     src = ba133_source();
     src["reference_date"] = "3/17/2009";  //which is the month?
     BOOST_CHECK( session.error_of( "drf_add_foreground", { {"sources", json::array( { src } )} } ).find( "ISO" ) != string::npos );
+
+    // A time of day that does not exist is not taken to be midnight
+    for( const char * const time : { "24:00:00", "25:20:30", "24:30", "10:60:00", "10:75", "10:20:60" } )
+    {
+      src["reference_date"] = string("2009-01-01T") + time;
+      BOOST_CHECK_MESSAGE( session.error_of( "drf_add_foreground", { {"sources", json::array( { src } )} } ).find( "ISO" ) != string::npos,
+                           "No error for the time " << time );
+    }
 
     // When the activity is of has to be said: a date, or that it is as of the measurement
     src = ba133_source();
@@ -777,6 +799,8 @@ BOOST_AUTO_TEST_CASE( add_update_fit_remove )
   BOOST_CHECK( !session.error_of( "drf_update_source", { {"entry", 99}, {"activity", "1 uCi"} } ).empty() );
   BOOST_CHECK( !session.error_of( "drf_update_source", { {"activity", "1 uCi"} } ).empty() );  //which entry?
   BOOST_CHECK( !session.error_of( "drf_update_source", { {"entry", ba_entry}, {"nuclide", "Co60"}, {"activity", "1 uCi"} } ).empty() );
+  BOOST_CHECK( session.error_of( "drf_update_source", { {"entry", ba_entry}, {"activity", "20.4 uCi"}, {"activity_uncertainty", "1,5 %"} } )
+                 .find( "is not a percentage" ) != string::npos );
 
   json updated = session.call( "drf_update_source", { {"entry", ba_entry}, {"activity", "20.4 uCi"},
                                                       {"activity_uncertainty", "3 %"}, {"coverage_factor", 2} } );
@@ -831,6 +855,12 @@ BOOST_AUTO_TEST_CASE( add_update_fit_remove )
     const double elapsed_days = std::chrono::duration<double>( start - SpecUtils::time_from_string( "2009-01-01T12:00:00" ) ).count() / 86400.0;
     BOOST_CHECK_CLOSE( updated.at( "sources" )[0].at( "at_measurement" ).at( "decayed_for_days" ).get<double>(), elapsed_days, 1.0E-4 );
     BOOST_CHECK_NE( elapsed_days, num_days );
+  }
+  for( const char * const time : { "23:59:59", "00:00:01", "19:05:00" } )
+  {
+    const string date = string("2009-01-01T") + time;
+    updated = session.call( "drf_update_source", { {"entry", ba_entry}, {"reference_date", date + "Z"} } );
+    BOOST_CHECK_EQUAL( given_of( updated ).at( "reference_date" ), date );
   }
   updated = session.call( "drf_update_source", { {"entry", ba_entry}, {"reference_date", "2009-01-01"} } );
   BOOST_CHECK_EQUAL( updated.at( "sources" )[0].at( "at_measurement" ).at( "decayed_for_days" ).get<double>(), num_days );

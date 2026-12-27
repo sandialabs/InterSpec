@@ -312,13 +312,20 @@ namespace
     return string( buffer );
   }
 
-  /** Parse a float from XML text, tolerating scientific notation ("8.060000e-01"). */
+  /** Parse a float from XML text, tolerating scientific notation ("8.060000e-01").  "NaN" is taken
+   as zero, as in the text format, and so is a number too small for a float ("1.0E-42"). */
   float parse_float( const string &str )
   {
     float val = 0.0f;
-    if( !(stringstream(str) >> val) )
-      throw runtime_error( "Non-numeric value '" + str + "'" );
-    return val;
+    if( stringstream(str) >> val )
+      return val;
+
+    double dval = 0.0;
+    if( SpecUtils::iequals_ascii( str, "NaN" )
+        || ((stringstream(str) >> dval) && (std::fabs(dval) < std::numeric_limits<float>::min())) )
+      return 0.0f;
+
+    throw runtime_error( "Non-numeric value '" + str + "'" );
   }
 
   /** Walk a slash-delimited @p path from @p parent, returning the leaf node or nullptr. */

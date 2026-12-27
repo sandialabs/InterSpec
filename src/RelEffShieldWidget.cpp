@@ -23,6 +23,8 @@
 
 #include "InterSpec_config.h"
 
+#include <algorithm>
+
 #include "rapidxml/rapidxml.hpp"
 
 #include <Wt/WText.h>
@@ -39,7 +41,9 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
+#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/WarningWidget.h"
 #include "InterSpec/SwitchCheckbox.h"
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/GroupBox.h"
@@ -95,8 +99,8 @@ RelEffShieldWidget::RelEffShieldWidget( ShieldType type )
   m_thicknessEdit = m_materialFrame->addNew<Wt::WLineEdit>();
   m_thicknessEdit->setValidator( distValidator );
   m_thicknessEdit->addStyleClass("GridSecondCol GridSecondRow");
-  m_thicknessEdit->changed().connect( this, &RelEffShieldWidget::userUpdated );
-  m_thicknessEdit->enterPressed().connect( this, &RelEffShieldWidget::userUpdated );
+  m_thicknessEdit->changed().connect( this, &RelEffShieldWidget::thicknessUpdated );
+  m_thicknessEdit->enterPressed().connect( this, &RelEffShieldWidget::thicknessUpdated );
 
   m_fitThickness = m_materialFrame->addNew<Wt::WCheckBox>( WString::tr("Fit") );
   m_fitThickness->addStyleClass("GridThirdCol GridSecondRow GridJustifyEnd");
@@ -224,6 +228,9 @@ std::shared_ptr<const Material> RelEffShieldWidget::material() const
     return nullptr;
 
   const string text = m_materialEdit->text().toUTF8();
+  if( m_materialDefinition && (m_materialDefinition->name == text) )
+    return m_materialDefinition;
+
   const std::shared_ptr<const Material> mat = material( text );
 
   // If the user typed a chemical formula, add it to this widget's suggestions so they don't have
@@ -243,6 +250,7 @@ Wt::WString RelEffShieldWidget::materialNameTxt() const
 
 void RelEffShieldWidget::setMaterial(const std::string &material)
 {
+  m_materialDefinition.reset();
   m_materialEdit->setText(material);
 }
 
@@ -270,13 +278,14 @@ Wt::WString RelEffShieldWidget::thicknessTxt() const
 void RelEffShieldWidget::setThickness( double thickness )
 {
   const string txt = PhysicalUnits::printToBestLengthUnits(thickness, 5);
-  m_thicknessEdit->setText( txt );
+  setThickness( WString::fromUTF8(txt) );
 }
 
 
 void RelEffShieldWidget::setThickness( const Wt::WString &thickness )
 {
   m_thicknessEdit->setText( thickness );
+  m_prevThickness = thickness;
 }
 
 
@@ -391,11 +400,13 @@ bool RelEffShieldWidget::nonEmpty() const
 
 void RelEffShieldWidget::resetState()
 {
+  setMaterialSelected(true); //As a generic shield, with its areal density fit, isnt empty
   resetMaterialEntryState();
   
   setFitThickness(true);
   setFitAtomicNumber(false);
   setFitArealDensity(true);
+  m_limits = RelEffShieldLimits{};
 }
 
 void RelEffShieldWidget::resetMaterialEntryState()
@@ -418,6 +429,20 @@ void RelEffShieldWidget::userUpdated()
   const bool fitting_ad = isMaterialSelected() ? m_fitThickness->isChecked() : m_fitArealDensity->isChecked();
   m_biasArealDensity->setEnabled( fitting_ad );
 
+  const RelEffShieldLimits no_limits;
+  if( !m_fitAtomicNumber->isChecked() )
+  {
+    m_limits.lowerAtomicNumber = no_limits.lowerAtomicNumber;
+    m_limits.upperAtomicNumber = no_limits.upperAtomicNumber;
+  }
+  if( !fitting_ad )
+  {
+    m_limits.lowerArealDensity = no_limits.lowerArealDensity;
+    m_limits.upperArealDensity = no_limits.upperArealDensity;
+  }
+  if( !m_biasArealDensity->isChecked() )
+    m_limits.arealDensityBiasWeight = no_limits.arealDensityBiasWeight;
+
   m_changed.emit();
 }
 
@@ -427,17 +452,46 @@ void RelEffShieldWidget::materialUpdated()
   const std::shared_ptr<const Material> mat = material();
   std::string name = mat ? mat->name : ""s;
   m_materialEdit->setText( name );
+  if( mat != m_materialDefinition )
+  {
+    m_materialDefinition.reset();
+    m_limits = RelEffShieldLimits{};
+  }
 
   if( !name.empty() && (m_thicknessEdit->text().empty() || (m_thicknessEdit->validate() != WValidator::State::Valid)) )
-    m_thicknessEdit->setText( "0 cm" );
+    setThickness( WString("0 cm") );
 
   userUpdated();
 }
 
 
+void RelEffShieldWidget::thicknessUpdated()
+{
+  // Check the text, as the validator of the field also accepts text without units, like "1 cm 50"
+  string txt = SpecUtils::trim_copy( m_thicknessEdit->text().toUTF8() );
+  if( !txt.empty() && (txt.find_first_not_of( " \t0123456789.eE+-" ) == string::npos) )
+    txt += " cm"; // As ShieldingSelect does
+
+  try
+  {
+    if( !txt.empty() )
+      PhysicalUnits::stringToDistance( txt );
+    setThickness( WString::fromUTF8(txt) );
+  }catch( std::exception & )
+  {
+    passMessage( WString::tr("resw-err-thickness").arg( m_thicknessEdit->text() ), WarningWidget::WarningMsgHigh );
+    m_thicknessEdit->setText( m_prevThickness );
+    return;
+  }
+
+  userUpdated();
+}//void thicknessUpdated()
+
+
 void RelEffShieldWidget::materialTypeUpdated()
 {
   m_stackedWidget->setCurrentIndex( m_frameSwitch->isChecked() ? 1 : 0 );
+  m_limits = RelEffShieldLimits{};
   
   userUpdated();
 }//materialTypeUpdated()
@@ -448,6 +502,7 @@ std::unique_ptr<RelEffShieldState> RelEffShieldWidget::state() const
   auto s = std::make_unique<RelEffShieldState>();
   s->materialSelected = isMaterialSelected();
   s->material = materialNameTxt().toUTF8();
+  s->materialDefinition = m_materialDefinition;
   s->thickness = m_thicknessEdit->text().toUTF8();
   s->fitThickness = fitThickness();
   s->atomicNumber = atomicNumber();
@@ -455,6 +510,7 @@ std::unique_ptr<RelEffShieldState> RelEffShieldWidget::state() const
   s->arealDensity = arealDensity();
   s->fitArealDensity = fitArealDensity();
   s->biasArealDensity = biasArealDensity();
+  s->limits = m_limits;
 
   return s;
 }
@@ -477,7 +533,10 @@ void RelEffShieldWidget::setState(const RelEffShieldState& s)
   }
   
   if( s.materialSelected || !s.material.empty() )
+  {
     setMaterial(s.material);
+    m_materialDefinition = s.materialDefinition;
+  }
   
   if( s.materialSelected || !s.thickness.empty() )
   {
@@ -486,6 +545,7 @@ void RelEffShieldWidget::setState(const RelEffShieldState& s)
   }
 
   setBiasArealDensity( s.biasArealDensity );
+  m_limits = s.limits;
 
   //materialTypeUpdated(); //Not calling, because we dont want to emit that user changed things
   m_stackedWidget->setCurrentIndex( m_frameSwitch->isChecked() ? 1 : 0 );
@@ -535,9 +595,18 @@ void RelEffShieldState::fromXml(const rapidxml::xml_node<>* node)
   
   val = XML_FIRST_NODE(node, "material");
   material = SpecUtils::xml_value_str(val);
+  if( materialSelected && !material.empty() && !RelEffShieldWidget::material( material ) )
+    throw std::runtime_error( "Invalid shielding material: '" + material + "'" );
   
   val = XML_FIRST_NODE(node, "thickness");
   thickness = SpecUtils::xml_value_str(val);
+  try
+  {
+    thickness = PhysicalUnits::savedDistanceText( thickness );
+  }catch( std::exception & )
+  {
+    // Not a thickness; #fitInput will throw if it is used
+  }
   
   val = XML_FIRST_NODE(node, "fitThickness");
   fitThickness = val ? XML_VALUE_ICOMPARE(val, "true") : false;
@@ -568,7 +637,9 @@ std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldState::fitInpu
   auto self_atten = std::make_shared<RelActCalc::PhysicalModelShieldInput>();
   if( materialSelected )
   {
-    const std::shared_ptr<const Material> mat = RelEffShieldWidget::material( material );
+    const bool use_definition = (materialDefinition && (materialDefinition->name == material));
+    const std::shared_ptr<const Material> mat = use_definition ? materialDefinition
+                                                               : RelEffShieldWidget::material( material );
     assert( mat );
     if( !mat )
       return nullptr;
@@ -609,6 +680,7 @@ std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldState::fitInpu
   }//if( materialSelected ) / else
 
   self_atten->ad_bias.use = biasArealDensity;
+  limits.apply( *self_atten );
 
   return self_atten;
 }//fitInput()
@@ -621,12 +693,14 @@ void RelEffShieldState::setStateFromFitInput( const RelActCalc::PhysicalModelShi
   {
     materialSelected = true;
     material = input.material->name;
+    materialDefinition = input.material;
     const double dist = input.areal_density / input.material->density;
     thickness = PhysicalUnits::printToBestLengthUnits( dist, 6 );
   }else
   {
     materialSelected = false;
     material.clear();
+    materialDefinition.reset();
     thickness = "";
   }
   
@@ -636,7 +710,62 @@ void RelEffShieldState::setStateFromFitInput( const RelActCalc::PhysicalModelShi
   fitAtomicNumber = input.fit_atomic_number;
   fitThickness = input.fit_areal_density;
   biasArealDensity = input.ad_bias.use;
+
+  limits = RelEffShieldLimits{};
+  if( input.fit_atomic_number )
+  {
+    limits.lowerAtomicNumber = input.lower_fit_atomic_number;
+    limits.upperAtomicNumber = input.upper_fit_atomic_number;
+  }
+  if( input.fit_areal_density )
+  {
+    limits.lowerArealDensity = input.lower_fit_areal_density;
+    limits.upperArealDensity = input.upper_fit_areal_density;
+  }
+  if( input.ad_bias.use )
+    limits.arealDensityBiasWeight = input.ad_bias.value;
 }//void setStateFromFitInput( const RelActCalc::PhysicalModelShieldInput &input )
+
+
+bool RelEffShieldState::operator==( const RelEffShieldState &rhs ) const
+{
+  if( (materialSelected != rhs.materialSelected) || (biasArealDensity != rhs.biasArealDensity) )
+    return false;
+
+  if( materialSelected )
+    return (material == rhs.material)
+           && (fitThickness == rhs.fitThickness)
+           && (fitThickness || (thickness == rhs.thickness));
+
+  return (fitAtomicNumber == rhs.fitAtomicNumber)
+         && (fitAtomicNumber || (atomicNumber == rhs.atomicNumber))
+         && (fitArealDensity == rhs.fitArealDensity)
+         && (fitArealDensity || (arealDensity == rhs.arealDensity));
+}//RelEffShieldState::operator==
+
+
+void RelEffShieldLimits::apply( RelActCalc::PhysicalModelShieldInput &input ) const
+{
+  if( input.fit_atomic_number )
+  {
+    input.lower_fit_atomic_number = lowerAtomicNumber;
+    input.upper_fit_atomic_number = upperAtomicNumber;
+    if( upperAtomicNumber > lowerAtomicNumber )
+      input.atomic_number = std::clamp( input.atomic_number, lowerAtomicNumber, upperAtomicNumber );
+  }
+
+  if( input.fit_areal_density )
+  {
+    input.lower_fit_areal_density = lowerArealDensity;
+    input.upper_fit_areal_density = upperArealDensity;
+    if( (upperArealDensity > lowerArealDensity)
+       && ((input.areal_density < lowerArealDensity) || (input.areal_density > upperArealDensity)) )
+      input.areal_density = 0.5*(lowerArealDensity + upperArealDensity);
+  }
+
+  if( input.ad_bias.use )
+    input.ad_bias.value = arealDensityBiasWeight;
+}//void RelEffShieldLimits::apply(...)
 
 
 std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldWidget::fitInput() const
@@ -687,6 +816,7 @@ std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldWidget::fitInp
   }//if( isMaterialSelected() ) / else
 
   s->ad_bias.use = biasArealDensity();
+  m_limits.apply( *s );
 
   return s;
 }//shared_ptr<RelActCalc::PhysicalModelShieldInput> fitInput() const

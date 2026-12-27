@@ -120,6 +120,59 @@ namespace
 
     return any;
   }//resolve_env_references(...)
+
+
+  /** Gives each element with a CDATA section its text as its value, as rapidxml does for elements with only plain text. */
+  void set_values_from_cdata( rapidxml::xml_node<char> *node, rapidxml::xml_document<char> &doc )
+  {
+    bool has_cdata = false;
+    for( rapidxml::xml_node<char> *child = node->first_node(); child; child = child->next_sibling() )
+    {
+      has_cdata = (has_cdata || (child->type() == rapidxml::node_cdata));
+      set_values_from_cdata( child, doc );
+    }
+
+    if( has_cdata )
+    {
+      const string text = XmlUtils::get_element_text( node );
+      node->value( doc.allocate_string( text.c_str(), text.size() + 1 ), text.size() );
+    }
+  }//set_values_from_cdata(...)
+
+
+  /** Reads a setting that is true or false (or, if it is empty, false), like `XmlUtils::get_bool_node_value(...)` does.
+   @throws std::runtime_error if it is anything else.
+   */
+  bool parse_bool( const string &value, const char *name )
+  {
+    const string trimmed = SpecUtils::trim_copy( value );
+    for( const char * const yes : { "true", "yes", "1" } )
+    {
+      if( SpecUtils::iequals_ascii( trimmed, yes ) )
+        return true;
+    }
+
+    for( const char * const no : { "", "false", "no", "0" } )
+    {
+      if( SpecUtils::iequals_ascii( trimmed, no ) )
+        return false;
+    }
+
+    throw runtime_error( "Invalid '" + string(name) + "' value '" + value + "'; it must be true or false." );
+  }//parse_bool(...)
+
+
+  /** Reads an optional token count of a model; 0 if there is none.
+   @throws std::runtime_error if it is anything but an integer (e.g., "32,000" or "200k").
+   */
+  int parse_token_count( const rapidxml::xml_node<char> *model_node, const char *name )
+  {
+    const string value = SpecUtils::xml_value_str( model_node->first_node( name ) );
+    int answer = 0;
+    if( !SpecUtils::trim_copy( value ).empty() && !XmlUtils::parse_number( value, answer ) )
+      throw runtime_error( "Invalid <" + string(name) + "> value '" + value + "'; it must be only digits, like 32000." );
+    return answer;
+  }//parse_token_count(...)
 }//namespace
 
 
@@ -174,7 +227,7 @@ std::string LlmConfig::resolveEnvReference( const std::string &value, bool &wasR
 
   const char * const env_value = std::getenv( name.c_str() );
   if( env_value )
-    return env_value;
+    return SpecUtils::trim_copy( env_value );
 
   if( default_value.has_value() )
     return default_value.value();
@@ -533,6 +586,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
     const bool used_env_refs = resolve_env_references( &doc, doc );
     if( usesEnvReferences )
       *usesEnvReferences = used_env_refs;
+    set_values_from_cdata( &doc, doc );
 
     const rapidxml::xml_node<char> * const root = XML_FIRST_NODE(&doc, "LlmConfig");
     if( !root )
@@ -622,7 +676,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
           return std::nullopt;
 
         double temp;
-        if( SpecUtils::parse_double( value_str.c_str(), value_str.size(), temp ) )
+        if( XmlUtils::parse_number( value_str, temp ) )
         {
           if( (temp >= 0.0) && (temp <= 2.0) )
             return temp;
@@ -659,7 +713,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
         string si_str = SpecUtils::xml_value_str( supportsImagesNode );
         SpecUtils::trim( si_str );
         if( !si_str.empty() )
-          modelInfo.supportsImages = (si_str == "true" || si_str == "1");
+          modelInfo.supportsImages = parse_bool( si_str, "SupportsImages" );
 
         provider.models.push_back( std::move( modelInfo ) );
         llmApi.providers.push_back( std::move( provider ) );
@@ -686,7 +740,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
           const rapidxml::xml_attribute<char> * const activeProvAttr = XML_FIRST_ATTRIB( provNode, "active" );
           string active_str = SpecUtils::xml_value_str( activeProvAttr );
           SpecUtils::trim( active_str );
-          const bool isActiveProvider = (active_str == "true" || active_str == "1");
+          const bool isActiveProvider = parse_bool( active_str, "active" );
 
           // Optional "apiFormat" attribute on provider.  When absent, the format is auto-detected
           // from the endpoint URL at use-time (see LlmApi::detectApiFormat).
@@ -724,7 +778,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
             {
               string img_str = SpecUtils::xml_value_str( imgAttr );
               SpecUtils::trim( img_str );
-              modelInfo.supportsImages = (img_str == "true" || img_str == "1");
+              modelInfo.supportsImages = parse_bool( img_str, "supportsImages" );
             }
 
             // Parse requireToolInStateMachine attribute (optional, defaults to false)
@@ -734,38 +788,15 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
             {
               string rt_str = SpecUtils::xml_value_str( reqToolAttr );
               SpecUtils::trim( rt_str );
-              modelInfo.requireToolInStateMachine = (rt_str == "true" || rt_str == "1");
+              modelInfo.requireToolInStateMachine = parse_bool( rt_str, "requireToolInStateMachine" );
             }
 
             // Parse instructionVerbosity attribute (optional, defaults to Normal)
             modelInfo.instructionVerbosity = parseVerbosityAttr( modelNode );
 
             // Parse optional child elements
-            const rapidxml::xml_node<char> * const maxTokNode = XML_FIRST_NODE( modelNode, "MaxTokens" );
-            if( maxTokNode )
-            {
-              string tok_str = SpecUtils::xml_value_str( maxTokNode );
-              SpecUtils::trim( tok_str );
-              if( !tok_str.empty() )
-              {
-                int val;
-                if( SpecUtils::parse_int( tok_str.c_str(), tok_str.size(), val ) )
-                  modelInfo.maxTokens = val;
-              }
-            }
-
-            const rapidxml::xml_node<char> * const ctxNode = XML_FIRST_NODE( modelNode, "ContextLengthLimit" );
-            if( ctxNode )
-            {
-              string ctx_str = SpecUtils::xml_value_str( ctxNode );
-              SpecUtils::trim( ctx_str );
-              if( !ctx_str.empty() )
-              {
-                int val;
-                if( SpecUtils::parse_int( ctx_str.c_str(), ctx_str.size(), val ) )
-                  modelInfo.contextLengthLimit = val;
-              }
-            }
+            modelInfo.maxTokens = parse_token_count( modelNode, "MaxTokens" );
+            modelInfo.contextLengthLimit = parse_token_count( modelNode, "ContextLengthLimit" );
 
             const rapidxml::xml_node<char> * const tempNode = XML_FIRST_NODE( modelNode, "ModelTemperature" );
             modelInfo.temperature = parseTemperatureNode( tempNode );
@@ -774,7 +805,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
             const rapidxml::xml_attribute<char> * const activeModelAttr = XML_FIRST_ATTRIB( modelNode, "active" );
             string model_active_str = SpecUtils::xml_value_str( activeModelAttr );
             SpecUtils::trim( model_active_str );
-            const bool isActiveModel = (model_active_str == "true" || model_active_str == "1");
+            const bool isActiveModel = parse_bool( model_active_str, "active" );
 
             if( isActiveModel && !foundActiveModel )
             {
@@ -786,7 +817,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
             const rapidxml::xml_attribute<char> * const judgeModelAttr = XML_FIRST_ATTRIB( modelNode, "judge" );
             string model_judge_str = SpecUtils::xml_value_str( judgeModelAttr );
             SpecUtils::trim( model_judge_str );
-            if( (model_judge_str == "true") || (model_judge_str == "1") )
+            if( parse_bool( model_judge_str, "judge" ) )
             {
               numJudgeModels += 1;
               if( !provider.judgeModelIndex.has_value() )
@@ -903,7 +934,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
       const rapidxml::xml_node<char> * const httpNoVerifyNode = XML_FIRST_NODE( llmApiNode, "HttpDisableCertCheck" );
       value_str = SpecUtils::xml_value_str( httpNoVerifyNode );
       SpecUtils::trim( value_str );
-      llmApi.httpDisableCertCheck = (value_str == "true") || (value_str == "1");
+      llmApi.httpDisableCertCheck = parse_bool( value_str, "HttpDisableCertCheck" );
       if( llmApi.httpDisableCertCheck )
         cerr << "Warning: LLM config has HttpDisableCertCheck set - TLS certificates will NOT be"
                 " validated on native HTTP requests." << endl;
@@ -911,7 +942,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
       const rapidxml::xml_node<char> * const logConvosNode = XML_FIRST_NODE( llmApiNode, "LogConversations" );
       value_str = SpecUtils::xml_value_str( logConvosNode );
       SpecUtils::trim( value_str );
-      llmApi.logConversations = (value_str == "true") || (value_str == "1");
+      llmApi.logConversations = parse_bool( value_str, "LogConversations" );
     }// End load LLM API settings
 
     {// Begin load MCP server settings
@@ -983,7 +1014,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
 
         const std::optional<string> keep_files = text_of( "KeepSessionFiles" );
         if( keep_files.has_value() && !keep_files->empty() )
-          agent.keepSessionFiles = (*keep_files == "true") || (*keep_files == "1");
+          agent.keepSessionFiles = parse_bool( *keep_files, "KeepSessionFiles" );
 
         agent.publicBaseUrl = text_of( "PublicBaseUrl" ).value_or( "" );
         agent.browserPath = text_of( "BrowserPath" ).value_or( "" );
@@ -1339,6 +1370,7 @@ std::vector<LlmConfig::ToolConfig> LlmConfig::loadToolConfigsFromFile( const std
     const int flags = rapidxml::parse_trim_whitespace; // parse_normalize_whitespace would collapse newlines in text content
 
     doc.parse<flags>( &xmlContent[0] );
+    set_values_from_cdata( &doc, doc );
 
     // First check for LlmConfig wrapper (for future compatibility)
     const rapidxml::xml_node<char> * llmConfigNode = XML_FIRST_NODE(&doc, "LlmConfig");
@@ -1545,7 +1577,7 @@ void AgentStateMachine::fromXml( const rapidxml::xml_node<char> *state_machine_n
     if( final_attr )
     {
       const string final_str = xml_value_str( final_attr );
-      state_def.is_final = (final_str == "true" || final_str == "1");
+      state_def.is_final = parse_bool( final_str, "final" );
     }
 
     // Also check for IsFinal child node
@@ -1553,8 +1585,7 @@ void AgentStateMachine::fromXml( const rapidxml::xml_node<char> *state_machine_n
     if( is_final_node )
     {
       const string final_str = xml_value_str( is_final_node );
-      SpecUtils::trim( const_cast<std::string&>(final_str) );
-      state_def.is_final = (final_str == "true" || final_str == "1");
+      state_def.is_final = parse_bool( final_str, "IsFinal" );
     }
 
     // Get allowed transitions
@@ -1776,6 +1807,7 @@ std::vector<LlmConfig::AgentConfig> LlmConfig::loadAgentsFromFile( const std::st
     const int flags = rapidxml::parse_trim_whitespace; // parse_normalize_whitespace would collapse newlines in text content
 
     doc.parse<flags>( &xmlContent[0] );
+    set_values_from_cdata( &doc, doc );
 
     // First check for LlmConfig wrapper (for future compatibility)
     const rapidxml::xml_node<char> * llmConfigNode = XML_FIRST_NODE(&doc, "LlmConfig");
@@ -1825,27 +1857,20 @@ std::vector<LlmConfig::AgentConfig> LlmConfig::loadAgentsFromFile( const std::st
       {
         string fg_str = SpecUtils::xml_value_str( fgAttr );
         SpecUtils::trim( fg_str );
-        agent.requiresForeground = (fg_str == "true" || fg_str == "1");
+        agent.requiresForeground = parse_bool( fg_str, "RequiresForeground" );
       }
 
       // Load Description
       const rapidxml::xml_node<char> * const descNode = XmlUtils::get_required_node( agentNode, "Description" );
       agent.description = SpecUtils::xml_value_str( descNode );
 
-      // Load SystemPrompt - handle CDATA sections
+      // Load SystemPrompt - normally in a CDATA section, but it can be in more than one, or have other text next to it; the
+      //  spaces and new lines at the ends of a section are kept (i.e., this is not the value of `promptNode`).
       const rapidxml::xml_node<char> * const promptNode = XmlUtils::get_required_node( agentNode, "SystemPrompt" );
-
-      // Check if SystemPrompt has a CDATA child node
-      const rapidxml::xml_node<char> * cdataNode = promptNode->first_node();
-      if( cdataNode && cdataNode->type() == rapidxml::node_cdata )
+      for( const rapidxml::xml_node<char> *child = promptNode->first_node(); child; child = child->next_sibling() )
       {
-        // Get value from CDATA node
-        agent.systemPrompt = SpecUtils::xml_value_str( cdataNode );
-      }
-      else
-      {
-        // Get value from element node directly
-        agent.systemPrompt = SpecUtils::xml_value_str( promptNode );
+        if( (child->type() == rapidxml::node_cdata) || (child->type() == rapidxml::node_data) )
+          agent.systemPrompt += SpecUtils::xml_value_str( child );
       }
 
       // Load AvailableFor (optional - if not specified, agent is available to all other agents)

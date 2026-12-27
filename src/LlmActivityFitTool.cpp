@@ -6,10 +6,13 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <array>
 #include <deque>
+#include <tuple>
 #include <memory>
 #include <sstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 #include "InterSpec/InterSpec.h"
@@ -23,6 +26,8 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
@@ -134,10 +139,10 @@ namespace {
     if( val.is_string() )
     {
       const string strval = val.get<string>();
-      double result;
-      if( !(stringstream(strval) >> result) )
+      const std::optional<double> result = number_from_text( strval );
+      if( !result )
         throw runtime_error( "Value must be a number (received '" + strval + "')." );
-      return result;
+      return *result;
     }//if( val.is_string() )
 
     throw runtime_error( "Value must be a number." );
@@ -229,7 +234,7 @@ namespace {
     try
     {
       // TODO: use LlmInterfaceTests::lenientlyParseJson
-      nlohmann::json maybe_array = nlohmann::json::parse( strval );
+      nlohmann::json maybe_array = LlmTools::parse_json( strval );
       if( maybe_array.is_array() )
       {
         convert_array(maybe_array);
@@ -256,46 +261,211 @@ namespace {
   }//
 
 
-  /** Parse a distance/length string with units (e.g., "100 cm", "3 ft", "1.5 m")
-   * Returns value in PhysicalUnits (mm base unit).
-   * If input is numeric without units, assumes cm.
-   */
-  double parse_distance_string( const string &distance_str )
+  GammaInteractionCalc::GeometryType geometry_from_string( const string &geometry_str )
   {
-    string trimmed = distance_str;
-    SpecUtils::trim( trimmed );
-
-    // Try to parse with units first
-    try
+    for( const GammaInteractionCalc::GeometryType type : { GammaInteractionCalc::GeometryType::Spherical,
+            GammaInteractionCalc::GeometryType::CylinderSideOn, GammaInteractionCalc::GeometryType::CylinderEndOn,
+            GammaInteractionCalc::GeometryType::Rectangular } )
     {
-      return PhysicalUnits::stringToDistance( trimmed );
-    }catch( std::exception & )
-    {
-      // If that failed, check if it's a plain number
+      if( geometry_str == GammaInteractionCalc::to_str(type) )
+        return type;
     }
 
-    // Check if string contains only valid numeric characters
-    bool has_invalid_chars = false;
-    for( const char c : trimmed )
+    throw runtime_error( "Invalid geometry: " + geometry_str );
+  }//geometry_from_string(...)
+
+
+  /** The tools give and take the full length (or width, etc.) of the innermost layer, but the thickness on each side for the
+   layers around it, while #ShieldingInfo::m_dimensions has the half-length of the innermost layer.
+
+   @returns What to multiply the entry in #ShieldingInfo::m_dimensions by to get the value the tools use; does not apply to the
+            thickness of a sphere, or the radius of a cylinder.
+   */
+  double length_multiple( const vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings, const size_t index )
+  {
+    for( size_t i = 0; i < index; ++i )
     {
-      if( !std::isdigit(c) && c != '.' && c != 'e' && c != 'E' &&
-          c != '+' && c != '-' && c != ' ' )
+      if( !shieldings[i].m_isGenericMaterial )
+        return 1.0;
+    }
+    return 2.0;
+  }//double length_multiple(...)
+
+
+  /** Throws if a field for a dimension that the geometry of a shielding layer does not have is given (a flag that is false is okay). */
+  void check_unused_dimensions( const json &layer, const vector<const char *> &unused, const GammaInteractionCalc::GeometryType geometry )
+  {
+    for( const char * const name : unused )
+    {
+      if( is_given( layer, name ) && (layer[name] != json(false)) )
+        throw runtime_error( "'" + string(name) + "' does not apply to a shielding layer in "
+                             + GammaInteractionCalc::to_str(geometry) + " geometry" );
+    }
+  }//check_unused_dimensions(...)
+
+
+  /** Returns the relaxation distance of a trace source, if it is given; throws if it is less than the Activity/Shielding Fit window accepts
+   (which would make it 1 cm). */
+  std::optional<double> get_relaxation_distance( const json &source, const string &name )
+  {
+    const std::optional<double> distance = get_length( source, name );
+    if( distance && (*distance < 10.0*PhysicalUnits::um) )
+      throw runtime_error( "The '" + name + "' must be at least 10 um" );
+    return distance;
+  }//get_relaxation_distance(...)
+
+
+  /** What a trace activity of the given type is multiplied by to get the total activity: the volume (in cm3), mass (in gram), or emitting
+   surface (in m2, see #GammaInteractionCalc::TraceActivityType) of the layer.  The same as #ShieldingSelect uses when the user changes
+   the type in the window.  Throws if the layer has no volume, mass, or surface.
+   */
+  double trace_activity_multiple( const vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings, const size_t index,
+                                  const GammaInteractionCalc::TraceActivityType type )
+  {
+    using GammaInteractionCalc::GeometryType;
+    using GammaInteractionCalc::TraceActivityType;
+
+    // Half of the lengths, widths, etc., as in #ShieldingInfo::m_dimensions
+    const ShieldingSourceFitCalc::ShieldingInfo &layer = shieldings.at( index );
+    std::array<double,3> inner{ 0.0, 0.0, 0.0 };
+    for( size_t i = 0; i < index; ++i )
+    {
+      for( size_t dim = 0; !shieldings[i].m_isGenericMaterial && (dim < inner.size()); ++dim )
+        inner[dim] += shieldings[i].m_dimensions[dim];
+    }
+    const std::array<double,3> outer{ inner[0] + layer.m_dimensions[0], inner[1] + layer.m_dimensions[1], inner[2] + layer.m_dimensions[2] };
+
+    const double pi = PhysicalUnits::pi;
+    const auto volume = [&layer,pi]( const std::array<double,3> &dims ) -> double {
+      switch( layer.m_geometry )
       {
-        has_invalid_chars = true;
-        break;
+        case GeometryType::Spherical:       return (4.0/3.0) * pi * dims[0] * dims[0] * dims[0];
+        case GeometryType::CylinderSideOn:
+        case GeometryType::CylinderEndOn:   return pi * dims[0] * dims[0] * 2.0 * dims[1];
+        case GeometryType::Rectangular:     return 8.0 * dims[0] * dims[1] * dims[2];
+        case GeometryType::NumGeometryType: break;
       }
+      return 0.0;
+    };//volume lambda
+
+    const auto surface = [&outer,&layer,pi]() -> double {
+      switch( layer.m_geometry )
+      {
+        case GeometryType::Spherical:       return 4.0 * pi * outer[0] * outer[0];
+        case GeometryType::CylinderSideOn:  return 2.0 * pi * outer[0] * 2.0 * outer[1];
+        case GeometryType::CylinderEndOn:   return pi * outer[0] * outer[0];
+        case GeometryType::Rectangular:     return 4.0 * outer[0] * outer[1];
+        case GeometryType::NumGeometryType: break;
+      }
+      return 0.0;
+    };//surface lambda
+
+    double answer = 0.0;
+    switch( type )
+    {
+      case TraceActivityType::TotalActivity:
+        answer = 1.0;
+        break;
+      case TraceActivityType::ActivityPerCm3:
+        answer = (volume(outer) - volume(inner)) / PhysicalUnits::cm3;
+        break;
+      case TraceActivityType::ActivityPerGram:
+        answer = layer.m_material ? (layer.m_material->density * (volume(outer) - volume(inner)) / PhysicalUnits::gram) : 0.0;
+        break;
+      case TraceActivityType::ExponentialDistribution:
+        answer = surface() / PhysicalUnits::m2;
+        break;
+      case TraceActivityType::NumTraceActivityType:
+        break;
+    }//switch( type )
+
+    if( !(answer > 0.0) )
+      throw runtime_error( "The shielding layer of the trace source is empty, so its total activity can not be kept when changing the"
+                           " 'activity_type'; give the 'activity' too." );
+
+    return answer;
+  }//double trace_activity_multiple(...)
+
+
+  /** Makes a nuclide self-attenuating in a shielding layer that has its element.
+
+   It starts with the mass fraction (of its element) that it has in the material, as when it is checked in the Activity/Shielding Fit
+   window; a warning is added if the material does not say.
+
+   The fit keeps the sum of the mass fractions of an element that it varies, and needs at least two for that.  So the fraction is only
+   fit if there is another nuclide of the element that is self-attenuating, and that one is either fit already, or is the only other one
+   and has the fraction it started with (i.e., it was not set by the user); it is then also set to be fit.
+   */
+  void add_self_atten_nuclide( ShieldingSourceFitCalc::ShieldingInfo &layer, const SandiaDecay::Element * const el,
+                               const SandiaDecay::Nuclide * const nuclide, vector<string> &warnings )
+  {
+    typedef std::tuple<const SandiaDecay::Nuclide *,double,bool> NucFracFit;
+
+    if( !layer.m_material )
+      throw runtime_error( "A generic shielding layer can not have a self-attenuating source" );
+
+    // The fraction in the material; negative if it does not say (nuclidesMassFractionInElementOfMaterial(...) then gives zero, or, if
+    //  the element has no natural isotopes, one over the number of its isotopes)
+    const auto material_fraction = [&layer,el]( const SandiaDecay::Nuclide * const nuc ) -> double {
+      const vector<Material::NuclideFractionPair> &mat_nucs = layer.m_material->nuclides;
+      const bool is_known = std::any_of( begin(mat_nucs), end(mat_nucs), [nuc]( const Material::NuclideFractionPair &p ){ return p.first == nuc; } )
+          || std::any_of( begin(el->isotopes), end(el->isotopes), [nuc]( const SandiaDecay::NuclideAbundancePair &p ){
+                return (p.nuclide == nuc) && (p.abundance > 0.0); } );
+      return is_known ? ShieldingSelect::nuclidesMassFractionInElementOfMaterial( nuc, layer.m_material ) : -1.0;
+    };//material_fraction lambda
+
+    vector<NucFracFit> &fractions = layer.m_nuclideFractions_[el];
+
+    // An entry without a nuclide is the rest of the element, and only there if it is fit
+    size_t num_others = 0, num_fit = 0;
+    double fixed_sum = 0.0, fit_sum = 0.0;
+    bool others_as_started = true;
+    for( const NucFracFit &other : fractions )
+    {
+      const auto &[other_nuc, other_frac, other_fit] = other;
+      num_fit += other_fit;
+      if( !other_nuc )
+        continue;
+      ++num_others;
+      (other_fit ? fit_sum : fixed_sum) += other_frac;
+      const double mat_frac = material_fraction( other_nuc );
+      const double start_frac = (mat_frac >= 0.0) ? mat_frac : 1.0;
+      others_as_started = (others_as_started && (fabs(other_frac - start_frac) <= 0.01*start_frac));
+    }//for( loop over the nuclides already self-attenuating )
+
+    bool fit = (num_fit > 0);
+    if( !fit && (num_others == 1) && others_as_started )
+    {
+      fit = true;
+      std::swap( fixed_sum, fit_sum );
+      std::get<2>( fractions.front() ) = true;
+      warnings.push_back( "The mass fractions of " + std::get<0>( fractions.front() )->symbol + " and " + nuclide->symbol
+                          + " will now both be fit; their sum stays the same." );
     }
 
-    if( has_invalid_chars )
-      throw runtime_error( "Could not parse distance '" + distance_str + "': invalid format" );
+    double fraction = material_fraction( nuclide );
+    const bool is_known = (fraction >= 0.0);
+    if( !is_known )
+      fraction = 1.0 / (num_others + 1);
+    fraction = std::min( fraction, std::max( 1.0 - fixed_sum, 0.0 ) );
 
-    // Parse as plain number and assume cm
-    double val = 0.0;
-    if( !SpecUtils::parse_double( trimmed.c_str(), trimmed.size(), val ) )
-      throw runtime_error( "Could not parse distance '" + distance_str + "' as a number" );
+    // The fractions that are fit are only where the fit starts, so make room for the new one in them
+    const double fit_scale = (fit_sum > 0.0) ? std::min( std::max( 1.0 - fixed_sum - fraction, 0.0 ) / fit_sum, 1.0 ) : 1.0;
+    for( auto &[other_nuc, other_frac, other_fit] : fractions )
+    {
+      if( !other_nuc )
+        other_frac = std::max( 1.0 - fixed_sum - fraction - fit_scale*fit_sum, 0.0 );
+      else if( other_fit )
+        other_frac *= fit_scale;
+    }
 
-    return val * PhysicalUnits::cm;
-  }//parse_distance_string(...)
+    fractions.emplace_back( nuclide, fraction, fit );
+
+    if( !is_known )
+      warnings.push_back( "'" + layer.m_material->name + "' does not say what fraction of its " + el->name + " is " + nuclide->symbol
+                          + ", so " + SpecUtils::printCompact( fraction, 3 ) + " was assumed" + (fit ? ", as the starting value of the fit" : "")
+                          + ". If there is only a little of it in the material, make it a Trace source instead." );
+  }//add_self_atten_nuclide(...)
 
 
   /** Parse an activity string with units (e.g., "10 uCi", "1 MBq", "100 Bq")
@@ -316,131 +486,165 @@ namespace {
   }//parse_activity_string(...)
 
 
-  /** Parse an age/time string with units (e.g., "20 years", "6 months", "100 days")
+  /** Parse an age given as a string with units (e.g., "20 years", "6 months", "2 half-lives"), or as a number of seconds.
    * Returns value in PhysicalUnits (seconds).
-   * If input is numeric, assumes seconds.
    */
-  double parse_age_string( const string &age_str )
+  double parse_age( const json &age, const double half_life )
   {
-    string trimmed = age_str;
-    SpecUtils::trim( trimmed );
+    if( !age.is_string() && !age.is_number() )
+      throw runtime_error( "The age must be a string with units (e.g., '20 years'), or a number of seconds." );
 
-    // Try to parse as plain number first (assume seconds)
+    const string age_str = SpecUtils::trim_copy( age.is_string() ? age.get<string>() : age.dump() );
+
+    double val = 0.0;
     try
     {
-      const double val = std::stod( trimmed );
-      return val * PhysicalUnits::second;
-    }catch(...)
-    {
-    }
-
-    // Parse with units
-    try
-    {
-      return PhysicalUnits::stringToTimeDuration( trimmed );
+      const std::optional<double> seconds = plain_number( age_str );
+      val = seconds ? (*seconds * PhysicalUnits::second)
+                    : PhysicalUnits::stringToTimeDurationPossibleHalfLife( age_str, half_life );
     }catch( std::exception &e )
     {
       throw runtime_error( "Could not parse age/time '" + age_str + "': " + e.what() );
     }
-  }//parse_age_string(...)
+
+    if( !(val >= 0.0) )
+      throw runtime_error( "The age can not be negative (received '" + age_str + "')." );
+
+    return val;
+  }//parse_age(...)
+
+
+  /** The value the tools use for a type in their 'activity_type' field. */
+  const char *activity_type_name( const GammaInteractionCalc::TraceActivityType type )
+  {
+    switch( type )
+    {
+      case GammaInteractionCalc::TraceActivityType::TotalActivity:           return "total_activity";
+      case GammaInteractionCalc::TraceActivityType::ActivityPerCm3:          return "per_cm3";
+      case GammaInteractionCalc::TraceActivityType::ActivityPerGram:         return "per_gram";
+      case GammaInteractionCalc::TraceActivityType::ExponentialDistribution: return "exponential";
+      case GammaInteractionCalc::TraceActivityType::NumTraceActivityType:    break;
+    }//switch( type )
+
+    return "";
+  }//activity_type_name(...)
+
+
+  /** The type an 'activity_type' field gives: named as in #activity_type_name, or as in the results of a fit. */
+  GammaInteractionCalc::TraceActivityType activity_type_from_name( const string &name )
+  {
+    using GammaInteractionCalc::TraceActivityType;
+
+    for( const TraceActivityType type : { TraceActivityType::TotalActivity, TraceActivityType::ActivityPerCm3,
+                                          TraceActivityType::ActivityPerGram, TraceActivityType::ExponentialDistribution } )
+    {
+      if( (name == activity_type_name(type)) || (name == GammaInteractionCalc::to_str(type)) )
+        return type;
+    }
+
+    if( name == "ActivityPerVolume" )
+      return TraceActivityType::ActivityPerCm3;
+    if( name == "ActivityPerMass" )
+      return TraceActivityType::ActivityPerGram;
+
+    throw runtime_error( "Invalid activity_type '" + name + "'; must be per_cm3, total_activity, per_gram, or exponential" );
+  }//activity_type_from_name(...)
 
 
   /** Parse a trace source activity string that may include per-volume, per-mass, or per-area units.
    *
    * Examples:
-   *   "10 uCi" -> TotalActivity, 10 uCi
+   *   "10 uCi" -> 10 uCi, of whatever `type` is: the total, or per cm3, gram, or m2
    *   "1 Bq/cm3" -> ActivityPerCm3, 1 Bq
    *   "5 kBq per cm3" -> ActivityPerCm3, 5000 Bq
+   *   "30 Bq/L" -> ActivityPerCm3, 0.03 Bq
    *   "100 Bq/g" -> ActivityPerGram, 100 Bq
-   *   "50 Bq per gram" -> ActivityPerGram, 50 Bq
-   *   "20 Bq/m2" -> ActivityPerM2, 20 Bq
+   *   "50 Bq/kg" -> ActivityPerGram, 0.05 Bq
+   *   "50 Bq-per-gram", or "50 BqPerGram" -> ActivityPerGram, 50 Bq
+   *   "20 Bq/m2" -> 20 Bq, if `type` is ExponentialDistribution; otherwise throws
    *
-   * Returns a pair of (activity_type, activity_value_in_bq)
+   * @param type How the activity is distributed, if its units do not say
+   * @param type_is_explicit If `type` was asked for, in which case the units must agree with it
+   *
+   * Returns a pair of (activity_type, activity_value_in_bq); throws if the units are not recognized.
    */
-  std::pair<GammaInteractionCalc::TraceActivityType, double> parse_trace_activity_string( const string &activity_str )
+  std::pair<GammaInteractionCalc::TraceActivityType, double> parse_trace_activity_string( const string &activity_str,
+                                                          const GammaInteractionCalc::TraceActivityType type,
+                                                          const bool type_is_explicit )
   {
-    string trimmed = activity_str;
-    SpecUtils::trim( trimmed );
+    using GammaInteractionCalc::TraceActivityType;
 
-    // Convert to lowercase for case-insensitive matching
-    string lower = trimmed;
-    std::transform( lower.begin(), lower.end(), lower.begin(),
-                   [](unsigned char c){ return std::tolower(c); } );
+    string lower = activity_str;
+    SpecUtils::to_lower_ascii( lower );
 
-    // Check for per-volume units: /cm3, /cm^3, per cm3, per cubic centimeter, etc.
-    const bool has_per_cm3 = (lower.find("/cm3") != string::npos) ||
-                             (lower.find("/cm^3") != string::npos) ||
-                             (lower.find("/cc") != string::npos) ||
-                             (lower.find("per cm3") != string::npos) ||
-                             (lower.find("per cm^3") != string::npos) ||
-                             (lower.find("per cc") != string::npos) ||
-                             (lower.find("per cubic centimeter") != string::npos);
+    // Find where the per-unit portion, if any, starts; no unit of activity has "per" in it, and stringToActivity ignores
+    //  letters after the unit, so what follows any "per" must be understood
+    const size_t slash_pos = lower.find( '/' );
+    const size_t per_pos = std::min( slash_pos, lower.find( "per" ) );
 
-    // Check for per-mass units: /g, /gram, per gram, per g, /kg, per kilogram, etc.
-    const bool has_per_gram = (lower.find("/g") != string::npos) ||
-                              (lower.find("/gram") != string::npos) ||
-                              (lower.find("per g") != string::npos) ||
-                              (lower.find("per gram") != string::npos) ||
-                              (lower.find("/kg") != string::npos) ||
-                              (lower.find("per kg") != string::npos) ||
-                              (lower.find("per kilogram") != string::npos);
-
-    // Check for per-area units: /m2, /m^2, per m2, per square meter, etc.
-    const bool has_per_m2 = (lower.find("/m2") != string::npos) ||
-                            (lower.find("/m^2") != string::npos) ||
-                            (lower.find("per m2") != string::npos) ||
-                            (lower.find("per m^2") != string::npos) ||
-                            (lower.find("per square meter") != string::npos);
-
-    // Determine activity type based on units found
-    GammaInteractionCalc::TraceActivityType activity_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
-
-    if( has_per_cm3 )
-      activity_type = GammaInteractionCalc::TraceActivityType::ActivityPerCm3;
-    else if( has_per_gram )
-      activity_type = GammaInteractionCalc::TraceActivityType::ActivityPerGram;
-    else if( has_per_m2 )
-    {
-      throw runtime_error( "ActivityPerM2 is not currently supported for trace sources. "
-                          "Use TotalActivity, ActivityPerCm3, ActivityPerGram, or ExponentialDistribution." );
-    }
-
-    // Extract just the activity portion (before the "/" or "per")
-    string activity_only = trimmed;
-
-    // Find the position where per-unit portion starts
-    size_t per_pos = string::npos;
-
-    // Try to find "/" first
-    per_pos = activity_only.find('/');
-
-    // If no "/" found, try "per" (case-insensitive)
-    if( per_pos == string::npos )
-    {
-      size_t per_word_pos = lower.find(" per ");
-      if( per_word_pos != string::npos )
-        per_pos = per_word_pos;
-    }
-
-    // Extract activity portion
-    if( per_pos != string::npos )
-    {
-      activity_only = activity_only.substr( 0, per_pos );
-      SpecUtils::trim( activity_only );
-    }
-
-    // Parse the activity value
-    double activity_value = 0.0;
+    double activity = 0.0;
     try
     {
-      activity_value = PhysicalUnits::stringToActivity( activity_only );
-    }
-    catch( std::exception &e )
+      activity = PhysicalUnits::stringToActivity( activity_str.substr( 0, per_pos ) );
+    }catch( std::exception &e )
     {
       throw runtime_error( "Could not parse trace activity '" + activity_str + "': " + e.what() );
     }
 
-    return std::make_pair( activity_type, activity_value );
+    if( per_pos == string::npos )
+      return { type, activity };
+
+    string per_unit = lower.substr( per_pos + ((per_pos == slash_pos) ? 1 : 3) );
+    per_unit.erase( 0, per_unit.find_first_not_of( "-" ) );
+    SpecUtils::trim( per_unit );
+    SpecUtils::ireplace_all( per_unit, "^", "" );
+    SpecUtils::ireplace_all( per_unit, "\xC2\xB2", "2" ); //superscript two, and three
+    SpecUtils::ireplace_all( per_unit, "\xC2\xB3", "3" );
+    SpecUtils::ireplace_all( per_unit, "grams", "gram" ); //and so kilograms, cubic centimeters, etc.
+    SpecUtils::ireplace_all( per_unit, "liters", "liter" );
+    SpecUtils::ireplace_all( per_unit, "meters", "meter" );
+
+    struct PerUnit
+    {
+      const char *name;
+      TraceActivityType type;
+      double amount;  //of cm3, gram, or m2
+    };
+
+    static const PerUnit s_per_units[] = {
+      { "cm3", TraceActivityType::ActivityPerCm3, 1.0 },
+      { "cc", TraceActivityType::ActivityPerCm3, 1.0 },
+      { "ml", TraceActivityType::ActivityPerCm3, 1.0 },
+      { "cubic centimeter", TraceActivityType::ActivityPerCm3, 1.0 },
+      { "l", TraceActivityType::ActivityPerCm3, 1.0E3 },
+      { "liter", TraceActivityType::ActivityPerCm3, 1.0E3 },
+      { "m3", TraceActivityType::ActivityPerCm3, 1.0E6 },
+      { "cubic meter", TraceActivityType::ActivityPerCm3, 1.0E6 },
+      { "g", TraceActivityType::ActivityPerGram, 1.0 },
+      { "gram", TraceActivityType::ActivityPerGram, 1.0 },
+      { "kg", TraceActivityType::ActivityPerGram, 1.0E3 },
+      { "kilogram", TraceActivityType::ActivityPerGram, 1.0E3 },
+      { "m2", TraceActivityType::ExponentialDistribution, 1.0 },
+      { "square meter", TraceActivityType::ExponentialDistribution, 1.0 },
+      { "cm2", TraceActivityType::ExponentialDistribution, 1.0E-4 }
+    };
+
+    for( const PerUnit &unit : s_per_units )
+    {
+      // Words after the unit are okay (e.g., "g of soil", or "kg dry weight")
+      if( (per_unit != unit.name) && !SpecUtils::starts_with( per_unit, (string(unit.name) + " ").c_str() ) )
+        continue;
+
+      const bool per_area = (unit.type == TraceActivityType::ExponentialDistribution);
+      if( (per_area || type_is_explicit) && (type != unit.type) )
+        throw runtime_error( "The units of trace activity '" + activity_str + "' are for an activity_type of '"
+                             + activity_type_name(unit.type) + "', but it is '" + activity_type_name(type) + "'." );
+
+      return { unit.type, activity / unit.amount };
+    }//for( const PerUnit &unit : s_per_units )
+
+    throw runtime_error( "The units of trace activity '" + activity_str + "' are not recognized; it can be per cm3, mL, L, m3, g,"
+                         " kg, or - for an exponential distribution - cm2 or m2." );
   }//parse_trace_activity_string(...)
 
 
@@ -528,6 +732,17 @@ namespace {
   }//is_age_fit_allowed(...)
 
 
+  /** Fills in the reply for a fit that was not performed, or did not finish, and so has no results to give. */
+  void set_fit_failed( json &result, const vector<string> &messages )
+  {
+    string error;
+    for( const string &msg : messages )
+      error += (error.empty() ? "" : " ") + SpecUtils::trim_copy( msg );
+
+    result["status"] = "failed";
+    result["success"] = false;
+    result["error"] = error.empty() ? string("The fit was not completed.") : error;
+  }//set_fit_failed(...)
 
 }//namespace
 
@@ -673,13 +888,10 @@ nlohmann::json executeMarkPeaksForActivityFit(
     throw runtime_error( "peak_energies must not be empty" );
 
   const bool use_for_fit = params.value( "use_for_fit", true );
-  const string spec_type_str = params.value( "specType", string("Foreground") );
-
-  SpecUtils::SpectrumType spec_type = SpecUtils::SpectrumType::Foreground;
-  if( spec_type_str == "Background" )
-    spec_type = SpecUtils::SpectrumType::Background;
-  else if( spec_type_str == "Secondary" )
-    spec_type = SpecUtils::SpectrumType::SecondForeground;
+  const string spec_type_str = params.value( "specType", string() );
+  if( !spec_type_str.empty() && !SpecUtils::iequals_ascii( spec_type_str, "Foreground" ) )
+    throw runtime_error( "Only 'Foreground' peaks can be marked for the activity fit (received specType '" + spec_type_str
+                         + "'); all background peaks are used if the fit does background peak subtraction." );
 
   // Get the PeakModel - this is the correct way to modify peaks
   const std::shared_ptr<PeakModel> peakModel = interspec->peakModel();
@@ -688,10 +900,11 @@ nlohmann::json executeMarkPeaksForActivityFit(
 
   std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> peaks = peakModel->peaks();
   if( !peaks || peaks->empty() )
-    throw runtime_error( "No peaks available for " + spec_type_str );
+    throw runtime_error( "The foreground has no peaks" );
 
   json result;
   result["marked_peaks"] = json::array();
+  result["already_set_peaks"] = json::array();
   result["errors"] = json::array();
 
   int num_marked = 0;
@@ -701,51 +914,37 @@ nlohmann::json executeMarkPeaksForActivityFit(
   {
     try
     {
-      // Find the peak by energy
-      bool found = false;
-      for( size_t i = 0; i < peaks->size(); ++i )
+      // Marking a peak replaces it in the model, so get the current peaks
+      const std::shared_ptr<const PeakDef> peak = find_peak_by_energy( energy, peakModel->peaks() );
+      if( !peak )
+        throw runtime_error( "No peak found near " + std::to_string(energy) + " keV" );
+
+      json peak_json;
+      peak_json["energy"] = round_to_decimal_places( peak->mean(), 3 );
+      peak_json["use_for_fit"] = use_for_fit;
+      if( peak->parentNuclide() )
+        peak_json["nuclide"] = peak->parentNuclide()->symbol;
+
+      // The mark itself, which a peak without a nuclide, or an escape peak, can have too
+      const bool already_set = (peak->useForShieldingSourceFitUserPreference() == use_for_fit);
+      if( !already_set )
       {
-        const std::shared_ptr<const PeakDef> &peak = (*peaks)[i];
-        if( !peak )
-          continue;
-
-        const double peak_energy = peak->mean();
-        const double tolerance = std::max( peak->fwhm(), 1.0 );
-
-        if( std::fabs( peak_energy - energy ) <= tolerance )
-        {
-          // Check if we need to actually change the flag
-          if( peak->useForShieldingSourceFit() != use_for_fit )
-          {
-            // Use PeakModel::setData to properly modify the peak flag
-            Wt::WModelIndex peak_index = peakModel->indexOfPeak(peak);
-            assert( peak_index.isValid() );
-            Wt::WModelIndex model_index = peakModel->index( peak_index.row(), PeakModel::kUseForShieldingSourceFit );
-            peakModel->setData( model_index, Wt::cpp17::any(use_for_fit) );
-
-            json marked_peak;
-            marked_peak["energy"] = round_to_decimal_places( peak_energy, 3 );
-            marked_peak["use_for_fit"] = use_for_fit;
-            if( peak->parentNuclide() )
-              marked_peak["nuclide"] = peak->parentNuclide()->symbol;
-            result["marked_peaks"].push_back( marked_peak );
-
-            ++num_marked;
-          }
-
-          found = true;
-          break;
-        }
-      }//for( loop over peaks to find match )
-
-      if( !found )
-      {
-        json error;
-        error["energy"] = round_to_decimal_places( energy, 3 );
-        error["error"] = "No peak found near " + std::to_string(energy) + " keV";
-        result["errors"].push_back( error );
+        // Use PeakModel::setData to properly modify the peak flag
+        const Wt::WModelIndex peak_index = peakModel->indexOfPeak( peak );
+        assert( peak_index.isValid() );
+        const Wt::WModelIndex model_index = peakModel->index( peak_index.row(), PeakModel::kUseForShieldingSourceFit );
+        peakModel->setData( model_index, Wt::cpp17::any(use_for_fit) );
       }
 
+      // The mark is kept, for if the peak gets a nuclide later, but until then it does nothing
+      PeakDef marked( *peak );
+      marked.useForShieldingSourceFit( use_for_fit );
+      if( use_for_fit && !marked.useForShieldingSourceFit() && !marked.useForShieldingSourceFitAsSumPeak() )
+        throw runtime_error( "The peak at " + SpecUtils::printCompact( peak->mean(), 5 ) + " keV was marked, but the activity fit will not"
+                             " use it: it only uses peaks that have a nuclide, and that are not escape peaks." );
+
+      result[already_set ? "already_set_peaks" : "marked_peaks"].push_back( peak_json );
+      num_marked += !already_set;
     }catch( std::exception &e )
     {
       json error;
@@ -756,7 +955,7 @@ nlohmann::json executeMarkPeaksForActivityFit(
   }//for( loop over peak energies )
 
   result["num_marked"] = num_marked;
-  result["success"] = (num_marked > 0);
+  result["success"] = result["errors"].empty();
 
   return result;
 }//executeMarkPeaksForActivityFit(...)
@@ -811,6 +1010,7 @@ nlohmann::json format_shielding_source_state_to_json(
   for( size_t i = 0; i < config.shieldings.size(); ++i )
   {
     const ShieldingSourceFitCalc::ShieldingInfo &shield = config.shieldings[i];
+    const double cm_per_len = length_multiple( config.shieldings, i ) / PhysicalUnits::cm;
     json shield_json;
 
     shield_json["index"] = i;
@@ -838,15 +1038,15 @@ nlohmann::json format_shielding_source_state_to_json(
       case GammaInteractionCalc::GeometryType::CylinderSideOn:
       case GammaInteractionCalc::GeometryType::CylinderEndOn:
         shield_json["radius_cm"] = shield.m_dimensions[0] / PhysicalUnits::cm;;
-        shield_json["length_cm"] = shield.m_dimensions[1] / PhysicalUnits::cm;
+        shield_json["length_cm"] = shield.m_dimensions[1] * cm_per_len;
         shield_json["fit_radius"] = shield.m_fitDimensions[0];
         shield_json["fit_length"] = shield.m_fitDimensions[1];
         break;
 
       case GammaInteractionCalc::GeometryType::Rectangular:
-        shield_json["width_cm"] = shield.m_dimensions[0] / PhysicalUnits::cm;;
-        shield_json["height_cm"] = shield.m_dimensions[1] / PhysicalUnits::cm;;
-        shield_json["depth_cm"] = shield.m_dimensions[2] / PhysicalUnits::cm;;
+        shield_json["width_cm"] = shield.m_dimensions[0] * cm_per_len;
+        shield_json["height_cm"] = shield.m_dimensions[1] * cm_per_len;
+        shield_json["depth_cm"] = shield.m_dimensions[2] * cm_per_len;
         shield_json["fit_width"] = shield.m_fitDimensions[0];
         shield_json["fit_height"] = shield.m_fitDimensions[1];
         shield_json["fit_depth"] = shield.m_fitDimensions[2];
@@ -884,7 +1084,7 @@ nlohmann::json format_shielding_source_state_to_json(
           case GammaInteractionCalc::TraceActivityType::ExponentialDistribution:
             trace_json["activity_type"] = "ExponentialDistribution";
             trace_json["units"] = "Bq/m2";
-            trace_json["relaxation_distance_cm"] = round_to_sig_figs( trace.m_relaxationDistance, 6 );
+            trace_json["relaxation_distance_cm"] = round_to_sig_figs( trace.m_relaxationDistance / PhysicalUnits::cm, 6 );
             break;
           case GammaInteractionCalc::TraceActivityType::ActivityPerGram:
             trace_json["activity_type"] = "ActivityPerGram";
@@ -1181,14 +1381,13 @@ nlohmann::json executeGetShieldingSourceConfig(
 }//executeGetShieldingSourceConfig(...)
 
 
-nlohmann::json executeModifyShieldingSourceConfig(
+/** Makes the change #executeModifyShieldingSourceConfig was asked for, in the (temporarily) open tool; throws if it is refused. */
+static nlohmann::json modify_shielding_source_config(
   const nlohmann::json& params,
-  InterSpec* interspec
+  InterSpec* interspec,
+  ShieldingSourceDisplay *display
 )
 {
-  if( !interspec )
-    throw runtime_error( "InterSpec instance required for modify_shielding_source_config" );
-
   // Get operation
   const string operation = params.value( "operation", string() );
   if( operation.empty() )
@@ -1197,18 +1396,6 @@ nlohmann::json executeModifyShieldingSourceConfig(
   json result;
   result["operation"] = operation;
 
-  // Check if GUI is already open (without creating it)
-  ShieldingSourceDisplay *display = interspec->shieldingSourceFit( false );
-  const bool gui_was_open = (display != nullptr);
-
-  // If GUI wasn't open, open it temporarily to get/modify state
-  if( !display )
-  {
-    display = interspec->shieldingSourceFit( true );
-    if( !display )
-      throw runtime_error( "Failed to open Activity/Shielding Fit tool" );
-  }
-
   // Get current state (only the model: not the per-peak chi values)
   ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize( false );
 
@@ -1216,6 +1403,8 @@ nlohmann::json executeModifyShieldingSourceConfig(
   if( !state.config )
     throw runtime_error( "No configuration available to modify" );
 
+  bool share_isotope_ages = false;
+  bool update_activities = false;  //if activities of self-attenuating, or trace, sources changed because their layers did
   vector<string> modify_warnings;
   GammaInteractionCalc::ShieldSourceConfig modified_config = *state.config;
 
@@ -1253,17 +1442,28 @@ nlohmann::json executeModifyShieldingSourceConfig(
       if( geometry_str.empty() )
         throw runtime_error( "geometry parameter is required for set_geometry operation" );
 
-      if( geometry_str == "Spherical" )
-        modified_config.geometry = GammaInteractionCalc::GeometryType::Spherical;
-      else if( geometry_str == "CylinderSideOn" )
-        modified_config.geometry = GammaInteractionCalc::GeometryType::CylinderSideOn;
-      else if( geometry_str == "CylinderEndOn" )
-        modified_config.geometry = GammaInteractionCalc::GeometryType::CylinderEndOn;
-      else if( geometry_str == "Rectangular" )
-        modified_config.geometry = GammaInteractionCalc::GeometryType::Rectangular;
-      else
-        throw runtime_error( "Invalid geometry: " + geometry_str );
+      const GammaInteractionCalc::GeometryType new_geometry = geometry_from_string( geometry_str );
+      const auto is_cylinder = []( const GammaInteractionCalc::GeometryType type ){
+        return (type == GammaInteractionCalc::GeometryType::CylinderSideOn)
+               || (type == GammaInteractionCalc::GeometryType::CylinderEndOn);
+      };
 
+      for( ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
+      {
+        if( shield.m_isGenericMaterial || (shield.m_geometry == new_geometry) )
+          continue;
+
+        // Only the two cylinder geometries have the same dimensions
+        if( !is_cylinder(shield.m_geometry) || !is_cylinder(new_geometry) )
+          throw runtime_error( "The dimensions of the current shielding layers are for "
+                               + string( GammaInteractionCalc::to_str(shield.m_geometry) ) + " geometry, and do not say what"
+                               " size they would be for " + geometry_str + ". Remove the layers with remove_shielding, then set"
+                               " the geometry, and then add them again with add_shielding. A trace or self-attenuating source"
+                               " in a removed layer becomes a point source, so assign it to its new layer with modify_source." );
+        shield.m_geometry = new_geometry;
+      }//for( loop over shieldings )
+
+      modified_config.geometry = new_geometry;
       result["new_geometry"] = geometry_str;
     }
   }else if( operation == "add_shielding" )
@@ -1275,6 +1475,11 @@ nlohmann::json executeModifyShieldingSourceConfig(
     const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();
     if( !materialDB )
       throw runtime_error( "Material database not available" );
+
+    const string geometry_str = params.value( "geometry", string() );
+    if( !geometry_str.empty() && (geometry_from_string(geometry_str) != modified_config.geometry) )
+      throw runtime_error( "All shielding layers share the geometry of the configuration, which is "
+                           + string( GammaInteractionCalc::to_str(modified_config.geometry) ) + "; use set_geometry to change it." );
 
     ShieldingSourceFitCalc::ShieldingInfo shielding;
     shielding.m_geometry = modified_config.geometry;
@@ -1319,6 +1524,8 @@ nlohmann::json executeModifyShieldingSourceConfig(
     {
       case GammaInteractionCalc::GeometryType::Spherical:
       {
+        check_unused_dimensions( params, { "radius", "fit_radius", "length", "fit_length" }, modified_config.geometry );
+
         if( !radial_thickness_str.empty() )
           shielding.m_dimensions[0] = parse_distance_string( radial_thickness_str );
         else
@@ -1334,20 +1541,20 @@ nlohmann::json executeModifyShieldingSourceConfig(
       case GammaInteractionCalc::GeometryType::CylinderSideOn:
       case GammaInteractionCalc::GeometryType::CylinderEndOn:
       {
+        check_unused_dimensions( params, { "radial_thickness", "fit_thickness" }, modified_config.geometry );
+
         if( !radius_str.empty() )
           shielding.m_dimensions[0] = parse_distance_string( radius_str );
         else
           shielding.m_dimensions[0] = 5.0 * PhysicalUnits::cm; // Default radius 5 cm
 
-        if( !length_str.empty() )
-          shielding.m_dimensions[1] = parse_distance_string( length_str );
-        else
-          shielding.m_dimensions[1] = 10.0 * PhysicalUnits::cm; // Default length 10 cm
+        const double length = length_str.empty() ? 10.0*PhysicalUnits::cm : parse_distance_string( length_str );
+        shielding.m_dimensions[1] = length / length_multiple( modified_config.shieldings, modified_config.shieldings.size() );
 
         shielding.m_fitDimensions[0] = fit_radius;
         shielding.m_fitDimensions[1] = fit_length;
         const double radius_cm = shielding.m_dimensions[0] / PhysicalUnits::cm;
-        const double length_cm = shielding.m_dimensions[1] / PhysicalUnits::cm;
+        const double length_cm = length / PhysicalUnits::cm;
         result["radius_cm"] = radius_cm;
         result["length_cm"] = length_cm;
         result["fit_radius"] = fit_radius;
@@ -1374,6 +1581,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
     if( !material.empty() && index >= 0 )
       throw runtime_error( "Cannot specify both material and index for remove_shielding - use one or the other" );
 
+    long int removed_index = -1;
     if( index >= 0 )
     {
       // Remove by index
@@ -1385,7 +1593,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
                                        ? modified_config.shieldings[index].m_material->name
                                        : "Generic";
       modified_config.shieldings.erase( modified_config.shieldings.begin() + index );
-      result["index_removed"] = index;
+      removed_index = index;
       result["material_removed"] = removed_material;
     }
     else
@@ -1417,11 +1625,45 @@ nlohmann::json executeModifyShieldingSourceConfig(
         throw runtime_error( "Shielding material '" + material + "' not found in configuration" );
 
       const string removed_material = it->m_material ? it->m_material->name : "Generic";
-      const long int removed_index = std::distance( modified_config.shieldings.begin(), it );
+      removed_index = std::distance( modified_config.shieldings.begin(), it );
       modified_config.shieldings.erase( it );
       result["material_removed"] = removed_material;
-      result["index_removed"] = removed_index;
     }
+    result["index_removed"] = removed_index;
+
+    // The layers that were around the removed one now have a smaller volume
+    for( size_t i = static_cast<size_t>(removed_index); i < modified_config.shieldings.size(); ++i )
+      update_activities |= (!modified_config.shieldings[i].m_traceSources.empty() || !modified_config.shieldings[i].m_nuclideFractions_.empty());
+
+    // A trace or self-attenuating source must be in a layer, so the ones that no longer are, become point sources
+    for( ShieldingSourceFitCalc::SourceFitDef &src : modified_config.sources )
+    {
+      if( src.sourceType == ShieldingSourceFitCalc::ModelSourceType::Point )
+        continue;
+
+      bool in_layer = false;
+      for( const ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
+      {
+        for( const ShieldingSourceFitCalc::TraceSourceInfo &trace : shield.m_traceSources )
+          in_layer = (in_layer || (trace.m_nuclide == src.nuclide));
+        for( const auto &el_nucs : shield.m_nuclideFractions_ )
+        {
+          for( const std::tuple<const SandiaDecay::Nuclide *, double, bool> &nuc : el_nucs.second )
+            in_layer = (in_layer || (std::get<0>(nuc) == src.nuclide));
+        }
+      }//for( loop over remaining shieldings )
+
+      if( in_layer )
+        continue;
+
+      const bool was_trace = (src.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace);
+      src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
+      src.fitActivity = true; //always false for self-attenuating sources
+      modify_warnings.push_back( src.nuclide->symbol + " was a " + (was_trace ? "trace" : "self-attenuating") + " source in the"
+                                 " removed layer; it is now a point source, whose activity is fit. To make it a "
+                                 + (was_trace ? "trace" : "self-attenuating") + " source in another layer, use modify_source"
+                                 " with a source_type of " + (was_trace ? "Trace" : "Intrinsic") + "." );
+    }//for( loop over sources )
 
     result["num_shieldings"] = modified_config.shieldings.size();
   }
@@ -1652,7 +1894,20 @@ nlohmann::json executeModifyShieldingSourceConfig(
                   return std::get<0>(t) == nuclide;
                 }),
               nuc_vec.end() );
-            if( nuc_vec.empty() )
+
+            // Fitting mass fractions takes at least two of them (an entry without a nuclide is the rest of the element)
+            const size_t num_fit = std::count_if( nuc_vec.begin(), nuc_vec.end(),
+                []( const std::tuple<const SandiaDecay::Nuclide *, double, bool> &t ) { return std::get<2>(t); } );
+            for( auto &[other_nuc, other_frac, other_fit] : nuc_vec )
+            {
+              if( (num_fit == 1) && other_fit && other_nuc )
+                modify_warnings.push_back( "The mass fraction of " + other_nuc->symbol + " is no longer fit, as that takes at least"
+                                           " two self-attenuating nuclides of the element." );
+              other_fit = (other_fit && (num_fit > 1));
+            }
+
+            if( std::none_of( nuc_vec.begin(), nuc_vec.end(),
+                  []( const std::tuple<const SandiaDecay::Nuclide *, double, bool> &t ) { return std::get<0>(t) != nullptr; } ) )
               shield.m_nuclideFractions_.erase( el_it );
           }//if( el is in map )
         }//if( el )
@@ -1737,19 +1992,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
         GammaInteractionCalc::TraceActivityType trace_act_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
         const string activity_type_str = params.value( "activity_type", string() );
         if( !activity_type_str.empty() )
-        {
-          if( activity_type_str == "total_activity" )
-            trace_act_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
-          else if( activity_type_str == "per_cm3" )
-            trace_act_type = GammaInteractionCalc::TraceActivityType::ActivityPerCm3;
-          else if( activity_type_str == "per_gram" )
-            trace_act_type = GammaInteractionCalc::TraceActivityType::ActivityPerGram;
-          else if( activity_type_str == "exponential" )
-            trace_act_type = GammaInteractionCalc::TraceActivityType::ExponentialDistribution;
-          else
-            throw runtime_error( "Invalid activity_type '" + activity_type_str
-                                 + "'; must be per_cm3, total_activity, per_gram, or exponential" );
-        }
+          trace_act_type = activity_type_from_name( activity_type_str );
 
         ShieldingSourceFitCalc::TraceSourceInfo trace;
         trace.m_nuclide = nuclide;
@@ -1765,10 +2008,8 @@ nlohmann::json executeModifyShieldingSourceConfig(
             break;
           case GammaInteractionCalc::TraceActivityType::ActivityPerCm3:
           case GammaInteractionCalc::TraceActivityType::ExponentialDistribution:
-            trace.m_activity = 1.0 * PhysicalUnits::bq / PhysicalUnits::cm3;
-            break;
           case GammaInteractionCalc::TraceActivityType::ActivityPerGram:
-            trace.m_activity = 1.0 * PhysicalUnits::bq / PhysicalUnits::gram;
+            trace.m_activity = 1.0 * PhysicalUnits::bq;  //per cm3, m2, or gram
             break;
           case GammaInteractionCalc::TraceActivityType::NumTraceActivityType:
             break;
@@ -1787,6 +2028,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
         target.m_traceSources.push_back( trace );
         src_def.sourceType = ShieldingSourceFitCalc::ModelSourceType::Trace;
         src_def.activity = trace.m_activity;
+        src_def.activityUncertainty.reset();
         src_def.fitActivity = true;
       }
       else if( source_type_str == "Intrinsic" )
@@ -1814,11 +2056,17 @@ nlohmann::json executeModifyShieldingSourceConfig(
                                  + target.m_material->name + "'" );
         }
 
-        remove_shielding_associations();
-
-        // Default mass fraction is a small value; fit flag is true
-        const double default_fraction = 1.0e-6;
-        target.m_nuclideFractions_[el].emplace_back( nuclide, default_fraction, true );
+        // If it already is a self-attenuating source of this layer, keep its mass fraction, and if it is fit
+        const auto prev_pos = target.m_nuclideFractions_.find( el );
+        const bool already_in_layer = (prev_pos != target.m_nuclideFractions_.end())
+          && std::any_of( prev_pos->second.begin(), prev_pos->second.end(),
+                [nuclide]( const std::tuple<const SandiaDecay::Nuclide *, double, bool> &t ) { return std::get<0>(t) == nuclide; } );
+        if( !already_in_layer )
+        {
+          remove_shielding_associations();
+          add_self_atten_nuclide( target, el, nuclide, modify_warnings );
+          update_activities = true;
+        }
 
         src_def.sourceType = ShieldingSourceFitCalc::ModelSourceType::Intrinsic;
         src_def.fitActivity = false; // Intrinsic sources never fit activity
@@ -1830,56 +2078,64 @@ nlohmann::json executeModifyShieldingSourceConfig(
       }
     }//if( !source_type_str.empty() )
 
-    // --- activity_type update for an already-Trace source (source_type not changing) ---
-    if( source_type_str.empty() && params.contains("activity_type")
-        && src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace )
+    if( source_type_str.empty() && (is_given( params, "material" ) || is_given( params, "index" )) )
+      modify_warnings.push_back( "'material'/'index' ignored without a source_type of Trace or Intrinsic" );
+
+    // --- activity_type and relaxation_distance update for an already-Trace source (source_type not changing) ---
+    const std::optional<double> relaxation_distance = get_relaxation_distance( params, "relaxation_distance" );
+    if( source_type_str.empty() && (src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace) )
     {
-      const string activity_type_str = params.value( "activity_type", string() );
-
-      GammaInteractionCalc::TraceActivityType trace_act_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
-      if( activity_type_str == "total_activity" )
-        trace_act_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
-      else if( activity_type_str == "per_cm3" )
-        trace_act_type = GammaInteractionCalc::TraceActivityType::ActivityPerCm3;
-      else if( activity_type_str == "per_gram" )
-        trace_act_type = GammaInteractionCalc::TraceActivityType::ActivityPerGram;
-      else if( activity_type_str == "exponential" )
-        trace_act_type = GammaInteractionCalc::TraceActivityType::ExponentialDistribution;
-      else
-        throw runtime_error( "Invalid activity_type '" + activity_type_str
-                             + "'; must be per_cm3, total_activity, per_gram, or exponential" );
-
-      float relax_dist = 0.0f;
-      if( trace_act_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
+      for( size_t i = 0; i < modified_config.shieldings.size(); ++i )
       {
-        const string relax_str = params.value( "relaxation_distance", string() );
-        if( !relax_str.empty() )
-          relax_dist = static_cast<float>( parse_distance_string( relax_str ) );
-        else
-          relax_dist = static_cast<float>( 1.0 * PhysicalUnits::cm );
-      }
-
-      for( ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
-      {
-        for( ShieldingSourceFitCalc::TraceSourceInfo &trace : shield.m_traceSources )
+        for( ShieldingSourceFitCalc::TraceSourceInfo &trace : modified_config.shieldings[i].m_traceSources )
         {
-          if( trace.m_nuclide == nuclide )
+          if( trace.m_nuclide != nuclide )
+            continue;
+
+          const GammaInteractionCalc::TraceActivityType prev_type = trace.m_type;
+          if( is_given( params, "activity_type" ) )
+            trace.m_type = activity_type_from_name( params["activity_type"].get<string>() );
+
+          // If a new activity is not given, the total stays the same, as when the type is changed in the window
+          if( (trace.m_type != prev_type) && !is_given( params, "activity" ) )
+            trace.m_activity *= trace_activity_multiple( modified_config.shieldings, i, prev_type )
+                                / trace_activity_multiple( modified_config.shieldings, i, trace.m_type );
+
+          if( trace.m_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
           {
-            trace.m_type = trace_act_type;
-            if( trace_act_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
-              trace.m_relaxationDistance = relax_dist;
+            if( relaxation_distance )
+              trace.m_relaxationDistance = static_cast<float>( *relaxation_distance );
+            else if( trace.m_type != prev_type )
+              trace.m_relaxationDistance = static_cast<float>( 1.0 * PhysicalUnits::cm );
           }
-        }
-      }
-    }//if( updating activity_type of already-Trace source )
+        }//for( loop over trace sources )
+      }//for( loop over shieldings )
+    }//if( updating already-Trace source )
 
-    // --- age ---
-    const string age_str = params.value( "age", string() );
-    if( !age_str.empty() )
+    // --- age, which is also that of the nuclides that share it, as when it is changed in the window ---
+    if( is_given( params, "age" ) )
     {
-
-      src_def.age = parse_age_string( age_str );
-    }
+      const double age = parse_age( params["age"], nuclide->halfLife );
+      if( PeakDef::ageSetNotAllowed( nuclide ) )
+      {
+        modify_warnings.push_back( "The age of " + nuclide->symbol + " was not changed: its spectrum does not depend on it, so the fit"
+                                   " uses a fixed age." );
+      }else
+      {
+        const SandiaDecay::Nuclide * const age_nuc = ShieldingSourceFitCalc::age_definer( src_def );
+        for( ShieldingSourceFitCalc::SourceFitDef &src : modified_config.sources )
+        {
+          if( ShieldingSourceFitCalc::age_definer( src ) != age_nuc )
+            continue;
+          src.age = age;
+          src.ageUncertainty.reset();  //these were of the fitted age
+          src.ageLowerLimit.reset();
+          if( src.nuclide != nuclide )
+            modify_warnings.push_back( "The age of " + src.nuclide->symbol + " was changed too, as it shares its age with "
+                                       + nuclide->symbol + " (see the same_age_isotopes option)." );
+        }//for( loop over sources )
+      }//if( age can not be set ) / else
+    }//if( is_given( params, "age" ) )
 
     // --- fit_age ---
     if( params.contains("fit_age") )
@@ -1899,6 +2155,8 @@ nlohmann::json executeModifyShieldingSourceConfig(
         throw runtime_error( "Age can not be fit for '" + nuclide_str + "' - its peak amplitudes dont change enough as a function of age." );
 
       src_def.fitAge = fit;
+      if( !fit )
+        src_def.ageLowerLimit.reset();
     }
 
     // --- activity (Point and Trace only) ---
@@ -1908,9 +2166,11 @@ nlohmann::json executeModifyShieldingSourceConfig(
       if( src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Point )
       {
         src_def.activity = parse_activity_string( activity_str );
+        src_def.activityUncertainty.reset();
       }else if( src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace )
       {
-        const pair<GammaInteractionCalc::TraceActivityType, double> activity_type_val = parse_trace_activity_string( activity_str );
+        const bool type_given = is_given( params, "activity_type" );
+        src_def.activityUncertainty.reset();
 
         for( ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
         {
@@ -1918,6 +2178,8 @@ nlohmann::json executeModifyShieldingSourceConfig(
           {
             if( trace.m_nuclide == nuclide )
             {
+              const pair<GammaInteractionCalc::TraceActivityType, double> activity_type_val
+                                  = parse_trace_activity_string( activity_str, trace.m_type, type_given );
               trace.m_activity = activity_type_val.second;
               trace.m_type = activity_type_val.first;
             }
@@ -1929,6 +2191,22 @@ nlohmann::json executeModifyShieldingSourceConfig(
         throw runtime_error( "'activity' cannot be set for Intrinsic sources" );
       }
     }//if( !activity_str.empty() )
+
+    // --- An activity_type or relaxation_distance that does not apply must not be silently ignored ---
+    bool is_exponential = false;
+    for( const ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
+    {
+      for( const ShieldingSourceFitCalc::TraceSourceInfo &trace : shield.m_traceSources )
+        is_exponential |= ((trace.m_nuclide == nuclide)
+                           && (trace.m_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution));
+    }
+    if( relaxation_distance && !is_exponential )
+      throw runtime_error( "'relaxation_distance' is only for a Trace source with an 'activity_type' of 'exponential'" );
+
+    if( is_given( params, "activity_type" ) && (src_def.sourceType != ShieldingSourceFitCalc::ModelSourceType::Trace)
+       && (activity_type_from_name( params["activity_type"].get<string>() ) != GammaInteractionCalc::TraceActivityType::TotalActivity) )
+      throw runtime_error( "This 'activity_type' is only for a Trace source; to make " + nuclide->symbol + " one, give a 'source_type' of"
+                           " Trace, and the 'material' or 'index' of its shielding layer" );
 
     // --- fit_activity (Point and Trace only) ---
     if( params.contains("fit_activity") )
@@ -1989,22 +2267,10 @@ nlohmann::json executeModifyShieldingSourceConfig(
           if( trace.m_nuclide == nuclide )
           {
             found = true;
-            // Report trace activity type
-            switch( trace.m_type )
-            {
-              case GammaInteractionCalc::TraceActivityType::TotalActivity:
-                result["activity_type"] = "total_activity"; break;
-              case GammaInteractionCalc::TraceActivityType::ActivityPerCm3:
-                result["activity_type"] = "per_cm3"; break;
-              case GammaInteractionCalc::TraceActivityType::ActivityPerGram:
-                result["activity_type"] = "per_gram"; break;
-              case GammaInteractionCalc::TraceActivityType::ExponentialDistribution:
-                result["activity_type"] = "exponential";
-                result["relaxation_distance_cm"] = trace.m_relaxationDistance / PhysicalUnits::cm;
-                break;
-              case GammaInteractionCalc::TraceActivityType::NumTraceActivityType:
-                break;
-            }
+            result["activity_bq"] = trace.m_activity / PhysicalUnits::bq;  //the total, or per cm3, gram, or m2
+            result["activity_type"] = activity_type_name( trace.m_type );
+            if( trace.m_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
+              result["relaxation_distance_cm"] = trace.m_relaxationDistance / PhysicalUnits::cm;
           }
         }
         if( !found && el )
@@ -2012,8 +2278,14 @@ nlohmann::json executeModifyShieldingSourceConfig(
           const auto el_it = shield.m_nuclideFractions_.find(el);
           if( el_it != shield.m_nuclideFractions_.end() )
           {
-            for( const auto &nuc_info : el_it->second )
-              found = found || (std::get<0>(nuc_info) == nuclide);
+            for( const auto &[frac_nuc, fraction, fit_fraction] : el_it->second )
+            {
+              if( frac_nuc != nuclide )
+                continue;
+              found = true;
+              result["mass_fraction"] = round_to_sig_figs( fraction, 6 );  //of its element
+              result["fit_mass_fraction"] = fit_fraction;
+            }
           }
         }
         if( found )
@@ -2057,6 +2329,12 @@ nlohmann::json executeModifyShieldingSourceConfig(
     {
       const bool new_value = get_boolean( params, "same_age_isotopes" );
       modified_config.options.same_age_isotopes = new_value;
+      share_isotope_ages = new_value;
+      if( !new_value )
+      {
+        for( ShieldingSourceFitCalc::SourceFitDef &src : modified_config.sources )
+          src.ageDefiningNuc = nullptr;
+      }
       result["same_age_isotopes"] = new_value;
       options_changed = true;
     }
@@ -2147,20 +2425,60 @@ nlohmann::json executeModifyShieldingSourceConfig(
 
   // Deserialize the modified state back to the GUI
   display->deSerialize( state, Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+  if( update_activities )
+    display->handleShieldingChange();
+
+  // The sources in the config still have separate ages, if the option was off
+  if( share_isotope_ages )
+  {
+    UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+    display->sourceFitModel()->shareAgesOfIsotopes();
+  }
 
   // Save to SpecMeas
   interspec->saveShieldingSourceModelToForegroundSpecMeas();
+
+  result["success"] = true;
+  result["message"] = "Configuration modified successfully";
+
+  return result;
+}//modify_shielding_source_config(...)
+
+
+nlohmann::json executeModifyShieldingSourceConfig(
+  const nlohmann::json& params,
+  InterSpec* interspec
+)
+{
+  if( !interspec )
+    throw runtime_error( "InterSpec instance required for modify_shielding_source_config" );
+
+  // If GUI wasn't open, open it temporarily to get/modify state
+  const bool gui_was_open = (interspec->shieldingSourceFit( false ) != nullptr);
+  ShieldingSourceDisplay * const display = interspec->shieldingSourceFit( true );
+  if( !display )
+    throw runtime_error( "Failed to open Activity/Shielding Fit tool" );
+
+  json result;
+  try
+  {
+    result = modify_shielding_source_config( params, interspec, display );
+  }catch( std::exception & )
+  {
+    if( !gui_was_open )
+      interspec->closeShieldingSourceFit();
+    throw;
+  }
 
   // If GUI wasn't originally open, close it
   if( !gui_was_open )
     interspec->closeShieldingSourceFit();
 
-  result["success"] = true;
   result["gui_was_open"] = gui_was_open;
-  result["message"] = "Configuration modified successfully";
 
   return result;
 }//executeModifyShieldingSourceConfig(...)
+
 
 /** Add activity information to JSON for LLM consumption.
  * Handles Point, Trace, and Self-Attenuating sources differently.
@@ -2458,6 +2776,21 @@ void add_shielding_to_json(
   shield_json["num_dimensions"] = static_cast<int>( shield.m_num_dimensions );
   shield_json["geometry"] = GammaInteractionCalc::to_str( shield.m_geometry );
 
+  // The size of the layer, as the tools take it: see length_multiple(...)
+  const double * const inner = shield.m_inner_dimensions, * const outer = shield.m_outer_dimensions;
+  const bool innermost = ((inner[0] == 0.0) && (inner[1] == 0.0) && (inner[2] == 0.0));
+  const double cm_per_len = (innermost ? 2.0 : 1.0) / PhysicalUnits::cm;
+  if( shield.m_num_dimensions == 2 )
+  {
+    shield_json["radius_cm"] = (outer[0] - inner[0]) / PhysicalUnits::cm;
+    shield_json["length_cm"] = (outer[1] - inner[1]) * cm_per_len;
+  }else if( shield.m_num_dimensions == 3 )
+  {
+    shield_json["width_cm"] = (outer[0] - inner[0]) * cm_per_len;
+    shield_json["height_cm"] = (outer[1] - inner[1]) * cm_per_len;
+    shield_json["depth_cm"] = (outer[2] - inner[2]) * cm_per_len;
+  }
+
   // Check if any dimension was fit
   bool any_dim_fit = false;
   for( unsigned int i = 0; i < shield.m_num_dimensions; ++i )
@@ -2639,6 +2972,8 @@ nlohmann::json fit_results_to_comprehensive_json(
   // Anything that qualifies the fit (efficiency outside the detector's validated range, etc.).
   if( !fit_results->warnings.empty() )
     result["warnings"] = fit_results->warnings;
+  if( !fit_results->errormsgs.empty() )
+    result["errors"] = fit_results->errormsgs;
 
   // 3. Sources (using SourceDetails, not SourceFitDef)
   if( fit_results->source_calc_details )
@@ -3054,28 +3389,51 @@ nlohmann::json executeActivityFit(
   json result;
   result["status"] = "failed";
 
+  // The fit uses the peaks marked for it, and the setup of the tool, so do not quietly fit something else than was asked for.
+  if( params.contains( "peak_energies" ) )
+    throw runtime_error( "activity_fit uses the peaks marked for fitting, and does not take 'peak_energies';"
+                         " choose them with mark_peaks_for_activity_fit, or use activity_fit_one_off." );
+  for( const char * const name : { "distance", "geometry", "shielding", "sources", "options" } )
+  {
+    if( is_given( params, name ) )
+      throw runtime_error( "activity_fit uses the setup of the Activity/Shielding Fit tool, and does not take '" + string(name)
+                           + "'; change it with modify_shielding_source_config, or use activity_fit_one_off." );
+  }
+
   // Opens the tool, if not already open
   ShieldingSourceDisplay *display = interspec->shieldingSourceFit( true );
 
   if( !display )
     throw runtime_error( "The Activity/Shielding fit tool could not be opened; use 'activity_fit_one_off' instead." );
 
-  // The fit uses the peaks marked for it, so do not quietly fit other peaks than were asked for.
-  if( params.contains( "peak_energies" ) )
-    throw runtime_error( "activity_fit uses the peaks marked for fitting, and does not take 'peak_energies';"
-                         " choose them with mark_peaks_for_activity_fit, or use activity_fit_one_off." );
-
   // TODO: Apply any parameter overrides from params (distance, add shielding, etc.)
   // For now, just trigger the fit with existing configuration
 
-  // Trigger the fit - doModelFit returns results when fit completes
+  // An age the peaks can not determine is not offered to be fit in the window, so the fit does not mention it.  The assistant can
+  //  still have asked for it.  (The fit replaces the sources, so look at them before.)
+  vector<string> age_warnings;
+  const SourceFitModel * const source_model = display->sourceFitModel();
+  for( int row = 0; row < source_model->numNuclides(); ++row )
+  {
+    const ShieldingSourceFitCalc::SourceFitDef &src = source_model->underlyingData()[row];
+    if( src.fitAge && (ShieldingSourceFitCalc::age_definer( src ) == src.nuclide) && !source_model->fitAge( row ) )
+      age_warnings.push_back( "The age of " + src.nuclide->symbol + " was not fit, as the peaks used can not determine it; see its"
+                              " 'age_fit_status' from get_shielding_source_config." );
+  }
+
+  // Trigger the fit - doModelFit returns results when fit completes, or null if it could not be started
   std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> fit_results = display->doModelFit( false, false );
 
   result["success"] = true;
   result["gui_displayed"] = true;
 
-  // If we got results back, format and return them using the helper function
-  if( fit_results )
+  if( !fit_results )
+  {
+    set_fit_failed( result, { display->fitMessage().toUTF8() } );
+  }else if( fit_results->successful != ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final )
+  {
+    set_fit_failed( result, fit_results->errormsgs );
+  }else
   {
     result["status"] = "success";  // was initialized to "failed" above; the fit completed
     result["message"] = "Activity/Shielding fit completed successfully in GUI.";
@@ -3085,22 +3443,15 @@ nlohmann::json executeActivityFit(
     std::shared_ptr<const DetectorPeakResponse> detector = meas ? meas->detector() : nullptr;
 
     // Get user preference for Bq vs Ci
-    const bool use_bq = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", interspec );
+    const bool use_bq = UserPreferences::preferenceValue<bool>( "DisplayBecquerel", interspec );
 
     // Format the results using the comprehensive JSON function
     const json formatted_results = fit_results_to_comprehensive_json( fit_results, detector, use_bq );
 
-    // Merge the formatted results into our result object
-    result["fit_quality"] = formatted_results["fit_quality"];
-    result["fit_configuration"] = formatted_results["fit_configuration"];
-    result["sources"] = formatted_results["sources"];
-    result["shielding"] = formatted_results["shielding"];
-    result["solution_to_peak_comparison"] = formatted_results["solution_to_peak_comparison"];
-    result["pull_trend_diagnostic"] = formatted_results["pull_trend_diagnostic"];
-    if( formatted_results.contains("back_decay") )
-      result["back_decay"] = formatted_results["back_decay"];
-    if( formatted_results.contains("random_summing") )
-      result["random_summing"] = formatted_results["random_summing"];
+    // Merge all of the formatted results into our result object
+    result.update( formatted_results );
+    for( const string &warning : age_warnings )
+      result["warnings"].push_back( warning );
 
     // Keep legacy fields for backward compatibility
     result["chi2"] = formatted_results["fit_quality"]["chi2"];
@@ -3153,11 +3504,7 @@ nlohmann::json executeActivityFit(
     {
       cerr << "Error creating visual content for activity_fit: " << e.what() << endl;
     }
-  }
-  else
-  {
-    result["message"] = "Activity/Shielding fit started in GUI. Results will be displayed when fit completes.";
-  }
+  }//if( the fit failed ) / else
 
   return result;
 }//executeActivityFit(...)
@@ -3209,22 +3556,28 @@ nlohmann::json executeActivityFitOneOff(
   if( !all_peaks || all_peaks->empty() )
     throw runtime_error( "No peaks available for fitting" );
 
+  json opts = json::object();
+  for( const json &given : get_object_array( params, "options" ) )
+    opts.update( given );
+  LlmTools::check_fields( opts, { "multiple_nucs_contribute_to_peaks", "attenuate_for_air", "account_for_decay_during_meas",
+                                  "photopeak_cluster_sigma", "background_peak_subtract", "same_age_isotopes",
+                                  "correct_for_cascade_summing", "correct_for_random_summing", "fit_random_sum_time",
+                                  "random_sum_time_us" }, "options" );
+
   // Filter peaks to use for fitting
   std::deque<std::shared_ptr<const PeakDef>> fitting_peaks;
 
   // When correcting for random summing, sum peaks may be fit too, and every peak's area is needed
   //  (the random sums of their photons are added to the peaks they fall on).
-  const bool random_sum_opt = params.contains("options") && params["options"].is_object()
-                              && params["options"].value( "correct_for_random_summing", false );
+  const bool random_sum_opt = opts.value( "correct_for_random_summing", false );
 
   // The session's peaks the caller asked for (the originals, before any marked copy below)
   std::set<std::shared_ptr<const PeakDef>> requested;
-  if( params.contains("peak_energies") && params["peak_energies"].is_array() )
+  if( is_given( params, "peak_energies" ) )
   {
     // Use specified peaks
-    for( const auto &energy_json : params["peak_energies"] )
+    for( const double energy : get_number_array( params, "peak_energies" ) )
     {
-      const double energy = energy_json.get<double>();
       std::shared_ptr<const PeakDef> peak = find_peak_by_energy( energy, all_peaks, "activity_fit" );
       if( !peak )
         throw runtime_error( "No peak found near " + std::to_string(energy) + " keV" );
@@ -3294,34 +3647,21 @@ nlohmann::json executeActivityFitOneOff(
   if( detector->isFixedGeometry() )
   {
     chi_input.config.distance = 0.0;
-  }else if( !params.contains("distance") )
-  {
-    throw runtime_error( "distance parameter is required for non-fixed-geometry detectors" );
   }else
   {
-    const string distance_str = params["distance"].is_string()
-                                 ? params["distance"].get<string>()
-                                 : std::to_string( params["distance"].get<double>() );
-    chi_input.config.distance = parse_distance_string( distance_str );
+    const std::optional<double> distance = get_length( params, "distance" );
+    if( !distance )
+      throw runtime_error( "distance parameter is required for non-fixed-geometry detectors" );
+    chi_input.config.distance = *distance;
   }
 
   // Parse geometry
   const string geometry_str = params.value( "geometry", string("Spherical") );
-  if( geometry_str == "Spherical" )
-    chi_input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
-  else if( geometry_str == "CylinderSideOn" )
-    chi_input.config.geometry = GammaInteractionCalc::GeometryType::CylinderSideOn;
-  else if( geometry_str == "CylinderEndOn" )
-    chi_input.config.geometry = GammaInteractionCalc::GeometryType::CylinderEndOn;
-  else if( geometry_str == "Rectangular" )
-    chi_input.config.geometry = GammaInteractionCalc::GeometryType::Rectangular;
-  else
-    throw runtime_error( "Invalid geometry: " + geometry_str );
+  chi_input.config.geometry = geometry_from_string( geometry_str );
 
   // Parse options
-  if( params.contains("options") && params["options"].is_object() )
+  if( !opts.empty() )
   {
-    const json &opts = params["options"];
     chi_input.config.options.multiple_nucs_contribute_to_peaks = opts.value( "multiple_nucs_contribute_to_peaks", true );
     chi_input.config.options.attenuate_for_air = opts.value( "attenuate_for_air", true );
     chi_input.config.options.account_for_decay_during_meas = opts.value( "account_for_decay_during_meas", false );
@@ -3341,6 +3681,22 @@ nlohmann::json executeActivityFitOneOff(
     chi_input.config.options.random_sum.resolving_time = tau_us * 1.0E-6 * PhysicalUnits::second;
   }
 
+  // By default, only subtract if a background peak is at a fitted peak; if it was asked for, the results say if there was none
+  if( !is_given( opts, "background_peak_subtract" ) )
+  {
+    std::vector<PeakDef> back_peaks;
+    if( background_peaks )
+    {
+      for( const std::shared_ptr<const PeakDef> &peak : *background_peaks )
+        back_peaks.push_back( *peak );
+    }
+
+    chi_input.config.options.background_peak_subtract = std::any_of( begin(fitting_peaks), end(fitting_peaks),
+      [&back_peaks]( const std::shared_ptr<const PeakDef> &peak ) -> bool {
+        return (GammaInteractionCalc::overlapping_background( *peak, back_peaks ).counts > 0.0);
+    } );
+  }//if( whether to subtract was not given )
+
   // Background peaks are only for subtraction (as in the GUI): ShieldingSourceChi2Fcn::create
   //  treats being handed them with subtraction off as a caller error.
   if( !chi_input.config.options.background_peak_subtract )
@@ -3349,15 +3705,20 @@ nlohmann::json executeActivityFitOneOff(
   // Build source definitions from peaks or parse from parameters
   chi_input.config.sources.clear();
 
-  if( params.contains("sources") && params["sources"].is_array() && !params["sources"].empty() )
+  const json sources = get_object_array( params, "sources" );
+  std::map<const SandiaDecay::Nuclide *,json> source_fields;  //the elements of `sources`
+  if( !sources.empty() )
   {
     // Parse sources from parameters and validate against peaks
     const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
     if( !db )
       throw runtime_error( "Nuclide database not available" );
 
-    for( const auto &source_json : params["sources"] )
+    for( const json &source_json : sources )
     {
+      LlmTools::check_fields( source_json, { "nuclide", "activity", "fit_activity", "age", "fit_age", "age_defining_nuclide",
+                                             "source_type" }, "a source" );
+
       // Required field: nuclide
       if( !source_json.contains("nuclide") || !source_json["nuclide"].is_string() )
         throw runtime_error( "Each source must have a 'nuclide' field (string)" );
@@ -3385,8 +3746,9 @@ nlohmann::json executeActivityFitOneOff(
       // Build source definition
       ShieldingSourceFitCalc::SourceFitDef srcdef;
       srcdef.nuclide = nuc;
-      srcdef.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
-      srcdef.ageDefiningNuc = nullptr; // Can be enhanced later for same_age_isotopes
+      srcdef.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point; // Changed below, for trace sources
+      srcdef.ageDefiningNuc = nullptr;
+      source_fields[nuc] = source_json;
 
       // Optional field: activity (string with units or number)
       if( source_json.contains("activity") )
@@ -3424,34 +3786,10 @@ nlohmann::json executeActivityFitOneOff(
       }
 
       // Optional field: age (string with units or number)
-      if( source_json.contains("age") )
-      {
-        if( source_json["age"].is_string() )
-        {
-          const string age_str = source_json["age"].get<string>();
-          try
-          {
-            srcdef.age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( age_str, nuc->halfLife );
-          }
-          catch( std::exception &e )
-          {
-            throw runtime_error( "Could not parse source age '" + age_str + "': " + e.what() );
-          }
-        }
-        else if( source_json["age"].is_number() )
-        {
-          const double age_val = source_json["age"].get<double>();
-          srcdef.age = age_val * PhysicalUnits::second;
-        }
-        else
-        {
-          throw runtime_error( "Source 'age' must be a string with units or a number" );
-        }
-      }
+      if( is_given( source_json, "age" ) )
+        srcdef.age = parse_age( source_json["age"], nuc->halfLife );
       else
-      {
         srcdef.age = PeakDef::defaultDecayTime( nuc ); // Default age
-      }
 
       // Optional field: fit_age (boolean)
       if( source_json.contains("fit_age") )
@@ -3465,8 +3803,39 @@ nlohmann::json executeActivityFitOneOff(
         srcdef.fitAge = false; // Default: don't fit age
       }
 
+      // Optional field: age_defining_nuclide (string)
+      if( is_given( source_json, "age_defining_nuclide" ) )
+      {
+        const string age_nuclide_name = source_json["age_defining_nuclide"].get<string>();
+        const SandiaDecay::Nuclide * const age_nuc = db->nuclide( age_nuclide_name );
+        if( !age_nuc )
+          throw runtime_error( "The age_defining_nuclide '" + age_nuclide_name + "' not found in database" );
+
+        if( age_nuc != nuc )
+        {
+          if( is_given( source_json, "age" ) || srcdef.fitAge )
+            throw runtime_error( "The age of " + nuc->symbol + " is that of " + age_nuc->symbol + ", so 'age' and 'fit_age'"
+                                 " must be given for " + age_nuc->symbol + " instead" );
+          srcdef.ageDefiningNuc = age_nuc;
+        }
+      }//if( is_given( source_json, "age_defining_nuclide" ) )
+
       chi_input.config.sources.push_back( srcdef );
     }
+
+    for( ShieldingSourceFitCalc::SourceFitDef &src : chi_input.config.sources )
+    {
+      if( !src.ageDefiningNuc )
+        continue;
+
+      const auto pos = std::find_if( begin(chi_input.config.sources), end(chi_input.config.sources),
+        [&src]( const ShieldingSourceFitCalc::SourceFitDef &other ){ return other.nuclide == src.ageDefiningNuc; } );
+      if( (pos == end(chi_input.config.sources)) || pos->ageDefiningNuc )
+        throw runtime_error( "The age_defining_nuclide of " + src.nuclide->symbol + ", " + src.ageDefiningNuc->symbol
+                             + ", must also be in 'sources', and have an age of its own" );
+      src.age = pos->age;
+      src.fitAge = pos->fitAge;
+    }//for( loop over sources )
   }
   else
   {
@@ -3498,10 +3867,70 @@ nlohmann::json executeActivityFitOneOff(
       chi_input.config.sources.push_back( pair.second );
   }
 
+  // Isotopes of an element share an age, as in the Activity/Shielding Fit window: the one that was given for one of them, or else the
+  //  youngest.  Different ages that were given go before the default of this option, which is for all elements, so then none share.
+  std::map<int,vector<ShieldingSourceFitCalc::SourceFitDef *>> el_to_sources;  //only the ones with their own age
+  for( ShieldingSourceFitCalc::SourceFitDef &src : chi_input.config.sources )
+  {
+    if( chi_input.config.options.same_age_isotopes && !src.ageDefiningNuc && !PeakDef::ageSetNotAllowed( src.nuclide ) )
+      el_to_sources[src.nuclide->atomicNumber].push_back( &src );
+  }
+
+  string differ;
+  for( const auto &[atomic_number, isotopes] : el_to_sources )
+  {
+    for( const ShieldingSourceFitCalc::SourceFitDef * const src : isotopes )
+    {
+      const json &fields = source_fields[src->nuclide];
+      for( const ShieldingSourceFitCalc::SourceFitDef * const other : isotopes )
+      {
+        const json &other_fields = source_fields[other->nuclide];
+        if( (is_given( fields, "age" ) && is_given( other_fields, "age" ) && (src->age != other->age))
+           || (is_given( fields, "fit_age" ) && is_given( other_fields, "fit_age" ) && (src->fitAge != other->fitAge)) )
+          differ = src->nuclide->symbol + " and " + other->nuclide->symbol;
+      }
+    }//for( loop over isotopes )
+  }//for( loop over elements )
+
+  if( !differ.empty() )
+  {
+    if( is_given( opts, "same_age_isotopes" ) )
+      throw runtime_error( "The option 'same_age_isotopes' is true, but " + differ + " are given a different 'age' or 'fit_age'"
+                           " in 'sources'" );
+    chi_input.config.options.same_age_isotopes = false;
+    el_to_sources.clear();
+  }//if( !differ.empty() )
+
+  for( const auto &[atomic_number, isotopes] : el_to_sources )
+  {
+    ShieldingSourceFitCalc::SourceFitDef *definer = isotopes.front();
+    for( ShieldingSourceFitCalc::SourceFitDef * const src : isotopes )
+    {
+      const bool given = is_given( source_fields[src->nuclide], "age" );
+      const bool definer_given = is_given( source_fields[definer->nuclide], "age" );
+      if( (given == definer_given) ? (src->age < definer->age) : given )
+        definer = src;
+    }//for( loop over isotopes )
+
+    const bool fit_age = std::any_of( begin(isotopes), end(isotopes),
+                                      []( const ShieldingSourceFitCalc::SourceFitDef *src ){ return src->fitAge; } );
+    for( ShieldingSourceFitCalc::SourceFitDef &src : chi_input.config.sources )
+    {
+      const SandiaDecay::Nuclide * const age_nuc = ShieldingSourceFitCalc::age_definer( src );
+      if( std::none_of( begin(isotopes), end(isotopes),
+                        [age_nuc]( const ShieldingSourceFitCalc::SourceFitDef *iso ){ return iso->nuclide == age_nuc; } ) )
+        continue;
+      src.age = definer->age;
+      src.fitAge = fit_age;
+      src.ageDefiningNuc = (src.nuclide == definer->nuclide) ? nullptr : definer->nuclide;
+    }//for( loop over sources )
+  }//for( loop over elements )
+
   // Parse shielding from parameters or clear for no shielding
   chi_input.config.shieldings.clear();
 
-  if( params.contains("shielding") && params["shielding"].is_array() )
+  const json shielding_layers = get_object_array( params, "shielding" );
+  if( !shielding_layers.empty() )
   {
     const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();
     if( !materialDB )
@@ -3511,8 +3940,12 @@ nlohmann::json executeActivityFitOneOff(
     if( !db )
       throw runtime_error( "Nuclide database not available" );
 
-    for( const auto &shield_json : params["shielding"] )
+    for( const json &shield_json : shielding_layers )
     {
+      LlmTools::check_fields( shield_json, { "material", "density_g_per_cm3", "trace_sources", "radial_thickness", "fit_thickness",
+                                             "thickness", "radius", "fit_radius", "length", "fit_length", "width", "fit_width",
+                                             "height", "fit_height", "depth", "fit_depth" }, "a shielding layer" );
+
       // Required field: material
       if( !shield_json.contains("material") || !shield_json["material"].is_string() )
         throw runtime_error( "Each shielding must have a 'material' field (string)" );
@@ -3545,97 +3978,53 @@ nlohmann::json executeActivityFitOneOff(
       shielding.m_isGenericMaterial = false;
       shielding.m_forFitting = true;
 
+      // Sets a dimension from the first of `names` that is given, which is then only fit if asked for; if none are given, it is
+      //  fit, unless asked not to
+      const auto set_dimension = [&shield_json,&shielding]( const size_t index, const vector<const char *> &names,
+                                                            const char * const fit_name, const double default_value ){
+        std::optional<double> value;
+        for( size_t i = 0; !value && (i < names.size()); ++i )
+          value = get_length( shield_json, names[i] );
+
+        shielding.m_dimensions[index] = value.value_or( default_value );
+        shielding.m_fitDimensions[index] = is_given( shield_json, fit_name ) ? get_boolean( shield_json, fit_name ) : !value;
+      };//set_dimension lambda
+
       // Parse dimensions based on geometry
+      vector<const char *> unused_dimensions{ "width", "fit_width", "height", "fit_height", "depth", "fit_depth" };
       switch( chi_input.config.geometry )
       {
         case GammaInteractionCalc::GeometryType::Spherical:
-        {
-          // Field: radial_thickness or thickness (string with units)
-          string thickness_str;
-          if( shield_json.contains("radial_thickness") && shield_json["radial_thickness"].is_string() )
-            thickness_str = shield_json["radial_thickness"].get<string>();
-          else if( shield_json.contains("thickness") && shield_json["thickness"].is_string() )
-            thickness_str = shield_json["thickness"].get<string>();
-
-          if( !thickness_str.empty() )
-            shielding.m_dimensions[0] = parse_distance_string( thickness_str );
-          else
-            shielding.m_dimensions[0] = 1.0 * PhysicalUnits::cm; // Default: 1 cm
-
-          // Fit flag: default true if dimension not specified
-          if( shield_json.contains("fit_thickness") )
-          {
-            if( !shield_json["fit_thickness"].is_boolean() )
-              throw runtime_error( "Shielding 'fit_thickness' must be a boolean" );
-            shielding.m_fitDimensions[0] = shield_json["fit_thickness"].get<bool>();
-          }
-          else
-          {
-            shielding.m_fitDimensions[0] = thickness_str.empty();
-          }
+          set_dimension( 0, { "radial_thickness", "thickness" }, "fit_thickness", 1.0*PhysicalUnits::cm );
+          unused_dimensions.insert( end(unused_dimensions), { "radius", "fit_radius", "length", "fit_length" } );
           break;
-        }
 
         case GammaInteractionCalc::GeometryType::CylinderSideOn:
         case GammaInteractionCalc::GeometryType::CylinderEndOn:
-        {
-          // Field: radius (string with units) - this is the radius thickness
-          string radius_str;
-          if( shield_json.contains("radius") && shield_json["radius"].is_string() )
-            radius_str = shield_json["radius"].get<string>();
-
-          if( !radius_str.empty() )
-            shielding.m_dimensions[0] = parse_distance_string( radius_str );
-          else
-            shielding.m_dimensions[0] = 5.0 * PhysicalUnits::cm; // Default: 5 cm
-
-          // Field: length (string with units) - this is the length thickness
-          // For first (inner) cylinder, this is half-length
-          // For subsequent layers, this is how much longer on each side (half of total increase)
-          string length_str;
-          if( shield_json.contains("length") && shield_json["length"].is_string() )
-            length_str = shield_json["length"].get<string>();
-
-          if( !length_str.empty() )
-            shielding.m_dimensions[1] = parse_distance_string( length_str );
-          else
-            shielding.m_dimensions[1] = 10.0 * PhysicalUnits::cm; // Default: 10 cm
-
-          // Fit flags: default true if dimensions not specified
-          if( shield_json.contains("fit_radius") )
-          {
-            if( !shield_json["fit_radius"].is_boolean() )
-              throw runtime_error( "Shielding 'fit_radius' must be a boolean" );
-            shielding.m_fitDimensions[0] = shield_json["fit_radius"].get<bool>();
-          }
-          else
-          {
-            shielding.m_fitDimensions[0] = radius_str.empty();
-          }
-
-          if( shield_json.contains("fit_length") )
-          {
-            if( !shield_json["fit_length"].is_boolean() )
-              throw runtime_error( "Shielding 'fit_length' must be a boolean" );
-            shielding.m_fitDimensions[1] = shield_json["fit_length"].get<bool>();
-          }
-          else
-          {
-            shielding.m_fitDimensions[1] = length_str.empty();
-          }
+          // For the first (inner) cylinder these are its radius and length; for subsequent layers they are how thick the layer is
+          //  on the side, and at each end.
+          set_dimension( 0, { "radius" }, "fit_radius", 5.0*PhysicalUnits::cm );
+          set_dimension( 1, { "length" }, "fit_length", 10.0*PhysicalUnits::cm );
+          shielding.m_dimensions[1] /= length_multiple( chi_input.config.shieldings, chi_input.config.shieldings.size() );
+          unused_dimensions.insert( end(unused_dimensions), { "radial_thickness", "thickness", "fit_thickness" } );
           break;
-        }
 
         case GammaInteractionCalc::GeometryType::Rectangular:
         case GammaInteractionCalc::GeometryType::NumGeometryType:
           throw runtime_error( "Rectangular geometry not yet supported for shielding" );
       }
 
+      check_unused_dimensions( shield_json, unused_dimensions, chi_input.config.geometry );
+
       // Parse trace sources (nested array)
-      if( shield_json.contains("trace_sources") && shield_json["trace_sources"].is_array() )
+      const json trace_sources = get_object_array( shield_json, "trace_sources" );
+      if( !trace_sources.empty() )
       {
-        for( const auto &trace_json : shield_json["trace_sources"] )
+        for( const json &trace_json : trace_sources )
         {
+          LlmTools::check_fields( trace_json, { "nuclide", "activity_type", "activity", "fit_activity", "relaxation_distance",
+                                                "relaxation_length" }, "a trace source" );
+
           // Required field: nuclide
           if( !trace_json.contains("nuclide") || !trace_json["nuclide"].is_string() )
             throw runtime_error( "Each trace source must have a 'nuclide' field (string)" );
@@ -3681,44 +4070,22 @@ nlohmann::json executeActivityFitOneOff(
           GammaInteractionCalc::TraceActivityType activity_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
           bool activity_type_explicit = false;
 
-          if( trace_json.contains("activity_type") && trace_json["activity_type"].is_string() )
+          if( is_given( trace_json, "activity_type" ) )
           {
-            const string type_str = trace_json["activity_type"].get<string>();
+            activity_type = activity_type_from_name( trace_json["activity_type"].get<string>() );
             activity_type_explicit = true;
-
-            if( type_str == "TotalActivity" )
-              activity_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
-            else if( type_str == "ActivityPerCm3" || type_str == "ActivityPerVolume" )
-              activity_type = GammaInteractionCalc::TraceActivityType::ActivityPerCm3;
-            else if( type_str == "ActivityPerGram" || type_str == "ActivityPerMass" )
-              activity_type = GammaInteractionCalc::TraceActivityType::ActivityPerGram;
-            else if( type_str == "ExponentialDistribution" )
-              activity_type = GammaInteractionCalc::TraceActivityType::ExponentialDistribution;
-            else
-              throw runtime_error( "Invalid trace activity_type: '" + type_str + "'. Must be TotalActivity, ActivityPerCm3, ActivityPerGram, or ExponentialDistribution" );
           }
 
           // Optional field: activity (string with units or number)
-          // If activity contains "/cm3", "/g", etc., it will override activity_type
+          // If activity contains "/cm3", "/g", etc., it must agree with activity_type, or gives it if not specified
           if( trace_json.contains("activity") )
           {
             if( trace_json["activity"].is_string() )
             {
               const string activity_str = trace_json["activity"].get<string>();
-
-              // Parse activity string which may contain per-volume or per-mass units
-              std::pair<GammaInteractionCalc::TraceActivityType, double> parsed = parse_trace_activity_string( activity_str );
-
-              // If activity string contains per-unit specifier, use it (unless ExponentialDistribution was explicitly set)
-              if( !activity_type_explicit || activity_type != GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
-              {
-                // Only override if parsed type is not TotalActivity or if no explicit type was given
-                if( parsed.first != GammaInteractionCalc::TraceActivityType::TotalActivity || !activity_type_explicit )
-                {
-                  activity_type = parsed.first;
-                }
-              }
-
+              const std::pair<GammaInteractionCalc::TraceActivityType, double> parsed
+                             = parse_trace_activity_string( activity_str, activity_type, activity_type_explicit );
+              activity_type = parsed.first;
               trace_info.m_activity = parsed.second;
             }
             else if( trace_json["activity"].is_number() )
@@ -3741,10 +4108,8 @@ nlohmann::json executeActivityFitOneOff(
                 break;
               case GammaInteractionCalc::TraceActivityType::ActivityPerCm3:
               case GammaInteractionCalc::TraceActivityType::ExponentialDistribution:
-                trace_info.m_activity = 1.0 * PhysicalUnits::bq / PhysicalUnits::cm3;
-                break;
               case GammaInteractionCalc::TraceActivityType::ActivityPerGram:
-                trace_info.m_activity = 1.0 * PhysicalUnits::bq / PhysicalUnits::gram;
+                trace_info.m_activity = 1.0 * PhysicalUnits::bq;  //per cm3, m2, or gram
                 break;
               case GammaInteractionCalc::TraceActivityType::NumTraceActivityType:
                 break;
@@ -3753,19 +4118,15 @@ nlohmann::json executeActivityFitOneOff(
 
           trace_info.m_type = activity_type;
 
-          // Conditional field: relaxation_length (only for ExponentialDistribution)
+          // Conditional field: relaxation_distance, or its older name relaxation_length (only for ExponentialDistribution)
+          std::optional<double> relaxation_distance = get_relaxation_distance( trace_json, "relaxation_distance" );
+          if( !relaxation_distance )
+            relaxation_distance = get_relaxation_distance( trace_json, "relaxation_length" );
+
           if( activity_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
-          {
-            if( trace_json.contains("relaxation_length") && trace_json["relaxation_length"].is_string() )
-            {
-              const string relax_str = trace_json["relaxation_length"].get<string>();
-              trace_info.m_relaxationDistance = parse_distance_string( relax_str );
-            }
-            else
-            {
-              trace_info.m_relaxationDistance = 1.0 * PhysicalUnits::cm; // Default: 1 cm
-            }
-          }
+            trace_info.m_relaxationDistance = relaxation_distance.value_or( 1.0 * PhysicalUnits::cm ); // Default: 1 cm
+          else if( relaxation_distance )
+            throw runtime_error( "'relaxation_distance' is only for an 'activity_type' of 'exponential'" );
 
           shielding.m_traceSources.push_back( trace_info );
         }
@@ -3774,6 +4135,46 @@ nlohmann::json executeActivityFitOneOff(
       chi_input.config.shieldings.push_back( shielding );
     }
   }
+
+  // A nuclide in the 'trace_sources' of a layer is a trace source, whose activity is the one given there
+  for( ShieldingSourceFitCalc::SourceFitDef &src : chi_input.config.sources )
+  {
+    const ShieldingSourceFitCalc::TraceSourceInfo *trace = nullptr;
+    for( const ShieldingSourceFitCalc::ShieldingInfo &shield : chi_input.config.shieldings )
+    {
+      for( const ShieldingSourceFitCalc::TraceSourceInfo &info : shield.m_traceSources )
+      {
+        if( info.m_nuclide != src.nuclide )
+          continue;
+        if( trace )
+          throw runtime_error( src.nuclide->symbol + " can only be a trace source once" );
+        trace = &info;
+      }
+    }//for( loop over shieldings )
+
+    const json &fields = source_fields[src.nuclide];
+    const string type = is_given( fields, "source_type" ) ? fields["source_type"].get<string>() : string(trace ? "Trace" : "Point");
+    if( type == "Intrinsic" )
+      throw runtime_error( "The source_type 'Intrinsic' is not supported by activity_fit_one_off; use"
+                           " modify_shielding_source_config to set up the self-attenuating source, and then activity_fit" );
+    if( (type != "Point") && (type != "Trace") )
+      throw runtime_error( "Invalid source_type '" + type + "'; must be Point or Trace" );
+    if( (type == "Trace") != (trace != nullptr) )
+      throw runtime_error( "The source_type of " + src.nuclide->symbol + " is '" + type + "', but it is "
+                           + string(trace ? "" : "not ") + "in the 'trace_sources' of a shielding layer" );
+
+    if( !trace )
+      continue;
+
+    if( is_given( fields, "activity" )
+       || (is_given( fields, "fit_activity" ) && (src.fitActivity != trace->m_fitActivity)) )
+      throw runtime_error( "The 'activity' and 'fit_activity' of " + src.nuclide->symbol + " must be given in 'trace_sources',"
+                           " as it is a trace source" );
+
+    src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Trace;
+    src.activity = trace->m_activity;
+    src.fitActivity = trace->m_fitActivity;
+  }//for( loop over sources )
 
   // Create the chi2 function and parameters
   auto [chi2Fcn, inputParams] = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
@@ -3796,29 +4197,31 @@ nlohmann::json executeActivityFitOneOff(
     [](){}   // No finished callback
   );
 
+  if( fit_results->successful != ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final )
+  {
+    set_fit_failed( result, fit_results->errormsgs );
+    return result;
+  }
+
   // Format results using the comprehensive JSON function
   result["status"] = "success";  // was initialized to "failed" above; the fit completed
   result["success"] = true;
 
   // Get user preference for Bq vs Ci
-  InterSpec *interspec_inst = InterSpec::instance();
-  const bool use_bq = !interspec_inst ? true
-                      : !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", interspec_inst );
+  const bool use_bq = UserPreferences::preferenceValue<bool>( "DisplayBecquerel", interspec );
 
   // Create comprehensive JSON
   const json fit_json = fit_results_to_comprehensive_json( fit_results, detector, use_bq );
 
   // Merge into result
-  result["fit_quality"] = fit_json["fit_quality"];
-  result["fit_configuration"] = fit_json["fit_configuration"];
-  result["sources"] = fit_json["sources"];
-  result["shielding"] = fit_json["shielding"];
-  result["solution_to_peak_comparison"] = fit_json["solution_to_peak_comparison"];
-  result["pull_trend_diagnostic"] = fit_json["pull_trend_diagnostic"];
-  if( fit_json.contains("back_decay") )
-    result["back_decay"] = fit_json["back_decay"];
-  if( fit_json.contains("random_summing") )
-    result["random_summing"] = fit_json["random_summing"];
+  result.update( fit_json );
+
+  for( const auto &[nuc, fields] : source_fields )
+  {
+    if( is_given( fields, "age" ) && PeakDef::ageSetNotAllowed( nuc ) )
+      result["warnings"].push_back( "The age given for " + nuc->symbol + " was not used: its spectrum does not depend on it, so the fit"
+                                    " uses a fixed age." );
+  }
 
   // Keep legacy fields for backward compatibility
   result["chi2"] = fit_json["fit_quality"]["chi2"];

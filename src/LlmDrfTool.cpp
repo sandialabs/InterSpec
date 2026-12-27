@@ -314,33 +314,6 @@ namespace
   }
 
 
-  /** Throws if `obj` has a field that is not one of `allowed` - so a misspelled name is said to be,
-   rather than its value quietly not used.  `what` says what `obj` is ("drf_fit", "a source", ...).
-   Names starting with an underscore are a client's own, and are let be. */
-  void check_fields( const json &obj, const vector<const char *> &allowed, const string &what )
-  {
-    if( !obj.is_object() )
-      return;
-
-    for( json::const_iterator iter = obj.begin(); iter != obj.end(); ++iter )
-    {
-      const string &key = iter.key();
-      if( key.empty() || (key[0] == '_') )
-        continue;
-
-      const bool known = std::any_of( begin(allowed), end(allowed),
-                                      [&key]( const char * const name ){ return key == name; } );
-      if( known )
-        continue;
-
-      string all;
-      for( const char * const name : allowed )
-        all += (all.empty() ? "" : ", ") + string( name );
-      throw runtime_error( "'" + key + "' is not a field of " + what + "; its fields are: " + all + "." );
-    }//for( loop over the fields of obj )
-  }//check_fields(...)
-
-
   /** A string parameter; empty if it is not there.  A number is taken as its text. */
   string string_param( const json &obj, const char * const key )
   {
@@ -370,12 +343,11 @@ namespace
 
     if( val->is_string() )
     {
-      double answer = 0.0;
-      if( SpecUtils::parse_double( val->get<string>().c_str(), val->get<string>().size(), answer ) )
+      if( const optional<double> answer = LlmTools::number_from_text( val->get<string>() ) )
         return answer;
     }
 
-    throw runtime_error( "'" + string(key) + "' must be a number." );
+    throw runtime_error( "'" + string(key) + "' must be a number (received " + val->dump() + ")." );
   }//number_param(...)
 
 
@@ -477,13 +449,14 @@ namespace
   SpecUtils::time_point_t parse_iso_date( const string &text, const string &what, bool &has_time )
   {
     static const std::regex date_regex( R"(^\d{4}-\d{2}-\d{2}$)" );
-    static const std::regex date_time_regex( R"(^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?Z?$)" );
+    // The time of day is range checked here, as time_from_string() gives midnight for a bad one.
+    static const std::regex date_time_regex( R"(^\d{4}-\d{2}-\d{2}[T ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?Z?$)" );
 
     const bool is_date = std::regex_match( text, date_regex );
     const bool is_date_time = !is_date && std::regex_match( text, date_time_regex );
     if( !is_date && !is_date_time )
       throw runtime_error( "The " + what + " '" + text + "' must be an ISO date, YYYY-MM-DD"
-                           " (or with a time, YYYY-MM-DDTHH:MM:SS)." );
+                           " (or with a time, YYYY-MM-DDTHH:MM:SS, from 00:00:00 to 23:59:59)." );
 
     const SpecUtils::time_point_t when = SpecUtils::time_from_string( text );
     if( SpecUtils::is_special( when ) )
@@ -530,6 +503,8 @@ namespace
     switch( problem )
     {
       case ceelo::GeometryProblem::DimensionsMissing:     return "dimensions_missing";
+      case ceelo::GeometryProblem::CrystalMaterialMissing: return "crystal_material_missing";
+      case ceelo::GeometryProblem::DeadLayerNotFinite:    return "dead_layer_not_finite";
       case ceelo::GeometryProblem::DeadLayerTooThick:     return "dead_layer_too_thick";
       case ceelo::GeometryProblem::BulletOnNonCylinder:   return "front_edge_radius_on_non_cylinder";
       case ceelo::GeometryProblem::BulletNotFinite:       return "front_edge_radius_not_finite";
@@ -543,7 +518,9 @@ namespace
       case ceelo::GeometryProblem::BoreTipTooBlunt:       return "bore_tip_too_blunt";
       case ceelo::GeometryProblem::BoreOutsideFillet:     return "bore_outside_front_edge_radius";
       case ceelo::GeometryProblem::BoreInsideDeadLayer:   return "bore_inside_dead_layer";
+      case ceelo::GeometryProblem::LayerInvalid:          return "layer_invalid";
       case ceelo::GeometryProblem::AperturePlateInvalid:  return "aperture_plate_invalid";
+      case ceelo::GeometryProblem::MaterialInvalid:       return "material_invalid";
     }//switch( problem )
 
     assert( 0 );
@@ -570,6 +547,7 @@ namespace
       case Field::BoreDepth:           return "bore.depth";
       case Field::DeadFront:           return "dead_layer.front";
       case Field::DeadSide:            return "dead_layer.side";
+      case Field::DeadBack:            return "dead_layer.back";
       case Field::LayerMaterial:       return layer_prefix + "material";
       case Field::LayerFront:          return layer_prefix + "front";
       case Field::LayerSide:           return layer_prefix + "side";
@@ -688,11 +666,10 @@ namespace
       const size_t percent_pos = uncert.find( '%' );
       if( percent_pos != string::npos )
       {
-        double percent = 0.0;
-        const string number = SpecUtils::trim_copy( uncert.substr( 0, percent_pos ) );
-        if( !SpecUtils::parse_double( number.c_str(), number.size(), percent ) || (percent < 0.0) )
+        const optional<double> percent = LlmTools::plain_number( SpecUtils::trim_copy( uncert.substr( 0, percent_pos ) ) );
+        if( !percent || (*percent < 0.0) )
           throw runtime_error( "The " + who + " activity_uncertainty '" + uncert + "' is not a percentage." );
-        spec.activityUncert = 0.01 * percent;
+        spec.activityUncert = 0.01 * (*percent);
         spec.activityUncertIsFraction = true;
       }else
       {
@@ -790,8 +767,8 @@ namespace
     {
       if( !shield->is_object() )
         throw runtime_error( "The " + who + " shielding must be an object." );
-      check_fields( *shield, { "material", "thickness", "atomic_number", "areal_density_g_cm2" },
-                    "the " + who + " shielding" );
+      LlmTools::check_fields( *shield, { "material", "thickness", "atomic_number", "areal_density_g_cm2" },
+                              "the " + who + " shielding" );
 
       spec.shieldMaterial.clear();
       spec.shieldThickness = spec.shieldAtomicNumber = spec.shieldArealDensity = 0.0;
@@ -1842,18 +1819,20 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
     if( const json * const dead = find( params, "dead_layer" ) )
     {
       if( !dead->is_object() )
-        throw runtime_error( "'dead_layer' must be an object with 'front' and/or 'side'." );
-      check_fields( *dead, { "front", "side" }, "dead_layer" );
+        throw runtime_error( "'dead_layer' must be an object with 'front', 'side', and/or 'back'." );
+      check_fields( *dead, { "front", "side", "back" }, "dead_layer" );
 
       if( dead->empty() )
       {
-        state.deadFront = state.deadSide = "";
+        state.deadFront = state.deadSide = state.deadBack = "";
         given.insert( "dead_layer.front" );
         given.insert( "dead_layer.side" );
+        given.insert( "dead_layer.back" );
       }else
       {
         take( *dead, "front", "dead_layer.front", state.deadFront );
         take( *dead, "side", "dead_layer.side", state.deadSide );
+        take( *dead, "back", "dead_layer.back", state.deadBack );
       }
     }//if( dead_layer )
 
@@ -1928,6 +1907,9 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
       try
       {
         descriptor = make_shared<const ceelo::GeometryDescriptor>( DetectorGeometryCalc::toDescriptor( state ) );
+        if( seeded_state && !seed_descriptor->aperture_plates.empty() )
+          geom.notes.push_back( "The aperture plate of what is seeded from can not be kept in a changed geometry,"
+                                " so was left out." );
       }catch( DetectorGeometryCalc::StateError &e )
       {
         string code = e.problem ? string( problem_name( *e.problem ) ) : e.msgId;
@@ -1984,6 +1966,8 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
                origin_of( "dead_layer.front", !state.deadFront.empty() ) );
     add_field( "dead_layer.side", state.deadSide.empty() ? "none" : state.deadSide,
                origin_of( "dead_layer.side", !state.deadSide.empty() ) );
+    if( !state.deadBack.empty() )  //few detectors have one, so not worth saying that it is not there
+      add_field( "dead_layer.back", state.deadBack, origin_of( "dead_layer.back", true ) );
 
     if( state.layers.empty() )
     {

@@ -23,7 +23,9 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -53,6 +55,7 @@
 #include "InterSpec/AppUtils.h"
 #include "InterSpec/DrfChart.h"
 #include "InterSpec/DrfSelect.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/HelpSystem.h"
@@ -133,12 +136,16 @@ namespace
   }//companion_key(...)
 
 
-  // A distance from a line edit (PhysicalUnits), or `fallback` if empty or not a distance.
+  // A distance from a line edit (PhysicalUnits), with a plain number in cm; `fallback` if empty, or NaN if not a distance.
   double edit_distance( const WLineEdit *edit, const double fallback )
   {
-    const string txt = SpecUtils::trim_copy( edit->text().toUTF8() );
+    string txt = SpecUtils::trim_copy( edit->text().toUTF8() );
     if( txt.empty() )
       return fallback;
+
+    double number = 0.0;
+    if( XmlUtils::parse_number( txt, number ) )
+      txt += " cm";
 
     try
     {
@@ -147,7 +154,7 @@ namespace
     {
     }
 
-    return fallback;
+    return std::numeric_limits<double>::quiet_NaN();
   }//edit_distance(...)
 
 
@@ -268,7 +275,7 @@ protected:
         continue;  //Wt deletes the spool file it still owns
       }
 
-      const string spool = file.spoolFileName();
+      const string spool = AppUtils::utf8_spool_path( file.spoolFileName() );
       file.stealSpoolFile();
       batch->files.emplace_back( path, spool );
       batch->numBytes += size;
@@ -445,7 +452,7 @@ DrfImportWidget::DrfImportWidget( const Host host )
   HelpSystem::attachToolTipOn( m_interpCombo, WString::tr("ds-tt-manual-drf-type"), showToolTips );
   m_interpDiv->hide();
 
-  auto distValidator = make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+  auto distValidator = make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
   distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
 
   m_diameterEdit = add_distance_row( this, WString::tr("ds-det-diam"), distValidator, m_diameterDiv );
@@ -598,6 +605,7 @@ void DrfImportWidget::handleBatch( std::shared_ptr<DrfDropBatch> batch )
   if( batch->files.size() <= 2 )
   {
     vector<shared_ptr<const DrfImport::ParsedFile>> parsed;
+    vector<string> errors;  //XHTML, for the files that could not be read
     for( const pair<string,string> &f : batch->files )
     {
       const string name = SpecUtils::filename( f.first );
@@ -606,10 +614,9 @@ void DrfImportWidget::handleBatch( std::shared_ptr<DrfDropBatch> batch )
         parsed.push_back( DrfImport::parseFile( name, DrfImport::readFile( f.second ), true ) );
       }catch( std::exception &e )
       {
-        if( batch->files.size() == 1 )
-          setStatus( WString::tr("dsi-parse-error")
-                       .arg( Wt::Utils::htmlEncode( name ) )
-                       .arg( Wt::Utils::htmlEncode( string( e.what() ) ) ), true );
+        errors.push_back( WString::tr("dsi-parse-error")
+                            .arg( Wt::Utils::htmlEncode( name ) )
+                            .arg( Wt::Utils::htmlEncode( string( e.what() ) ) ).toUTF8() );
       }//try / catch
     }//for( the files )
 
@@ -619,6 +626,24 @@ void DrfImportWidget::handleBatch( std::shared_ptr<DrfDropBatch> batch )
     {
       for( const shared_ptr<const DrfImport::ParsedFile> &p : parsed )
         addFile( p );
+
+      if( parsed.empty() )
+      {
+        string msg;
+        for( const string &error : errors )
+          msg += (msg.empty() ? "" : "<br />") + error;
+        setStatus( WString::fromUTF8( msg ), true );
+      }else
+      {
+        // The status is for the file that was read, so say what is wrong with the other in the list of files
+        for( const string &error : errors )
+        {
+          WText *txt = m_fileList->addNew<WText>( WString::fromUTF8( error ) );
+          txt->setInline( false );
+          txt->addStyleClass( "DrfImportStatus DrfImportError" );
+        }
+      }//if( parsed.empty() ) / else
+
       return;
     }
   }//if( one or two files )
@@ -892,6 +917,11 @@ void DrfImportWidget::updateCandidate()
   switch( result.status )
   {
     case Status::Ready:
+      if( far_field && std::isnan( options.setback ) )
+      {
+        setStatus( WString::tr("dsi-bad-setback"), true );
+        break;
+      }
       m_candidate = result.drf;
       setStatus( WString(), false );
       break;

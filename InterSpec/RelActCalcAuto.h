@@ -3144,8 +3144,10 @@ struct RelActAutoSolution
    Empty when the curves WERE detected as distinct, and for a None with none of these causes.
 
    Reported next to the merged delta-chi2, which can be large while the verdict is still None; without
-   the reason the two read as a contradiction.  Single source for the CSV/report reason column. */
-  std::string distinct_basis_none_reason() const;
+   the reason the two read as a contradiction.  Single source for the CSV/report reason column.
+
+   @param html see `curve_label(...)`. */
+  std::string distinct_basis_none_reason( const bool html = false ) const;
 
   /** Short display label for `m_curve_separation_status`, chosen so the equal-enrichment /
    single-material outcome does not read as an error, and so that the label always states what was
@@ -3160,8 +3162,10 @@ struct RelActAutoSolution
 
   /** Display name for a rel-eff curve: the user-assigned quoted name (e.g. "'Inner'") when one is
    set, else "curve N".  Single source for every surface, so warnings/summaries/verdicts all name
-   curves the same way. */
-  std::string curve_label( const size_t rel_eff_index ) const;
+   curves the same way.
+
+   @param html if true, special characters of the name, which can be any text, are escaped to be put in HTML. */
+  std::string curve_label( const size_t rel_eff_index, const bool html = false ) const;
 
   /** The per-source caveat for sources whose attributed share is < 0.3 while their curve is still
    anchored by another source's resolved evidence - the expected-physics case (e.g. an inner
@@ -3191,8 +3195,10 @@ struct RelActAutoSolution
   /** Names why the curves are not cleanly separated (blended evidence / trading normalizations /
    rank deficiency / a fit that does not describe the data).  Shared by the warning text and
    `curve_separation_verdict()` for the same anti-drift reason as `curve_split_basis_text()`.
+
+   @param html see `curve_label(...)`.
    */
-  std::string curve_separation_trigger_text() const;
+  std::string curve_separation_trigger_text( const bool html = false ) const;
 
   /** True when the model is not reproducing the data's structure (weighted R^2 below a floor), so no
    confident statement about the curves is supportable.  Uses R^2 rather than chi2/dof because

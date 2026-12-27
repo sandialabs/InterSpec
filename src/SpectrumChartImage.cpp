@@ -317,14 +317,22 @@ bool paintTimeSeries( Wt::WPaintDevice &device, const TimeSeriesOptions &options
 
   const float width = static_cast<float>( device.width().toPixels() );
 
-  const std::set<int> &sample_numbers = meas->sample_numbers();
-  const std::vector<int> samples( begin(sample_numbers), end(sample_numbers) );
+  const std::vector<std::string> &detectors = options.detectors.empty() ? meas->detector_names()
+                                                                         : options.detectors;
+
+  // Like the D3 chart, leave out samples these detectors have no data for.
+  std::vector<int> samples;
+  for( const int sample : meas->sample_numbers() )
+  {
+    if( std::any_of( begin(detectors), end(detectors), [&]( const std::string &det ){
+          return !!meas->measurement( sample, det );
+        } ) )
+      samples.push_back( sample );
+  }
+
   const size_t num_samples = samples.size();
   if( num_samples < 2 )
     return false;
-
-  const std::vector<std::string> &detectors = options.detectors.empty() ? meas->detector_names()
-                                                                         : options.detectors;
 
   auto gamma_cps = std::make_shared<vector<float>>( num_samples, 0.0f );
   auto neutron_cps = std::make_shared<vector<float>>( num_samples, 0.0f );
@@ -338,28 +346,34 @@ bool paintTimeSeries( Wt::WPaintDevice &device, const TimeSeriesOptions &options
   {
     (*times)[i] = time_sum;
 
+    // (not every measurement has a spectrum, e.g. those of a neutron detector)
     int ndet = 0;
+    float real_time = 0.0f;
+    double gamma_counts = 0.0, neutron_counts = 0.0;
     bool is_occupied = false;
     for( const std::string &det : detectors )
     {
       const std::shared_ptr<const SpecUtils::Measurement> m = meas->measurement( samples[i], det );
-      if( m && (m->real_time() > 0.0f) )
+      if( !m )
+        continue;
+
+      if( m->real_time() > 0.0f )
+      {
         ++ndet;
-      if( m )
-        is_occupied = (is_occupied || (m->occupied() == SpecUtils::OccupancyStatus::Occupied));
-    }
-    ndet = std::max( ndet, 1 );
+        real_time += m->real_time();
+      }
 
-    const std::shared_ptr<SpecUtils::Measurement> sum = meas->sum_measurements( { samples[i] }, detectors, nullptr );
-    if( !sum )
-      continue;
+      gamma_counts += m->gamma_count_sum();
+      neutron_counts += m->neutron_counts_sum();
+      has_neutrons = (has_neutrons || m->contained_neutron());
+      is_occupied = (is_occupied || (m->occupied() == SpecUtils::OccupancyStatus::Occupied));
+    }//for( loop over detectors )
 
-    float real_time = sum->real_time() / ndet;
-    real_time = (real_time > 0.0f) ? real_time : 0.1f;
+    // The average over detectors; each sample must take some time.
+    real_time = (ndet > 0) ? (real_time / ndet) : 0.1f;
 
-    has_neutrons = (has_neutrons || sum->contained_neutron());
-    (*gamma_cps)[i] = static_cast<float>( sum->gamma_count_sum() / real_time );
-    (*neutron_cps)[i] = static_cast<float>( sum->neutron_counts_sum() / real_time );
+    (*gamma_cps)[i] = static_cast<float>( gamma_counts / real_time );
+    (*neutron_cps)[i] = static_cast<float>( neutron_counts / real_time );
     occupied[i] = is_occupied;
     time_sum += real_time;
   }//for( loop over samples )
@@ -506,7 +520,8 @@ std::string renderImage( const int width, const int height, const std::string &f
                          const Wt::WColor &input_background )
 {
   // A default WColor is opaque black to the paint devices; it means white here, as in the browser.
-  const WColor background = input_background.isDefault() ? WColor( 255, 255, 255 ) : input_background;
+  const WColor background = input_background.isDefault() ? WColor( 255, 255, 255 )
+                                                         : ColorTheme::withRgb( input_background );
 
   if( (width <= 0) || (height <= 0) )
     throw std::runtime_error( "Invalid image size." );

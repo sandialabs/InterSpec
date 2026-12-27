@@ -1706,7 +1706,7 @@ namespace
   }//isUnsetValue(...)
 
 
-  /** Applies the "age", "fit_age", "age_min", and "age_max" fields of `nuc_json` to `nuc`.
+  /** Applies the "age" (or "age_days"), "fit_age", "age_min", and "age_max" fields of `nuc_json` to `nuc`.
 
    A null or blank "age_min"/"age_max" removes that bound.  Bounds only apply when fitting age, so
    if `nuc` ends up with `fit_age == false`, its bounds are removed (with a note, if bounds were given).
@@ -1720,7 +1720,9 @@ namespace
     using namespace std;
 
     const string name = nuc.name();
-    const bool has_age = !isUnsetValue( nuc_json, "age" );
+    const bool has_age_str = !isUnsetValue( nuc_json, "age" );
+    const bool has_age_days = !isUnsetValue( nuc_json, "age_days" );
+    const bool has_age = (has_age_str || has_age_days);
     const bool has_fit_age = !isUnsetValue( nuc_json, "fit_age" );
     const bool has_min = nuc_json.contains( "age_min" );
     const bool has_max = nuc_json.contains( "age_max" );
@@ -1769,8 +1771,24 @@ namespace
       return duration;
     };
 
-    if( has_age )
+    if( has_age_str )
       nuc.age = parse_duration( nuc_json.at( "age" ), "age" );
+
+    if( has_age_days )
+    {
+      const nlohmann::json &val = nuc_json.at( "age_days" );
+      if( !val.is_number() || !(val.get<double>() >= 0.0) )
+        throw runtime_error( "Invalid age_days for '" + name + "': must be a number of days, zero or greater (got "
+                             + val.dump() + ")." );
+
+      // `get_isotopics_config` gives both, with "age" rounded
+      const double age = val.get<double>() * PhysicalUnits::day;
+      if( has_age_str && (fabs(age - nuc.age) > 1.0E-4*max(age, nuc.age)) )
+        throw runtime_error( "The age (" + nuc_json.at( "age" ).dump() + ") and age_days (" + val.dump() + ") given for '"
+                             + name + "' are not the same; give just one of them." );
+      if( !has_age_str )
+        nuc.age = age;
+    }//if( has_age_days )
 
     if( has_fit_age )
       nuc.fit_age = fit_age_value();
@@ -2074,6 +2092,25 @@ namespace
       }
     }
   }//validateRoisNonOverlapping()
+
+
+  /** Takes the names in the schema of the tools, as well as those of `RelActCalc::to_str(...)`, which `get_isotopics_config` gives. */
+  RelActCalc::RelEffEqnForm parseEqnForm( const std::string &name )
+  {
+    if( SpecUtils::iequals_ascii( name, "FramPhysicalModel" ) )
+      return RelActCalc::RelEffEqnForm::FramPhysicalModel;
+    if( SpecUtils::iequals_ascii( name, "FramEmpirical" ) )
+      return RelActCalc::RelEffEqnForm::FramEmpirical;
+
+    try
+    {
+      return RelActCalc::rel_eff_eqn_form_from_str( name.c_str() );
+    }catch( std::exception & )
+    {
+      throw std::runtime_error( "Invalid rel_eff_eqn_type '" + name + "'; must be LnX, LnY, LnXLnY, FramEmpirical, or"
+                                " FramPhysicalModel" );
+    }
+  }//parseEqnForm(...)
 
 
   // Helper to parse shielding from JSON
@@ -2488,24 +2525,46 @@ nlohmann::json executeModifyIsotopicsCurveSettings(
 
   json result;
   json changes = json::array();
+  const bool was_physical = (curve.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel);
 
   // Handle rel_eff_eqn_type
   if( params.contains( "rel_eff_eqn_type" ) )
   {
     const string eqn_type_str = params.at( "rel_eff_eqn_type" ).get<string>();
-    curve.rel_eff_eqn_type = RelActCalc::rel_eff_eqn_form_from_str( eqn_type_str.c_str() );
+    curve.rel_eff_eqn_type = parseEqnForm( eqn_type_str );
     changes.push_back( "rel_eff_eqn_type=" + eqn_type_str );
   }
+
+  const bool is_physical = (curve.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel);
+
+  // The physical model has no equation order, and the other models no shielding or cascade summing; the calculation refuses
+  //  what is left over from before the type was changed.
+  if( is_physical )
+  {
+    curve.rel_eff_eqn_order = 0;
+  }else
+  {
+    if( curve.phys_model_self_atten || !curve.phys_model_external_atten.empty() )
+      changes.push_back( "removed the shielding, which is only for FramPhysicalModel" );
+    curve.phys_model_self_atten = nullptr;
+    curve.phys_model_external_atten.clear();
+    curve.cascade_summing = RelActCalcAuto::RelEffCurveInput::CascadeSummingInput{};
+
+    if( was_physical && !params.contains( "rel_eff_eqn_order" ) )
+    {
+      curve.rel_eff_eqn_order = 3;  //as for a new configuration
+      changes.push_back( "rel_eff_eqn_order=3" );
+    }
+  }//if( is_physical ) / else
 
   // Handle rel_eff_eqn_order (only for non-physical models)
   if( params.contains( "rel_eff_eqn_order" ) )
   {
-    if( curve.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel )
-      throw runtime_error( "rel_eff_eqn_order is not applicable for FramPhysicalModel. Use shielding settings instead." );
-
     // Same upper limit the XML deserialization enforces; an absurd order costs a huge number of
     //  fit parameters, and makes printing the equation text arbitrarily slow.
     const size_t eqn_order = params.at( "rel_eff_eqn_order" ).get<size_t>();
+    if( is_physical && (eqn_order != 0) )
+      throw runtime_error( "rel_eff_eqn_order is not applicable for FramPhysicalModel. Use shielding settings instead." );
     if( eqn_order > 12 )
       throw runtime_error( "rel_eff_eqn_order must be 12 or less." );
 
@@ -2521,8 +2580,6 @@ nlohmann::json executeModifyIsotopicsCurveSettings(
   }
 
   // Physical model specific settings
-  const bool is_physical = (curve.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel);
-
   if( params.contains( "use_hoerl" ) )
   {
     if( !is_physical )
@@ -2559,7 +2616,10 @@ nlohmann::json executeModifyIsotopicsCurveSettings(
     if( !is_physical )
       throw runtime_error( "external_attenuation is only applicable for FramPhysicalModel equation type" );
 
-    const json &ext_atten_json = params["external_attenuation"];
+    json ext_atten_json = params["external_attenuation"];
+    if( ext_atten_json.is_object() )  // Just one layer
+      ext_atten_json = json::array( {ext_atten_json} );
+
     curve.phys_model_external_atten.clear();
 
     if( ext_atten_json.is_array() )
@@ -2574,6 +2634,10 @@ nlohmann::json executeModifyIsotopicsCurveSettings(
     else if( ext_atten_json.is_null() )
     {
       changes.push_back( "external_attenuation=null" );
+    }
+    else
+    {
+      throw runtime_error( "external_attenuation must be an array of shielding layers (got " + ext_atten_json.dump() + ")" );
     }
   }
 
@@ -2692,7 +2756,11 @@ nlohmann::json executeModifyIsotopicsOptions(
   // Handle additional_br_uncert
   if( params.contains( "additional_br_uncert" ) )
   {
-    state.options.additional_br_uncert = params.at( "additional_br_uncert" ).get<double>();
+    const double br_uncert = params.at( "additional_br_uncert" ).get<double>();
+    if( !((br_uncert >= 0.0) && (br_uncert <= 1.0)) )
+      throw runtime_error( "additional_br_uncert must be a fraction from 0 to 1 (e.g., 0.05 for 5%)." );
+
+    state.options.additional_br_uncert = br_uncert;
     changes.push_back( "additional_br_uncert=" + to_string( state.options.additional_br_uncert ) );
   }
 

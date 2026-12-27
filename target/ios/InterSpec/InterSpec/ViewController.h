@@ -31,6 +31,8 @@
 @property (nonatomic) WKWebView *webView;
 
 @property (nonatomic) BOOL isServing;
+/** Whether the database is up to date, and so can be used; see #prepareDatabase. */
+@property (nonatomic) BOOL databaseReady;
 @property (nonatomic) BOOL appHasGoneIntoBackground;
 @property (nonatomic) BOOL appComminFromBackground;
 @property (nonatomic) NSURL *fileNeedsOpening;
@@ -74,6 +76,11 @@
 -(NSString *)generateSessionToken;
 
 -(BOOL)startServer;
+
+/** Updates the database if it was made by an older version; if this fails, tells the user, and returns NO.
+ It is then tried again when the user comes back to the app.
+ */
+-(BOOL)prepareDatabase;
 -(BOOL)openSpectrumFile:(NSURL *)url;
 -(BOOL)enteredBackground;
 -(BOOL)willEnterForeground;

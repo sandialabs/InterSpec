@@ -54,7 +54,10 @@ namespace BatchActivity
 {
   /** Returns the DRF specified by the user on the command line.
    
-   Throws exception if DRF file is invalid, or specified detector could not be loaded.
+   If both a file and a name are given, the name must be the name or description of a DRF in the file.
+   
+   Throws exception if DRF file is invalid, or specified detector could not be loaded, or, when only a name is given, if
+   it could be for more than one detector.
    If both input strings are empty, returns nullptr.
    */
   InterSpec_API std::shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::string drf_name );
@@ -157,7 +160,8 @@ namespace BatchActivity
   };//struct BatchActivityFitSummary
   
   
-  InterSpec_API void fit_activities_in_files( const std::string &exemplar_filename,
+  /** Returns the number of analyses that succeeded; files that can not be used are skipped, with a warning. */
+  InterSpec_API size_t fit_activities_in_files( const std::string &exemplar_filename,
                                               std::shared_ptr<const SpecMeas> optional_parsed_exemplar_n42,
                                              const std::set<int> &exemplar_sample_nums,
                                              const std::vector<std::string> &files,

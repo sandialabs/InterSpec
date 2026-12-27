@@ -8,6 +8,7 @@
   <message id="euo-mode-gaussian">Gaussian (log-energy)</message>
   <message id="euo-mode-uncorr">Uncorrelated</message>
   <message id="euo-corrlen-label">Correlation length:</message>
+  <message id="euo-err-corrlen">The correlation length must be a number that is zero or larger, such as 0.35.  The previous value of {1} was kept.</message>
   <message id="euo-example-title">Ex. effect</message>
   <message id="euo-example-e1">E&#8321; (keV)</message>
   <message id="euo-example-e2">E&#8322; (keV)</message>

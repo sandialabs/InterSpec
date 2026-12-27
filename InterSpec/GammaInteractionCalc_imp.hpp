@@ -4420,7 +4420,8 @@ T ShieldingSourceChi2Fcn::activityOfSelfAttenSource_imp( const SandiaDecay::Nucl
       massFrac = T( std::get<1>(*self_att_pos) );
 
     const T vol = volumeOfMaterial_imp( material_index, params );
-    const T mass_grams = massFrac * static_cast<double>(mat->density) * vol / PhysicalUnits::gram;
+    const double element_density = elementFractionOfShielding( material_index, nuclide ) * mat->density;
+    const T mass_grams = massFrac * element_density * vol / PhysicalUnits::gram;
     activity += mass_grams * nuclide->activityPerGram();
   }//for( loop over materials )
 
@@ -4920,7 +4921,8 @@ std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> ShieldingSourceChi2Fcn::bui
       {
         const double actPerMass = src->activityPerGram() / PhysicalUnits::gram;
         const T massFract = massFractionOfElement_imp( material_index, src, params );
-        actPerVol = actPerMass * massFract * static_cast<double>(material->density);
+        const double element_density = elementFractionOfShielding( material_index, src ) * material->density;
+        actPerVol = actPerMass * massFract * element_density;
       }//if( is_trace ) / else
 
       const T thisage = age_imp( src, params );

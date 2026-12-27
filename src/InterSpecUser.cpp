@@ -579,9 +579,9 @@ void UserFileInDbData::setFileData( const std::string &path,
   fileData.clear();
 #ifdef _WIN32
   const std::wstring wpath = SpecUtils::convert_from_utf8_to_utf16(path);
-  std::ifstream file( wpath.c_str() );
+  std::ifstream file( wpath.c_str(), ios::in | ios::binary );
 #else
-  std::ifstream file( path.c_str() );
+  std::ifstream file( path.c_str(), ios::in | ios::binary );
 #endif
   
   if( !file )

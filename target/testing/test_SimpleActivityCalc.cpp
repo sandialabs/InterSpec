@@ -20,16 +20,30 @@
  License along with this library; if not, write to the Free Software
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
+
+// Must be defined before Windows.h (or any header that includes it) is included.
+#ifdef _WIN32
+  #define WIN32_LEAN_AND_MEAN
+  #include <winsock2.h>
+  #include <windows.h>
+#endif
+
 #include "InterSpec_config.h"
 
 #include <cmath>
 #include <string>
 #include <cstdio>
+#include <fstream>
 #include <utility>
 #include <iostream>
 #include <algorithm>
 #include <stdexcept>
 
+#include <Wt/WText.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WApplication.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Test/WTestEnvironment.h>
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
@@ -41,9 +55,16 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/ShieldingSelect.h"
+#include "InterSpec/UserPreferences.h"
 #include "InterSpec/SimpleActivityCalc.h"
+#include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
+#include "InterSpec/InterSpecApp.h"
+#include "InterSpec/PeakModel.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakDef.h"
 
@@ -717,6 +738,33 @@ BOOST_AUTO_TEST_CASE( SimpleActivityCalcState_URL_ErrorHandling )
     // Test with invalid energy
     BOOST_CHECK_THROW( state.decodeFromUrl( "V=1&E=invalid" ), std::exception );
   }
+
+  // Numbers that are not one, or are out of range, or shielding that is not known, must not be taken as something else, or
+  //  the activity shown would be for another shielding than the URL has
+  const string base = "V=1&E=661.66&N=Cs137&DIST=1 m&GEOM=Point";
+  for( const string &shielding : { "&MAT=Fe (iron)&THICK=1 cm", "&MAT=Fe (iron)&THICK=1 cm&MATDENS=7.2", "&AN=26&AD=7.2", "&AN=26&AD=0" } )
+  {
+    SimpleActivityCalcState state;
+    BOOST_CHECK_NO_THROW( state.decodeFromUrl( base + shielding ) );
+    BOOST_CHECK_MESSAGE( state.shielding.has_value(), "No shielding from '" << shielding << "'" );
+  }
+
+  for( const string &shielding : { "&MAT=MyLabSteel&THICK=1 cm", "&MAT=Fe (iron)&THICK=1,2 cm", "&MAT=Fe (iron)&THICK=abc", "&MAT=Fe (iron)",
+        "&MAT=Fe (iron)&THICK=1 cm&MATDENS=nan", "&MAT=Fe (iron)&THICK=1 cm&MATDENS=inf", "&MAT=Fe (iron)&THICK=1 cm&MATDENS=7,2",
+        "&MAT=Fe (iron)&THICK=1 cm&MATDENS=-7.2", "&AN=300&AD=7.2", "&AN=26&AD=-5", "&AN=nan&AD=7.2", "&AN=26&AD=inf", "&AN=26&AD=7,2",
+        "&AN=26" } )
+  {
+    SimpleActivityCalcState state;
+    BOOST_CHECK_MESSAGE( [&](){ try{ state.decodeFromUrl( base + shielding ); }catch( std::exception & ){ return true; } return false; }(),
+                         "No error for '" << shielding << "'" );
+  }
+
+  for( const string &energy : { "661,7", "nan", "inf", "" } )
+  {
+    SimpleActivityCalcState state;
+    BOOST_CHECK_MESSAGE( [&](){ try{ state.decodeFromUrl( "V=1&N=Cs137&E=" + energy ); }catch( std::exception & ){ return true; } return false; }(),
+                         "No error for energy '" << energy << "'" );
+  }
 }//BOOST_AUTO_TEST_CASE( SimpleActivityCalcState_URL_ErrorHandling )
 
 
@@ -1161,3 +1209,654 @@ BOOST_AUTO_TEST_CASE( SimpleActivityCalc_Ra226_609keV_Tests )
   }//for( size_t i = 0; i < test_configs.size(); ++i )
 }//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_Ra226_609keV_Tests )
 
+
+namespace
+{
+/** Lets a test use the inputs and see the results of the calculator. */
+struct CalcAccess : public SimpleActivityCalc
+{
+  static SimpleActivityCalcInput input( const SimpleActivityCalc &calc ){ return (calc.*(&CalcAccess::createCalcInput))(); }
+
+  static string age( const SimpleActivityCalc &calc ){ return (calc.*(&CalcAccess::m_ageEdit))->text().toUTF8(); }
+
+  static void enter_age( SimpleActivityCalc &calc, const string &age )
+  {
+    Wt::WLineEdit * const edit = calc.*(&CalcAccess::m_ageEdit);
+    edit->setText( Wt::WString::fromUTF8(age) );
+    edit->changed().emit();
+  }
+
+  static void enter_distance( SimpleActivityCalc &calc, const string &distance )
+  {
+    Wt::WLineEdit * const edit = calc.*(&CalcAccess::m_distanceEdit);
+    edit->setText( Wt::WString::fromUTF8(distance) );
+    edit->changed().emit();
+  }
+
+  static void enter_shielding_thickness( SimpleActivityCalc &calc, const string &thickness )
+  {
+    Wt::WLineEdit * const edit = (calc.*(&CalcAccess::m_shieldingSelect))->thicknessEdit();
+    edit->setText( Wt::WString::fromUTF8(thickness) );
+    edit->changed().emit();
+  }
+
+  /** If the text with the result is on screen, whatever it is. */
+  static bool result_is_visible( const SimpleActivityCalc &calc ){ return !(calc.*(&CalcAccess::m_resultText))->isHidden(); }
+
+  /** What is shown to the user; just one of them should not be empty. */
+  struct Shown{ string result, error; };
+
+  static Shown shown( SimpleActivityCalc &calc )
+  {
+    (calc.*(&CalcAccess::updateResult))();
+    Shown answer;
+    answer.result = (calc.*(&CalcAccess::m_resultText))->text().toUTF8();
+    const Wt::WText * const error = calc.*(&CalcAccess::m_errorText);
+    if( !error->isHidden() )
+      answer.error = error->text().toUTF8();
+    return answer;
+  }
+
+  /** The activity for the current inputs. */
+  static SimpleActivityCalcResult calculate( const SimpleActivityCalc &calc )
+  {
+    const SimpleActivityCalcResult result = SimpleActivityCalc::performCalculation( input( calc ) );
+    BOOST_REQUIRE_MESSAGE( result.successful, "Calculation failed: " << result.errorMessage );
+    return result;
+  }
+};//struct CalcAccess
+
+
+PeakDef source_peak( const string &source, const double energy )
+{
+  PeakDef peak( energy, 1.0, 1.0E4 );
+  peak.continuum()->setRange( energy - 6.0, energy + 6.0 );
+  peak.setAmplitudeUncert( 100.0 );
+  PeakModel::setNuclideXrayReaction( peak, source, -1.0 );
+  BOOST_REQUIRE_MESSAGE( peak.parentNuclide(), "No nuclide for '" << source << "'" );
+  return peak;
+}
+
+
+shared_ptr<DetectorPeakResponse> far_field_detector()
+{
+  auto drf = make_shared<DetectorPeakResponse>();
+  drf->setIntrinsicEfficiencyFormula( "0.2", 5.0f*PhysicalUnits::cm, PhysicalUnits::keV, 0.0f, 0.0f,
+                                      DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+  return drf;
+}
+
+
+DetectorPeakResponse::EccParseResult fixed_geometry_detector()
+{
+  const string path = SpecUtils::append_path( g_test_file_dir, "det_eff/Detective-X_in-situ.ecc" );
+  ifstream input( path.c_str(), ios::in | ios::binary );
+  BOOST_REQUIRE_MESSAGE( input.is_open(), "Could not open '" << path << "'" );
+  DetectorPeakResponse::EccParseResult answer = DetectorPeakResponse::parseEccFile( input );
+  BOOST_REQUIRE( answer.drf && answer.drf->isFixedGeometry() );
+  return answer;
+}
+
+
+/** A session with a spectrum that has the given detector and peaks, and with the calculator open. */
+class CalcFixture
+{
+public:
+  unique_ptr<Wt::Test::WTestEnvironment> m_env;
+  unique_ptr<Wt::WApplication::UpdateLock> m_lock;
+  InterSpec *m_interspec = nullptr;
+  SimpleActivityCalc *m_calc = nullptr;
+  vector<string> m_messages;
+
+  CalcFixture( const shared_ptr<DetectorPeakResponse> &detector, const vector<PeakDef> &peaks )
+  {
+    const string app_root = SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." );
+    m_env.reset( new Wt::Test::WTestEnvironment( "", "", Wt::EntryPointType::Application ) );
+    m_env->setAppRoot( SpecUtils::lexically_normalize_path( app_root ) );
+    InterSpecApp * const app = new InterSpecApp( *m_env );  //owned by `m_env`
+    m_lock.reset( new Wt::WApplication::UpdateLock( app ) );
+    m_interspec = app->viewer();
+    BOOST_REQUIRE( m_interspec );
+
+    const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                "reference_spectra/Common_Field_Nuclides/Detective X/Br82_Unshielded.txt" );
+    auto meas = make_shared<SpecMeas>();
+    BOOST_REQUIRE_MESSAGE( meas->load_file( path, SpecUtils::ParserType::Auto, path ), "Could not load '" << path << "'" );
+    detector->setFwhmCoefficients( {1.5f, 0.035f}, DetectorPeakResponse::ResolutionFnctForm::kSqrtPolynomial );
+    meas->setDetector( detector );
+    m_interspec->setSpectrum( meas, { *begin(meas->sample_numbers()) }, SpecUtils::SpectrumType::Foreground, {} );
+    m_interspec->peakModel()->addPeaks( peaks );
+
+    SimpleActivityCalcWindow * const window = m_interspec->showSimpleActivityCalcWindow();
+    BOOST_REQUIRE( window && window->tool() );
+    m_calc = window->tool();
+
+    m_interspec->messageLogged().connect( [this]( const Wt::WString &msg, int ){ m_messages.push_back( msg.toUTF8() ); } );
+  }
+
+  ~CalcFixture()
+  {
+    m_lock.reset();
+    m_env.reset();
+  }
+};//class CalcFixture
+}//namespace
+
+
+/** An age that is not understood must not be replaced by the default one, while still being shown. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_Age )
+{
+  set_data_dir();
+
+  const SandiaDecay::Nuclide * const th232 = DecayDataBaseServer::database()->nuclide( "Th232" );
+  BOOST_REQUIRE( th232 );
+  const double default_age = PeakDef::defaultDecayTime( th232 );
+
+  CalcFixture fixture( far_field_detector(), { source_peak("Th232 583.187 keV",583.19) } );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+
+  BOOST_CHECK_CLOSE( CalcAccess::input( calc ).age, default_age, 0.01 );
+  BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+
+  const vector<pair<string,double>> valid = { {"1 y", PhysicalUnits::year}, {"2.5 y", 2.5*PhysicalUnits::year},
+        {"400 d 12 h", 400.5*PhysicalUnits::day}, {"1E-9 hl", 1.0E-9*th232->halfLife}, {"0.5 half-lives", 0.5*th232->halfLife} };
+  for( const pair<string,double> &age : valid )
+  {
+    CalcAccess::enter_age( calc, age.first );
+    BOOST_CHECK_CLOSE( CalcAccess::input( calc ).age, age.second, 0.01 );
+    const CalcAccess::Shown shown = CalcAccess::shown( calc );
+    BOOST_CHECK_MESSAGE( shown.error.empty() && !shown.result.empty(), "'" << age.first << "': error '" << shown.error << "'" );
+    BOOST_CHECK_EQUAL( CalcAccess::age( calc ), age.first );
+  }
+
+  for( const string &age : { "1,0 y", "0,5 y", "1 yeer", "6 mnths", "1", "abc", "-5 y" } )
+  {
+    CalcAccess::enter_age( calc, age );
+    const CalcAccess::Shown shown = CalcAccess::shown( calc );
+    BOOST_CHECK_MESSAGE( shown.result.empty() && !shown.error.empty(), "'" << age << "' gave '" << shown.result << "'" );
+    BOOST_CHECK_EQUAL( CalcAccess::age( calc ), age );
+
+    // Something else about the peaks changing must not make the text into the default age either
+    fixture.m_interspec->peakModel()->addPeaks( { source_peak("Cs137 661.657 keV",661.66) } );
+    BOOST_CHECK_EQUAL( CalcAccess::age( calc ), age );
+    BOOST_CHECK( !CalcAccess::shown( calc ).error.empty() );
+    fixture.m_interspec->peakModel()->setPeaks( vector<PeakDef>{ source_peak("Th232 583.187 keV",583.19) } );
+  }
+
+  // No age is entered: the default is used, and shown
+  CalcAccess::enter_age( calc, "" );
+  BOOST_CHECK_CLOSE( PhysicalUnits::stringToTimeDuration( CalcAccess::age( calc ) ), default_age, 0.1 );
+  BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+
+  // Ages in URLs
+  const string url = "V=1&E=583.19&N=Th232&DIST=1 m&GEOM=Point";
+  calc.handleAppUrl( url + "&AGE=0.5 half-lives" );
+  BOOST_CHECK_CLOSE( CalcAccess::input( calc ).age, 0.5*th232->halfLife, 0.01 );
+
+  calc.handleAppUrl( url + "&AGE=1,0 y" );
+  BOOST_CHECK( CalcAccess::shown( calc ).result.empty() );
+  BOOST_CHECK( !CalcAccess::shown( calc ).error.empty() );
+
+  calc.handleAppUrl( url );
+  BOOST_CHECK_CLOSE( PhysicalUnits::stringToTimeDuration( CalcAccess::age( calc ) ), default_age, 0.1 );
+  BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+  BOOST_CHECK( fixture.m_messages.empty() );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_Age )
+
+
+/** If no counts are expected in the peak whatever the activity is, there is no answer. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_NoCountsExpected )
+{
+  set_data_dir();
+
+  for( const auto &[source, energy, zero_is_valid] : vector<tuple<string,double,bool>>{ {"Th232 583.187 keV", 583.19, false},
+                                             {"Ra226 609.312 keV", 609.31, false}, {"Mo99 140.511 keV", 140.51, true} } )
+  {
+    CalcFixture fixture( far_field_detector(), { source_peak(source,energy) } );
+    BOOST_CHECK( !CalcAccess::shown( *fixture.m_calc ).result.empty() );
+
+    for( const string &age : { "0", "0 s", "0 y" } )
+    {
+      CalcAccess::enter_age( *fixture.m_calc, age );
+      const CalcAccess::Shown shown = CalcAccess::shown( *fixture.m_calc );
+      BOOST_CHECK_MESSAGE( shown.result.empty() != zero_is_valid, source << ", " << age << ": '" << shown.result << "'" );
+      BOOST_CHECK_MESSAGE( shown.error.empty() == zero_is_valid, source << ", " << age << ": '" << shown.error << "'" );
+    }
+  }//for( loop over sources )
+
+  // Sources that are fit in other ways
+  {
+    CalcFixture fixture( far_field_detector(), { source_peak("Th232 583.187 keV",583.19) } );
+    for( const string &setup : { "Trace-source&MAT=Fe (iron)&THICK=1 cm", "Plane", "Self-attenuating&MAT=Th (thorium)&THICK=1 cm" } )
+    {
+      const string url = "V=1&E=583.19&N=Th232&DIST=2 m&GEOM=" + setup;
+      fixture.m_calc->handleAppUrl( url + "&AGE=3 y" );
+      BOOST_CHECK_MESSAGE( !CalcAccess::shown( *fixture.m_calc ).result.empty(), setup << ": '" << CalcAccess::shown( *fixture.m_calc ).error << "'" );
+      BOOST_CHECK_EQUAL( SimpleActivityCalc::to_str( fixture.m_calc->currentState()->geometryType ), setup.substr( 0, setup.find('&') ) );
+      fixture.m_calc->handleAppUrl( url + "&AGE=0 y" );
+      BOOST_CHECK_MESSAGE( CalcAccess::shown( *fixture.m_calc ).result.empty(), setup << ": '" << CalcAccess::shown( *fixture.m_calc ).result << "'" );
+    }
+  }
+
+  // So much shielding that practically nothing gets through, but not so much that it does not matter
+  {
+    CalcFixture fixture( far_field_detector(), { source_peak("Cs137 661.657 keV",661.66) } );
+    const string url = "V=1&E=661.66&N=Cs137&DIST=5 m&GEOM=Point&MAT=Pb (lead)&THICK=";
+    fixture.m_calc->handleAppUrl( url + "10 cm" );
+    BOOST_CHECK( !CalcAccess::shown( *fixture.m_calc ).result.empty() );
+    fixture.m_calc->handleAppUrl( url + "50 cm" );
+    BOOST_CHECK_MESSAGE( CalcAccess::shown( *fixture.m_calc ).result.empty(), CalcAccess::shown( *fixture.m_calc ).result );
+  }
+
+  // An efficiency of zero
+  auto detector = make_shared<DetectorPeakResponse>();
+  detector->setIntrinsicEfficiencyFormula( "x > 600 ? 0.2 : 0", 5.0f*PhysicalUnits::cm, PhysicalUnits::keV, 0.0f, 0.0f,
+                                           DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+  CalcFixture fixture( detector, { source_peak("Ba133 356.013 keV",356.01) } );
+  const CalcAccess::Shown shown = CalcAccess::shown( *fixture.m_calc );
+  BOOST_CHECK_MESSAGE( shown.result.empty() && !shown.error.empty(), "Zero efficiency gave '" << shown.result << "'" );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_NoCountsExpected )
+
+
+/** The shielding is on screen for fixed-geometry detectors too, so must be used. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_FixedGeometryShielding )
+{
+  set_data_dir();
+
+  CalcFixture fixture( fixed_geometry_detector().drf, { source_peak("Cs137 661.657 keV",661.66) } );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+
+  const string url = "V=1&E=661.66&N=Cs137&GEOM=Point";
+  calc.handleAppUrl( url );
+  const double unshielded = CalcAccess::calculate( calc ).activity;
+
+  const shared_ptr<const Material> lead = MaterialDB::instance()->material( "Pb (lead)" );
+  BOOST_REQUIRE( lead );
+  const double lead_ad = lead->density * PhysicalUnits::cm3 / PhysicalUnits::g;
+
+  for( const double thickness : { 1.0, 5.0 } )
+  {
+    const double mu = GammaInteractionCalc::transmition_coefficient_material( lead.get(), 661.657f, 1.0*PhysicalUnits::cm );
+
+    calc.handleAppUrl( url + "&MAT=Pb (lead)&THICK=" + to_string(thickness) + " cm" );
+    BOOST_CHECK_CLOSE( std::log( CalcAccess::calculate( calc ).activity / unshielded ), mu*thickness, 3.0 );
+    BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+
+    calc.handleAppUrl( url + "&AN=82&AD=" + to_string(lead_ad*thickness) );
+    BOOST_CHECK_CLOSE( std::log( CalcAccess::calculate( calc ).activity / unshielded ), mu*thickness, 3.0 );
+    BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+  }
+
+  calc.handleAppUrl( url );
+  BOOST_CHECK_CLOSE( CalcAccess::calculate( calc ).activity, unshielded, 1.0E-4 );
+  BOOST_CHECK( fixture.m_messages.empty() );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_FixedGeometryShielding )
+
+
+/** Of peaks that are close to each other, the one of the state must be selected. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_PeakOfState )
+{
+  set_data_dir();
+
+  CalcFixture fixture( far_field_detector(), { source_peak("U235 185.715 keV",185.72), source_peak("Ra226 186.211 keV",186.21),
+                                               source_peak("Cs137 661.657 keV",661.66) } );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+  const string rest = "&AGE=20 y&DIST=2 m&GEOM=Point";
+
+  for( const auto &[energy, nuclide] : vector<pair<string,string>>{ {"186.21","Ra226"}, {"185.72","U235"}, {"661.66","Cs137"},
+                                      {"186.00","U235"}, {"185.90","Ra226"} } )  //the last two: slightly different fits of the peaks
+  {
+    calc.handleAppUrl( "V=1&E=" + energy + "&N=" + nuclide + rest );
+    BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, nuclide );
+  }
+  BOOST_CHECK( fixture.m_messages.empty() );
+
+  // Just an energy, like from the right-click menu of the spectrum
+  calc.setPeakFromEnergy( 186.21 );
+  BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, "Ra226" );
+  calc.setPeakFromEnergy( 185.72 );
+  BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, "U235" );
+
+  // The user has to be told if the peak is not there, or is of something else
+  calc.setPeakFromEnergy( 661.66 );
+  calc.handleAppUrl( "V=1&E=1001.03&N=U238" + rest );
+  BOOST_REQUIRE_EQUAL( fixture.m_messages.size(), 1 );
+  BOOST_CHECK_MESSAGE( (fixture.m_messages[0].find("U238") != string::npos) && (fixture.m_messages[0].find("1001.03") != string::npos),
+                       fixture.m_messages[0] );
+  BOOST_CHECK_EQUAL( calc.currentState()->distanceStr, "2 m" );
+  BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, "Cs137" );  //the one that was selected
+
+  calc.handleAppUrl( "V=1&E=661.62&N=Ag110m" + rest );
+  BOOST_CHECK_EQUAL( fixture.m_messages.size(), 2 );
+  BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, "Cs137" );
+
+  // A shielding that is not known must not be left out without saying so
+  calc.handleAppUrl( "V=1&E=661.66&N=Cs137&DIST=2 m&GEOM=Point&MAT=MyLabSteel&THICK=2 cm" );
+  BOOST_REQUIRE_EQUAL( fixture.m_messages.size(), 3 );
+  BOOST_CHECK_MESSAGE( fixture.m_messages[2].find("MyLabSteel") != string::npos, fixture.m_messages[2] );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_PeakOfState )
+
+
+/** The peak that is selected, and its age, must stay when the list of peaks is made again; and an age must not be used for another nuclide. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_KeepSelectedPeak )
+{
+  set_data_dir();
+
+  // The peak selected when the list is just filled, is the first one
+  const vector<PeakDef> peaks = { source_peak("Ra226 351.932 keV",351.93), source_peak("Th232 583.187 keV",583.19),
+                                  source_peak("Cs137 661.657 keV",661.66), source_peak("Co60 1332.492 keV",1332.49) };
+
+  const auto default_age = []( const string &nuclide ){
+    const SandiaDecay::Nuclide * const nuc = DecayDataBaseServer::database()->nuclide( nuclide );
+    return PhysicalUnits::printToBestTimeUnits( PeakDef::ageSetNotAllowed(nuc) ? AgeSensitivity::fixed_age(nuc)
+                                                                               : PeakDef::defaultDecayTime(nuc) );
+  };
+
+  // The age to enter; if empty, then the one that is filled in
+  for( const auto &[nuclide, energy, age] : vector<tuple<string,double,string>>{ {"Th232",583.19,"1 y"}, {"Th232",583.19,""},
+                                                       {"Cs137",661.66,""}, {"Co60",1332.49,""}, {"Ra226",351.93,"3 y"} } )
+  {
+    BOOST_TEST_CONTEXT( nuclide << ", age '" << age << "'" )
+    {
+      CalcFixture fixture( far_field_detector(), peaks );
+      SimpleActivityCalc &calc = *fixture.m_calc;
+      calc.setPeakFromEnergy( energy );
+      if( !age.empty() )
+        CalcAccess::enter_age( calc, age );
+
+      const string age_before = CalcAccess::age( calc ), result_before = CalcAccess::shown( calc ).result;
+      BOOST_REQUIRE_EQUAL( calc.currentState()->nuclideName, nuclide );
+      BOOST_REQUIRE( !age_before.empty() && !result_before.empty() );
+
+      const auto check_same = [&]( const string &after ){
+        BOOST_TEST_CONTEXT( after )
+        {
+          BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, nuclide );
+          BOOST_CHECK_EQUAL( CalcAccess::age( calc ), age_before );
+          BOOST_CHECK_EQUAL( CalcAccess::shown( calc ).result, result_before );
+        }
+      };
+
+      // A URL for a peak that isnt there, with everything but the age and peak like it is now
+      calc.handleAppUrl( "V=1&E=1001.03&N=U238&AGE=7 y&GEOM=Point&DIST=" + calc.currentState()->distanceStr );
+      BOOST_CHECK_EQUAL( fixture.m_messages.size(), 1 );
+      check_same( "URL for another peak" );
+
+      // The user can still go to another peak, which then has its own age
+      const string other = (nuclide == "Ra226") ? "Th232" : "Ra226";
+      calc.setPeakFromEnergy( (nuclide == "Ra226") ? 583.19 : 351.93 );
+      BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, other );
+      BOOST_CHECK_EQUAL( CalcAccess::age( calc ), default_age( other ) );
+      calc.handleAppUrl( "V=1&GEOM=Point&E=" + SpecUtils::printCompact(energy, 6) + "&N=" + nuclide + "&AGE=" + age_before
+                         + "&DIST=" + calc.currentState()->distanceStr );
+      check_same( "URL for the peak" );
+
+      const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                  "reference_spectra/Common_Field_Nuclides/Detective X/Br82_Unshielded.txt" );
+      auto background = make_shared<SpecMeas>();
+      BOOST_REQUIRE( background->load_file( path, SpecUtils::ParserType::Auto, path ) );
+      fixture.m_interspec->setSpectrum( background, { *begin(background->sample_numbers()) }, SpecUtils::SpectrumType::Background, {} );
+      check_same( "background loaded" );
+
+      fixture.m_interspec->setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, {} );
+      check_same( "background closed" );
+
+      // When the peak of the calculator is gone, another one is used, but not with the age of the one that is gone
+      vector<PeakDef> others;
+      for( const PeakDef &peak : peaks )
+      {
+        if( peak.parentNuclide()->symbol != nuclide )
+          others.push_back( peak );
+      }
+      fixture.m_interspec->peakModel()->setPeaks( others );
+      const string now = calc.currentState()->nuclideName;
+      BOOST_CHECK( !now.empty() && (now != nuclide) );
+      BOOST_CHECK_EQUAL( CalcAccess::age( calc ), default_age( now ) );
+      BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over peaks to select )
+
+  // The same, for when just the peak is removed
+  CalcFixture fixture( far_field_detector(), peaks );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+  calc.setPeakFromEnergy( 583.19 );
+  CalcAccess::enter_age( calc, "1 y" );
+  const shared_ptr<const PeakDef> th232_peak = fixture.m_interspec->peakModel()->nearestPeak( 583.19 );
+  BOOST_REQUIRE( th232_peak );
+  fixture.m_interspec->peakModel()->removePeak( th232_peak );
+  BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, "Cs137" );
+  BOOST_CHECK_EQUAL( CalcAccess::age( calc ), default_age("Cs137") );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_KeepSelectedPeak )
+
+
+/** The uncertainty of the efficiency at the energy of the peak must be used, not whether there is one at 661.7 keV. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_EfficiencyUncertainty )
+{
+  set_data_dir();
+
+  const DetectorPeakResponse::EccParseResult ecc = fixed_geometry_detector();
+  BOOST_REQUIRE( !ecc.uncertEnergies.empty() );
+
+  // With uncertainties at all energies, only at low ones, and only at high ones
+  for( const auto &[lower, upper] : vector<pair<float,float>>{ {0.0f, 1.0E6f}, {0.0f, 200.0f}, {500.0f, 1.0E6f} } )
+  {
+    vector<float> fractions( ecc.uncertEnergies.size(), 0.0f );
+    for( size_t i = 0; i < fractions.size(); ++i )
+      fractions[i] = ((ecc.uncertEnergies[i] >= lower) && (ecc.uncertEnergies[i] <= upper)) ? 0.1f : 0.0f;
+
+    auto detector = make_shared<DetectorPeakResponse>( *ecc.drf );
+    detector->setEfficiencyUncert( DetectorEfficiencyUncert::fromCorrelatedPlusDiagonal( ecc.uncertEnergies, fractions,
+                       vector<float>( fractions.size(), 0.0f ), DetectorEfficiencyUncert::sm_fullyCorrelatedLength ) );
+
+    for( const auto &[source, energy] : vector<pair<string,double>>{ {"Cd109 88.03 keV", 88.03}, {"Cs137 661.657 keV", 661.66} } )
+    {
+      const vector<double> covariance = detector->efficiencyFracCovariance( { energy } );
+      BOOST_REQUIRE_EQUAL( covariance.size(), 1 );
+      const double eff_uncert = std::sqrt( covariance[0] );
+      BOOST_CHECK_SMALL( eff_uncert - (((energy >= lower) && (energy <= upper)) ? 0.1 : 0.0), 0.01 );
+
+      CalcFixture fixture( make_shared<DetectorPeakResponse>( *detector ), { source_peak( source, energy ) } );
+      const SimpleActivityCalcResult result = CalcAccess::calculate( *fixture.m_calc );
+      BOOST_TEST_CONTEXT( source << ", uncertainties from " << lower << " to " << upper << " keV" )
+      {
+        BOOST_CHECK_CLOSE( result.activityUncertainty / result.activity, std::sqrt( 0.01*0.01 + covariance[0] ), 2.0 );
+        BOOST_CHECK_EQUAL( result.drfUncertUsed == ShieldingSourceFitCalc::DrfUncertUsed::None, eff_uncert == 0.0 );
+      }
+    }//for( loop over peaks )
+  }//for( loop over where there are uncertainties )
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_EfficiencyUncertainty )
+
+
+/** The calculator must stay at the selected peak, with the age of the user, when that peak is edited or fit again. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_SelectedPeakIsEdited )
+{
+  set_data_dir();
+
+  const vector<PeakDef> peaks = { source_peak("Ra226 351.932 keV",351.93), source_peak("Th232 583.187 keV",583.19),
+                                  source_peak("Cs137 661.657 keV",661.66) };
+
+  for( const string &how : { "updatePeak", "updatePeaks", "removePeak", "setPeaks" } )
+  {
+    BOOST_TEST_CONTEXT( how )
+    {
+      CalcFixture fixture( far_field_detector(), peaks );
+      SimpleActivityCalc &calc = *fixture.m_calc;
+      PeakModel &model = *fixture.m_interspec->peakModel();
+      calc.setPeakFromEnergy( 583.19 );
+      CalcAccess::enter_age( calc, "1 y" );
+      BOOST_REQUIRE_EQUAL( calc.currentState()->nuclideName, "Th232" );
+      const double activity_before = CalcAccess::calculate( calc ).activity;
+
+      const shared_ptr<const PeakDef> original = model.nearestPeak( 583.19 );
+      BOOST_REQUIRE( original && original->parentNuclide() && (original->parentNuclide()->symbol == "Th232") );
+      PeakDef edited = *original;
+      edited.setAmplitude( 2.0*original->amplitude() );
+      edited.setMean( original->mean() + 0.02 );
+
+      if( how == "updatePeak" )  //the right-click menu of the spectrum
+      {
+        model.updatePeak( original, edited );
+      }else if( how == "updatePeaks" )  //the Peak Editor
+      {
+        model.updatePeaks( { original }, { edited } );
+      }else if( how == "removePeak" )  //other places, like fitting a changed peak again
+      {
+        model.removePeak( original );
+        model.addNewPeak( edited );
+      }else
+      {
+        model.setPeaks( vector<PeakDef>{ peaks[0], edited, peaks[2] } );
+      }
+
+      BOOST_CHECK_EQUAL( calc.currentState()->nuclideName, "Th232" );
+      BOOST_CHECK_EQUAL( CalcAccess::age( calc ), "1 y" );
+      BOOST_CHECK_CLOSE( CalcAccess::calculate( calc ).activity, 2.0*activity_before, 0.5 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over ways to change the peak )
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_SelectedPeakIsEdited )
+
+
+/** The activity has to say what it is per, if the detector response is for an activity per area or mass, as in the other tools. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_FixedGeometryUnits )
+{
+  set_data_dir();
+
+  using GeomType = DetectorPeakResponse::EffGeometryType;
+  const shared_ptr<DetectorPeakResponse> total = fixed_geometry_detector().drf;
+
+  for( const auto &[type, unit] : vector<pair<GeomType,string>>{ {GeomType::FixedGeomTotalAct,""}, {GeomType::FixedGeomActPerCm2,"/cm"},
+                                               {GeomType::FixedGeomActPerM2,"/m"}, {GeomType::FixedGeomActPerGram,"/g"} } )
+  {
+    CalcFixture fixture( total->reinterpretAsFixedGeom( type ), { source_peak("Cs137 661.657 keV",661.66) } );
+    const CalcAccess::Shown shown = CalcAccess::shown( *fixture.m_calc );
+    const string activity = shown.result.substr( 0, shown.result.find("DrfUncertNote") );
+    BOOST_TEST_MESSAGE( "Geometry type " << static_cast<int>(type) << ": '" << activity << "', error '" << shown.error << "'" );
+    BOOST_CHECK( shown.error.empty() && !activity.empty() );
+    for( const string &other : { "/cm", "/m", "/g" } )
+      BOOST_CHECK_MESSAGE( (activity.find(other) != string::npos) == (other == unit), "'" << unit << "' gave '" << activity << "'" );
+  }
+
+  // The activity per area of an infinite plane has to be in the units the user chose, too
+  for( const bool use_bq : { true, false } )
+  {
+    CalcFixture fixture( far_field_detector(), { source_peak("Cs137 661.657 keV",661.66) } );
+    UserPreferences::setPreferenceValue<bool>( "DisplayBecquerel", use_bq, fixture.m_interspec );
+    fixture.m_calc->handleAppUrl( "V=1&E=661.66&N=Cs137&DIST=1 m&GEOM=Plane" );
+    const string result = CalcAccess::shown( *fixture.m_calc ).result;
+    BOOST_CHECK_MESSAGE( (result.find("Act/cm") != string::npos) && ((result.find("Bq") != string::npos) == use_bq)
+                         && ((result.find("Ci") == string::npos) == use_bq), result );
+  }
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_FixedGeometryUnits )
+
+
+/** The distance is not shown or used for fixed-geometry detectors, so there must not be an error about it. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_FixedGeometryIgnoresDistance )
+{
+  set_data_dir();
+
+  CalcFixture fixture( far_field_detector(), { source_peak("Cs137 661.657 keV",661.66) } );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+  BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+
+  CalcAccess::enter_distance( calc, "1 mm m" );
+  BOOST_CHECK( CalcAccess::shown( calc ).result.empty() );
+  BOOST_CHECK( !CalcAccess::shown( calc ).error.empty() );
+
+  fixture.m_interspec->detectorChanged().emit( fixed_geometry_detector().drf );
+  BOOST_REQUIRE( CalcAccess::input( calc ).detector->isFixedGeometry() );
+  BOOST_CHECK_MESSAGE( CalcAccess::shown( calc ).error.empty(), CalcAccess::shown( calc ).error );
+  BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_FixedGeometryIgnoresDistance )
+
+
+/** The result has to be on screen again once there is a peak again. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_ResultIsShownAgain )
+{
+  set_data_dir();
+
+  const PeakDef peak = source_peak( "Cs137 661.657 keV", 661.66 );
+
+  {
+    CalcFixture fixture( far_field_detector(), { peak } );
+    SimpleActivityCalc &calc = *fixture.m_calc;
+    BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() && CalcAccess::result_is_visible( calc ) );
+
+    // The only peak is edited, and so replaced
+    PeakModel &model = *fixture.m_interspec->peakModel();
+    PeakDef edited = peak;
+    edited.setAmplitude( 2.0E4 );
+    model.updatePeak( model.nearestPeak( 661.66 ), edited );
+    BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+    BOOST_CHECK( CalcAccess::result_is_visible( calc ) );
+
+    // There is no peak for a while
+    model.setPeaks( vector<PeakDef>{} );
+    BOOST_CHECK( CalcAccess::shown( calc ).result.empty() && !CalcAccess::shown( calc ).error.empty() );
+    model.addPeaks( { peak } );
+    BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+    BOOST_CHECK( CalcAccess::result_is_visible( calc ) );
+  }
+
+  // The tool is opened before there are peaks
+  CalcFixture fixture( far_field_detector(), {} );
+  fixture.m_interspec->peakModel()->addPeaks( { peak } );
+  BOOST_CHECK( !CalcAccess::shown( *fixture.m_calc ).result.empty() );
+  BOOST_CHECK( CalcAccess::result_is_visible( *fixture.m_calc ) );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_ResultIsShownAgain )
+
+
+/** The counts of a self-attenuating source are limited by its attenuation and the distance, so may not be able to give those of the peak. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_SelfAttenuatingManyCounts )
+{
+  set_data_dir();
+
+  for( const auto &[amplitude, is_possible] : vector<pair<double,bool>>{ {1.0E2,true}, {1.0E3,true}, {1.0E4,true}, {1.0E5,true}, {1.0E6,true},
+                                                                         {1.0E8,false}, {1.0E10,false} } )
+  {
+    PeakDef peak = source_peak( "U235 185.715 keV", 185.72 );
+    peak.setAmplitude( amplitude );
+    peak.setAmplitudeUncert( std::sqrt(amplitude) );
+    CalcFixture fixture( far_field_detector(), { peak } );
+    SimpleActivityCalc &calc = *fixture.m_calc;
+    calc.handleAppUrl( "V=1&E=185.72&N=U235&DIST=1 m&GEOM=Self-attenuating&MAT=U (uranium)&THICK=1 cm" );
+    BOOST_REQUIRE_EQUAL( SimpleActivityCalc::to_str( calc.currentState()->geometryType ), "Self-attenuating" );
+    const CalcAccess::Shown shown = CalcAccess::shown( calc );
+    BOOST_TEST_MESSAGE( amplitude << " counts: '" << shown.result << "', error '" << shown.error << "'" );
+    BOOST_CHECK_MESSAGE( shown.result.empty() != is_possible, amplitude << " counts gave '" << shown.result << "'" );
+    BOOST_CHECK_MESSAGE( shown.error.empty() == is_possible, amplitude << " counts gave the error '" << shown.error << "'" );
+    BOOST_CHECK_EQUAL( shown.result.find("Source radius: ") != string::npos, is_possible );
+  }
+
+  // A sphere with a radius of about 24 cm, and so 2 Ci, gives these counts; not one that nearly touches the detector, with 171 Ci
+  PeakDef peak = source_peak( "U235 185.715 keV", 185.72 );
+  peak.setAmplitude( 3.0E6 );
+  peak.setAmplitudeUncert( std::sqrt(3.0E6) );
+  CalcFixture fixture( far_field_detector(), { peak } );
+  fixture.m_calc->handleAppUrl( "V=1&E=185.72&N=U235&DIST=1 m&GEOM=Self-attenuating&MAT=U (uranium)&THICK=1 cm" );
+  const SimpleActivityCalcResult result = SimpleActivityCalc::performCalculation( CalcAccess::input( *fixture.m_calc ) );
+  BOOST_CHECK_MESSAGE( !result.successful || (result.activity < 5.0*PhysicalUnits::curie),
+                       "3E6 counts gave " << result.activity/PhysicalUnits::curie << " Ci" );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_SelfAttenuatingManyCounts )
+
+
+/** While the thickness is blank, or not finished, there must not be an exception, which would leave the old result on screen. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_IncompleteShieldingThickness )
+{
+  set_data_dir();
+
+  CalcFixture fixture( far_field_detector(), { source_peak("Cs137 661.657 keV",661.66) } );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+  for( const char *text : { "", "1 c" } )
+  {
+    BOOST_TEST_CONTEXT( "Thickness '" << text << "'" )
+    {
+      calc.handleAppUrl( "V=1&E=661.66&N=Cs137&DIST=1 m&GEOM=Point&MAT=Fe (iron)&THICK=1 cm" );
+      BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+      BOOST_CHECK_NO_THROW( CalcAccess::enter_shielding_thickness( calc, text ) );
+      BOOST_CHECK_NO_THROW( calc.currentState() );
+      BOOST_CHECK_NO_THROW( calc.encodeStateToUrl() );
+      BOOST_CHECK_NO_THROW( CalcAccess::enter_shielding_thickness( calc, "2 cm" ) );
+      BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over thicknesses )
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_IncompleteShieldingThickness )

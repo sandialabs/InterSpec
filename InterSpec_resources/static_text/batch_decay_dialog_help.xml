@@ -35,7 +35,8 @@
     <div style="padding-top: 10px">
       <b>CSV input.</b> Three formats are accepted.  A simple format with one
       <code>nuclide,activity</code> pair per line (a bare activity number is interpreted as
-      becquerel; blank lines and lines beginning with <code>#</code> are ignored).  A header-keyed
+      becquerel, unless its unit follows in the next column; blank lines and lines beginning with
+      <code>#</code> are ignored).  A header-keyed
       format with <code>Product</code>, <code>Value</code>, and <code>Unit</code> columns; any
       areal/volumetric suffix on the unit (for example <code>/m2</code>) is carried through to the
       output labels.  Or the multi-location format described next.  Columns may be separated by

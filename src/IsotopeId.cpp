@@ -439,7 +439,7 @@ const vector<tuple<string, const SandiaDecay::Nuclide *, float>> &characteristic
   
 #ifdef _WIN32
   const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
-  ifstream characteristicFile( filename.c_str(), ios_base::binary|ios_base::in );
+  ifstream characteristicFile( wfilename.c_str(), ios_base::binary|ios_base::in );
 #else
   ifstream characteristicFile( filename.c_str(), ios_base::binary|ios_base::in );
 #endif
@@ -865,15 +865,16 @@ void suggestNuclides(
     const float lower_e = static_cast<float>(energy - 2.0*sigma);
     const float upper_e = static_cast<float>(energy + 2.0*sigma);
    
+    // The number of lines each nuclide has in CharacteristicGammas.txt
+    map<const SandiaDecay::Nuclide *, size_t> n_times_nuc;
+    for( const tuple<string, const SandiaDecay::Nuclide *, float> &line : characteristicGammas() )
+      n_times_nuc[get<1>(line)] += 1;
+    
     // We could use lower/upper_bound, since characteristicGammas() is sorted by energy,
     //  but its few enough elements I wont bother with this at the moment.
-    map<const SandiaDecay::Nuclide *, size_t> n_times_nuc;
     for( const tuple<string, const SandiaDecay::Nuclide *, float> &line : characteristicGammas() )
     {
       const SandiaDecay::Nuclide * const nuc = get<1>(line);
-      if( n_times_nuc.count(nuc) )
-        n_times_nuc[nuc] = 0;
-      n_times_nuc[nuc] += 1;
       
       const float line_energy = get<2>(line);
       if( nuc && (line_energy >= lower_e) && (line_energy <= upper_e) )
@@ -1395,6 +1396,7 @@ void isotopesFromOtherPeaks( vector<string> &otherpeaknucs,
         {
           snprintf( buff, sizeof(buff), "%s %.2f keV",
                     p->reaction()->name().c_str(), g.energy );
+          otherpeaknucs.push_back( buff );
         }
       }//for( const ReactionGamma::EnergyAbundance &g : gammas )
     }//if( p->parentNuclide() ) / else / else

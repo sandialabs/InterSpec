@@ -76,7 +76,7 @@
   <message id="ctwidget-time-background">Фон Диаграммы Времени</message>
   <message id="ctwidget-time-background-desc">Цвет фона для диаграммы времени</message>
   <message id="ctwidget-time-margins">Поля Диаграммы Времени</message>
-  <message id="ctwidget-time-margins-desc">Цвет для полей диаграммы спектра</message>
+  <message id="ctwidget-time-margins-desc">Цвет для полей диаграммы времени</message>
   <message id="ctwidget-same-as-background">То же что фон</message>
   <message id="ctwidget-time-text">Текст Диаграммы Времени</message>
   <message id="ctwidget-time-text-desc">Цвет текста для диаграммы времени (метки осей x и y)</message>

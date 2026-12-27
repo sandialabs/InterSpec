@@ -27,8 +27,8 @@ App.files.formatSamples = function( samples ) {
 };
 
 
-/** "1-3,5" -> [1,2,3,5]; throws on bad input. */
-App.files.parseSamples = function( str ) {
+/** "1-3,5" -> [1,2,3,5], without numbers below `first` or above `last`; throws on bad input. */
+App.files.parseSamples = function( str, first, last ) {
   const answer = [];
   for( const part of str.split( ',' ) )
   {
@@ -39,7 +39,8 @@ App.files.parseSamples = function( str ) {
     if( !m )
       throw new Error( 'Invalid sample range "' + t + '"' );
     const a = parseInt( m[1] ), b = (m[2] !== undefined) ? parseInt( m[2] ) : a;
-    for( let i = Math.min( a, b ); i <= Math.max( a, b ); ++i )
+    const end = Math.min( Math.max( a, b ), last );
+    for( let i = Math.max( Math.min( a, b ), first ); i <= end; ++i )
       answer.push( i );
   }
   return answer;
@@ -145,7 +146,8 @@ App.files.renderSlots = function( files ) {
       const apply = () => {
         try
         {
-          App.run( 'setSamples', { type: type, samples: App.files.parseSamples( input.value ) }, { busy: true } );
+          const samples = App.files.parseSamples( input.value, info.firstSample, info.lastSample );
+          App.run( 'setSamples', { type: type, samples: samples }, { busy: true } );
         }catch( e )
         {
           App.toast( e.message, true );

@@ -67,6 +67,7 @@
   <message id="dlt-err-distance-invalid">Distance non valide</message>
   <message id="dlt-err-min-rel-intensity">L'intensité relative minimale à afficher est invalide.</message>
   <message id="dlt-err-shielding">Erreur calcul effets du blindage</message>
+  <message id="dlt-err-state-shielding">Le blindage de l'état chargé n'a pas pu être utilisé, les limites sont donc calculées sans aucun blindage : {1}</message>
   <message id="dlt-err-gamma-yields">Erreur rendements gamma - toutes les intensités sont nulles.</message>
   <message id="dlt-err-no-peaks-selected">Aucun pic sélectionné</message>
   <message id="dlt-err-calculating-chi2">Erreur calcul Chi2 : {1}</message>

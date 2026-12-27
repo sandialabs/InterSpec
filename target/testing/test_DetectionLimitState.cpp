@@ -30,14 +30,21 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
+#include <chrono>
 #include <string>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <iostream>
 
 #define BOOST_TEST_MODULE TestDetectionLimitState
 #include <boost/test/included/unit_test.hpp>
 
+#include <Wt/WText.h>
+#include <Wt/WLocale.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WLineEdit.h>
 #include <Wt/WApplication.h>
 #include <Wt/Test/WTestEnvironment.h>
 
@@ -46,14 +53,22 @@
 #include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/FluxTool.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/DataBaseUtils.h"
+#include "InterSpec/InterSpecUser.h"
+#include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/DetectionLimitCalc.h"
+#include "InterSpec/D3SpectrumDisplayDiv.h"
 #include "InterSpec/DetectionLimitTool.h"
 #include "InterSpec/DetectionLimitSimple.h"
+#include "InterSpec/SimpleActivityCalc.h"
+#include "InterSpec/ExportSpecFileCAM.h"
 
 using namespace std;
 using namespace boost::unit_test;
@@ -513,6 +528,78 @@ BOOST_AUTO_TEST_CASE( SimpleMdaStateRoundTrips )
 }// BOOST_AUTO_TEST_CASE( SimpleMdaStateRoundTrips )
 
 
+namespace
+{
+/** The first text input within `parent` that has the text; nullptr if there is none. */
+Wt::WLineEdit *find_edit( Wt::WWidget *parent, const string &text )
+{
+  for( Wt::WWidget * const child : parent->children() )
+  {
+    Wt::WLineEdit *edit = dynamic_cast<Wt::WLineEdit *>( child );
+    if( !edit || (edit->text().toUTF8() != text) )
+      edit = find_edit( child, text );
+    if( edit )
+      return edit;
+  }
+
+  return nullptr;
+}//find_edit(...)
+
+
+/** The CNF export options, with the efficiency to be written. */
+class CnfOptions : public ExportSpecFileCAM::GenieCnfOptionsWidget
+{
+public:
+  using ExportSpecFileCAM::GenieCnfOptionsWidget::GenieCnfOptionsWidget;
+  void setWriteEfficiency()
+  {
+    m_writeEfficiencyCb->setChecked( true );
+    handleEfficiencyOrEnergyCalChanged();
+  }
+};//class CnfOptions
+}//namespace
+
+
+/** The distance inputs mark a number without a unit as valid, so take it: to be in cm, as in the Activity/Shielding Fit. */
+BOOST_AUTO_TEST_CASE( DistanceWithoutUnit )
+{
+  ToolSessionFixture fixture;
+
+  const auto check = []( Wt::WWidget *tool, const string &initial, const string &name ){
+    Wt::WLineEdit * const edit = find_edit( tool, initial );
+    BOOST_REQUIRE_MESSAGE( edit, "No distance input found for the " << name );
+    edit->setText( "50" );
+    BOOST_CHECK( edit->validate() == Wt::ValidationState::Valid );
+    edit->changed().emit();
+    BOOST_CHECK_MESSAGE( edit->text().toUTF8() == "50 cm", "The distance of the " << name << " is '" << edit->text().toUTF8() << "'" );
+  };//check
+
+  DetectionLimitSimpleWindow * const simple = fixture.m_interspec->showSimpleMdaWindow();
+  BOOST_REQUIRE( simple && simple->tool() );
+  check( simple->tool(), "100 cm", "simple MDA tool" );
+
+  DetectionLimitWindow * const window = fixture.m_interspec->createDetectionLimitTool();
+  BOOST_REQUIRE( window && window->tool() );
+  check( window->tool(), "100 cm", "detection limit tool, for an activity limit" );
+  check( window->tool(), "1m", "detection limit tool, for a distance limit" );
+
+  FluxToolWindow * const flux = fixture.m_interspec->createFluxTool();
+  BOOST_REQUIRE( flux );
+  check( flux, "100 cm", "flux tool" );
+
+  const shared_ptr<const SpecMeas> meas = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( meas && meas->detector() );
+  CnfOptions * const cnf = fixture.m_app->root()->addNew<CnfOptions>( fixture.m_interspec );
+  cnf->updateForFile( meas, meas->sample_numbers() );
+  cnf->setWriteEfficiency();
+  BOOST_CHECK_CLOSE( cnf->currentEfficiencyDistance(), 100.0*PhysicalUnits::cm, 1.0E-6 );
+  BOOST_CHECK( cnf->canExport() );
+  check( cnf, "1 m", "CNF export" );
+  BOOST_CHECK_CLOSE( cnf->currentEfficiencyDistance(), 50.0*PhysicalUnits::cm, 1.0E-6 );
+  BOOST_CHECK( cnf->canExport() );
+}//BOOST_AUTO_TEST_CASE( DistanceWithoutUnit )
+
+
 BOOST_AUTO_TEST_CASE( DetectionLimitToolStateRoundTrips )
 {
   ToolSessionFixture fixture;
@@ -563,3 +650,434 @@ BOOST_AUTO_TEST_CASE( DetectionLimitToolStateRoundTrips )
                         "row's continuum type lost: " << once );
   }
 }// BOOST_AUTO_TEST_CASE( DetectionLimitToolStateRoundTrips )
+
+
+/** The settings of the rows are saved with the energy of their gamma line, so that has to lead back to the same line. */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolRowSettings )
+{
+  ToolSessionFixture fixture;
+
+  DetectionLimitWindow * const window = fixture.m_interspec->createDetectionLimitTool();
+  BOOST_REQUIRE( window && window->tool() );
+  DetectionLimitTool * const tool = window->tool();
+
+  const string co60 = "VER=2&NUC=Co60&AGE=5y&LIM=ACT&DIST=100 cm&CL=95";
+  const string cs137 = "VER=2&NUC=Cs137&AGE=20y&LIM=ACT&DIST=100 cm&CL=95";
+
+  // The settings of the row at `energy`, as the tool writes them; empty if they are not written, since at their defaults
+  const auto row_settings = [tool]( const double energy ) -> string {
+    vector<string> fields;
+    SpecUtils::split( fields, tool->encodeStateToUrl(), "&" );
+    for( const string &field : fields )
+    {
+      const size_t energy_pos = field.find( "=E:" ), settings_pos = field.find( ",U:" );
+      if( SpecUtils::starts_with( field, "ROW" ) && (energy_pos != string::npos) && (settings_pos != string::npos)
+         && (fabs( stod( field.substr( energy_pos + 3 ) ) - energy ) < 0.01) )
+        return field.substr( settings_pos );
+    }
+    return "";
+  };
+
+  // Both ways the energy has been written: rounded to six digits, and not
+  for( const string &energy : { "1173.23", "1173.228", "1332.49", "1332.492" } )
+  {
+    BOOST_TEST_CONTEXT( "Row energy " << energy )
+    {
+      const bool first_line = (stod(energy) < 1200.0);
+      const string low = first_line ? "1165" : "1325", high = first_line ? "1181" : "1341";
+      BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( co60 + "&ROW0=E:" + energy + ",U:1,L:" + low + ",H:" + high + ",N:8,CN:FLOAT,CT:QUAD" ) );
+      const string settings = row_settings( stod(energy) );
+      BOOST_CHECK_MESSAGE( SpecUtils::starts_with( settings, ",U:1," ), settings );
+      BOOST_CHECK_MESSAGE( settings.find( ",N:8,CN:FLOAT,CT:QUAD" ) != string::npos, settings );
+      BOOST_CHECK_MESSAGE( row_settings( first_line ? 1332.492 : 1173.228 ).find( ",N:8" ) == string::npos, tool->encodeStateToUrl() );
+
+      // And what the tool writes itself, also after another state
+      const string url = tool->encodeStateToUrl();
+      BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( cs137 ) );
+      BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( url ) );
+      BOOST_CHECK_EQUAL( tool->encodeStateToUrl(), url );
+    }
+  }//for( loop over energies )
+
+  // A state only has the rows that are not at their defaults, so the others must not keep what they had before
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( cs137 ) );
+  const string at_defaults = tool->encodeStateToUrl();
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( cs137 + "&ROW0=E:661.657,U:1,L:650,H:670,N:8,CN:FLOAT,CT:QUAD" ) );
+  BOOST_CHECK( row_settings( 661.657 ).find( ",N:8" ) != string::npos );
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( cs137 ) );
+  BOOST_CHECK_EQUAL( tool->encodeStateToUrl(), at_defaults );
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolRowSettings )
+
+
+/** A limit without the shielding of the state is another limit, so the user has to be told if it can not be used. */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolUnknownShielding )
+{
+  ToolSessionFixture fixture;
+
+  DetectionLimitWindow * const window = fixture.m_interspec->createDetectionLimitTool();
+  BOOST_REQUIRE( window && window->tool() );
+  DetectionLimitTool * const tool = window->tool();
+
+  vector<string> messages;
+  Wt::Signals::connection conn = fixture.m_interspec->messageLogged().connect( [&messages]( const Wt::WString &msg, int ){
+    messages.push_back( msg.toUTF8() );
+  } );
+
+  const string cs137 = "VER=2&NUC=Cs137&AGE=20y&LIM=ACT&DIST=100 cm&CL=95";
+  for( const string &shielding : { "", "&SHIELD=&V=1&N=Fe (iron)&G=S&D1=2 cm", "&SHIELD=&V=1&AN=26&AD=7.2" } )
+  {
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( cs137 + shielding ) );
+    BOOST_CHECK_EQUAL( tool->encodeStateToUrl().find("&SHIELD=") == string::npos, shielding.empty() );
+    BOOST_CHECK_MESSAGE( messages.empty(), messages.front() );
+  }
+
+  const vector<pair<string,string>> unusable = { {"&V=1&N=MyLabSteel&G=S&D1=2 cm", "MyLabSteel"}, {"&V=1&N=Fe (iron)&ND=nan&G=S&D1=2 cm", "nan"},
+                              {"&V=1&N=Fe (iron)&ND=7,2&G=S&D1=2 cm", "7,2"}, {"&V=1&AN=nan&AD=7.2", "nan"}, {"&V=1&AN=26&AD=7,2", "7,2"} };
+  for( const pair<string,string> &shielding : unusable )
+  {
+    messages.clear();
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( cs137 + "&SHIELD=" + shielding.first ) );
+    BOOST_REQUIRE_MESSAGE( messages.size() == 1, shielding.first << ": " << messages.size() << " messages" );
+    BOOST_CHECK_MESSAGE( messages[0].find( shielding.second ) != string::npos, messages[0] );
+    BOOST_CHECK( tool->encodeStateToUrl().find("&SHIELD=") == string::npos );
+  }
+
+  conn.disconnect();
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolUnknownShielding )
+
+
+namespace
+{
+/** Lets a test see which of the windows are open. */
+struct ViewerAccess : public InterSpec
+{
+  static DetectionLimitWindow *detection_limit_window( const InterSpec &viewer )
+  {
+    return (viewer.*(&ViewerAccess::m_detectionLimitWindow)).get();
+  }
+
+  static DetectionLimitSimpleWindow *simple_mda_window( const InterSpec &viewer )
+  {
+    return (viewer.*(&ViewerAccess::m_simpleMdaWindow)).get();
+  }
+
+  static SimpleActivityCalcWindow *simple_activity_window( const InterSpec &viewer )
+  {
+    return (viewer.*(&ViewerAccess::m_simpleActivityCalcWindow)).get();
+  }
+};//struct ViewerAccess
+
+
+/** Lets a test see the reference lines of a chart. */
+struct ChartAccess : public D3SpectrumDisplayDiv
+{
+  static bool has_reference_lines( const D3SpectrumDisplayDiv &chart )
+  {
+    return !(chart.*(&ChartAccess::m_referencePhotoPeakLines)).m_ref_lines.empty();
+  }
+};//struct ChartAccess
+
+
+/** Lets a test see the shielding input, how many gamma lines are listed, and what is shown. */
+struct ToolAccess : public DetectionLimitTool
+{
+  static ShieldingSelect *shielding( const DetectionLimitTool &tool )
+  {
+    return tool.*(&ToolAccess::m_shieldingSelect);
+  }
+
+  static size_t num_gamma_lines( const DetectionLimitTool &tool )
+  {
+    return (tool.*(&ToolAccess::m_peaks))->children().size();
+  }
+
+  static bool has_reference_lines( const DetectionLimitTool &tool )
+  {
+    return ChartAccess::has_reference_lines( *(tool.*(&ToolAccess::m_chart)) );
+  }
+
+  static string error_message( const DetectionLimitTool &tool )
+  {
+    const Wt::WText * const txt = tool.*(&ToolAccess::m_errorMsg);
+    return txt->isHidden() ? string() : txt->text().toUTF8();
+  }
+};//struct ToolAccess
+}//namespace
+
+
+/** A URL, or QR code, for the tool has to be used also if the tool is already open. */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolUrlWhileOpen )
+{
+  ToolSessionFixture fixture;
+  InterSpec &viewer = *fixture.m_interspec;
+
+  const auto nuclide = [&viewer]() -> string {
+    DetectionLimitWindow * const window = ViewerAccess::detection_limit_window( viewer );
+    BOOST_REQUIRE( window && window->tool() );
+    vector<string> fields;
+    SpecUtils::split( fields, window->tool()->encodeStateToUrl(), "&" );
+    for( const string &field : fields )
+    {
+      if( SpecUtils::istarts_with( field, "NUC=" ) )
+        return field.substr( 4 );
+    }
+    return "";
+  };
+
+  const string start = "interspec://detection-limit/?", end = "&AGE=20y&LIM=ACT&DIST=100 cm&CL=95";
+  BOOST_REQUIRE_NO_THROW( viewer.handleAppUrl( start + "VER=2&NUC=Cs137" + end ) );
+  BOOST_CHECK_EQUAL( nuclide(), "Cs137" );
+
+  BOOST_REQUIRE_NO_THROW( viewer.handleAppUrl( start + "VER=2&NUC=Co60" + end ) );
+  BOOST_CHECK_EQUAL( nuclide(), "Co60" );
+
+  // Just showing the tool, like from the "Tools" menu, leaves it as it is
+  BOOST_REQUIRE_NO_THROW( viewer.showDetectionLimitTool( "" ) );
+  BOOST_CHECK_EQUAL( nuclide(), "Co60" );
+
+  // Undo puts back what was in the tool, and only closes it for the URL that opened it
+  UndoRedoManager * const undo = viewer.undoRedoManager();
+  BOOST_REQUIRE( undo );
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( nuclide(), "Cs137" );
+  undo->executeRedo();
+  BOOST_CHECK_EQUAL( nuclide(), "Co60" );
+  undo->executeUndo();
+  undo->executeUndo();
+  BOOST_CHECK( !ViewerAccess::detection_limit_window( viewer ) );
+
+  // The shielding thickness in the open tool may be blank, or not finished being entered
+  const string co60 = start + "VER=2&NUC=Co60&AGE=1y&LIM=DIST&ACT=1uCi&CL=99&AIRATTN=0";
+  for( const string thickness : { "", "1 c" } )
+  {
+    for( const string shielding : { "", "&SHIELD=&V=1&N=Fe (iron)&G=S&D1=3 cm", "&SHIELD=&V=1&AN=26&AD=7.2" } )
+    {
+      BOOST_TEST_CONTEXT( "Thickness '" << thickness << "', new shielding '" << shielding << "'" )
+      {
+        BOOST_REQUIRE_NO_THROW( viewer.handleAppUrl( start + "VER=2&NUC=Cs137" + end + "&SHIELD=&V=1&N=Fe (iron)&G=S&D1=2 cm" ) );
+        BOOST_REQUIRE( ViewerAccess::detection_limit_window( viewer ) );
+        const DetectionLimitTool &tool = *ViewerAccess::detection_limit_window( viewer )->tool();
+        ToolAccess::shielding( tool )->thicknessEdit()->setText( thickness );
+
+        BOOST_CHECK_NO_THROW( viewer.handleAppUrl( co60 + shielding ) );
+        BOOST_CHECK_EQUAL( nuclide(), "Co60" );
+        BOOST_CHECK_GT( ToolAccess::num_gamma_lines( tool ), 0u );
+        BOOST_CHECK_EQUAL( ToolAccess::shielding( tool )->isNoShielding(), shielding.empty() );
+
+        undo->executeUndo();
+        BOOST_CHECK_EQUAL( nuclide(), "Cs137" );
+        BOOST_CHECK_GT( ToolAccess::num_gamma_lines( tool ), 0u );
+        undo->executeRedo();
+        BOOST_CHECK_EQUAL( nuclide(), "Co60" );
+        BOOST_CHECK_GT( ToolAccess::num_gamma_lines( tool ), 0u );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over shieldings of the URL )
+  }//for( loop over thicknesses )
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolUrlWhileOpen )
+
+
+/** A shielding thickness that is blank, or not finished being entered, is an error to show in the tool; it must not stop
+ what the rest of InterSpec is doing, like loading a state, or changing the spectrum.
+ */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolUnfinishedThickness )
+{
+  const string start = "interspec://detection-limit/?";
+  const string cs137 = start + "VER=2&NUC=Cs137&AGE=20y&LIM=ACT&DIST=100 cm&CL=95&SHIELD=&V=1&N=Fe (iron)&G=S&D1=2 cm";
+  const string co60 = start + "VER=2&NUC=Co60&AGE=1y&LIM=DIST&ACT=1uCi&CL=99&AIRATTN=0";
+  const string shielding_error = "Error Calculating effects of shielding";
+
+  for( const string thickness : { "", "1 c" } )
+  {
+    BOOST_TEST_CONTEXT( "Entering thickness '" << thickness << "'" )
+    {
+      ToolSessionFixture fixture;
+      BOOST_REQUIRE_NO_THROW( fixture.m_interspec->handleAppUrl( cs137 ) );
+      const DetectionLimitTool &tool = *ViewerAccess::detection_limit_window( *fixture.m_interspec )->tool();
+      Wt::WLineEdit * const edit = ToolAccess::shielding( tool )->thicknessEdit();
+      const size_t num_lines = ToolAccess::num_gamma_lines( tool );
+      BOOST_CHECK_GT( num_lines, 0u );
+      BOOST_CHECK( ToolAccess::has_reference_lines( tool ) );
+      BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+
+      edit->setText( thickness );
+      BOOST_CHECK_NO_THROW( edit->changed().emit() );
+      BOOST_CHECK_EQUAL( ToolAccess::num_gamma_lines( tool ), 0u );
+      BOOST_CHECK( !ToolAccess::has_reference_lines( tool ) );
+      BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), shielding_error );
+
+      edit->setText( "3 cm" );
+      BOOST_CHECK_NO_THROW( edit->changed().emit() );
+      BOOST_CHECK_EQUAL( ToolAccess::num_gamma_lines( tool ), num_lines );
+      BOOST_CHECK( ToolAccess::has_reference_lines( tool ) );
+      BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+    }//BOOST_TEST_CONTEXT
+
+    for( const string shielding : { "", "&SHIELD=&V=1&N=Pb (lead)&G=S&D1=3 cm" } )
+    {
+      BOOST_TEST_CONTEXT( "Loading a state with shielding '" << shielding << "', with thickness '" << thickness << "' in the tool" )
+      {
+        ToolSessionFixture fixture;
+        InterSpec &viewer = *fixture.m_interspec;
+        BOOST_REQUIRE_NO_THROW( viewer.handleAppUrl( co60 + shielding ) );
+        const size_t num_lines = ToolAccess::num_gamma_lines( *ViewerAccess::detection_limit_window( viewer )->tool() );
+        BOOST_CHECK_GT( num_lines, 0u );
+        viewer.finishStoreStateInDb( "Saved", "", Wt::Dbo::ptr<UserState>(), {} );
+
+        Wt::Dbo::ptr<UserState> state;
+        {
+          DataBaseUtils::DbTransaction transaction( *viewer.sql() );
+          state = viewer.sql()->session()->find<UserState>().where( "id = ?" ).bind( viewer.currentAppStateDbId() ).resultValue();
+          transaction.commit();
+        }
+        BOOST_REQUIRE( state );
+        const string saved_uri = state->detectionSensitivityToolUri;
+        BOOST_REQUIRE( !saved_uri.empty() );
+
+        BOOST_REQUIRE_NO_THROW( viewer.handleAppUrl( cs137 ) );
+        ToolAccess::shielding( *ViewerAccess::detection_limit_window( viewer )->tool() )->thicknessEdit()->setText( thickness );
+        BOOST_CHECK_NO_THROW( viewer.loadStateFromDb( state ) );
+        BOOST_REQUIRE( ViewerAccess::detection_limit_window( viewer ) );
+        const DetectionLimitTool &tool = *ViewerAccess::detection_limit_window( viewer )->tool();
+        BOOST_CHECK_EQUAL( tool.encodeStateToUrl(), saved_uri );
+        BOOST_CHECK_EQUAL( ToolAccess::num_gamma_lines( tool ), num_lines );
+        BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over shieldings of the state )
+
+    for( const bool other_drf : { false, true } )
+    {
+      BOOST_TEST_CONTEXT( "Changing to a spectrum with " << (other_drf ? "another" : "the same")
+                          << " detector response, with thickness '" << thickness << "' in the tool" )
+      {
+        ToolSessionFixture fixture;
+        InterSpec &viewer = *fixture.m_interspec;
+        BOOST_REQUIRE_NO_THROW( viewer.handleAppUrl( cs137 ) );
+        const DetectionLimitTool &tool = *ViewerAccess::detection_limit_window( viewer )->tool();
+        ToolAccess::shielding( tool )->thicknessEdit()->setText( thickness );
+
+        const shared_ptr<SpecMeas> original = viewer.measurment( SpecUtils::SpectrumType::Foreground );
+        BOOST_REQUIRE( original && original->detector() );
+        auto drf = make_shared<DetectorPeakResponse>( *original->detector() );
+        if( other_drf )
+          drf->setFwhmCoefficients( { 3.0f, 0.05f }, DetectorPeakResponse::ResolutionFnctForm::kSqrtPolynomial );
+        auto other = make_shared<SpecMeas>();
+        other->uniqueCopyContents( *original );
+        other->setDetector( other_drf ? drf : original->detector() );
+
+        BOOST_CHECK_NO_THROW( viewer.setSpectrum( other, original->displayedSampleNumbers(), SpecUtils::SpectrumType::Foreground, {} ) );
+        BOOST_CHECK( viewer.measurment( SpecUtils::SpectrumType::Foreground ) == other );
+        BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), shielding_error );
+
+        // Once the thickness is finished, it is for the new spectrum
+        ToolAccess::shielding( tool )->thicknessEdit()->setText( "2 cm" );
+        BOOST_CHECK_NO_THROW( ToolAccess::shielding( tool )->thicknessEdit()->changed().emit() );
+        BOOST_CHECK_GT( ToolAccess::num_gamma_lines( tool ), 0u );
+        BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over whether the detector response is another one )
+  }//for( loop over thicknesses )
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolUnfinishedThickness )
+
+
+/** Undo and redo of closing the tool has to be for this tool, and not for the simple one. */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolRedoClose )
+{
+  ToolSessionFixture fixture;
+  InterSpec &viewer = *fixture.m_interspec;
+  UndoRedoManager * const undo = viewer.undoRedoManager();
+  BOOST_REQUIRE( undo );
+
+  // A window is only taken to be closed once the event that hid it is over
+  const auto let_window_close = [&fixture](){
+    for( size_t i = 0; i < 10; ++i )
+    {
+      fixture.m_lock.reset();
+      fixture.m_env->endRequest();
+      std::this_thread::sleep_for( std::chrono::milliseconds(20) );
+      fixture.m_env->startRequest();
+      fixture.m_lock.reset( new Wt::WApplication::UpdateLock( fixture.m_app ) );
+    }
+  };
+
+  viewer.showDetectionLimitTool( "VER=2&NUC=Cs137&AGE=20y&LIM=ACT&DIST=100 cm&CL=95" );
+  viewer.showSimpleMdaWindow();
+  let_window_close();
+  BOOST_REQUIRE( ViewerAccess::detection_limit_window( viewer ) && ViewerAccess::simple_mda_window( viewer ) );
+
+  ViewerAccess::detection_limit_window( viewer )->hide();  //as the "Close" button does
+  let_window_close();
+  BOOST_CHECK( !ViewerAccess::detection_limit_window( viewer ) );
+  BOOST_CHECK( ViewerAccess::simple_mda_window( viewer ) );
+
+  undo->executeUndo();
+  let_window_close();
+  BOOST_CHECK_MESSAGE( ViewerAccess::detection_limit_window( viewer ), "Undoing the closing did not open the tool again" );
+  BOOST_CHECK( ViewerAccess::simple_mda_window( viewer ) );
+
+  undo->executeRedo();
+  let_window_close();
+  BOOST_CHECK_MESSAGE( !ViewerAccess::detection_limit_window( viewer ), "Redoing the closing did not close the tool" );
+  BOOST_CHECK_MESSAGE( ViewerAccess::simple_mda_window( viewer ), "Redoing the closing closed the simple tool" );
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolRedoClose )
+
+
+/** Undoing the opening of a tool must delete its window, and not just hide it, which would leave one more for each undo. */
+BOOST_AUTO_TEST_CASE( UndoOfOpeningDeletesWindow )
+{
+  ToolSessionFixture fixture;
+  InterSpec &viewer = *fixture.m_interspec;
+  UndoRedoManager * const undo = viewer.undoRedoManager();
+  BOOST_REQUIRE( undo );
+
+  const string simple_mda = "interspec://simple-mda/DECON?VER=2.1&NUC=Cs137&ENERGY=661.657&DIST=100 cm&LROI=640&UROI=680&CL=95&NSIDE=4";
+  for( const string &url : { string("interspec://detection-limit/?VER=2&NUC=Cs137&AGE=20y&LIM=ACT&DIST=100 cm&CL=95"),
+                             simple_mda, string("interspec://simple-activity/?V=1&DIST=1 m&GEOM=Point") } )
+  {
+    BOOST_TEST_CONTEXT( url )
+    {
+      BOOST_REQUIRE_NO_THROW( viewer.handleAppUrl( url ) );
+      Wt::WWidget *opened = ViewerAccess::detection_limit_window( viewer );
+      if( !opened )
+        opened = ViewerAccess::simple_mda_window( viewer );
+      if( !opened )
+        opened = ViewerAccess::simple_activity_window( viewer );
+      BOOST_REQUIRE( opened );
+      const Wt::Core::observing_ptr<Wt::WWidget> window( opened );
+      undo->executeUndo();
+      BOOST_CHECK( !window );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over tools )
+}// BOOST_AUTO_TEST_CASE( UndoOfOpeningDeletesWindow )
+
+
+// The planned measurement time can be entered in the user's language, as its validator allows.
+BOOST_AUTO_TEST_CASE( PlannedTimeInOtherLanguage )
+{
+  // To get at the (protected) text inputs
+  struct SimpleAccess : public DetectionLimitSimple
+  {
+    static Wt::WLineEdit *timeEdit( DetectionLimitSimple *tool ){ return tool->*(&SimpleAccess::m_planTimeEdit); }
+  };
+  struct ToolAccess : public DetectionLimitTool
+  {
+    static Wt::WLineEdit *timeEdit( DetectionLimitTool *tool ){ return tool->*(&ToolAccess::m_planTimeEdit); }
+  };
+
+  ToolSessionFixture fixture;
+  fixture.m_app->setLocale( Wt::WLocale("fr") );
+
+  DetectionLimitSimpleWindow * const simple_window = fixture.m_interspec->showSimpleMdaWindow();
+  BOOST_REQUIRE( simple_window && simple_window->tool() );
+  DetectionLimitSimple * const simple = simple_window->tool();
+  BOOST_REQUIRE_NO_THROW( simple->handleAppUrl( "DECON?VER=2.1&NUC=Cs137&ENERGY=661.657&DIST=100 cm&LROI=640&UROI=680&CL=95"
+                                                "&NSIDE=4&MODEL=BACKREF&CONTNORM=FLOAT&CONTTYPE=QUAD&SCALE=1800s" ) );
+  SimpleAccess::timeEdit( simple )->setText( "5 j" );
+  BOOST_CHECK_MESSAGE( simple->encodeStateToUrl().find( "&SCALE=432000s" ) != string::npos, simple->encodeStateToUrl() );
+
+  DetectionLimitWindow * const window = fixture.m_interspec->createDetectionLimitTool();
+  BOOST_REQUIRE( window && window->tool() );
+  DetectionLimitTool * const tool = window->tool();
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "VER=1&NUC=Cs137&LIM=ACT&DIST=100 cm&MODEL=BACKREF&SCALE=1800s" ) );
+  ToolAccess::timeEdit( tool )->setText( "5 j" );
+  BOOST_CHECK_MESSAGE( tool->encodeStateToUrl().find( "&SCALE=432000s" ) != string::npos, tool->encodeStateToUrl() );
+}//BOOST_AUTO_TEST_CASE( PlannedTimeInOtherLanguage )

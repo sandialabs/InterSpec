@@ -35,39 +35,84 @@
 #endif
 
 #include <set>
+#include <cmath>
 #include <deque>
 #include <mutex>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <future>
 #include <string>
 #include <memory>
 #include <thread>
 #include <vector>
+#include <fstream>
+#include <sstream>
 #include <algorithm>
 #include <stdexcept>
+#include <functional>
+
+#include <Wt/WEvent.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WContainerWidget.h>
+
+#include "InterSpec/SwitchCheckbox.h"
+#include "InterSpec/MoreNuclideInfo.h"
+#include "InterSpec/SpecFileSummary.h"
+#include "InterSpec/SimpleActivityCalc.h"
+#include "InterSpec/MoreNuclideInfoDisplay.h"
 
 #define BOOST_TEST_MODULE TestSpecMeasManager
 #include <boost/test/included/unit_test.hpp>
 
+#include <zlib.h>
+
+#include <Wt/Utils.h>
 #include <Wt/WAny.h>
+#include <Wt/WText.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WEvent.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WTreeView.h>
+#include <Wt/WFileUpload.h>
+#include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/WModelIndex.h>
+#include <Wt/Http/Request.h>
 #include <Wt/Test/WTestEnvironment.h>
+
+#include "rapidxml/rapidxml.hpp"
+#include "rapidxml/rapidxml_print.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/UriSpectrum.h"
+#include "SpecUtils/EnergyCalibration.h"
+#include "SpecUtils/UriLossySpectrum.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/DoseCalcWidget.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/ZipArchive.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/SimpleDialog.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/SpecMeasManager.h"
+#include "InterSpec/SwitchCheckbox.h"
+#include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/SpecFileSummary.h"
+#include "InterSpec/InterSpecServer.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/SpectraFileModel.h"
+#include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/RowStretchTreeView.h"
+#include "InterSpec/DetectorPeakResponse.h"
 
 using namespace std;
 
@@ -127,6 +172,7 @@ public:
   std::unique_ptr<Wt::WApplication::UpdateLock> m_lock;
   InterSpec *m_interspec = nullptr;
   SpecMeasManager *m_manager = nullptr;
+  vector<string> m_dropped_files;
 
   SessionFixture()
   {
@@ -150,6 +196,8 @@ public:
     // `m_app` is owned by the environment
     m_lock.reset();
     m_env.reset();
+    for( const string &path : m_dropped_files )
+      SpecUtils::remove_file( path );
   }
 
   /** A file of three records (sample numbers 1, 2, 3; the third marked as a background), each a
@@ -207,6 +255,77 @@ public:
   static string cell_text( const Wt::WModelIndex &index, const Wt::ItemDataRole role = Wt::ItemDataRole::Display )
   {
     return Wt::asString( index.data( role ) ).toUTF8();
+  }
+
+  static string widget_text( Wt::WWidget * const widget )
+  {
+    const Wt::WText * const text = dynamic_cast<Wt::WText *>( widget );
+    string answer = text ? (text->text().toUTF8() + "\n") : string();
+    for( Wt::WWidget * const child : widget->children() )
+      answer += widget_text( child );
+    return answer;
+  }
+
+  /** All widgets of a type within `widget`. */
+  template<class T>
+  static vector<T *> widgets_of_type( Wt::WWidget * const widget )
+  {
+    vector<T *> answer;
+    if( T * const w = dynamic_cast<T *>( widget ) )
+      answer.push_back( w );
+    for( Wt::WWidget * const child : widget->children() )
+    {
+      const vector<T *> below = widgets_of_type<T>( child );
+      answer.insert( end(answer), begin(below), end(below) );
+    }
+    return answer;
+  }
+
+  /** The text of all open dialogs, except of the ones whose ids are in `ignore`. */
+  string dialog_text( const set<string> &ignore = {} ) const
+  {
+    string answer;
+    for( Wt::WWidget * const widget : m_app->domRoot()->children() )
+      answer += (dynamic_cast<SimpleDialog *>( widget ) && !ignore.count( widget->id() )) ? widget_text( widget ) : string();
+    return answer;
+  }
+
+  /** The first widget, within `widget`, that has the style class. */
+  static Wt::WWidget *find_by_class( Wt::WWidget * const widget, const string &style_class )
+  {
+    if( widget->hasStyleClass( style_class ) )
+      return widget;
+    for( Wt::WWidget * const child : widget->children() )
+    {
+      if( Wt::WWidget * const found = find_by_class( child, style_class ) )
+        return found;
+    }
+    return nullptr;
+  }
+
+  /** Opens a file with the given contents, as if it was dropped on the app, and returns what the user is told: the text of any
+   new dialog, and all messages.
+   */
+  string drop_file( const string &name, const string &contents )
+  {
+    const string path = SpecUtils::temp_file_name( "dropped", InterSpecApp::tempDirectory() );
+    m_dropped_files.push_back( path );  // the chooser of a file within a ZIP file needs the file later
+    {
+      ofstream output( path.c_str(), ios::out | ios::binary );
+      output << contents;
+    }
+
+    string messages;
+    Wt::Signals::connection conn = m_interspec->messageLogged().connect( [&messages]( Wt::WString msg, int ){
+      messages += msg.toUTF8() + "\n";
+    } );
+    set<string> previous;
+    for( Wt::WWidget * const widget : m_app->domRoot()->children() )
+      previous.insert( widget->id() );
+    m_manager->handleFileDropWorker( name, path, SpecUtils::SpectrumType::Foreground, m_app );
+    conn.disconnect();
+
+    return dialog_text( previous ) + messages;
   }
 };//class SessionFixture
 }//namespace
@@ -665,6 +784,147 @@ BOOST_FIXTURE_TEST_CASE( HeldEditsAreSeparateUndoSteps, SessionFixture )
 }//HeldEditsAreSeparateUndoSteps
 
 
+// The "Enter URL" window takes links to every tool that has links, also when they have a web address in front.
+BOOST_FIXTURE_TEST_CASE( EnterUrlOfEachTool, SessionFixture )
+{
+  function<void(Wt::WWidget *, const function<void(Wt::WWidget *)> &)> for_each_widget
+    = [&for_each_widget]( Wt::WWidget *widget, const function<void(Wt::WWidget *)> &fcn ){
+    fcn( widget );
+    for( Wt::WWidget * const child : widget->children() )
+      for_each_widget( child, fcn );
+  };
+
+  const string simple_activity = "simple-activity/?V=1&E=185.678635&N=U235&AGE=20.00 y&DIST=1.23 m&GEOM=Point";
+  for( const string prefix : { "interspec://", "https://interspec.example.com/?_=/" } )
+  {
+    set<string> previous;
+    for( Wt::WWidget * const widget : m_app->domRoot()->children() )
+      previous.insert( widget->id() );
+
+    SimpleDialog * const window = m_interspec->makeEnterAppUrlWindow();
+    BOOST_REQUIRE( window );
+    previous.insert( window->id() );
+
+    Wt::WPushButton *okay = nullptr;
+    for_each_widget( window, [&]( Wt::WWidget *w ){
+      if( Wt::WTextArea * const text = dynamic_cast<Wt::WTextArea *>( w ) )
+        text->setText( prefix + simple_activity );
+      Wt::WPushButton * const button = dynamic_cast<Wt::WPushButton *>( w );
+      okay = (button && (button->text().toUTF8() == "Okay")) ? button : okay;
+    } );
+    BOOST_REQUIRE( okay );
+    okay->clicked().emit( Wt::WMouseEvent() );
+
+    string error;
+    for( Wt::WWidget * const widget : m_app->domRoot()->children() )
+    {
+      if( !dynamic_cast<SimpleDialog *>( widget ) || previous.count( widget->id() ) )
+        continue;
+      for_each_widget( widget, [&error]( Wt::WWidget *w ){
+        const Wt::WText * const text = dynamic_cast<Wt::WText *>( w );
+        error += text ? (text->text().toUTF8() + " ") : string();
+      } );
+    }
+    BOOST_CHECK_MESSAGE( error.empty(), prefix << simple_activity << " gave: " << error );
+
+    // This opens the tool, if the link did not
+    SimpleActivityCalcWindow * const tool = m_interspec->showSimpleActivityCalcWindow();
+    BOOST_REQUIRE( tool && tool->tool() );
+    const string state = tool->tool()->encodeStateToUrl();
+    BOOST_CHECK_MESSAGE( state.find( "1.23 m" ) != string::npos, prefix << simple_activity << " gave the state " << state );
+    tool->tool()->handleAppUrl( "V=1&DIST=1 m&GEOM=Point" );
+  }//for( loop over prefixes )
+}//EnterUrlOfEachTool
+
+
+// In the "File Meta-Info" tool, the "s" of "degrees" used to be taken as South, so the sign was reversed.
+BOOST_FIXTURE_TEST_CASE( CoordinatesWithTheWordDegrees, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_one_record_file( "degrees.txt" );
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  SpecFileSummary * const tool = m_interspec->showFileMetaInfoTool( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( tool );
+
+  Wt::WLineEdit *latitude = nullptr, *longitude = nullptr;
+  const function<void(Wt::WWidget *, bool)> visit = [&]( Wt::WWidget *widget, const bool find_edits ){
+    SwitchCheckbox * const edit_switch = dynamic_cast<SwitchCheckbox *>( widget );
+    if( edit_switch && !find_edits )
+      edit_switch->checked().emit();
+    Wt::WLineEdit * const edit = find_edits ? dynamic_cast<Wt::WLineEdit *>( widget ) : nullptr;
+    if( edit && (edit->placeholderText().key() == "sfs-latitude-empty-text") )
+      latitude = edit;
+    if( edit && (edit->placeholderText().key() == "sfs-longitude-empty-text") )
+      longitude = edit;
+    for( Wt::WWidget * const child : widget->children() )
+      visit( child, find_edits );
+  };
+  visit( tool, false );
+  visit( tool, true );
+  BOOST_REQUIRE( latitude && longitude );
+
+  const double previous = 1.5;  //stays when the text is refused
+  struct Case{ bool is_latitude; string text; double value; };
+  const vector<Case> cases = {
+    { true, "35.5", 35.5 }, { true, "35.5 deg", 35.5 }, { true, "35.5 degree", 35.5 }, { true, "35.5 deg S", -35.5 },
+    { true, "35.5 degree S", -35.5 }, { true, "35.5\xC2\xB0 S", -35.5 }, { false, "106.62 deg W", -106.62 },
+    { true, "35.5 degrees", 35.5 }, { true, "35.5 Degrees", 35.5 }, { true, "35.5degrees", 35.5 }, { true, "-35.5 degrees", -35.5 },
+    { true, "35.5 degrees N", 35.5 }, { true, "35.5 degrees S", -35.5 }, { false, "106.62 degrees", 106.62 },
+    { false, "-106.62 degrees", -106.62 }, { false, "106.62 degrees E", 106.62 }, { false, "106.62 degrees W", -106.62 },
+    { true, "35 degrees 7' 24\"", 35.123333 }, { true, "35 degrees 7' 24\" S", -35.123333 },
+    { true, "35.5 degs", 35.5 }, { true, "35.5degs", 35.5 }, { true, "35.5 degs.", 35.5 }, { true, "35.5 degs N", 35.5 },
+    { true, "35.5 degs S", -35.5 }, { false, "106.62 degs", 106.62 }, { false, "106.62 degs W", -106.62 },
+    { true, "35 degs 7 24", 35.123333 }, { true, "35.5 DEGREES", 35.5 }, { true, "35.5 DEGS N", 35.5 }, { true, "35.5 DEGS S", -35.5 },
+    // Without a space, a capital "S" is South; all in capitals it could also be the plural, so it is refused
+    { true, "35.5degS", -35.5 }, { true, "35.5DegS", -35.5 }, { true, "35.5degreeS", -35.5 }, { true, "35.5degN", 35.5 },
+    { true, "35.5 deg s", -35.5 }, { true, "35.5DEGS", previous }
+  };
+
+  for( const Case &c : cases )
+  {
+    meas->set_position( previous, previous, {}, meas->measurements().at( 0 ) );
+    Wt::WLineEdit * const edit = c.is_latitude ? latitude : longitude;
+    edit->setText( Wt::WString::fromUTF8( c.text ) );
+    edit->changed().emit();
+
+    const shared_ptr<const SpecUtils::Measurement> record = meas->measurements().at( 0 );
+    const double value = c.is_latitude ? record->latitude() : record->longitude();
+    BOOST_CHECK_MESSAGE( fabs( value - c.value ) < 1.0E-5, "'" << c.text << "' gave "
+                         << ((value == previous) ? string("an error") : std::to_string(value)) );
+  }//for( loop over cases )
+}//CoordinatesWithTheWordDegrees
+
+
+// Every reference in the notes about a nuclide, like "[GNRIM]", or a web address, is listed below them.
+BOOST_FIXTURE_TEST_CASE( ReferencesOfNuclideNotes, SessionFixture )
+{
+  const shared_ptr<const MoreNuclideInfo::MoreNucInfoDb> db = MoreNuclideInfo::MoreNucInfoDb::instance();
+  BOOST_REQUIRE( db );
+
+  m_env->setDocRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  MoreNuclideInfoDisplay * const display = m_app->root()->addNew<MoreNuclideInfoDisplay>( nullptr, false );
+  size_t num_with_address = 0;
+  for( const auto &nuc_info : db->m_nuc_infos )
+  {
+    const string &notes = nuc_info.second.m_notes;
+    if( notes.find( '[' ) == string::npos )
+      continue;
+    display->setNuclide( nuc_info.first, {} );
+    ostringstream html;
+    display->resolveString( "more-info", {}, html );
+    BOOST_CHECK_MESSAGE( html.str().find( "not found" ) == string::npos, nuc_info.first->symbol << ": " << html.str() );
+
+    const size_t pos = notes.find( "[http" );
+    if( pos == string::npos )
+      continue;
+    num_with_address += 1;
+    const string address = notes.substr( pos + 1, notes.find( ']', pos ) - pos - 1 );
+    BOOST_CHECK_MESSAGE( html.str().find( "href=\"" + address + "\"" ) != string::npos,
+                         nuc_info.first->symbol << " does not have a link to " << address );
+  }//for( loop over nuclides with notes )
+  BOOST_TEST_MESSAGE( num_with_address << " notes have a web address as a reference" );
+}//ReferencesOfNuclideNotes
+
+
 // A file not being displayed is written to a temporary file named after it; as the user can now
 //  easily rename files, the name may contain path separators, which must not break the write.
 BOOST_FIXTURE_TEST_CASE( TempFileForRenamedFile, SessionFixture )
@@ -971,6 +1231,1024 @@ BOOST_FIXTURE_TEST_CASE( FullDiskIsAFailedSave, SessionFixture )
   BOOST_CHECK( (temp_files( name ) == set<string>{ SpecUtils::filename(first) }) );
 }//FullDiskIsAFailedSave
 #endif //#if !defined(_WIN32)
+
+
+// When a detector efficiency file with an error is dropped on the app, the user is told what is wrong with it, instead of
+//  only that it isn't a spectrum file.
+BOOST_FIXTURE_TEST_CASE( InvalidDrfFileSaysWhatIsWrong, SessionFixture )
+{
+  const auto open_file = [&]( const string &contents ) -> string {
+    const string path = SpecUtils::temp_file_name( "invalid_drf", InterSpecApp::tempDirectory() );
+    {
+      ofstream output( path.c_str(), ios::out | ios::binary );
+      output << contents;
+    }
+    const string before = dialog_text();
+    BOOST_CHECK( !m_manager->loadFromFileSystem( path, SpecUtils::SpectrumType::Foreground ) );
+    SpecUtils::remove_file( path );
+
+    string after = dialog_text();
+    SpecUtils::ireplace_all( after, before.c_str(), "" );
+    return after;
+  };
+
+  // The efficiency on line 8 is missing.  The text of the file is shown, so must be escaped.
+  const string rows = "60,0.40\n122,0.60\n344,0.30\n662,0.15\n1173,0.09\n1332,0.08\n";
+  const string comments = "# Efficiencies of a detector, for a point source that is 25 cm from the center of its face\n";
+  string text = open_file( "Energy (keV),Efficiency\n" + rows + "1408,,<b>\n" + comments );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "line 8 ('1408,,&lt;b&gt;')" ), text );
+
+  const string ecc_path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                          "../target/testing/test_data/det_eff/Detective-X_in-situ.ecc" );
+  vector<char> ecc_data;
+  BOOST_REQUIRE_NO_THROW( SpecUtils::load_file_data( ecc_path.c_str(), ecc_data ) );
+  string ecc( ecc_data.data() );
+  BOOST_REQUIRE( SpecUtils::contains( ecc, "1.83227e-7" ) );
+  SpecUtils::ireplace_all( ecc, "1.83227e-7", "**********" );
+  text = open_file( ecc );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "7 numbers" ), text );
+
+  // Other files give the message of the spectrum reader
+  text = open_file( "This is not a spectrum, nor anything else.\n" + comments + comments );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "valid spectrum file" ), text );
+  BOOST_CHECK_MESSAGE( !SpecUtils::contains( text, "detector efficiency file" ), text );
+}//InvalidDrfFileSaysWhatIsWrong
+
+
+// The same for tables of detectors and GammaQuant files, if none of their detectors can be read.
+BOOST_FIXTURE_TEST_CASE( InvalidDrfTableSaysWhatIsWrong, SessionFixture )
+{
+  // The text of all open dialogs
+  const function<string(Wt::WWidget *)> text_of = [&text_of]( Wt::WWidget *widget ) -> string {
+    const Wt::WText * const text = dynamic_cast<Wt::WText *>( widget );
+    string answer = text ? (text->text().toUTF8() + "\n") : string();
+    for( Wt::WWidget * const child : widget->children() )
+      answer += text_of( child );
+    return answer;
+  };
+
+  const auto dialog_text = [&]() -> string {
+    string answer;
+    for( Wt::WWidget * const widget : m_app->domRoot()->children() )
+      answer += dynamic_cast<SimpleDialog *>( widget ) ? text_of( widget ) : string();
+    return answer;
+  };
+
+  const auto open_file = [&]( const string &contents ) -> string {
+    const string path = SpecUtils::temp_file_name( "invalid_drf", InterSpecApp::tempDirectory() );
+    {
+      ofstream output( path.c_str(), ios::out | ios::binary );
+      output << contents;
+    }
+    const string before = dialog_text();
+    BOOST_CHECK( !m_manager->loadFromFileSystem( path, SpecUtils::SpectrumType::Foreground ) );
+    SpecUtils::remove_file( path );
+
+    string after = dialog_text();
+    SpecUtils::ireplace_all( after, before.c_str(), "" );
+    return after;
+  };
+
+  // The only detector of a table has a negative radius
+  const string titles = "#Name\tRelative Eff\teff.c name\tc0\tc1\tc2\tc3\tc4\tc5\tc6\tc7\tp0\tp1\tp2\tCalib Distance\tRadius (cm)\tG factor\n";
+  string text = open_file( titles + "Det\t\t3x3 NaI\t-9.20\t-0.66\t-0.096\t0\t0\t0\t0\t0\t0\t0\t0\t100\t-3.81\t0\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "radius" ), text );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "detector efficiency file" ), text );
+
+  // A row of a GammaQuant file has a cell less than the others
+  text = open_file( "Detector ID,Det 0,Det 1\nCalibration Geometry,Point,Point\nComments,A comment,B comment\n"
+                    "Far-Field Point Source Eff Cal?,Yes\n,,\nDetector Radius - a (cm),3.2,3.2\n"
+                    "Source to Detector Face - d (cm),25,25\nSource Radius - r (cm),0,0\nDetector Setback (cm),0.5,0.5\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "number of columns" ), text );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "detector efficiency file" ), text );
+
+  // Text that only happens to have the words these files are recognized by is still not said to be a detector
+  text = open_file( "A log of measurements, not a detector.\n Relative Efficiency was not measured, and Detector ID is not known.\n"
+                    "The rest of this file is only here to make it longer than what is taken to be an empty file.\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "valid spectrum file" ), text );
+  BOOST_CHECK_MESSAGE( !SpecUtils::contains( text, "detector efficiency file" ), text );
+
+  // A detector in an XML file, and a Make Detector Response CSV file, with a value that is not a number
+  DetectorPeakResponse drf( "Det", "" );
+  drf.fromExpOfLogPowerSeries( { -1.5f, -0.6f, -0.05f }, {}, 0.0, 76.2f, 1000.0f, 50.0f, 3000.0f,
+                               DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+  rapidxml::xml_document<char> doc;
+  drf.toXml( &doc, &doc );
+  rapidxml::xml_node<char> * const node = doc.first_node( "DetectorPeakResponse" );
+  BOOST_REQUIRE( node && node->first_node( "DetectorDiameter" ) );
+  node->first_node( "DetectorDiameter" )->value( "abc" );
+  string xml;
+  rapidxml::print( std::back_inserter(xml), doc, 0 );
+  text = open_file( xml );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "detector efficiency file" ), text );
+
+  text = open_file( "# Detector Response Function generated by InterSpec 20260930T120000\n# Name,Det\n"
+                    "# where x is energy in MeV\n"
+                    "# Name,Relative Eff,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor,GeometryType\n"
+                    "Det Intrinsic,50%,,-1.5,abc,-0.05,,,,,,,,,0.0,3.3,0.5,FarField\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "detector efficiency file" ), text );
+
+  // One that can be read, but without its covariance, which the user is told
+  text = open_file( "# Detector Response Function generated by InterSpec 20260930T120000\n# Name,Det\n"
+                    "# where x is energy in MeV\n"
+                    "# Name,Relative Eff,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor,GeometryType\n"
+                    "Det Intrinsic,50%,,-1.5,-0.6,-0.05,,,,,,,,,0.0,3.3,0.5,FarField\n"
+                    "# 1 sigma Uncertainties,,,0.1,0.1,0.1\n# Cov row 0,0.01,abc,0\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "covariance" ), text );
+}//InvalidDrfTableSaysWhatIsWrong
+
+
+// When a CSV of the Make Detector Response tool is dropped on the app, the user is told if a part of it could not be used, the
+//  same as on the Import page, and as for a dropped file with a table of detectors.
+BOOST_FIXTURE_TEST_CASE( DroppedMakeDrfCsvSaysWhatIsLeftOut, SessionFixture )
+{
+  const string csv =
+    "# Detector Response Function generated by InterSpec 20260930T120000\r\n"
+    "# Name,DroppedDet\r\n"
+    "# where x is energy in keV\r\n"
+    "# Name,Relative Eff @ 1332 keV,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor,GeometryType\r\n"
+    "DroppedDet Intrinsic,50%,,-20,5,-0.5,,,,,,,,,0.0,3.81,0.5,FarField\r\n"
+    "# Full width half maximum (FWHM) follows equation: FWHM = sqrt( A0 + A1*energy + A2/energy )\r\n"
+    "# Energy in keV\r\n"
+    "# ,A0,A1,A2\r\n"
+    "Values,1.5,0.002,3\r\n"
+    "Valid energy range: 50 keV to 3000 keV.\r\n";
+
+  string text = drop_file( "good_drf.csv", csv );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( text, "Detector Response Function" ), text );
+  BOOST_CHECK_MESSAGE( !SpecUtils::icontains( text, "not used" ), text );
+
+  string bad = csv;
+  SpecUtils::ireplace_all( bad, "Values,1.5,", "Values,#N/A," );
+  text = drop_file( "bad_drf.csv", bad );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( text, "Detector Response Function" ), text );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( text, "FWHM was not used" ), text );
+
+  // The text of the file is not taken as HTML
+  bad = csv;
+  SpecUtils::ireplace_all( bad, "Values,1.5,", "Values,<i>1.5</i>," );
+  text = drop_file( "html_drf.csv", bad );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "&lt;i&gt;" ) && !SpecUtils::contains( text, "<i>" ), text );
+}//DroppedMakeDrfCsvSaysWhatIsLeftOut
+
+
+namespace
+{
+/** A one-record spectrum file with few counts, spread over many channels. */
+shared_ptr<SpecMeas> make_low_count_file( const string &title, const size_t num_channel )
+{
+  auto counts = make_shared<vector<float>>( num_channel, 0.0f );
+  for( size_t i = 0; i < 20; ++i )
+  {
+    (*counts)[100 + 37*i] = 1.0f;
+    (*counts)[num_channel - 1 - i] = static_cast<float>( i % 7 );
+  }
+
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( num_channel, {0.0f, 3000.0f/num_channel}, {} );
+
+  auto m = make_shared<SpecUtils::Measurement>();
+  m->set_gamma_counts( counts, 1.0f, 1.0f );
+  m->set_energy_calibration( cal );
+  m->set_title( title );
+
+  auto meas = make_shared<SpecMeas>();
+  meas->add_measurement( m, true );
+  return meas;
+}//make_low_count_file(...)
+
+
+string pcf_of( const shared_ptr<const SpecMeas> &meas )
+{
+  stringstream strm;
+  BOOST_REQUIRE( meas->write_pcf( strm ) );
+  return strm.str();
+}
+
+
+string zip_of( const vector<pair<string,string>> &files, const bool compress = true )
+{
+  stringstream strm;
+  ZipArchive::ZipWriter writer( strm );
+  for( const pair<string,string> &file : files )
+    writer.add_file( file.first, file.second, compress );
+  writer.finish();
+  return strm.str();
+}
+}//namespace
+
+
+// Spectra with few counts compress hundreds of times.
+BOOST_FIXTURE_TEST_CASE( LowCountSpectrumInZip, SessionFixture )
+{
+  const string data = pcf_of( make_low_count_file( "few", 16320 ) );
+  string compressed( data.size(), '\0' );
+  z_stream strm = {};
+  BOOST_REQUIRE_EQUAL( deflateInit2( &strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY ), Z_OK );
+  strm.next_in = reinterpret_cast<Bytef *>( const_cast<char *>( data.data() ) );
+  strm.avail_in = static_cast<uInt>( data.size() );
+  strm.next_out = reinterpret_cast<Bytef *>( &compressed[0] );
+  strm.avail_out = static_cast<uInt>( compressed.size() );
+  BOOST_REQUIRE_EQUAL( deflate( &strm, Z_FINISH ), Z_STREAM_END );
+  compressed.resize( strm.total_out );
+  deflateEnd( &strm );
+  BOOST_REQUIRE_GT( data.size(), 100*compressed.size() );
+
+  // `ZipWriter` does not compress data that compresses this well, so have it write the already compressed data, and then
+  //  correct the two headers of the file.
+  string zip = zip_of( { {"low_counts.pcf", compressed} }, false );
+  const uint32_t crc = static_cast<uint32_t>( crc32( 0L, reinterpret_cast<const Bytef *>( data.data() ),
+                                                     static_cast<uInt>( data.size() ) ) );
+  for( const size_t version_pos : { size_t(4), zip.find( "PK\x01\x02" ) + 6 } )
+  {
+    zip[version_pos + 4] = 8;  // DEFLATE
+    for( size_t i = 0; i < 4; ++i )
+    {
+      zip[version_pos + 10 + i] = static_cast<char>( (crc >> 8*i) & 0xFF );
+      zip[version_pos + 18 + i] = static_cast<char>( (data.size() >> 8*i) & 0xFF );
+    }
+  }
+
+  const string msg = drop_file( "low_counts.zip", zip );
+  const shared_ptr<const SpecUtils::Measurement> displayed
+                              = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE_MESSAGE( displayed, "Not opened: " << msg );
+  BOOST_CHECK_EQUAL( displayed->num_gamma_channels(), 16320 );
+  BOOST_CHECK_EQUAL( displayed->gamma_count_sum(), 77.0 );
+}//LowCountSpectrumInZip
+
+
+// The user is told if it is the size of the contents that keeps a ZIP file from being opened.
+BOOST_FIXTURE_TEST_CASE( TooLargeZipSaysSo, SessionFixture )
+{
+  string zip = zip_of( { {"spectrum.pcf", pcf_of( make_low_count_file( "few", 1024 ) )} } );
+  const size_t entry_pos = zip.find( "PK\x01\x02" );  // the entry of the central directory
+  BOOST_REQUIRE( entry_pos != string::npos );
+  for( size_t i = 0; i < 4; ++i )
+    zip[entry_pos + 24 + i] = '\xF0';
+
+  const string msg = drop_file( "large.zip", zip );
+  BOOST_CHECK( !m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ) );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "uncompressed size limit" ), msg );
+  BOOST_CHECK_MESSAGE( !SpecUtils::icontains( msg, "invalid ZIP" ), msg );
+}//TooLargeZipSaysSo
+
+
+// Double-clicking either column of the list of files in a ZIP file opens that file, and nested ZIP files are not listed.
+BOOST_FIXTURE_TEST_CASE( ChoosingFileInZip, SessionFixture )
+{
+  const string first = pcf_of( make_low_count_file( "first", 1024 ) );
+  const string second = pcf_of( make_low_count_file( "second", 2048 ) );
+
+  const auto displayed_channels = [this]() -> size_t {
+    const shared_ptr<const SpecUtils::Measurement> hist
+                              = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    return hist ? hist->num_gamma_channels() : size_t(0);
+  };
+
+  drop_file( "two_files.zip", zip_of( { {"a.zip", "nested"}, {"b.pcf", first}, {"c.pcf", second} } ) );
+
+  Wt::WTreeView * const table = dynamic_cast<Wt::WTreeView *>( find_by_class( m_app->domRoot(), "FilesInZipTable" ) );
+  BOOST_REQUIRE( table );
+  const shared_ptr<Wt::WAbstractItemModel> model = table->model();
+  BOOST_REQUIRE_EQUAL( model->rowCount(), 2 );
+  BOOST_CHECK_EQUAL( cell_text( model->index( 0, 0 ) ), "b.pcf" );
+  BOOST_CHECK_EQUAL( cell_text( model->index( 1, 0 ) ), "c.pcf" );
+
+  table->doubleClicked().emit( model->index( 1, 1 ), Wt::WMouseEvent() );
+  BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
+
+  // With only one file that can be opened, there is nothing to choose
+  drop_file( "one_file.zip", zip_of( { {"a.zip", "nested"}, {"b.pcf", first} } ) );
+  BOOST_CHECK_EQUAL( displayed_channels(), 1024 );
+}//ChoosingFileInZip
+
+
+// The folders of a ZIP file are not files the user could open.
+BOOST_FIXTURE_TEST_CASE( FolderInZip, SessionFixture )
+{
+  const string first = pcf_of( make_low_count_file( "first", 1024 ) );
+  const string second = pcf_of( make_low_count_file( "second", 2048 ) );
+
+  // With only one file, there is nothing to choose
+  drop_file( "one_file.zip", zip_of( { {"spectra/", ""}, {"spectra/b.pcf", first}, {"__MACOSX/spectra/._b.pcf", "x"} } ) );
+  const shared_ptr<const SpecUtils::Measurement> displayed
+                              = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  BOOST_CHECK( displayed && (displayed->num_gamma_channels() == 1024) );
+  BOOST_CHECK( !find_by_class( m_app->domRoot(), "FilesInZipTable" ) );
+
+  set<Wt::WWidget *> previous;
+  for( Wt::WTreeView * const view : widgets_of_type<Wt::WTreeView>( m_app->domRoot() ) )
+    previous.insert( view );
+  drop_file( "two_files.zip", zip_of( { {"spectra/", ""}, {"spectra/b.pcf", first}, {"spectra/more/", ""},
+                                        {"spectra/more/c.pcf", second} } ) );
+  Wt::WTreeView *table = nullptr;
+  for( Wt::WTreeView * const view : widgets_of_type<Wt::WTreeView>( m_app->domRoot() ) )
+    table = (view->hasStyleClass( "FilesInZipTable" ) && !previous.count( view )) ? view : table;
+  BOOST_REQUIRE( table );
+  vector<string> names;
+  for( int row = 0; row < table->model()->rowCount(); ++row )
+    names.push_back( cell_text( table->model()->index( row, 0 ) ) );
+  BOOST_CHECK_MESSAGE( (names == vector<string>{ "spectra/b.pcf", "spectra/more/c.pcf" }), names.size() << " entries" );
+
+  const string msg = drop_file( "no_files.zip", zip_of( { {"spectra/", ""} } ) );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "invalid ZIP" ), msg );
+}//FolderInZip
+
+
+// A ZIP file chosen in the "Open File..." dialog is handled like one that is dropped.
+BOOST_FIXTURE_TEST_CASE( ZipFromOpenFileDialog, SessionFixture )
+{
+  const string first = pcf_of( make_low_count_file( "first", 1024 ) );
+  const string second = pcf_of( make_low_count_file( "second", 2048 ) );
+
+  const auto open = [this]( const string &name, const string &contents ) {
+    m_dropped_files.push_back( SpecUtils::temp_file_name( "uploaded", InterSpecApp::tempDirectory() ) );
+    ofstream( m_dropped_files.back().c_str(), ios::out | ios::binary ) << contents;
+
+    m_manager->startQuickUpload();
+    const vector<Wt::WFileUpload *> uploads = widgets_of_type<Wt::WFileUpload>( m_app->domRoot() );
+    BOOST_REQUIRE( !uploads.empty() );
+    // As if the browser had sent the file; `Wt` deletes it together with the dialog
+    const_cast<vector<Wt::Http::UploadedFile> &>( uploads.back()->uploadedFiles() )
+                                .push_back( Wt::Http::UploadedFile( m_dropped_files.back(), name, "" ) );
+    uploads.back()->uploaded().emit();
+  };
+  const auto displayed_channels = [this]() -> size_t {
+    const shared_ptr<const SpecUtils::Measurement> hist
+                              = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    return hist ? hist->num_gamma_channels() : size_t(0);
+  };
+
+  open( "spectrum.pcf", second );
+  BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
+
+  open( "one_file.zip", zip_of( { {"b.pcf", first} } ) );
+  BOOST_CHECK_EQUAL( displayed_channels(), 1024 );
+  BOOST_CHECK_MESSAGE( !SpecUtils::icontains( dialog_text(), "invalid ZIP" ), dialog_text() );
+
+  open( "two_files.zip", zip_of( { {"b.pcf", first}, {"c.pcf", second} } ) );
+  Wt::WTreeView * const table = dynamic_cast<Wt::WTreeView *>( find_by_class( m_app->domRoot(), "FilesInZipTable" ) );
+  BOOST_REQUIRE( table );
+  table->doubleClicked().emit( table->model()->index( 1, 0 ), Wt::WMouseEvent() );
+  BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
+
+  open( "damaged.zip", "PK\x03\x04 is how a ZIP file starts" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( dialog_text(), "invalid ZIP" ), dialog_text() );
+  BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
+}//ZipFromOpenFileDialog
+
+
+// Files chosen in the "Import Spectrum Files" dialog of the Spectrum Manager are handled the same way, and one that is not a
+//  spectrum doesnt take the displayed foreground off the screen.
+BOOST_FIXTURE_TEST_CASE( ImportSpectrumFilesDialog, SessionFixture )
+{
+  m_interspec->setSpectrum( make_low_count_file( "fore", 1024 ), {}, SpecUtils::SpectrumType::Foreground, {} );
+  const auto num_channels = [this]( const SpecUtils::SpectrumType type ) -> size_t {
+    const shared_ptr<const SpecUtils::Measurement> hist = m_interspec->displayedHistogram( type );
+    return hist ? hist->num_gamma_channels() : size_t(0);
+  };
+
+  m_manager->uploadSpectrum();
+  const vector<Wt::WFileUpload *> uploads = widgets_of_type<Wt::WFileUpload>( m_app->domRoot() );
+  BOOST_REQUIRE_EQUAL( uploads.size(), 3 );  // foreground, background, and secondary
+  const auto open = [&,this]( Wt::WFileUpload * const upload, const string &name, const string &contents ) {
+    m_dropped_files.push_back( SpecUtils::temp_file_name( "uploaded", InterSpecApp::tempDirectory() ) );
+    ofstream( m_dropped_files.back().c_str(), ios::out | ios::binary ) << contents;
+    vector<Wt::Http::UploadedFile> &files = const_cast<vector<Wt::Http::UploadedFile> &>( upload->uploadedFiles() );
+    files.assign( 1, Wt::Http::UploadedFile( m_dropped_files.back(), name, "" ) );
+    upload->uploaded().emit();
+  };
+
+  open( uploads[0], "notes.txt", string( 200, 'x' ) );
+  BOOST_CHECK_EQUAL( num_channels( SpecUtils::SpectrumType::Foreground ), 1024 );
+
+  open( uploads[1], "back.zip", zip_of( { {"b.pcf", pcf_of( make_low_count_file( "back", 1024 ) )} } ) );
+  BOOST_CHECK_EQUAL( num_channels( SpecUtils::SpectrumType::Background ), 1024 );
+
+  open( uploads[0], "fore.pcf", pcf_of( make_low_count_file( "new", 2048 ) ) );
+  BOOST_CHECK_EQUAL( num_channels( SpecUtils::SpectrumType::Foreground ), 2048 );
+}//ImportSpectrumFilesDialog
+
+
+// A ZIP file opened by the operating system ("open with", the Dock icon, ...) is handled like one that is dropped.
+BOOST_FIXTURE_TEST_CASE( ZipOpenedByOperatingSystem, SessionFixture )
+{
+  const string first = pcf_of( make_low_count_file( "first", 1024 ) );
+  const string second = pcf_of( make_low_count_file( "second", 2048 ) );
+
+  const auto open = [this]( const string &name, const string &contents ) -> bool {
+    m_dropped_files.push_back( SpecUtils::temp_file_name( "opened", InterSpecApp::tempDirectory() ) );
+    ofstream( m_dropped_files.back().c_str(), ios::out | ios::binary ) << contents;
+    return m_interspec->userOpenFileFromFilesystem( m_dropped_files.back(), name );
+  };
+  const auto displayed_channels = [this]() -> size_t {
+    const shared_ptr<const SpecUtils::Measurement> hist
+                              = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    return hist ? hist->num_gamma_channels() : size_t(0);
+  };
+
+  // No spectrum is opened until the user chooses one
+  BOOST_CHECK( !open( "two_files.zip", zip_of( { {"b.pcf", first}, {"c.pcf", second} } ) ) );
+  BOOST_CHECK_EQUAL( dialog_text(), "" );
+  Wt::WTreeView * const table = dynamic_cast<Wt::WTreeView *>( find_by_class( m_app->domRoot(), "FilesInZipTable" ) );
+  BOOST_REQUIRE( table );
+  BOOST_CHECK_EQUAL( displayed_channels(), 0 );
+  table->doubleClicked().emit( table->model()->index( 1, 0 ), Wt::WMouseEvent() );
+  BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
+
+  // The only file is opened right away, whatever the file is named
+  BOOST_CHECK( open( "one_file.tmp", zip_of( { {"b.pcf", first} } ) ) );
+  BOOST_CHECK_EQUAL( displayed_channels(), 1024 );
+  BOOST_CHECK_EQUAL( dialog_text(), "" );
+
+  BOOST_CHECK( !open( "damaged.zip", zip_of( { {"b.pcf", first} } ).substr( 0, 200 ) ) );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( dialog_text(), "invalid ZIP" ), dialog_text() );
+}//ZipOpenedByOperatingSystem
+
+
+// The session a file is opened in when the app is started by opening it stays the primary one, and keeps the file.
+BOOST_AUTO_TEST_CASE( FileOpenedAtLaunch )
+{
+  set_test_data_dir();
+
+  const string path = SpecUtils::temp_file_name( "at_launch", InterSpecApp::tempDirectory() );
+  ofstream( path.c_str(), ios::out | ios::binary ) << zip_of( { {"b.pcf", pcf_of( make_low_count_file( "first", 1024 ) )} } );
+
+  const string token = "opened-at-launch";
+  BOOST_REQUIRE_EQUAL( InterSpecServer::add_allowed_session_token( token.c_str(),
+                                                    InterSpecServer::SessionType::PrimaryAppInstance ), 0 );
+  InterSpecServer::set_file_to_open_on_load( token.c_str(), path );
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  env.setParameterMap( { {"apptoken", {token}} } );
+  InterSpecApp * const app = new InterSpecApp( env );  // owned by `env`
+  {
+    Wt::WApplication::UpdateLock lock( app );
+    const auto displayed = [app]() {
+      return app->viewer()->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    };
+
+    BOOST_REQUIRE( app->viewer() && displayed() );
+    BOOST_CHECK_EQUAL( displayed()->num_gamma_channels(), 1024 );
+    BOOST_CHECK_EQUAL( InterSpecServer::session_status( token.c_str() ), 2 );
+    BOOST_CHECK( InterSpecApp::isPrimaryWindowInstance() );
+
+    app->clearSession();
+    BOOST_CHECK( app->viewer() && !displayed() );
+    BOOST_CHECK( InterSpecApp::isPrimaryWindowInstance() );
+  }
+
+  SpecUtils::remove_file( path );
+}//FileOpenedAtLaunch
+
+
+// Files and links given to a session that has not started yet are opened once it has.
+BOOST_AUTO_TEST_CASE( FilesOpenedWhileStarting )
+{
+  set_test_data_dir();
+
+  // The name has characters that need escaping in JSON
+  const string dir = SpecUtils::temp_file_name( "while_starting", InterSpecApp::tempDirectory() );
+  BOOST_REQUIRE_EQUAL( SpecUtils::create_directory( dir ), 1 );
+#ifdef _WIN32
+  const string first = SpecUtils::append_path( dir, "first.pcf" );
+#else
+  const string first = SpecUtils::append_path( dir, "5\" \\ first.pcf" );
+#endif
+  const string second = SpecUtils::append_path( dir, "second.pcf" );
+  ofstream( first.c_str(), ios::out | ios::binary ) << pcf_of( make_low_count_file( "first", 1024 ) );
+  ofstream( second.c_str(), ios::out | ios::binary ) << pcf_of( make_low_count_file( "second", 2048 ) );
+
+  const string token = "opened-while-starting";
+  BOOST_REQUIRE_EQUAL( InterSpecServer::add_allowed_session_token( token.c_str(),
+                                                    InterSpecServer::SessionType::PrimaryAppInstance ), 0 );
+  const auto open = [&token]( const string &path ) -> int {
+    return InterSpecServer::open_file_in_session( token.c_str(), nlohmann::json::array( { path } ).dump().c_str() );
+  };
+  BOOST_CHECK_EQUAL( open( first ), 1 );
+  BOOST_CHECK_EQUAL( open( second ), 1 );
+  BOOST_CHECK( InterSpecServer::pass_app_url_to_session( token.c_str(), "interspec://dose/dose" ) );
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  env.setParameterMap( { {"apptoken", {token}} } );
+  InterSpecApp * const app = new InterSpecApp( env );  // owned by `env`
+  {
+    Wt::WApplication::UpdateLock lock( app );
+    BOOST_REQUIRE( app->viewer() );
+
+    const SpectraFileModel * const files = app->viewer()->fileManager()->model();
+    const auto displayed_file = [app]() -> string {
+      const shared_ptr<const SpecMeas> meas = app->viewer()->measurment( SpecUtils::SpectrumType::Foreground );
+      return meas ? meas->filename() : string();
+    };
+
+    BOOST_CHECK_EQUAL( files->rowCount(), 2 );
+    BOOST_CHECK_EQUAL( displayed_file(), SpecUtils::filename( second ) );
+
+    // From now on, files are opened right away, and the earlier ones are not opened again
+    BOOST_CHECK_EQUAL( open( first ), 1 );
+    BOOST_CHECK_EQUAL( files->rowCount(), 3 );
+    BOOST_CHECK_EQUAL( displayed_file(), SpecUtils::filename( first ) );
+  }
+
+  BOOST_CHECK_EQUAL( InterSpecServer::open_file_in_session( "not-a-session", "[]" ), -2 );
+
+  SpecUtils::remove_file( first );
+  SpecUtils::remove_file( second );
+  SpecUtils::remove_file( dir );
+}//FilesOpenedWhileStarting
+
+
+BOOST_FIXTURE_TEST_CASE( TarIsUnsupportedArchive, SessionFixture )
+{
+  // The header of a tar file: the name of its first file, and then "ustar" at byte 257
+  string tar( 512, '\0' );
+  const string name = "Centroid,Net_Area,FWHM.txt";
+  tar.replace( 0, name.size(), name );
+  tar.replace( 257, 5, "ustar" );
+  tar += string( 1024, 'a' );
+
+  const string msg = drop_file( "files.tar", tar );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "looks to be an archive file" ), msg );
+}//TarIsUnsupportedArchive
+
+
+// XML editors add a declaration to files InterSpec writes without one.
+BOOST_FIXTURE_TEST_CASE( XmlFilesWithDeclaration, SessionFixture )
+{
+  DetectorPeakResponse drf( "Some detector", "" );
+  drf.setIntrinsicEfficiencyFormula( "0.5", 5.0f, 1.0f, 0.0f, 3000.0f, DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+  rapidxml::xml_document<char> drf_doc, prefs_doc;
+  drf.toXml( &drf_doc, &drf_doc );
+  PeakFitDetPrefs().toXml( &prefs_doc, &prefs_doc );
+  string drf_xml, prefs_xml;
+  rapidxml::print( std::back_inserter(drf_xml), drf_doc, 0 );
+  rapidxml::print( std::back_inserter(prefs_xml), prefs_doc, 0 );
+  BOOST_REQUIRE( SpecUtils::starts_with( drf_xml, "<DetectorPeakResponse" ) );
+  BOOST_REQUIRE( SpecUtils::starts_with( prefs_xml, "<PeakFitDetPrefs" ) );
+
+  const string bom = "\xEF\xBB\xBF";
+  for( const string &prolog : { string(), bom, string("<?xml version=\"1.0\"?>\n"),
+                                bom + "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<!-- My <best> detector -->\r\n" } )
+  {
+    const string msg = drop_file( "detector.xml", prolog + drf_xml );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "Detector Response Function" ), "'" << prolog << "': " << msg );
+
+    const string prefs_msg = drop_file( "prefs.xml", prolog + prefs_xml );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( prefs_msg, "applying peak fitting preferences" ),
+                         "'" << prolog << "': " << prefs_msg );
+  }
+
+  // A detector within some other file is still not enough
+  const string msg = drop_file( "other.xml", "<?xml version=\"1.0\"?><Other>" + drf_xml + "</Other>" );
+  BOOST_CHECK_MESSAGE( !SpecUtils::icontains( msg, "Detector Response Function" ), msg );
+}//XmlFilesWithDeclaration
+
+
+BOOST_FIXTURE_TEST_CASE( ShortFiles, SessionFixture )
+{
+  m_interspec->setSpectrum( make_low_count_file( "fore", 1024 ), {}, SpecUtils::SpectrumType::Foreground, {} );
+
+  const string calp = "#PeakEasy CALp File Ver:  4.00\r\nOffset (keV)  :  1.5\r\nGain (keV / Chan) :  3.0\r\n#END\r\n";
+  BOOST_REQUIRE_LT( calp.size(), 128 );
+  string msg = drop_file( "short.CALp", calp );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "contain an energy calibration" ), msg );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "Polynomial: 1.5, 3<" ), msg );
+  BOOST_CHECK_MESSAGE( !SpecUtils::icontains( msg, "empty file" ), msg );
+
+  // Notes after the calibration are ignored, also if they look a little like a part of one
+  string with_pairs = calp;
+  SpecUtils::ireplace_all( with_pairs, "#END", "Deviation Pairs        :  2\r\n7.7e+01 -1.0e+00\r\n2.614e+03  0.0e+00\r\n#END" );
+  msg = drop_file( "notes.CALp", with_pairs + "Calibrated 2026-09-30 with Ba133, Cs137\r\nNotes: none\r\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "Polynomial: 1.5, 3<" ), msg );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "Plus 2 deviation pairs" ), msg );
+
+  for( const char * const notes : { "Gain: adjusted by hand\r\n",
+                                    "\r\nThis CALp file was made with: InterSpec\r\n" } )
+  {
+    msg = drop_file( "notes.CALp", calp + notes );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "Polynomial: 1.5, 3<" ), "'" << notes << "': " << msg );
+  }
+
+  for( const char * const contents : { "", " \r\n \r\n", "nothing" } )
+  {
+    msg = drop_file( "short.txt", contents );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "empty file" ), "'" << contents << "': " << msg );
+  }
+}//ShortFiles
+
+
+// Without a foreground, the user is told that this is why a file is not used.
+BOOST_FIXTURE_TEST_CASE( CALpWithoutForeground, SessionFixture )
+{
+  string msg = drop_file( "cal.CALp", "#PeakEasy CALp File Ver:  4.00\r\nOffset (keV)  :  1.5\r\n"
+                                            "Gain (keV / Chan) :  3.0\r\n#END\r\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "No currently displayed foreground" ), msg );
+  BOOST_CHECK_MESSAGE( !SpecUtils::icontains( msg, "interspec@sandia.gov" ), msg );
+
+  msg = drop_file( "peaks.csv", "Centroid,  Net_Area,   Net_Area,      Peak, FWHM\r\n     keV,    Counts, Uncertainty,       CPS,  keV\r\n"
+                                "  661.66,    1000.0,        40.0,   3.3e+00, 1.70\r\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "load a foreground" ), msg );
+
+#if( USE_REL_ACT_TOOL )
+  msg = drop_file( "isotopics.xml", "<RelActCalcAuto version=\"0\"></RelActCalcAuto>" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "load a foreground" ), msg );
+#endif
+}//CALpWithoutForeground
+
+
+// A part of a CALp file that can not be read must not be left out silently, together with all that follows it.
+BOOST_FIXTURE_TEST_CASE( CALpLineWithoutColon, SessionFixture )
+{
+  m_interspec->setSpectrum( make_low_count_file( "fore", 1024 ), {}, SpecUtils::SpectrumType::Foreground, {} );
+
+  const string start = "#PeakEasy CALp File Ver:  4.00\r\nOffset (keV)  :  1.5\r\nGain (keV / Chan) :  3.0\r\n";
+  const string pairs = "Deviation Pairs        :  2\r\n7.7e+01 -1.0e+00\r\n2.614e+03  0.0e+00\r\n";
+
+  string msg = drop_file( "good.CALp", start + "2nd Order Coef  :  1e-5\r\n" + pairs + "#END\r\n" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "Polynomial: 1.5, 3, 1" ), msg );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "Plus 2 deviation pairs" ), msg );
+
+  // A missing colon, and more deviation pairs than the file says it has
+  for( const string &bad : { "2nd Order Coef  1e-5\r\n" + pairs,
+                             "Deviation Pairs        :  1\r\n7.7e+01 -1.0e+00\r\n2.614e+03  0.0e+00\r\n" + string("2nd Order Coef  :  1e-5\r\n") } )
+  {
+    msg = drop_file( "bad.CALp", start + bad + "#END\r\n" );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "calibration number 1" ), msg );
+    BOOST_CHECK_MESSAGE( !SpecUtils::icontains( msg, "Polynomial: 1.5, 3<" ), msg );
+  }
+}//CALpLineWithoutColon
+
+
+// If the "#END" of a calibration is missing, it must not be mixed with the one after it.
+BOOST_FIXTURE_TEST_CASE( CALpWithoutEnd, SessionFixture )
+{
+  auto meas = make_shared<SpecMeas>();
+  for( const char * const det : { "Aa1", "Ba1" } )
+  {
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( 1024, {0.0f, 2.0f}, {} );
+    auto m = make_shared<SpecUtils::Measurement>();
+    m->set_sample_number( 1 );
+    m->set_detector_name( det );
+    m->set_gamma_counts( make_shared<vector<float>>( 1024, 5.0f ), 1.0f, 1.0f );
+    m->set_energy_calibration( cal );
+    meas->add_measurement( m, false );
+  }
+  meas->cleanup_after_load( SpecUtils::SpecFile::CleanupAfterLoadFlags::DontChangeOrReorderSamples );
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+
+  const string header = "#PeakEasy CALp File Ver:  4.00\r\n";
+  const string first = header + "Offset (keV) : 1\r\nGain (keV / Chan) : 3\r\n2nd Order Coef : 1e-4\r\n"
+                                "Deviation Pairs : 1\r\n661 -20\r\nDetector Name : Aa1\r\n";
+  const string second = header + "Offset (keV) : 0\r\nGain (keV / Chan) : 2.5\r\nDetector Name : Ba1\r\n#END\r\n";
+
+  SimpleDialog * const dialog = SimpleDialog::make();
+  stringstream strm( first + second );
+  BOOST_CHECK( m_manager->handleCALpFile( strm, dialog, true ) );
+  const string msg = widget_text( dialog );
+  dialog->accept();
+
+  // Either each detector gets its own calibration, or the file is refused.
+  typedef vector<float> coefs;
+  const shared_ptr<const SpecUtils::EnergyCalibration> a = meas->measurement( 1, "Aa1" )->energy_calibration();
+  const shared_ptr<const SpecUtils::EnergyCalibration> b = meas->measurement( 1, "Ba1" )->energy_calibration();
+  const bool applied = (a->coefficients() == coefs{1.0f, 3.0f, 1.0E-4f}) && (a->deviation_pairs().size() == 1)
+                       && (b->coefficients() == coefs{0.0f, 2.5f}) && b->deviation_pairs().empty();
+  const bool refused = (a->coefficients() == coefs{0.0f, 2.0f}) && (b->coefficients() == coefs{0.0f, 2.0f})
+                       && SpecUtils::icontains( msg, "calibration number" );
+  const auto describe = []( const SpecUtils::EnergyCalibration &cal ) -> string {
+    string answer;
+    for( const float c : cal.coefficients() )
+      answer += SpecUtils::printCompact( c, 5 ) + " ";
+    return answer + "with " + std::to_string( cal.deviation_pairs().size() ) + " deviation pairs";
+  };
+  BOOST_CHECK_MESSAGE( applied || refused, "Aa1: " << describe( *a ) << "; Ba1: " << describe( *b ) << "; " << msg );
+}//CALpWithoutEnd
+
+
+// Each calibration in a CALp file is for the number of channels of its own detector, and if one cannot be read, none are used.
+BOOST_FIXTURE_TEST_CASE( MultiDetectorCALp, SessionFixture )
+{
+  typedef shared_ptr<const SpecUtils::EnergyCalibration> cal_ptr;
+
+  // Channel energies that are different for each detector
+  const auto exact_cal = []( const size_t num_channel, const float scale ) -> cal_ptr {
+    vector<float> energies( num_channel + 1 );
+    for( size_t i = 0; i <= num_channel; ++i )
+      energies[i] = scale * (i + 0.0001f*i*i);
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_lower_channel_energy( num_channel, energies );
+    return cal;
+  };
+
+  const auto calp_of = []( const cal_ptr &cal, const string &name ) -> string {
+    stringstream strm;
+    BOOST_REQUIRE( SpecUtils::write_CALp_file( strm, cal, name ) );
+    return strm.str();
+  };
+
+  auto meas = make_shared<SpecMeas>();
+  for( const pair<string,size_t> &det : { pair<string,size_t>{"Aa1", 1024}, pair<string,size_t>{"Ba1", 512} } )
+  {
+    auto m = make_shared<SpecUtils::Measurement>();
+    m->set_sample_number( 1 );
+    m->set_detector_name( det.first );
+    m->set_gamma_counts( make_shared<vector<float>>( det.second, 5.0f ), 1.0f, 1.0f );
+    m->set_energy_calibration( exact_cal( det.second, 2.0f ) );
+    meas->add_measurement( m, false );
+  }
+  meas->cleanup_after_load( SpecUtils::SpecFile::CleanupAfterLoadFlags::DontChangeOrReorderSamples );
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+
+  // The upper energy of each detector
+  const auto upper_energies = [&meas]() -> pair<int,int> {
+    return { static_cast<int>( std::round( meas->measurement( 1, "Aa1" )->gamma_channel_lower( 1023 ) ) ),
+             static_cast<int>( std::round( meas->measurement( 1, "Ba1" )->gamma_channel_lower( 511 ) ) ) };
+  };
+
+  // Returns what the user is told
+  const auto apply = [&]( const string &calp ) -> string {
+    SimpleDialog * const dialog = SimpleDialog::make();
+    stringstream strm( calp );
+    BOOST_CHECK( m_manager->handleCALpFile( strm, dialog, true ) );
+    const string text = widget_text( dialog );
+    dialog->accept();
+    return text;
+  };
+
+  const auto expected = [&]( const float a_scale, const float b_scale ) -> pair<int,int> {
+    return { static_cast<int>( std::round( exact_cal( 1024, a_scale )->energy_for_channel( 1023 ) ) ),
+             static_cast<int>( std::round( exact_cal( 512, b_scale )->energy_for_channel( 511 ) ) ) };
+  };
+
+  BOOST_REQUIRE( upper_energies() == expected( 2.0f, 2.0f ) );
+
+  // In either order
+  const string extra = calp_of( exact_cal( 256, 1.0f ), "Ca1" );  //A detector the data doesnt have
+  apply( calp_of( exact_cal( 1024, 1.0f ), "Aa1" ) + calp_of( exact_cal( 512, 1.5f ), "Ba1" ) );
+  BOOST_CHECK( upper_energies() == expected( 1.0f, 1.5f ) );
+  apply( calp_of( exact_cal( 512, 2.5f ), "Ba1" ) + extra + "# A comment\r\n" + calp_of( exact_cal( 1024, 3.0f ), "Aa1" ) + "Made today\r\n" );
+  BOOST_CHECK( upper_energies() == expected( 3.0f, 2.5f ) );
+
+  // The number of channels of a detector the data doesnt have doesnt matter
+  const string large_extra = calp_of( exact_cal( 2048, 1.0f ), "Ca1" );
+  apply( calp_of( exact_cal( 512, 1.5f ), "Ba1" ) + large_extra + calp_of( exact_cal( 1024, 2.0f ), "Aa1" ) + "Notes: none\r\n" );
+  BOOST_CHECK( upper_energies() == expected( 2.0f, 1.5f ) );
+
+  // A single calibration is for the displayed data, which has 1024 channels
+  for( const string &single : { large_extra, calp_of( exact_cal( 2048, 1.0f ), "" ) } )
+  {
+    const string msg = apply( single );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "calibration number 1" ) && SpecUtils::icontains( msg, "(2048)" )
+                         && SpecUtils::icontains( msg, "(1024)" ), msg );
+    BOOST_CHECK( upper_energies() == expected( 2.0f, 1.5f ) );
+  }
+
+  // Problems with the second calibration: a mistyped number, or first line, no colons, a decimal comma, and too few, or too
+  //  many, channels
+  const string first = calp_of( exact_cal( 1024, 1.0f ), "Aa1" ), second = calp_of( exact_cal( 512, 1.0f ), "Ba1" );
+  string bad_number = second, bad_header = second, no_colons = second;
+  SpecUtils::ireplace_all( bad_number, "Exact Energies         :  512\r\n", "Exact Energies         :  512\r\nzero\r\n" );
+  SpecUtils::ireplace_all( bad_header, "CALp File", "CAL File" );
+  SpecUtils::ireplace_all( no_colons, ":", "" );
+  BOOST_REQUIRE( (bad_number != second) && (bad_header != second) && (no_colons != second) );
+  const string decimal_comma = "#PeakEasy CALp File Ver:  4.00\r\nOffset (keV)  :  1.5\r\nGain (keV / Chan) :  3,05\r\n"
+                               "Detector Name  :  Ba1\r\n#END\r\n";
+  for( const string &bad : { bad_number, bad_header, no_colons, decimal_comma, calp_of( exact_cal( 256, 1.0f ), "Ba1" ),
+                             calp_of( exact_cal( 1024, 1.0f ), "Ba1" ) } )
+  {
+    const string msg = apply( first + bad );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "calibration number 2" ), msg );
+    BOOST_CHECK( upper_energies() == expected( 2.0f, 1.5f ) );
+  }
+}//MultiDetectorCALp
+
+
+#if( USE_REL_ACT_TOOL )
+// The user is shown where the problem in an isotopics configuration is.
+BOOST_FIXTURE_TEST_CASE( MalformedIsotopicsXml, SessionFixture )
+{
+  m_interspec->setSpectrum( make_low_count_file( "fore", 1024 ), {}, SpecUtils::SpectrumType::Foreground, {} );
+
+  const string msg = drop_file( "isotopics.xml", "<RelActCalcAuto version=\"0\"><RoiRangeList><Roi <LowerEnergy>100</LowerEnergy>"
+                                                 "</Roi></RoiRangeList></RelActCalcAuto>" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "expected &gt;" ), msg );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "At: &lt;LowerEnergy&gt;100&lt;/LowerEnergy&gt;" ), msg );
+}//MalformedIsotopicsXml
+#endif
+
+
+#if( USE_QR_CODES )
+// A spectrum URI may be part of an email link.
+BOOST_FIXTURE_TEST_CASE( SpectrumUriWithinMailTo, SessionFixture )
+{
+  SpecUtils::UrlSpectrum spec;
+  spec.m_title = "From email";
+  spec.m_source_type = SpecUtils::SourceType::Foreground;
+  spec.m_energy_cal_coeffs = { 0.0f, 3.0f };
+  spec.m_live_time = spec.m_real_time = 300;
+  spec.m_channel_data.resize( 1024, 2 );
+
+  const string plain = SpecUtils::url_encode_spectra( {spec}, 0, 1 ).at( 0 );
+  const string mailto = SpecUtils::url_encode_spectra( {spec}, SpecUtils::EncodeOptions::AsMailToUri, 1 ).at( 0 );
+  BOOST_REQUIRE( SpecUtils::istarts_with( mailto, "mailto:" ) );
+
+  shared_ptr<const SpecMeas> previous;
+  for( const string &uri : { "mailto:user@example.com?subject=spectrum&body=" + plain, mailto } )
+  {
+    m_interspec->handleAppUrl( uri );
+    const shared_ptr<const SpecMeas> foreground = m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+    BOOST_REQUIRE_MESSAGE( foreground && (foreground != previous), dialog_text() );
+    BOOST_CHECK_EQUAL( foreground->num_gamma_channels(), 1024 );
+    previous = foreground;
+  }
+}//SpectrumUriWithinMailTo
+
+
+// Text in front of the part of a link that is for InterSpec, like the address of a web server, has to be left out by redo too.
+BOOST_FIXTURE_TEST_CASE( RedoOfEnteredUrl, SessionFixture )
+{
+  m_interspec->setSpectrum( make_one_record_file( "foreground.txt" ), {1}, SpecUtils::SpectrumType::Foreground, {} );
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo && undo->canAddUndoRedoNow() );
+
+  string messages;
+  m_interspec->messageLogged().connect( [&messages]( Wt::WString msg, int ){ messages += msg.toUTF8() + "\n"; } );
+
+  for( const string prefix : { "interspec:/", "https://interspec.example.com/?_=" } )
+  {
+    SimpleDialog * const window = m_interspec->makeEnterAppUrlWindow();
+    BOOST_REQUIRE( window );
+    const vector<Wt::WTextArea *> text = widgets_of_type<Wt::WTextArea>( window );
+    BOOST_REQUIRE_EQUAL( text.size(), 1 );
+    text[0]->setText( prefix + "/dose/dose?VER=1&NUC=Cs137&AGE=20 y&DIST=123 cm" );
+    for( Wt::WPushButton * const button : widgets_of_type<Wt::WPushButton>( window ) )
+    {
+      if( button->text().toUTF8() == "Okay" )
+      {
+        button->clicked().emit( Wt::WMouseEvent() );
+        break;
+      }
+    }
+    BOOST_CHECK_MESSAGE( dialog_text().find( "Error" ) == string::npos, dialog_text() );
+    const string state = m_interspec->showDoseTool()->tool()->encodeStateToUrl();
+    BOOST_CHECK_MESSAGE( state.find( "DIST=123 cm" ) != string::npos, state );
+
+    while( undo->canUndo() )
+      undo->executeUndo();
+    while( undo->canRedo() )
+      undo->executeRedo();
+    BOOST_CHECK_EQUAL( messages, "" );
+    BOOST_CHECK_EQUAL( m_interspec->showDoseTool()->tool()->encodeStateToUrl(), state );
+  }
+}//RedoOfEnteredUrl
+
+
+// Latitudes and longitudes typed into the "File Meta-Info" tool
+BOOST_FIXTURE_TEST_CASE( TypedInCoordinates, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_one_record_file( "coordinates.txt" );
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  SpecFileSummary * const tool = m_interspec->showFileMetaInfoTool( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( tool );
+  for( SwitchCheckbox * const edit : widgets_of_type<SwitchCheckbox>( tool ) )
+    edit->checked().emit();
+
+  Wt::WLineEdit *latitude = nullptr, *longitude = nullptr;
+  for( Wt::WLineEdit * const edit : widgets_of_type<Wt::WLineEdit>( tool ) )
+  {
+    latitude = (edit->placeholderText().key() == "sfs-latitude-empty-text") ? edit : latitude;
+    longitude = (edit->placeholderText().key() == "sfs-longitude-empty-text") ? edit : longitude;
+  }
+  BOOST_REQUIRE( latitude && longitude );
+
+  string messages;
+  m_interspec->messageLogged().connect( [&messages]( Wt::WString msg, int ){ messages += msg.toUTF8() + "\n"; } );
+
+  const double refused = -999.0;
+  struct Case{ bool is_latitude; string text; double value; };
+  const vector<Case> cases = {
+    // The forms the tool asks for
+    {true, "35.1234", 35.1234}, {true, "-35.1234", -35.1234}, {true, "35 7' 24\" N", 35.123333}, {true, "35 7' 24\" S", -35.123333},
+    {false, "-106.62", -106.62}, {false, "106.62 W", -106.62}, {false, "106.62W", -106.62}, {false, "106.62 E", 106.62},
+    {false, "106 37 12 w", -106.62}, {false, "-106 37 12", -106.62}, {true, "35 deg 7' 24\" N", 35.123333}, {true, "0 7 12 S", -0.12},
+    {false, "-0 7 12", -0.12},
+    // Dashes between the degrees, minutes, and seconds
+    {true, "35-07-24 N", 35.123333}, {true, "35-07-24", 35.123333}, {false, "106-37-12W", -106.62}, {false, "-106-37-12", -106.62},
+    {false, "106-37-12.0 E", 106.62},
+    // Both a minus sign and a direction, when they agree
+    {false, "-106.62 E", -106.62},
+    // Text that isnt a coordinate
+    {false, "-106.62 W", refused}, {true, "-35.1 S", refused}, {false, "-106-37-12 W", refused}, {false, "-0.5 W", refused},
+    {true, "35.1.2", refused}, {true, "35-07", refused}, {true, "35-", refused}, {true, "--35", refused}, {true, "35 -7 24", refused},
+    {true, "35 7 -24", refused}, {true, "35 7.1.2 24", refused}, {true, "95", refused}, {true, "35 7", refused}, {true, "N", refused}
+  };
+
+  for( const Case &c : cases )
+  {
+    const double previous = 1.5;
+    meas->set_position( previous, previous, {}, meas->measurements().at( 0 ) );
+    messages.clear();
+    Wt::WLineEdit * const edit = c.is_latitude ? latitude : longitude;
+    edit->setText( c.text );
+    edit->changed().emit();
+
+    const shared_ptr<const SpecUtils::Measurement> record = meas->measurements().at( 0 );
+    const double value = c.is_latitude ? record->latitude() : record->longitude();
+    const bool okay = (c.value != refused);
+    BOOST_CHECK_MESSAGE( fabs( value - (okay ? c.value : previous) ) < 1.0E-5, "'" << c.text << "' gave " << value );
+    BOOST_CHECK_MESSAGE( messages.empty() == okay, "'" << c.text << "' gave the message '" << messages << "'" );
+  }
+}//TypedInCoordinates
+
+
+// The QR code of a "lossy" spectrum holds the URI without percent-encoding, so the text a scanner app gives may have '%' and
+//  '+' characters that are data.  The copied text is percent-encoded.
+BOOST_FIXTURE_TEST_CASE( TextOfLossyQrCode, SessionFixture )
+{
+  SpecUtils::UrlSpectrum spec;
+  spec.m_title = "Lossy";
+  spec.m_source_type = SpecUtils::SourceType::Foreground;
+  spec.m_energy_cal_coeffs = { 0.0f, 3.0f };
+  spec.m_live_time = spec.m_real_time = 300;
+  for( size_t i = 0; i < 1024; ++i )
+    spec.m_channel_data.push_back( static_cast<uint32_t>( 500*std::exp(-i/200.0) + (i % 7)
+                                                          + 900*std::exp( -0.5*std::pow((i - 220.0)/6.0, 2.0) ) ) );
+
+  shared_ptr<const SpecMeas> previous;
+  size_t num_altered_by_decoding = 0;
+  for( const size_t max_chars : { size_t(600), size_t(970), size_t(1853) } )
+  {
+    const string encoded = SpecUtils::url_encode_spectra_lossy( {spec}, 0, 1, max_chars ).m_urls.at( 0 );
+    const string qr_text = Wt::Utils::urlDecode( encoded );
+    num_altered_by_decoding += (Wt::Utils::urlDecode( qr_text ) != qr_text);
+
+    // The link iOS and macOS make of the text: "%20" for a space, "%25" for a '%' that isnt followed by two hex
+    //  digits, and everything else as it is.
+    string link;
+    for( size_t i = 0; i < qr_text.size(); ++i )
+    {
+      const bool is_escape = (qr_text[i] == '%') && ((i + 2) < qr_text.size())
+                             && std::isxdigit( static_cast<unsigned char>(qr_text[i+1]) )
+                             && std::isxdigit( static_cast<unsigned char>(qr_text[i+2]) );
+      link += (qr_text[i] == ' ') ? string("%20") : string(1, qr_text[i]);
+      if( (qr_text[i] == '%') && !is_escape )
+        link += "25";
+    }//for( loop over characters of qr_text )
+
+    for( const string &uri : { encoded, qr_text, Wt::Utils::urlEncode( encoded ), link } )
+    {
+      m_interspec->handleAppUrl( uri );
+      const shared_ptr<const SpecMeas> foreground = m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+      BOOST_REQUIRE_MESSAGE( foreground && (foreground != previous), dialog_text() );
+      BOOST_CHECK_EQUAL( foreground->num_gamma_channels(), 1024 );
+      previous = foreground;
+    }
+  }
+  BOOST_CHECK_GT( num_altered_by_decoding, 0 );
+
+  // The user is told about a URI that isnt valid, however many times it is decoded
+  m_interspec->handleAppUrl( "RADDATA://G0/000/THIS+IS%20NOT%A SPECTRUM" );
+  BOOST_CHECK( m_interspec->measurment( SpecUtils::SpectrumType::Foreground ) == previous );
+  BOOST_CHECK( !dialog_text().empty() );
+}//TextOfLossyQrCode
+#endif
+
+
+// Text that isnt understood must not select just the samples given before it.
+BOOST_FIXTURE_TEST_CASE( SampleNumbersOfSpectrumFilesTab, SessionFixture )
+{
+  m_interspec->setSpectrum( make_three_record_file( "three.n42" ), {1}, SpecUtils::SpectrumType::Foreground, {} );
+  Wt::WLineEdit * const edit = dynamic_cast<Wt::WLineEdit *>( find_by_class( m_app->domRoot(), "SampleNumInput" ) );
+  BOOST_REQUIRE( edit );
+  BOOST_REQUIRE_EQUAL( edit->text().toUTF8(), "1" );
+
+  string messages;
+  Wt::Signals::connection conn = m_interspec->messageLogged().connect( [&messages]( Wt::WString msg, int ){
+    messages += msg.toUTF8() + "\n";
+  } );
+  const auto enter = [edit, &messages, this]( const string &text ) -> set<int> {
+    messages.clear();
+    edit->setText( Wt::WString::fromUTF8( text ) );
+    edit->enterPressed().emit();
+    return m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
+  };
+
+  BOOST_CHECK( enter( "2-3" ) == set<int>({2, 3}) );
+  BOOST_CHECK( enter( "1, 3" ) == set<int>({1, 3}) );
+  BOOST_CHECK_EQUAL( messages, "" );
+  for( const string bad : { "1-2;3", "2 thru 3", "2\xE2\x80\x93""3" } )
+  {
+    BOOST_CHECK_MESSAGE( enter( bad ) == set<int>({1, 3}), "'" << bad << "' changed the displayed samples" );
+    BOOST_CHECK_MESSAGE( messages.find( bad ) != string::npos, "'" << bad << "' gave message '" << messages << "'" );
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), "1,3" );
+  }
+  conn.disconnect();
+}//SampleNumbersOfSpectrumFilesTab
 
 
 // Which columns are shown is stored as a comma-separated list of stable keys.

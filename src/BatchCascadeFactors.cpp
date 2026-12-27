@@ -784,12 +784,20 @@ namespace
   }//nuclides_of_file(...)
 
 
+  /** The UTF-8 path as file streams need it; on Windows they would take it to be in the code page of the computer. */
+#ifdef _WIN32
+  std::wstring stream_path( const string &path ) { return SpecUtils::convert_from_utf8_to_utf16( path ); }
+#else
+  const string &stream_path( const string &path ) { return path; }
+#endif
+
+
   ShieldSourceConfig read_act_shield_file( const string &filename )
   {
     if( !SpecUtils::is_file( filename ) )
       throw runtime_error( "--act-shield-file '" + filename + "' is not a file." );
 
-    std::ifstream input( filename.c_str(), ios::in | ios::binary );
+    std::ifstream input( stream_path( filename ).c_str(), ios::in | ios::binary );
     std::stringstream buffer;
     buffer << input.rdbuf();
     string contents = buffer.str();
@@ -939,7 +947,7 @@ namespace
    numbers) is a header - so a malformed first window is an error, as any other is. */
   vector<BatchCascadeFactors::WindowInput> read_windows_file( const string &filename )
   {
-    std::ifstream input( filename.c_str(), ios::in | ios::binary );
+    std::ifstream input( stream_path( filename ).c_str(), ios::in | ios::binary );
     if( !input )
       throw runtime_error( "Could not open --windows-file '" + filename + "'." );
 
@@ -948,6 +956,10 @@ namespace
     string line;
     for( size_t line_num = 1; SpecUtils::safe_get_line( input, line ); ++line_num )
     {
+      // Spreadsheet "CSV UTF-8" exports start with a byte-order mark
+      if( (line_num == 1) && SpecUtils::starts_with( line, "\xEF\xBB\xBF" ) )
+        line.erase( 0, 3 );
+
       line = trimmed( line.substr( 0, line.find( '#' ) ) );
       if( line.empty() )
         continue;
@@ -2291,8 +2303,9 @@ std::string help_text()
   "\n"
   "DETECTOR RESPONSE\n"
   "  --drf-file <path>    A DRF file (InterSpec XML, GADRAS directory, URI, CSV, ...).  Synonym: --det-eff-file.\n"
-  "  --drf-name <name>    A DRF by name (or description), among those in --drf-file; without --drf-file, one\n"
-  "                       of InterSpec's built-in relative-efficiency DRFs.  Synonym: --det-eff-name.\n"
+  "  --drf-name <name>    A DRF by name (or description), among those in --drf-file; without --drf-file, the\n"
+  "                       name of one of InterSpec's built-in DRFs, or of one in the 'drfs' folder of your\n"
+  "                       InterSpec data folder.  Synonym: --det-eff-name.\n"
   "                       One of these is required.  The DRF must have total-efficiency information (needed\n"
   "                       for cascade summing), and must not be a fixed-geometry DRF.\n"
   "  --fwhm <keV>         A constant peak FWHM; or a FWHM function, gadras, sqrt-poly, sqrt-energy-plus-\n"
@@ -2901,7 +2914,7 @@ std::string to_json( const Results &results )
   }//for( const NuclideResult &nuc : results.nuclides )
   root["nuclides"] = nuc_results;
 
-  return root.dump( 2 ) + "\n";
+  return root.dump( 2, ' ', false, nlohmann::json::error_handler_t::replace ) + "\n";
 }//std::string to_json( const Results &results )
 
 
@@ -3012,7 +3025,7 @@ int run( const std::vector<std::string> &args, std::ostream &out, std::ostream &
       const bool existed = SpecUtils::is_file( content.first );
       bool writable = false;
       {
-        std::ofstream test( content.first.c_str(), ios::out | ios::binary | ios::app );
+        std::ofstream test( stream_path( content.first ).c_str(), ios::out | ios::binary | ios::app );
         writable = static_cast<bool>( test );
       }
       if( writable && !existed )
@@ -3024,7 +3037,7 @@ int run( const std::vector<std::string> &args, std::ostream &out, std::ostream &
     vector<std::unique_ptr<std::ofstream>> streams;
     for( const pair<string,string> &content : contents )
     {
-      streams.push_back( std::make_unique<std::ofstream>( content.first.c_str(), ios::out | ios::binary | ios::trunc ) );
+      streams.push_back( std::make_unique<std::ofstream>( stream_path( content.first ).c_str(), ios::out | ios::binary | ios::trunc ) );
       if( !(*streams.back()) )
         throw runtime_error( "Could not open '" + content.first + "' for writing." );
     }

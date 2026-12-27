@@ -227,8 +227,9 @@ namespace BatchRelActAuto
   /** Run a multi-file batch.  Mirrors `BatchActivity::fit_activities_in_files`.
    Renders per-file and summary reports, writes them to disk if
    `options.output_dir` is non-empty, and (optionally) populates `summary` for
-   programmatic consumers (the GUI builds its result dialog from this). */
-  InterSpec_API void run_in_files( const std::string &exemplar_filename,
+   programmatic consumers (the GUI builds its result dialog from this).
+   Returns the number of analyses that succeeded. */
+  InterSpec_API size_t run_in_files( const std::string &exemplar_filename,
                       std::shared_ptr<const SpecMeas> cached_exemplar,
                       const std::set<int> &exemplar_sample_nums,
                       const std::vector<std::string> &files,

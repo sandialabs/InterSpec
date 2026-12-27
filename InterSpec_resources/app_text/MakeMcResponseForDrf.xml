@@ -280,9 +280,10 @@
   <message id="dgi-bore-diam-ph">diameter</message>
   <message id="dgi-bore-depth-ph">depth</message>
   <message id="dgi-bore-rounded">rounded tip</message>
-  <message id="dgi-dead-layer">Dead layer (front, side):</message>
+  <message id="dgi-dead-layer">Dead layer (front, side, back):</message>
   <message id="dgi-dead-front-ph">front</message>
   <message id="dgi-dead-side-ph">side</message>
+  <message id="dgi-dead-back-ph">back</message>
   <message id="dgi-layers-label">Endcap / housing layers (innermost first):</message>
   <message id="dgi-layer-material">Material</message>
   <message id="dgi-layer-material-ph">blank = vacuum</message>
@@ -298,6 +299,7 @@
   <message id="dgi-seeded-note">This detector has no geometry recorded - only its diameter is known. Enter the crystal length, and check the crystal material, before generating a response.</message>
   <message id="dgi-more-geometry">More geometry (dead layer, bore, fillet)...</message>
   <message id="dgi-fewer-geometry">Fewer geometry options</message>
+  <message id="dgi-note-aperture-plate">This detector has an aperture (pinhole) collimator plate in front of it, which can not be entered here, so a response made from this geometry will be without it.</message>
   <message id="dgi-err-missing">Please enter the {1}.</message>
   <message id="dgi-err-crystal">Please select a crystal material.</message>
   <message id="dgi-tt-dist-format">A distance, e.g. 7.62 cm or 3 in</message>
@@ -311,6 +313,7 @@
   <message id="dgi-fld-bore-depth">bore depth</message>
   <message id="dgi-fld-dead-front">front dead layer</message>
   <message id="dgi-fld-dead-side">side dead layer</message>
+  <message id="dgi-fld-dead-back">back dead layer</message>
   <message id="dgi-fld-layer-front">layer front thickness</message>
   <message id="dgi-fld-layer-side">layer side thickness</message>
   <message id="dgi-fld-layer-back">layer back thickness</message>
@@ -323,9 +326,12 @@
   <message id="dgi-err-bore-invalid">The bore diameter and depth are not valid distances.</message>
   <message id="dgi-err-bore-round">A rounded bore tip needs the bore to be at least as deep as its radius.</message>
   <message id="dgi-err-bore-fillet">The bore ends inside the rounded front edge, where the crystal is narrower than the bore - reduce the bore diameter, the bore depth, or the fillet radius.</message>
+  <message id="dgi-err-layer-invalid">A layer, or the collimator, has no material, or a thickness that is not a valid distance.</message>
   <message id="dgi-err-aperture-plate">An aperture (pinhole) collimator plate is malformed, or is not wholly in front of the detector housing.</message>
+  <message id="dgi-err-material-invalid">A material of the detector has no valid density or composition.</message>
   <message id="dgi-err-bore-dead">The bore is wider than the active crystal - reduce the bore diameter or the side dead layer.</message>
   <message id="dgi-err-dims">Please give the crystal dimensions.</message>
+  <message id="dgi-err-dead-invalid">The dead layer thicknesses are not valid distances.</message>
   <message id="dgi-err-dead-thick">The dead layer leaves no active crystal (the side layer must be less than half the diameter, or half the smaller of width and height) - reduce it.</message>
   <message id="dgi-err-bullet-shape">A front edge fillet only applies to cylindrical crystals.</message>
   <message id="dgi-err-bullet-invalid">The front edge fillet radius is not a valid distance.</message>

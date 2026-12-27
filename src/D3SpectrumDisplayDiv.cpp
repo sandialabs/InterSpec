@@ -2476,7 +2476,8 @@ void D3SpectrumDisplayDiv::applyColorTheme( std::shared_ptr<const ColorTheme> th
     setGlobalCssVar( "second-line-color", theme->secondaryLine );
     setGlobalCssVar( "text-color", theme->spectrumChartText );
     setGlobalCssVar( "axis-color", theme->spectrumAxisLines );
-    setGlobalCssVar( "background-color", theme->spectrumChartMargins );
+    setGlobalCssVar( "background-color", theme->spectrumChartMargins.isDefault() ? theme->spectrumChartBackground
+                                                                                 : theme->spectrumChartMargins );
     setGlobalCssVar( "chart-area-color", theme->spectrumChartBackground );
 
     // Grid colors - these might not be in theme, so may be default
@@ -3200,6 +3201,7 @@ void D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork( double new_lower_ener
         orig_roi_peaks.push_back( p );
         auto newpeak = make_shared<PeakDef>(*p);
         newpeak->setContinuum( new_continuum );
+        newpeak->setAreaFromData( spectrum );  //only for a region peak; the others are fit
         allPeaksInRoiAreGaus = (allPeaksInRoiAreGaus && newpeak->gausPeak());
         new_roi_initial_peaks.push_back( newpeak );
       }
@@ -3412,7 +3414,7 @@ void D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork( double new_lower_ener
         {
           if( origpeaks )
           {
-            final_mondified_peaks->insert( end(*final_mondified_peaks), begin(new_roi_initial_peaks), end(new_roi_initial_peaks) );
+            final_mondified_peaks->insert( end(*final_mondified_peaks), begin(newpeaks), end(newpeaks) );
             std::sort( begin(*final_mondified_peaks), end(*final_mondified_peaks), &PeakDef::lessThanByMeanShrdPtr );
             
             m_peakModel->setPeaks( *final_mondified_peaks, spec_type ); // will take care of undo/redo

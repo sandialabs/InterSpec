@@ -504,7 +504,9 @@ enum class PeakTemplateFitSrc
  @param template_peaks Candidate peaks to fit.  The peak continuum and amplitude
         will be estimated based off of the data before fitting incase they are
         way off.  The continuum order, source nuclide, color, ROI extent, etc.,
-        will all be directly preserved.  The FWHM will be fit for within some
+        will all be directly preserved, except the part of a ROI outside of the
+        range of the data is cut off, and peaks with a mean outside of this
+        range are not used.  The FWHM will be fit for within some
         small range (so input peaks should be reasonably close), the amplitude
         and continuum coefficients will be freely fit for.
  @param original_peaks The original peaks in the spectrum.  These wont be

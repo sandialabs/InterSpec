@@ -70,6 +70,7 @@
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UndoRedoManager.h"
@@ -1307,6 +1308,7 @@ void FluxToolWidget::handleAppUrl( std::string query_str )
   {
     try
     {
+      dist = PhysicalUnits::savedDistanceText( dist );
       PhysicalUnits::stringToDistance( dist );
     }catch( std::exception & )
     {
@@ -1530,6 +1532,7 @@ void FluxToolWidget::init()
   validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_distance->setValidator( validator );
   HelpSystem::attachToolTipOn( m_distance, WString::tr("ftw-tt-distance"), showToolTips );
+  WidgetUtils::addMissingDistanceUnit( m_distance );
   m_distance->changed().connect( this, &FluxToolWidget::distanceUpdated );
   m_distance->enterPressed().connect( this, &FluxToolWidget::distanceUpdated );
 

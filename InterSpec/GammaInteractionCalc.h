@@ -800,6 +800,7 @@ struct ShieldingDetails
   {
     const SandiaDecay::Nuclide *m_nuclide;
     bool m_is_fit = false;
+    /** Fraction of the nuclides element, not of the entire shielding. */
     double m_mass_frac = 0.0, m_mass_frac_uncert = 0.0;
   };
   
@@ -1297,6 +1298,12 @@ public:
                              const SandiaDecay::Nuclide *nuc,
                              const std::vector<double> &pars,
                              const std::vector<double> &error ) const;
+  
+  /** Returns the mass fraction, of the entire shielding, of the element `nuc` is a nuclide of; e.g., 0.88 for uranium in UO2.
+   
+   #massFractionOfElement must be multiplied by this to get a mass, or an activity.
+   */
+  double elementFractionOfShielding( const size_t material_index, const SandiaDecay::Nuclide *nuc ) const;
   
   /** Return if the passed in nuclide is having its mass-fraction fitted.
    */

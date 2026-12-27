@@ -1067,7 +1067,7 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "source_category": {
           "type": "string",
-          "enum": ["Nuclides + X-rays", "Nuclides, X-rays, Reactions", "Fluorescence x-rays", "Reactions", "Medical Nuclides", "Industrial Nuclides", "SNM", "NORM", "Field Encountered Sources", "Field Encountered Nuclides", "Nuclear Reactions", "Fission Products", "Alphas", "Beta Endpoint", "Un-aged Nuclides"],
+          "enum": ["Nuclides + X-rays", "Nuclides, X-rays, Reactions", "Fluorescence x-rays", "Medical Nuclides", "Industrial Nuclides", "SNM", "NORM", "Field Encountered Sources", "Field Encountered Nuclides", "Nuclear Reactions", "Fission Products", "Alphas", "Beta Endpoint", "Un-aged Nuclides"],
           "description": "Category filter for source types to search. Default is 'Nuclides + X-rays'.  Note that 'Alphas' give the energy of the alpha particle, while 'Nuclear Reactions' is the category you want to get the gammas produced by reactions of alphas, betas, or neutrons interacting with materials."
         },
         "min_half_life": {
@@ -1122,7 +1122,7 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "distance": {
           "type": "string",
-          "description": "Optional: Distance from source to detector face (e.g., '10 cm', '1 m'). Required for activity calculations when nuclide is specified."
+          "description": "Optional: Distance from source to detector face (e.g., '10 cm', '1 m'; for a number without units, cm is assumed). Required for activity calculations when nuclide is specified."
         },
         "age": {
           "type": "string",
@@ -1232,7 +1232,7 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "Distance": {
           "type": "string",
-          "description": "Optional: Distance from source to detector face (e.g., '10 cm', '1 m')"
+          "description": "Optional: Distance from source to detector face (e.g., '10 cm', '1 m'; for a number without units, cm is assumed)"
         },
         "Shielding": {
           "type": "array",
@@ -1307,7 +1307,7 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "formula": {
           "type": "string",
-          "description": "Optional: Mathematical formula for intrinsic efficiency as a function of energy. Energy is represented by 'x' (in keV by default, or MeV if energyUnits is 'MeV'). Example: 'exp(-343.6 + 269.1*log(x) + -83.8*log(x)^2 + 13.0*log(x)^3 + -1.007*log(x)^4 + 0.0312*log(x)^5)'. Requires detectorDiameter for FarField geometry."
+          "description": "Optional: Mathematical formula for intrinsic efficiency as a function of energy. Energy is represented by 'x' (in keV by default, or MeV if energyUnits is 'MeV'). Example: 'exp(-343.6 + 269.1*log(x) + -83.8*log(x)^2 + 13.0*log(x)^3 + -1.007*log(x)^4 + 0.0312*log(x)^5)'. log() and ln() are the natural log, log10() is base 10. Requires detectorDiameter for FarField geometry."
         },
         "energyEfficiencyPairs": {
           "type": "array",
@@ -1327,7 +1327,7 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "characterizationDistance": {
           "type": "string",
-          "description": "Optional: Distance from source to detector face for absolute efficiency (e.g., '25 cm'). Only needed for FarFieldAbsolute geometry. If a number without units, cm is assumed."
+          "description": "Optional: Distance from source to detector face for absolute efficiency (e.g., '25 cm'). Required for, and only used with, FarFieldAbsolute geometry. If a number without units, cm is assumed."
         },
         "geometryType": {
           "type": "string",
@@ -1337,7 +1337,7 @@ Further investigation of top returned candidates is required to make sure they m
         "energyUnits": {
           "type": "string",
           "enum": ["keV", "MeV"],
-          "description": "Optional: Energy units for formula variable 'x'. Default: keV."
+          "description": "Optional: Energy units for formula variable 'x', and for energyEfficiencyPairs. Default: keV."
         },
         "lowerEnergy": {
           "type": "number",
@@ -1451,7 +1451,7 @@ Further investigation of top returned candidates is required to make sure they m
               },
               "radius": {
                 "type": "string",
-                "description": "For CylinderSideOn or CylinderEndOn geometry: cylinder radius with units (e.g., '2.5 cm')"
+                "description": "For CylinderSideOn or CylinderEndOn geometry, with units (e.g., '2.5 cm'): the radius of the cylinder for the innermost layer; for the layers around it, the thickness of the layer on the side."
               },
               "fit_radius": {
                 "type": "boolean",
@@ -1459,7 +1459,7 @@ Further investigation of top returned candidates is required to make sure they m
               },
               "length": {
                 "type": "string",
-                "description": "For CylinderSideOn or CylinderEndOn geometry: cylinder length with units"
+                "description": "For CylinderSideOn or CylinderEndOn geometry, with units: the full length of the cylinder for the innermost layer; for the layers around it, the thickness of the layer at each end."
               },
               "fit_length": {
                 "type": "boolean",
@@ -1506,7 +1506,7 @@ Further investigation of top returned candidates is required to make sure they m
                     },
                     "activity": {
                       "type": "string",
-                      "description": "Activity with units. AUTO-DETECTS activity_type from units: '1 Bq/cm3' or '1 Bq per cm3' -> per_cm3, '50 Bq/g' or '50 Bq per gram' -> per_gram, '10 uCi' -> total_activity. Supports metric prefixes (u, m, k, M, G) with Ci or Bq. Examples: '2.5 kBq/cm3', '100 Bq per cm3', '50 Bq/g', '25 Bq per gram', '10 uCi'."
+                      "description": "Activity with units. AUTO-DETECTS activity_type from units: '1 Bq/cm3' or '1 Bq per cm3' (also per mL, L, or m3) -> per_cm3, '50 Bq/g' or '50 Bq per gram' (also per kg) -> per_gram, '10 uCi' -> total_activity. If activity_type is given, the units must agree with it, or have no 'per' part - then the activity is per cm3, gram, or (for exponential) m2, according to activity_type. Supports metric prefixes (u, m, k, M, G) with Ci or Bq. Examples: '2.5 kBq/cm3', '100 Bq per cm3', '50 Bq/g', '25 Bq per gram', '10 uCi'."
                     },
                     "fit_activity": {
                       "type": "boolean",
@@ -1537,15 +1537,15 @@ Further investigation of top returned candidates is required to make sure they m
               },
               "fit_activity": {
                 "type": "boolean",
-                "description": "Whether to fit activity. Default: true for Point sources, false for Intrinsic (activity derived from shielding dimensions)"
+                "description": "Whether to fit activity. Default: true. For Trace sources, give this in shielding.trace_sources instead."
               },
               "activity": {
                 "type": "string",
-                "description": "Initial activity guess with units (e.g., '10 uCi', '1 MBq'). Required for Point sources."
+                "description": "Activity with units (e.g., '10 uCi', '1 MBq'); the starting value if the activity is fit. For Trace sources, give this in shielding.trace_sources instead."
               },
               "fit_age": {
                 "type": "boolean",
-                "description": "Whether to fit nuclide age. Only allowed if: (1) nuclide has >= 2 unique progeny peaks assigned to it, or (2) this source is a dependent via age_defining_nuclide. Age fitting not allowed for nuclides reaching equilibrium quickly (e.g., Cs137). Default: false (opt-in only)"
+                "description": "Whether to fit nuclide age. Only allowed if nuclide has >= 2 unique progeny peaks assigned to it. Age fitting not allowed for nuclides reaching equilibrium quickly (e.g., Cs137). Default: false (opt-in only)"
               },
               "age": {
                 "type": "string",
@@ -1553,12 +1553,12 @@ Further investigation of top returned candidates is required to make sure they m
               },
               "age_defining_nuclide": {
                 "type": "string",
-                "description": "For same_age_isotopes mode: symbol of the nuclide whose age this source shares. Isotopes of the same element (e.g., U235 and U238) typically have the same age. If specified, this source's age is controlled by the defining nuclide."
+                "description": "Symbol of the nuclide whose age this source shares; it must also be in `sources`. Isotopes of the same element (e.g., U235 and U238) typically have the same age. If specified, this source's age is controlled by the defining nuclide, so give `age` and `fit_age` only for that one."
               },
               "source_type": {
                 "type": "string",
-                "enum": ["Point", "Trace", "Intrinsic"],
-                "description": "Source type: Point = point source at center, Trace = trace contamination in shielding (specify via shielding.trace_sources), Intrinsic = self-attenuating source (nuclide is part of shielding material). Default: Point"
+                "enum": ["Point", "Trace"],
+                "description": "Source type: Point = point source at center, Trace = trace contamination in shielding (specify via shielding.trace_sources). Default: Trace if the nuclide is in shielding.trace_sources, otherwise Point. For a self-attenuating source (nuclide is part of the shielding material), use `modify_shielding_source_config` with a source_type of Intrinsic, and then `activity_fit`."
               }
             },
             "required": ["nuclide"]
@@ -1586,11 +1586,11 @@ Further investigation of top returned candidates is required to make sure they m
             },
             "background_peak_subtract": {
               "type": "boolean",
-              "description": "Subtract background peak contributions. Default: true"
+              "description": "Subtract background peak contributions. Default: true, if a background peak is at one of the fitted peaks"
             },
             "same_age_isotopes": {
               "type": "boolean",
-              "description": "Isotopes of the same element share age (e.g., U235 and U238). Default: true"
+              "description": "Isotopes of the same element share age (e.g., U235 and U238): the one given for one of them in `sources`, or else the youngest of their default ages. Default: true, unless `sources` gives isotopes of an element different ages; then no element's isotopes share an age, except by `age_defining_nuclide`"
             },
             "correct_for_cascade_summing": {
               "type": "boolean",
@@ -1623,7 +1623,7 @@ Further investigation of top returned candidates is required to make sure they m
   </Tool>
 
   <Tool name="get_shielding_source_config">
-    <Description>Retrieve the current activity/shielding fit configuration from the application state (i.e., what the `activity_fit` tool fits). Returns distance, geometry, source definitions (with ages), shielding layers (with trace sources), and which peaks are marked for use in fitting.</Description>
+    <Description>Retrieve the current activity/shielding fit configuration from the application state (i.e., what the `activity_fit` tool fits). Returns distance, geometry, source definitions (with ages), shielding layers (with trace sources), and which peaks are marked for use in fitting. For cylinder and rectangular geometries, the dimensions of the innermost layer are its radius and full length, or full width, height, and depth; those of the layers around it are the thickness of the layer on each side. The `mass_fraction` of a self-attenuating source is the fraction of its element (e.g., 0.2 for U235 in 20% enriched UO2), not of the whole material.</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {},
@@ -1668,7 +1668,7 @@ Further investigation of top returned candidates is required to make sure they m
       },
       "radius": {
         "type": "string",
-        "description": "For `add_shielding` with Cylinder geometry: radius with units."
+        "description": "For `add_shielding` with Cylinder geometry, with units: the radius of the cylinder for the innermost layer; for the layers around it, the thickness of the layer on the side."
       },
       "fit_radius": {
         "type": "boolean",
@@ -1676,7 +1676,7 @@ Further investigation of top returned candidates is required to make sure they m
       },
       "length": {
         "type": "string",
-        "description": "For `add_shielding` with Cylinder geometry: length with units."
+        "description": "For `add_shielding` with Cylinder geometry, with units: the full length of the cylinder for the innermost layer; for the layers around it, the thickness of the layer at each end."
       },
       "fit_length": {
         "type": "boolean",
@@ -1685,7 +1685,7 @@ Further investigation of top returned candidates is required to make sure they m
       "geometry": {
         "type": "string",
         "enum": ["Spherical", "CylinderSideOn", "CylinderEndOn", "Rectangular"],
-        "description": "For `set_geometry` (required): new geometry type. For `add_shielding`: geometry for the layer."
+        "description": "For `set_geometry` (required): new geometry type. If there are shielding layers, the geometry can only be changed between the two cylinder types; for other changes remove the layers first, and add them again afterwards (a `Trace` or `Intrinsic` source in a removed layer becomes a `Point` source, so assign it to its new layer with `modify_source`). All layers share this geometry."
       },
       "distance": {
         "type": "string",
@@ -1697,11 +1697,11 @@ Further investigation of top returned candidates is required to make sure they m
       },
       "activity": {
         "type": "string",
-        "description": "For `modify_source`: source activity with units (e.g., '10 uCi'). Only valid when `source_type` is `Point` or `Trace` (not `Intrinsic`). If omitted, activity is unchanged."
+        "description": "For `modify_source`: source activity with units (e.g., '10 uCi'); for a `Trace` source it may be per cm3, L, m3, g, or kg (e.g., '50 Bq/kg'), or per m2 if `activity_type` is `exponential`. The units must agree with `activity_type`, if that is given; without a 'per' part, the activity is per cm3, gram, or (for `exponential`) m2, according to the `activity_type`. Only valid when `source_type` is `Point` or `Trace` (not `Intrinsic`). If omitted, activity is unchanged."
       },
       "age": {
         "type": "string",
-        "description": "For `modify_source`: nuclide age with units (e.g., '20 years'). If omitted, age is unchanged."
+        "description": "For `modify_source`: nuclide age with units (e.g., '20 years'); also sets that of the nuclides sharing its age (see `same_age_isotopes`). If omitted, age is unchanged."
       },
       "fit_activity": {
         "type": "boolean",
@@ -1714,16 +1714,16 @@ Further investigation of top returned candidates is required to make sure they m
       "source_type": {
         "type": "string",
         "enum": ["Point", "Trace", "Intrinsic"],
-        "description": "For `modify_source`: source type. If omitted, the source type is unchanged. If set to `Trace` or `Intrinsic`, you must specify exactly one of `material` or `index` to identify the shielding layer, for example `{\"operation\":\"modify_source\", \"nuclide\":\"Cs137\", \"source_type\":\"Trace\", \"material\":\"air\"}` or `{\"operation\":\"modify_source\", \"nuclide\":\"Cs137\", \"source_type\":\"Trace\", \"index\":0}`. When `source_type` is `Trace`, you may additionally supply `activity_type` to specify how the trace activity is distributed. A source may be associated with at most one shielding layer as a `Trace` or `Intrinsic` source at a time; if it was previously assigned to another shielding layer, it will be removed from that layer before being assigned to the requested one. Setting `source_type` to `Point` removes any previous `Trace` or `Intrinsic` shielding-layer assignment while keeping the source in the fit problem; when `source_type` is `Point`, any supplied `material` or `index` is ignored."
+        "description": "For `modify_source`: source type. If omitted, the source type is unchanged. If set to `Trace` or `Intrinsic`, you must specify exactly one of `material` or `index` to identify the shielding layer, for example `{\"operation\":\"modify_source\", \"nuclide\":\"Cs137\", \"source_type\":\"Trace\", \"material\":\"air\"}` or `{\"operation\":\"modify_source\", \"nuclide\":\"Cs137\", \"source_type\":\"Trace\", \"index\":0}`. When `source_type` is `Trace`, you may additionally supply `activity_type` to specify how the trace activity is distributed. A source may be associated with at most one shielding layer as a `Trace` or `Intrinsic` source at a time; if it was previously assigned to another shielding layer, it will be removed from that layer before being assigned to the requested one. Setting `source_type` to `Point` removes any previous `Trace` or `Intrinsic` shielding-layer assignment while keeping the source in the fit problem; when `source_type` is `Point`, any supplied `material` or `index` is ignored. An `Intrinsic` source starts with the fraction of its element that it is in the material (e.g., natural uranium); if two or more nuclides of an element are `Intrinsic` in a layer, these mass fractions are fit, keeping their sum."
       },
       "activity_type": {
         "type": "string",
         "enum": ["per_cm3", "total_activity", "per_gram", "exponential"],
-        "description": "For `modify_source` when `source_type` is `Trace`: how the trace activity is distributed within the shielding volume. If omitted, defaults to `total_activity`. `per_cm3` = volumetric contamination (activity per cubic centimetre), `total_activity` = total activity uniformly distributed in the shielding, `per_gram` = mass-based contamination (activity per gram of shielding material), `exponential` = surface contamination with exponential depth profile (requires `relaxation_distance`). Example: `{\"operation\":\"modify_source\", \"nuclide\":\"Cs137\", \"source_type\":\"Trace\", \"index\":0, \"activity_type\":\"per_cm3\", \"activity\":\"2.5 kBq/cm3\"}`."
+        "description": "For `modify_source` of a `Trace` source: how the trace activity is distributed within the shielding volume. If only this is changed, the total activity stays the same. If omitted when `source_type` is given, it is determined from the units of `activity`, and is `total_activity` if those have no 'per' part. `per_cm3` = volumetric contamination (activity per cubic centimetre), `total_activity` = total activity uniformly distributed in the shielding, `per_gram` = mass-based contamination (activity per gram of shielding material), `exponential` = surface contamination with exponential depth profile (requires `relaxation_distance`). Example: `{\"operation\":\"modify_source\", \"nuclide\":\"Cs137\", \"source_type\":\"Trace\", \"index\":0, \"activity_type\":\"per_cm3\", \"activity\":\"2.5 kBq/cm3\"}`."
       },
       "relaxation_distance": {
         "type": "string",
-        "description": "For `modify_source` when `source_type` is `Trace` and `activity_type` is `exponential`: characteristic depth of the exponential activity profile, with units (e.g., `'5 cm'`, `'10 mm'`). Not a fittable parameter. Defaults to 1 cm if omitted."
+        "description": "For `modify_source` of a `Trace` source whose `activity_type` is `exponential`: characteristic depth of the exponential activity profile, with units (e.g., `'5 cm'`, `'10 mm'`). Not a fittable parameter. Defaults to 1 cm."
       },
       "attenuate_for_air": {
         "type": "boolean",
@@ -1937,7 +1937,7 @@ Further investigation of top returned candidates is required to make sure they m
 </Tool>
 
   <Tool name="mark_peaks_for_activity_fit">
-    <Description>Mark peaks to be used (or not used) in activity/shielding fitting. Equivalent of using the "SetUseForShieldingSourceFit" option for the `edit_analysis_peak` tool, but this provides a batch interface. Peaks are matched by energy with tolerance of max(peak FWHM, 1 keV).</Description>
+    <Description>Mark peaks to be used (or not used) in activity/shielding fitting. Equivalent of using the "SetUseForShieldingSourceFit" option for the `edit_analysis_peak` tool, but this provides a batch interface. The nearest peak to each energy is used, with tolerance of max(peak FWHM, 1 keV). In the result, `marked_peaks` are the peaks that were changed, and `already_set_peaks` those that already were as requested; `success` is false if there was no peak for one of the energies, or it can not be used for the fit (it needs a nuclide, and escape peaks are not used).</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -1952,8 +1952,8 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "specType": {
           "type": "string",
-          "enum": ["Foreground", "Background", "Secondary"],
-          "description": "Optional: Which spectrum to operate on. Default: Foreground"
+          "enum": ["Foreground"],
+          "description": "Optional: only Foreground peaks can be marked; all background peaks are used if the fit does background peak subtraction."
         }
       },
       "required": ["peak_energies", "use_for_fit"]
@@ -2328,7 +2328,7 @@ For non-physical models (LnXLnY, LnX, LnY, etc.), can set rel_eff_eqn_order.</De
         },
         "rel_eff_eqn_order": {
           "type": "integer",
-          "description": "Optional. Polynomial order for non-physical models (typically 2-6). Ignored for FramPhysicalModel.",
+          "description": "Optional. Polynomial order for non-physical models (typically 2-6; 3 if not given when changing from FramPhysicalModel). Not for FramPhysicalModel.",
           "minimum": 1,
           "maximum": 8
         },
@@ -2604,7 +2604,7 @@ This information provides detailed explanation about the meaning of fields and o
         },
         "eqn_form": {
           "type": "string",
-          "description": "Relative efficiency equation form. Default: 'LnY'. Options: 'LnX' = polynomial in ln(energy), i.e., y = a + b*ln(x) + c*(ln(x))^2 + ...; 'LnY' = exponential of polynomial in 1/energy, i.e., y = exp(a + b*x + c/x + d/x^2 + ...); 'LnXLnY' = exponential of polynomial in ln(energy), i.e., y = exp(a + b*ln(x) + c*(ln(x))^2 + ...); 'FramEmpirical': y = exp(a + b/x^2 + c*ln(x) + d*(ln(x))^2 + e*(ln(x))^3); 'FramPhysicalModel' = detector intrinsic efficiency multiplied by shielding transmission efficiency (a default detector efficiency is used if a detector efficiency isnt loaded).",
+          "description": "Relative efficiency equation form. Default: 'LnY'. Options: 'LnX' = polynomial in ln(energy), i.e., y = a + b*ln(x) + c*(ln(x))^2 + ...; 'LnY' = exponential of polynomial in 1/energy, i.e., y = exp(a + b*x + c/x + d/x^2 + ...); 'LnXLnY' = exponential of polynomial in ln(energy), i.e., y = exp(a + b*ln(x) + c*(ln(x))^2 + ...); 'FramEmpirical': y = exp(a + b/x^2 + c*ln(x) + d*(ln(x))^2 + e*(ln(x))^3); 'FramPhysicalModel' = detector intrinsic efficiency multiplied by shielding transmission efficiency (a detector efficiency must be loaded).",
           "enum": ["LnX", "LnY", "LnXLnY", "FramEmpirical", "FramPhysicalModel"]
         },
         "eqn_order": {
@@ -2868,9 +2868,9 @@ Returns information about:
     <Description>Returns gamma CPS (and neutron CPS if present) versus time for search-mode/passthrough data. Supports time sub-range filtering, energy range filtering with normalization, and data reduction via maxEntries.
 
 Output notes:
-- 'timeSlices' is a compact table: 'columns' names the fields (startTime_s, duration_s, gammaCps, and neutronCps when neutron data exists), 'rows' has one entry per time slice. Times are seconds since the beginning of the measurement (matching the time-chart x-axis).
+- 'timeSlices' is a compact table: 'columns' names the fields (startTime_s, duration_s, gammaCps, and neutronCps when neutron data exists), 'rows' has one entry per time slice. Times are seconds since the beginning of the measurement (matching the time-chart x-axis); a leading background sample is before zero, and its duration_s may be longer than the time shown for it.
 - 'backgroundRowIndexes' (if present) lists row indexes marked as Background samples; 'gpsByRow' (if present) gives GPS coordinates per row index.
-- When maxEntries causes sample combining: occupancy is Occupied if any combined sample is Occupied; a row is Foreground if any combined sample is Foreground; GPS is averaged.</Description>
+- When maxEntries causes sample combining: a row is Foreground if any combined sample is Foreground; GPS is averaged.</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -2889,11 +2889,11 @@ Output notes:
         },
         "energyMin": {
           "type": "number",
-          "description": "Optional: Minimum gamma energy in keV for filtering counts to a specific energy range."
+          "description": "Optional: Minimum gamma energy in keV for filtering counts to a specific energy range. Default: no lower bound."
         },
         "energyMax": {
           "type": "number",
-          "description": "Optional: Maximum gamma energy in keV for filtering counts to a specific energy range."
+          "description": "Optional: Maximum gamma energy in keV for filtering counts to a specific energy range. Default: no upper bound."
         },
         "normEnergyMin": {
           "type": "number",
@@ -2912,7 +2912,7 @@ Output notes:
   </Tool>
 
   <Tool name="set_displayed_time_ranges">
-    <Description>Set foreground, background, and/or secondary time ranges for search-mode/passthrough data. Time ranges are specified as comma-separated strings of start-end pairs (e.g., "0-1.2,5-7,8-9.1") in seconds since measurement start. Partial sample overlap rounds up to include whole samples. Returns the actual time ranges after rounding to sample boundaries. At least one of foreground, background, or secondary must be specified. Set to empty string "" to clear background or secondary.</Description>
+    <Description>Set foreground, background, and/or secondary time ranges for search-mode/passthrough data. Time ranges are specified as comma-separated strings of start-end pairs (e.g., "0-1.2,5-7,8-9.1") in seconds since measurement start. Partial sample overlap rounds up to include whole samples (an overlap of less than 1% of a sample is not counted). Returns the actual time ranges after rounding to sample boundaries. At least one of foreground, background, or secondary must be specified. Set to empty string "" to clear background or secondary.</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -3059,7 +3059,7 @@ Output notes:
         },
         "dead_layer": {
           "type": "object",
-          "description": "Optional, any shape: the inactive (dead) layer of the crystal (for a box, side is on all four side faces). With seed_from, only the side given is changed; an empty object says there is none.",
+          "description": "Optional, any shape: the inactive (dead) layer of the crystal (for a box, side is on all four side faces). With seed_from, only the parts given are changed; an empty object says there is none.",
           "properties": {
             "front": {
               "type": "string",
@@ -3068,6 +3068,10 @@ Output notes:
             "side": {
               "type": "string",
               "description": "Dead layer thickness on the side."
+            },
+            "back": {
+              "type": "string",
+              "description": "Dead layer thickness on the back face; mostly of planar detectors."
             }
           }
         },
@@ -3331,7 +3335,7 @@ Output notes:
       "properties": {
         "efficiency_terms": {
           "type": "integer",
-          "description": "Optional: the number of terms of the efficiency equation, 1 to 8; 0 for the default, two fewer than the number of points fit to, at most 7."
+          "description": "Optional: the number of terms of the efficiency equation, 1 to 8; 0 for the default, two fewer than the number of points fit to, but fewer if points share their energies (e.g., of one source at several distances), at most 7."
         },
         "energy_units": {
           "type": "string",

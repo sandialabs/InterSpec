@@ -303,11 +303,13 @@ public:
     axis(Chart::Axis::X).setPen( axisPen );
     axis(Chart::Axis::Y).setPen( axisPen );
 
-    const WColor marginColor = themeColor( &ColorTheme::spectrumChartMargins );
+    const WColor backgroundColor = themeColor( &ColorTheme::spectrumChartBackground );
+    WColor marginColor = themeColor( &ColorTheme::spectrumChartMargins );
+    if( marginColor.isDefault() )
+      marginColor = backgroundColor;
     m_chartMarginBrush = marginColor.isDefault() ? WBrush() : WBrush( marginColor );
 
     // Without a theme, Wts default white; a theme with no chart background gets none.
-    const WColor backgroundColor = themeColor( &ColorTheme::spectrumChartBackground );
     if( !backgroundColor.isDefault() )
       setBackground( WBrush(backgroundColor) );
     else
@@ -829,12 +831,16 @@ private:
       WLabel *ageLabel = cell->addNew<WLabel>( WString::tr("dad-calc-initial-age") );
       ageLabel->setMargin( 4, Wt::Side::Right );
       
-      const string ageTxt = PhysicalUnitsLocalized::printToBestTimeUnits( nucinfo.age );
+      const auto ageToTxt = []( const double age ) -> string {
+        return PhysicalUnitsLocalized::printToBestTimeUnits( age, PhysicalUnits::numDecimalsToKeepTime(age) );
+      };
+      
+      const string ageTxt = ageToTxt( nucinfo.age );
       WLineEdit *ageEdit = addNuclideInput( nuctbl->elementAt(1 + rowOffset, 1),
                                             PhysicalUnitsLocalized::timeDurationRegex(), ageTxt );
       ageLabel->setBuddy( ageEdit );
       
-      auto doAgeUpdate = [this, index, ageEdit](){
+      auto doAgeUpdate = [this, index, ageEdit, ageToTxt](){
         std::vector<DecayActivityDiv::Nuclide> &nucs = m_activityDiv->m_nuclides;
         if( index >= nucs.size() )
           return;
@@ -852,7 +858,7 @@ private:
         
         if( (age < 0.0) || IsNan(age) || IsInf(age) )
         {
-          ageEdit->setText( WString::fromUTF8( PhysicalUnitsLocalized::printToBestTimeUnits(nuc.age) ) );
+          ageEdit->setText( WString::fromUTF8( ageToTxt(nuc.age) ) );
           return;
         }
         

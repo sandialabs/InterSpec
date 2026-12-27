@@ -384,7 +384,7 @@ public:
   
   void setToNoShielding();
   
-  /** Returns true if material field is empty, or [thickness|AD] is empty or zero.
+  /** Returns true if material field is empty, or [thickness|AD] is empty or zero.  A thickness that is not understood is not zero.
    
    For cylindrical and rectangular geometries, only checks dimension is empty or zero, for the one between center and detector.
    */
@@ -521,9 +521,28 @@ public:
 
   void handleAppUrl( std::string query_str );
   
-  ShieldingSourceFitCalc::ShieldingInfo toShieldingInfo() const;
+  /** Returns what is currently entered.
+   
+   Throws exception if a thickness is blank, or not understood; unless `for_state` is true, which is for when the inputs are not
+   used to calculate something, like for saving them, which has to work also if the user has not finished entering the thickness.
+   It is then given as zero.
+   */
+  ShieldingSourceFitCalc::ShieldingInfo toShieldingInfo( const bool for_state = false ) const;
   void fromShieldingInfo( const ShieldingSourceFitCalc::ShieldingInfo &info );
   
+  /** Returns the mass-fraction of the nuclide, relative to its element (not to the entire material).
+ 
+   If the material specifies the isotopic fractions, then the nuclides fraction of all nuclides of its element is returned.
+   If the material specifies just the element of the nuclide, then the nuclides natural abundance is returned.
+   If the element is specified, but it has no naturally occurring nuclides, returns 1 over the total number of nuclides of
+   the element (this is a fairly arbitrary behavior).
+   
+   Throws exception if material does not contain the nuclide, or the element of the nuclide.
+   Also throws exception if nuclide or material are nullptr.
+   */
+  static double nuclidesMassFractionInElementOfMaterial( const SandiaDecay::Nuclide * const iso,
+                                       const std::shared_ptr<const Material> &mat );
+
 #if( INCLUDE_ANALYSIS_TEST_SUITE || PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
   boost::optional<double> truthThickness; //Spherical thickness, radial thickness (cylindrical), or rectagular width
   boost::optional<double> truthThicknessTolerance;
@@ -637,6 +656,9 @@ protected:
   /** Handles updating #m_prevState, and emitting userChangedStateSignal(). */
   void handleUserChangeForUndoRedo();
   void handleUserChangeForUndoRedoWorker( const bool emit_change );
+  
+  /** Has #handleUserChangeForUndoRedoWorker called after the current event, if this widget still exists then. */
+  void postUndoRedoWorker( const bool emit_change );
 
   /** Removes uncertainty number from a distance edit text; useful when user changes text of a WLineEdit that is also fit for, so may
    have an uncertainty value in it
@@ -670,20 +692,6 @@ protected:
   //  appropriate signals, and updates trace sources
   void modelNuclideAdded( const SandiaDecay::Nuclide *iso );
   
-  /** Returns the mass-fraction of the nuclide, of the entire material.
- 
-   If the material specifies the isotopic fractions, that value (the mass fraction relative to the element) will be returned.
-   If the material specifies just the element of the nuclide, and the nuclide is a naturally present nuclide, then
-   the function returns the elements mass fraction.
-   If the element is specified, but the nuclide is not a naturally present nuclide, returns the element mass fraction time
-   1 over the total number of nuclides in element (this is a fairly arbitrary behavior).
-   
-   Throws exception if material does not contain the nuclide, or the element of the nuclide.
-   Also throws exception if nuclide or material are nullptr.
-   */
-  static double nuclidesMassFractionInElementOfMaterial( const SandiaDecay::Nuclide * const iso,
-                                       const std::shared_ptr<const Material> &mat );
-
   static double elementsMassFractionInMaterial( const SandiaDecay::Element * const el,
                                                const std::shared_ptr<const Material> &mat );
   

@@ -183,6 +183,11 @@ namespace PhysicalUnits
   std::string printToBestTimeUnits( double time,
                                     int maxNpostDecimal = 2,
                                     double second_definition = second );
+
+  /** The number of decimals #printToBestTimeUnits needs so the same time (to one part in a million) is read back from the
+   text: two, or as many more as it takes, up to ten.  For text that may be read back in; e.g., an age put in a field. */
+  int numDecimalsToKeepTime( const double time );
+
   std::string printToBestMassUnits( const double mass,
                                     const int maxNpostDecimal = 2,
                                     const double gram_definition = gram );
@@ -226,7 +231,8 @@ namespace PhysicalUnits
                                                 double second_def = second );
 
   //stringToActivity(...): Takes a user string, and attempts to interpret
-  //  if as an activity.  Ex. '52.3 bq', '88 MCi', etc
+  //  if as an activity.  Ex. '52.3 bq', '88 MCi', '5 mega-bq', '2 PBq', etc
+  //  A lone 'c' is curie, as GADRAS writes it (ex. '10uC'), and 'PCi' is pico-curie.
   //  throws std::runtime_error on failure
   double stringToActivity( std::string str, double bq_def = becquerel );
 
@@ -238,13 +244,21 @@ namespace PhysicalUnits
   //  '41.9 m 13cm' = 4203 cm.
   //  Uncertainties may be specified inside of of paranthesis, and are ignored,
   //  e.x. '41.3 (+-19.9) cm 1.0 (+-0.1) cm' returns 42.3 cm
-  //Throws std::runtime_exception on failure.
+  //Throws std::runtime_exception on failure, including if only the start can be read, ex. "5' 10".
   double stringToDistance( std::string str, double cm_definition = cm );
 
   /** As #stringToDistance, but a leading '-' (or '+') sign is allowed and applied to the whole
    value - for positions that can be on either side of a reference, e.g. a source behind the
    detector-face plane.  Throws std::runtime_exception on failure. */
   double stringToSignedDistance( const std::string &str, double cm_definition = cm );
+
+  /** Returns the distance text of a saved state or a link, as text that #stringToSignedDistance can read.
+
+   InterSpec through version 1.0.14 used just the start of text like "5' 10" (as 5 feet), and saved the text as it was
+   entered; for such text the distance that was used is returned (e.g., "1.524 m").  Other text is returned as it is.
+   Throws std::runtime_exception if not a distance.
+   */
+  std::string savedDistanceText( const std::string &str );
 
   /** Converts a string into absorbed dose.
    
@@ -282,7 +296,7 @@ namespace PhysicalUnits
 
   /** Converts a string into an energy in keV.
     
-    Currently only accepts units of eV, keV, or MeV.
+    Currently only accepts units of eV, keV, or MeV, in any case (i.e., "mev" is MeV).
 
     Example valid input: "185 keV", "1.011MeV", "2614 keV - 511 keV".
 

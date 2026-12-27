@@ -27,6 +27,7 @@
 #include <memory>
 #include <vector>
 #include <cstdio>
+#include <string>
 
 #include <Wt/WText.h>
 #include <Wt/WLabel.h>
@@ -39,13 +40,29 @@
 #include <Wt/WDoubleValidator.h>
 #include <Wt/WContainerWidget.h>
 
+#include "SpecUtils/StringAlgo.h"
+
+#include "InterSpec/XmlUtils.hpp"
+#include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/WarningWidget.h"
 #include "InterSpec/EccUncertOptions.h"
 #include "InterSpec/DetectorEfficiency.h"
 
 using namespace Wt;
 using namespace std;
+
+
+namespace
+{
+WString corr_length_text( const double length )
+{
+  char buf[32] = { '\0' };
+  snprintf( buf, sizeof(buf), "%.6g", length );
+  return WString::fromUTF8( buf );
+}//corr_length_text(...)
+}//namespace
 
 
 EccUncertOptions::EccUncertOptions( const vector<float> &energies,
@@ -55,6 +72,7 @@ EccUncertOptions::EccUncertOptions( const vector<float> &energies,
     m_energies( energies ),
     m_baselineFrac( baselineFrac ),
     m_convergenceFrac( convergenceFrac ),
+    m_corrLength( DetectorEfficiencyUncert::sm_defaultEccCorrLength ),
     m_import( nullptr ),
     m_mode( nullptr ),
     m_corrLenLabel( nullptr ),
@@ -101,13 +119,11 @@ EccUncertOptions::EccUncertOptions( const vector<float> &energies,
     m_corrLenLabel = table->elementAt( 1, 0 )->addNew<WLabel>( WString::tr("euo-corrlen-label") );
     m_corrLen = table->elementAt( 1, 1 )->addNew<WLineEdit>();
     m_corrLen->setTextSize( 6 );
-    char buf[32] = { '\0' };
-    snprintf( buf, sizeof(buf), "%.2f", DetectorEfficiencyUncert::sm_defaultEccCorrLength );
-    m_corrLen->setText( WString::fromUTF8(buf) );
+    m_corrLen->setText( corr_length_text( m_corrLength ) );
     std::shared_ptr<WDoubleValidator> validator = std::make_shared<WDoubleValidator>( 0.0, 1.0E6 );
     validator->setMandatory( true );
     m_corrLen->setValidator( validator );
-    m_corrLen->changed().connect( this, &EccUncertOptions::handleModeChanged );
+    m_corrLen->changed().connect( this, &EccUncertOptions::handleCorrLengthChanged );
     m_corrLenLabel->setBuddy( m_corrLen );
     HelpSystem::attachToolTipOn( m_corrLen, WString::tr("euo-tt-corrlen"), true );
     HelpSystem::attachToolTipOn( m_corrLenLabel, WString::tr("euo-tt-corrlen"), true );
@@ -146,13 +162,7 @@ double EccUncertOptions::effectiveCorrLength() const
       return -1.0;
 
     case Gaussian:
-    {
-      double value = 0.0;
-      const string txt = m_corrLen->text().toUTF8();
-      if( (sscanf( txt.c_str(), "%lf", &value ) == 1) && (value > 0.0) )
-        return value;
-      return DetectorEfficiencyUncert::sm_defaultEccCorrLength;
-    }//case Gaussian
+      return m_corrLength;
 
     case FullyCorrelated:
     default:
@@ -217,6 +227,22 @@ void EccUncertOptions::handleModeChanged()
 }//handleModeChanged()
 
 
+void EccUncertOptions::handleCorrLengthChanged()
+{
+  double value = 0.0;
+  if( !XmlUtils::parse_number( SpecUtils::trim_copy( m_corrLen->text().toUTF8() ), value ) || (value < 0.0) )
+  {
+    const WString prev_value = corr_length_text( m_corrLength );
+    m_corrLen->setText( prev_value );
+    passMessage( WString::tr("euo-err-corrlen").arg( prev_value ), WarningWidget::WarningMsgHigh );
+    return;
+  }
+
+  m_corrLength = value;
+  handleModeChanged();
+}//handleCorrLengthChanged()
+
+
 void EccUncertOptions::setPoints( const vector<float> &energies,
                                   const vector<float> &correlatedFrac,
                                   const vector<float> &uncorrelatedFrac )
@@ -240,9 +266,8 @@ void EccUncertOptions::setCorrelationLength( const double corrLength )
   }else
   {
     m_mode->setCurrentIndex( Gaussian );
-    char buf[32] = { '\0' };
-    snprintf( buf, sizeof(buf), "%.2f", corrLength );
-    m_corrLen->setText( WString::fromUTF8(buf) );
+    m_corrLength = corrLength;
+    m_corrLen->setText( corr_length_text( corrLength ) );
   }
 
   updateModeWidgets();

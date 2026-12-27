@@ -70,7 +70,7 @@ Uses the 'Physical' model for the relative efficiency curve, meaning it takes in
 							<ArealDensityBias remark="Weak prior pulling this shield's fitted areal density toward 0 g/cm^2. true/false enables; optional 'value' attribute sets the weight (default 0.05 for a self-attenuating shield / 0.1 for an external shield; sigma ~ 1/weight in g/cm^2). Off by default.">true</ArealDensityBias>
 						</PhysicalModelShield>
 					</ExtAtten>
-					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (default Hoerl if absent).">Hoerl</CorrectionFcnType>
+					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (None if absent).">Hoerl</CorrectionFcnType>
 				</PhysicalModelOptions>
 			</RelEffCurveInput>
 		</RelEffCurveInputs>

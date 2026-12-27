@@ -1113,10 +1113,8 @@ RelEffPlot.prototype.layoutAndDraw = function( keepZoom ) {
 
         // With multiple rel. eff. curves, name the curve this point belongs to up-front, so the later
         //  "this curve" attribution wording (and marker coloring) is never ambiguous.
-        if( datasets.length > 1 ){
-          const curve_name = dataset.curve_name ? dataset.curve_name : ("Curve " + (datasetIndex+1));
-          txt += "<div>Curve: " + curve_name + "</div>";
-        }
+        if( datasets.length > 1 )
+          txt += "<div>Curve: " + self.curveNameHtml(datasetIndex) + "</div>";
 
         txt += "<div>Energy: " + (d.mean ? d.mean.toFixed(2) : d.energy.toFixed(2)) + " keV</div>"
           + "<div>Peak Area: " + d.counts.toFixed(1) + " &plusmn; " + d.counts_uncert.toFixed(1) + "</div>";
@@ -1208,6 +1206,15 @@ RelEffPlot.prototype.layoutAndDraw = function( keepZoom ) {
 };//RelEffPlot.prototype.layoutAndDraw
 
 
+/* The name of a curve, to use in HTML: the user, or an opened file, can put any text in it. */
+RelEffPlot.prototype.curveNameHtml = function( datasetIndex ){
+  const name = this.datasets[datasetIndex].curve_name;
+  if( !name )
+    return "Curve " + (datasetIndex + 1);
+  return name.replace( /&/g, "&amp;" ).replace( /</g, "&lt;" ).replace( />/g, "&gt;" );
+};//RelEffPlot.prototype.curveNameHtml
+
+
 /* Shows a small info icon in the lower-left of the chart whenever some data points were intentionally left
    off it (see `RelActAutoSolution::show_obs_eff_point`), which on hover/tap lists the omitted energies and
    why each was left off.  Without this the points just silently disappear, and the user has no way to check
@@ -1256,7 +1263,7 @@ RelEffPlot.prototype.updateOmittedPointsInfo = function () {
     if( datasets.length > 1 ){
       html += "<tr><td colspan=\"5\" class=\"RelEffPlotOmittedCurve\" style=\"color:"
             + self.getDatasetColor(datasetIndex) + "\">"
-            + (dataset.curve_name ? dataset.curve_name : ("Curve " + (datasetIndex+1))) + "</td></tr>";
+            + self.curveNameHtml(datasetIndex) + "</td></tr>";
     }
 
     dataset.omitted_pts.forEach( function(pt){

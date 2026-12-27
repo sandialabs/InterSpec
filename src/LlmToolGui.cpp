@@ -273,11 +273,13 @@ LlmToolGui::LlmToolGui(InterSpec *viewer)
   setShowDebugOptions( showDebugOptionsPref() );
 
   std::shared_ptr<const LlmConfig> config;
+  string config_error;
   try
   {
     config = InterSpecServer::llm_config();
   }catch( std::exception &e )
   {
+    config_error = e.what();
     cerr << "LLM config reading in failed: " << e.what() << endl;
   }
 
@@ -293,7 +295,7 @@ LlmToolGui::LlmToolGui(InterSpec *viewer)
   if( configured )
     buildConfiguredUi( config );
   else
-    buildUnconfiguredUi();
+    buildUnconfiguredUi( config_error );
 }
 
 LlmToolGui::~LlmToolGui()
@@ -394,14 +396,16 @@ void LlmToolGui::buildConfiguredUi( const std::shared_ptr<const LlmConfig> &conf
 }
 
 
-void LlmToolGui::buildUnconfiguredUi()
+void LlmToolGui::buildUnconfiguredUi( const std::string &config_error )
 {
   m_root->addStyleClass( "LlmToolGui" );
 
   WContainerWidget *panel = m_root->addNew<WContainerWidget>();
   panel->addStyleClass( "LlmNotConfigured" );
 
-  WText *msg = panel->addNew<WText>( WString::tr("lcw-not-configured") );
+  WText *msg = panel->addNew<WText>( config_error.empty()
+                                     ? WString::tr("lcw-not-configured")
+                                     : WString::tr("lcw-config-invalid").arg( Wt::Utils::htmlEncode(config_error) ) );
   msg->addStyleClass( "LlmNotConfiguredMsg" );
 
   WPushButton *btn = panel->addNew<WPushButton>( WString::tr("lcw-configure-btn") );
@@ -2355,6 +2359,8 @@ nlohmann::json LlmToolGui::buildMcpPromptResult() const
       if( finalResp )
       {
         result["response"] = finalResp->content();
+        if( finalResp->cutOff() )
+          result["note"] = LlmInteractionFinalResponse::sm_cut_off_note;
         break;
       }
     }
@@ -2423,6 +2429,8 @@ nlohmann::json LlmToolGui::buildMcpAgentResult( const shared_ptr<LlmInteraction>
       if( finalResp )
       {
         result["response"] = finalResp->content();
+        if( finalResp->cutOff() )
+          result["note"] = LlmInteractionFinalResponse::sm_cut_off_note;
         break;
       }
     }

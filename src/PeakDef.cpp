@@ -53,6 +53,7 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFit.h"
 #include "InterSpec/PeakDists.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WarningWidget.h"
@@ -1754,6 +1755,23 @@ bool PeakDef::skew_parameter_range( const SkewType skew_type, const CoefficientT
 }//void skew_parameter_range(...)
 
 
+bool PeakDef::is_valid_skew_value( const SkewType skew_type, const CoefficientType coef, const double value )
+{
+  double lower = 0.0, upper = 0.0, starting = 0.0, step = 0.0;
+  if( !skew_parameter_range( skew_type, coef, lower, upper, starting, step ) )
+    return false;
+  
+  // An x-ray that was given a Lorentzian width has the tail of the other peaks: none, or that of a Bortel skew
+  if( (skew_type == SkewType::VoigtPlusBortel) && (coef == CoefficientType::SkewPar2) )
+    skew_parameter_range( SkewType::Bortel, CoefficientType::SkewPar0, lower, upper, starting, step );
+  
+  // Fits stop at the limits, and files hold rounded values.  A skew that depends on energy is a line between the ends
+  //  of the spectrum, so can be a little outside of the limits for a ROI that goes past an end.
+  const double tolerance = (is_energy_dependent( skew_type, coef ) ? 0.01 : 1.0E-5) * (upper - lower);
+  return (value >= (lower - tolerance)) && (value <= (upper + tolerance));
+}//bool is_valid_skew_value(...)
+
+
 bool PeakDef::skew_no_skew_value( const SkewType skew_type, const CoefficientType coef,
                                   double &no_skew_value )
 {
@@ -2635,6 +2653,13 @@ void PeakContinuum::fromXml( const rapidxml::xml_node<char> *cont_node, int &con
     m_referenceEnergy = 0.0;
   }//if( have <ReferenceEnergy> ) / else
   
+  if( !std::isfinite(m_lowerEnergy) || !std::isfinite(m_upperEnergy) || !std::isfinite(m_referenceEnergy) )
+    throw runtime_error( "Continuum has an energy that is not a finite number" );
+  
+  // `setRange(...)` never leaves them reversed, so the file is damaged
+  if( m_lowerEnergy > m_upperEnergy )
+    throw runtime_error( "Continuum has a lower energy that is above its upper energy" );
+  
   if( m_type != NoOffset && m_type != External )
   {
     xml_node<char> *coeffs_node = cont_node->first_node("Coefficients",12);
@@ -2649,7 +2674,11 @@ void PeakContinuum::fromXml( const rapidxml::xml_node<char> *cont_node, int &con
     SpecUtils::split_to_floats( node->value(), node->value_size(), contents );
     m_values.resize( contents.size() );
     for( size_t i = 0; i < contents.size(); ++i )
+    {
+      if( !std::isfinite(contents[i]) )
+        throw runtime_error( "Continuum has a coefficient that is not a finite number" );
       m_values[i] = contents[i]; 
+    }
     
     
     node = coeffs_node->first_node( "Uncertainties", 13 );
@@ -2703,6 +2732,9 @@ void PeakContinuum::fromXml( const rapidxml::xml_node<char> *cont_node, int &con
     m_externalContinuum = meas;
       
     meas->set_info_from_2006_N42_spectrum_node( node );
+    
+    if( !std::isfinite( meas->gamma_count_sum() ) )
+      throw runtime_error( "Continuum has a spectrum with a value that is not a finite number" );
   }//if( node )
 
   // Serialization versions 2 and earlier stored BiLinearStepCDF under a different convention; the
@@ -3319,6 +3351,12 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
     if( (nread != 1) && (nread != 2) )
       throw runtime_error( "unable to read value or uncert for " + string(label) );
     
+    // The chi2 may not be finite, if it wasnt evaluated
+    if( ((t != Chi2DOF) && !std::isfinite(dblval))
+       || ((t == Sigma) && (m_type == GaussianDefined) && (dblval <= 0.0f))
+       || ((t >= SkewPar0) && (t <= SkewPar5) && !is_valid_skew_value( m_skewType, t, dblval )) )
+      throw runtime_error( "Invalid peak " + string(label) + " value, " + std::to_string(dblval) );
+    
     m_coefficients[t] = dblval;
     m_uncertainties[t] = dbluncrt;
     
@@ -3347,17 +3385,11 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
 
   
   xml_node<char> *line_color_node = peak_node->first_node("LineColor",9);
-  if( line_color_node && (line_color_node->value_size() >= 7) )
+  if( line_color_node && line_color_node->value_size() )
   {
     //Added 20181027 without incrementing XML version since we're making it optional
     const string color = string( line_color_node->value(), line_color_node->value_size() );
-    try
-    {
-      m_lineColor = Wt::WColor(color);
-    }catch(...)
-    {
-      m_lineColor = Wt::WColor();
-    }
+    m_lineColor = ColorTheme::colorFromText( color );  //the file may be someone elses: no CSS/JS injection
   }else
   {
     m_lineColor = Wt::WColor();
@@ -3427,6 +3459,9 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
     
         if( !m_parentNuclide )
           throw runtime_error( "Invalid nuclide name " + string(name_node->value()) );
+        
+        if( !parent )
+          throw runtime_error( "Invalid decay parent '" + string(p_node->value()) + "'" );
     
         float decay_gamma_energy;
         if( sscanf( e_node->value(), "%g", &decay_gamma_energy ) != 1 )
@@ -3613,14 +3648,7 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
     }//if( sum_node )
   }catch( std::exception &e )
   {
-    m_radparticleIndex = -1;
-    m_transition = NULL;
-    m_sourceGammaType = NormalGamma;
-    m_parentNuclide = NULL;
-    m_sumEnergies = { 0.0f, 0.0f };
-    m_sumNuclide = nullptr;
-    m_sumElement = nullptr;
-    m_sumReaction = nullptr;
+    clearSources();
     
     stringstream msg;
     msg << "Failed to assign peak at " << mean() << " keV to nuclide/xray/reaction: " << e.what();
@@ -3978,7 +4006,7 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
     {
       // A hint to the JS about the range to draw skewed peaks over
       const optional<pair<double,double>> vis_limits = p.visRange();
-      if( vis_limits )
+      if( vis_limits && std::isfinite(vis_limits->first) && std::isfinite(vis_limits->second) )
         answer << q << "visRange" << q << ":[" << vis_limits->first << "," << vis_limits->second << "],";
     }//if( a skewed peak )
     
@@ -4178,7 +4206,21 @@ string PeakDef::peak_json(const vector<std::shared_ptr<const PeakDef> > &inpeaks
 
   string json = "[";
   for (const ContinuumToPeakMap_t::value_type &vt : continuumToPeaks)
-    json += ((json.size()>2) ? "," : "") + gaus_peaks_to_json(vt.second,foreground,defaultPeakColor,override_alpha);
+  {
+    // Leave out a ROI that can not be drawn, so it does not keep the others, or the spectrum, from being drawn
+    try
+    {
+      const string roi_json = gaus_peaks_to_json(vt.second,foreground,defaultPeakColor,override_alpha);
+      json += ((json.size()>2) ? "," : "") + roi_json;
+    }catch( std::exception &e )
+    {
+      const string msg = "Not drawing ROI at " + std::to_string(vt.second.front()->mean()) + " keV: " + e.what();
+      cerr << msg << endl;
+#if( PERFORM_DEVELOPER_CHECKS )
+      log_developer_error( __func__, msg.c_str() );
+#endif
+    }//try / catch
+  }//for( loop over ROIs )
 
   json += "]";
   
@@ -4279,6 +4321,58 @@ double PeakDef::areaFromData( std::shared_ptr<const Measurement> data ) const
   
   return sumval;
 }//double areaFromData( std::shared_ptr<const Measurement> data ) const;
+
+
+double PeakDef::netAreaFromData( const std::shared_ptr<const Measurement> &data, double *data_counts ) const
+{
+  if( data_counts )
+    *data_counts = 0.0;
+  
+  const shared_ptr<const SpecUtils::EnergyCalibration> cal = data ? data->energy_calibration() : nullptr;
+  if( !cal || !cal->valid() || !m_continuum->energyRangeDefined() )
+    return 0.0;
+  
+  const double lower = std::max( m_continuum->lowerEnergy(), static_cast<double>(data->gamma_energy_min()) );
+  const double upper = std::min( m_continuum->upperEnergy(), static_cast<double>(data->gamma_energy_max()) );
+  if( !(lower < upper) )
+    return 0.0;
+  
+  // A CDF-step continuum is defined by the Gaussian peaks of the ROI; only its polynomial part is used here
+  double continuum_counts = 0.0;
+  if( PeakContinuum::is_step_continuum( m_continuum->type() ) )
+  {
+    // How much of the step there is, is defined for each channel
+    const size_t last_channel = data->find_gamma_channel( upper );
+    for( size_t i = data->find_gamma_channel( lower ); i <= last_channel; ++i )
+    {
+      const double x0 = std::max( lower, static_cast<double>(data->gamma_channel_lower(i)) );
+      const double x1 = std::min( upper, static_cast<double>(data->gamma_channel_upper(i)) );
+      if( x0 < x1 )
+        continuum_counts += m_continuum->offset_integral( x0, x1, data, nullptr, 0 );
+    }
+  }else
+  {
+    continuum_counts = m_continuum->offset_integral( lower, upper, data, nullptr, 0 );
+  }//if( a step continuum ) / else
+  
+  const double counts = data->gamma_integral( lower, upper );
+  if( data_counts )
+    *data_counts = counts;
+  
+  return counts - continuum_counts;
+}//double netAreaFromData(...) const
+
+
+void PeakDef::setAreaFromData( const std::shared_ptr<const Measurement> &data )
+{
+  if( m_type != DefintionType::DataDefined )
+    return;
+  
+  double data_counts = 0.0;
+  const double area = netAreaFromData( data, &data_counts );
+  setPeakArea( std::max( area, 0.0 ) );
+  setPeakAreaUncert( std::sqrt( std::max( data_counts, 0.0 ) ) );
+}//void setAreaFromData( data )
 
 bool PeakDef::lessThanByMean( const PeakDef &lhs, const PeakDef &rhs )
 {
@@ -5823,7 +5917,8 @@ bool PeakDef::continuum_channel_counts( const std::vector<std::shared_ptr<const 
                                         : (is_external ? continuum->externalContinuum() : nullptr);
   const shared_ptr<const vector<float>> channel_energies = hist ? hist->channel_energies() : nullptr;
   const size_t nchannel = hist ? hist->num_gamma_channels() : size_t(0);
-  if( !nchannel || !channel_energies || (channel_energies->size() < nchannel) )
+  if( !nchannel || !channel_energies || (channel_energies->size() < nchannel)
+     || !(continuum->lowerEnergy() <= continuum->upperEnergy()) )
     return false;
 
   // The ROI's channels, plus two more on each side
@@ -6493,6 +6588,7 @@ void PeakContinuum::calc_linear_continuum_eqn( const std::shared_ptr<const SpecU
   m_upperEnergy = roi_end;
   m_type = PeakContinuum::Linear;
   m_values.resize( 2 );
+  m_uncertainties.assign( 2, 0.0 );
   m_fitForValue.resize( 2, true );
   
   const shared_ptr<const SpecUtils::EnergyCalibration> cal = data->energy_calibration();
@@ -6500,8 +6596,8 @@ void PeakContinuum::calc_linear_continuum_eqn( const std::shared_ptr<const SpecU
   
   // We'll try to make the side channels be completely independent from the channels in the ROI, but
   //  we'll let there be up 10% of a channel overlap.
-  double lower_cont_bound = cal->channel_for_energy( roi_start );
-  double upper_cont_bound = cal->channel_for_energy( roi_end );
+  double lower_cont_bound = std::max( 0.0, PeakFitUtils::channel_for_energy_in_spectrum( *cal, roi_start ) );
+  double upper_cont_bound = PeakFitUtils::channel_for_energy_in_spectrum( *cal, roi_end );
   
   double frac_part = lower_cont_bound - std::floor(lower_cont_bound);
   if( frac_part > 0.9 )

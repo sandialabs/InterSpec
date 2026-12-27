@@ -217,6 +217,7 @@
   <message id="msd-err-shield-thick">Shielding: enter a valid thickness, e.g. 1 mm.</message>
   <message id="msd-err-shield-an">Shielding: enter an atomic number from 1 to 100.</message>
   <message id="msd-err-shield-ad">Shielding: enter a valid areal density, in g/cm2.</message>
+  <message id="msd-warn-unread-text">The spectrum&apos;s title or remarks have &quot;{1}&quot; for this source, which could not be read; please check the values above.</message>
 
   <message id="md-geom-mode-diameter">Diameter only</message>
   <message id="md-geom-mode-geometry">Detector geometry</message>

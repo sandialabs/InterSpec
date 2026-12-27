@@ -241,6 +241,20 @@ namespace
   };//class SaveOnBlurItemDelegate
   
   
+  /** Opens the file for reading.  On Windows, the path of a file opened from disk is UTF-8, but Wt names
+   the temporary file of an upload using the system code page.
+   */
+  ifstream open_to_read( const std::string &path )
+  {
+#ifdef _WIN32
+    ifstream strm( SpecUtils::convert_from_utf8_to_utf16(path).c_str(), ios::in | ios::binary );
+    if( strm.is_open() )
+      return strm;
+#endif
+    return ifstream( path.c_str(), ios::in | ios::binary );
+  }//open_to_read(...)
+  
+  
   /** Text as a single-line input gives it back (browsers drop line breaks from `<input>` values),
    without leading/trailing whitespace; comparing names/titles this way keeps opening and leaving an
    editor, without changing anything, from editing the file.
@@ -276,8 +290,65 @@ namespace
     const size_t aggregate_limit = (member_limit > (std::numeric_limits<size_t>::max() / 2u))
                                    ? std::numeric_limits<size_t>::max()
                                    : (2u * member_limit);
-    return { {member_limit, 100u}, aggregate_limit };
+
+    // The size limits are what bound extraction.  Spectra with few counts can compress hundreds of times, so only
+    //  refuse a ratio deflate can not reach (i.e., a forged header).
+    const size_t max_deflate_ratio = 1032u;
+    return { {member_limit, max_deflate_ratio}, aggregate_limit };
   }
+
+
+  /** Reads the text of the next calibration of a CALp file, through its "#END" line; files for multiple detectors have one
+   calibration after the other.
+
+   @param cal_text [out] The lines of the calibration.
+   @param det_name [out] The name of the detector the calibration is for; empty if the file doesnt give it.
+   @param num_energies [out] How many exact channel energies the calibration says it has; zero if it doesnt use them.
+   @returns false if there are no more calibrations; blank lines, comments, and notes may come between, or after, them.
+   */
+  bool next_CALp_calibration( std::istream &input, std::string &cal_text, std::string &det_name, size_t &num_energies )
+  {
+    // The labels, that are followed by a number, that SpecUtils::energy_cal_from_CALp_file(...) knows about.
+    const char * const labels[] = { "Offset", "Gain", "2nd Order", "3rd Order", "4th Order", "5th Order", "FRF ",
+                                    "Deviation Pairs", "Exact Energies" };
+    cal_text.clear();
+    det_name.clear();
+    num_energies = 0;
+
+    string line;
+    bool has_label = false;
+    while( SpecUtils::safe_get_line( input, line, 2*1024 ) )
+    {
+      SpecUtils::trim( line );
+      const size_t colon_pos = line.find( ':' );
+      const string value = (colon_pos == string::npos) ? string() : line.substr( colon_pos + 1 );
+      const bool is_label = std::any_of( std::begin(labels), std::end(labels), [&line]( const char * const label ){
+        return SpecUtils::starts_with( line, label );
+      } );
+
+      // A labeled number starts a calibration too, so one with a mistyped first line isnt skipped.
+      float number = 0.0f;
+      const bool has_number = (is_label && SpecUtils::parse_float( value.c_str(), value.size(), number ));
+      if( cal_text.empty() && !has_number && !SpecUtils::icontains( line, "CALp File" ) )
+        continue;
+
+      cal_text += line + "\n";
+      has_label |= is_label;
+
+      if( SpecUtils::istarts_with( line, "#END" ) )
+        return true;
+
+      int count = 0;
+      if( SpecUtils::starts_with( line, "Detector Name" ) && (colon_pos != string::npos) )
+        det_name = SpecUtils::trim_copy( value );
+      else if( SpecUtils::starts_with( line, "Exact Energies" )
+              && SpecUtils::parse_int( value.c_str(), value.size(), count ) && (count > 0) )
+        num_energies += static_cast<size_t>( count );
+    }//while( more lines )
+
+    // Without any of the labels, it was only a note that mentions a CALp file.
+    return has_label;
+  }//next_CALp_calibration(...)
 
 #if( USE_DB_TO_STORE_SPECTRA )
   class PreviousDbEntry : public WContainerWidget
@@ -645,10 +716,19 @@ protected:
       rapidxml::xml_document<char> doc;
       doc.parse<rapidxml::parse_default>( input_file.data() );
       
+      vector<string> prev_urls;
       XML_FOREACH_CHILD( url_node, &doc, "Url" )
       {
-        addUrl( SpecUtils::xml_value_str(url_node) );
+        prev_urls.push_back( SpecUtils::xml_value_str(url_node) );
       }
+      
+      // Previous versions left the file behind after having received, and opened, the whole spectrum.
+      if( !prev_urls.empty()
+         && (prev_urls.size() >= SpecUtils::get_spectrum_url_info(prev_urls.front()).m_number_urls) )
+        throw runtime_error( "Spectrum was already opened" );
+      
+      for( const string &url : prev_urls )
+        addUrl( url );
     }catch( std::exception & )
     {
       removePrevUrlsFile();
@@ -772,6 +852,7 @@ public:
         
         m_interspec->userOpenFile( specmeas, display_name );
         accept();
+        return;
       }//if( m_urls.size() == info.m_number_urls )
       
       
@@ -1580,21 +1661,21 @@ protected:
     auto fileUploadOwned = std::make_unique<WFileUpload>();
     WFileUpload *m_fileUpload = fileUploadOwned.get();
     m_fileUpload->changed().connect( m_fileUpload, &Wt::WFileUpload::upload );
-    m_fileUpload->uploaded().connect( this, [this, m_fileUpload](){ m_manager->dataUploaded2( m_fileUpload, SpectrumType::Foreground ); } );
+    m_fileUpload->uploaded().connect( this, [this, m_fileUpload](){ m_manager->finishQuickUpload( m_fileUpload, SpectrumType::Foreground ); } );
     m_fileUpload->fileTooLarge().connect( this, []( const ::int64_t size_tried ){ SpecMeasManager::fileTooLarge( size_tried ); } );
 
     auto uploadText2 = std::make_unique<WLabel>( WString::tr("background-label") );
     auto fileUpload2Owned = std::make_unique<WFileUpload>();
     WFileUpload *m_fileUpload2 = fileUpload2Owned.get();
     m_fileUpload2->changed().connect( m_fileUpload2, &Wt::WFileUpload::upload );
-    m_fileUpload2->uploaded().connect( this, [this, m_fileUpload2](){ m_manager->dataUploaded2( m_fileUpload2, SpectrumType::Background ); } );
+    m_fileUpload2->uploaded().connect( this, [this, m_fileUpload2](){ m_manager->finishQuickUpload( m_fileUpload2, SpectrumType::Background ); } );
     m_fileUpload2->fileTooLarge().connect( this, []( const ::int64_t size_tried ){ SpecMeasManager::fileTooLarge( size_tried ); } );
 
     auto uploadText3 = std::make_unique<WLabel>( WString::tr("secondary-label") );
     auto fileUpload3Owned = std::make_unique<WFileUpload>();
     WFileUpload *m_fileUpload3 = fileUpload3Owned.get();
     m_fileUpload3->changed().connect( m_fileUpload3, &Wt::WFileUpload::upload );
-    m_fileUpload3->uploaded().connect( this, [this, m_fileUpload3](){ m_manager->dataUploaded2( m_fileUpload3, SpectrumType::SecondForeground ); } );
+    m_fileUpload3->uploaded().connect( this, [this, m_fileUpload3](){ m_manager->finishQuickUpload( m_fileUpload3, SpectrumType::SecondForeground ); } );
     m_fileUpload3->fileTooLarge().connect( this, []( const ::int64_t size_tried ){ SpecMeasManager::fileTooLarge( size_tried ); } );
 
     layout->addWidget( std::move(uploadText), 0, 0 );
@@ -1897,6 +1978,9 @@ SpecMeasManager::~SpecMeasManager()
       header->m_aboutToBeDeletedConnection.disconnect();
   }//for( loop over files )
 
+  for( const string &filename : m_uploadedZipFiles )
+    SpecUtils::remove_file( filename );
+
   // These WResources are solely owned by this manager (no widget parent); the unique_ptr members free
   //  them (and any temp files they hold) when the manager is destroyed.
 } // SpecMeasManager::~SpecMeasManager()
@@ -1968,7 +2052,8 @@ void SpecMeasManager::extractAndOpenFromZip( const std::string &spoolName,
     
     const SpecUtils::SpectrumType type = SpecUtils::SpectrumType( group->checkedId() );
     
-    const string fileInZip = Wt::asString(index.data()).toUTF8();
+    // The user may have double-clicked the size column
+    const string fileInZip = Wt::asString( index.model()->index(index.row(), 0).data() ).toUTF8();
     
     const string tmppath = SpecUtils::temp_dir();
     string tmpfile = SpecUtils::temp_file_name( "", tmppath );
@@ -1978,7 +2063,7 @@ void SpecMeasManager::extractAndOpenFromZip( const std::string &spoolName,
         SpecUtils::remove_file( tmpfile );
     } BOOST_SCOPE_EXIT_END
     
-    ifstream zipfilestrm( spoolName.c_str(), ios::in | ios::binary );
+    ifstream zipfilestrm = open_to_read( spoolName );
     
     ZipArchive::FilenameToZipHeaderMap headers
                                     = ZipArchive::open_zip_file( zipfilestrm );
@@ -2008,6 +2093,13 @@ void SpecMeasManager::extractAndOpenFromZip( const std::string &spoolName,
 }//SpecMeasManager::extractAndOpenFromZip(...)
 
 
+bool SpecMeasManager::isZipFile( const std::string &path )
+{
+  ifstream test = open_to_read( path );
+  return (test.get()==0x50 && test.get()==0x4B && test.get()==0x03 && test.get()==0x04);
+}//bool isZipFile( const std::string &path )
+
+
 bool SpecMeasManager::handleZippedFile( const std::string &name,
                                         const std::string &spoolName,
                                         const SpecUtils::SpectrumType spectrum_type )
@@ -2033,17 +2125,30 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
     app->useStyleSheet("InterSpec_resources/SpecMeasManager.css");
 
 
-    ifstream zipfilestrm( spoolName.c_str(), ios::in | ios::binary );
+    ifstream zipfilestrm = open_to_read( spoolName );
     
     ZipArchive::FilenameToZipHeaderMap headers = ZipArchive::open_zip_file( zipfilestrm );
     const ZipSecurityLimits limits = zip_security_limits();
-    ZipArchive::validate_archive_for_extraction( headers, limits.member, limits.aggregate );
+    try
+    {
+      ZipArchive::validate_archive_for_extraction( headers, limits.member, limits.aggregate );
+    }catch( std::exception &e )
+    {
+      passMessage( WString::tr("smm-err-zip-limits").arg( e.what() )
+                     .arg( static_cast<int>(limits.member.max_uncompressed_bytes / (1024*1024)) )
+                     .arg( static_cast<int>(limits.aggregate / (1024*1024)) ), WarningWidget::WarningMsgHigh );
+      return true;
+    }
     
     
     vector<string> filenames;
     vector<uint32_t> uncompresssize;
     for( const ZipArchive::FilenameToZipHeaderMap::value_type &t : headers )
     {
+      // Folders cant be opened, and "__MACOSX/" only has information macOS keeps about the other files.
+      if( t.first.empty() || t.second->is_directory()
+         || SpecUtils::iends_with( t.first, ".zip" ) || SpecUtils::starts_with( t.first, "__MACOSX/" ) )
+        continue;
       filenames.push_back( t.first );
       uncompresssize.push_back( t.second->uncompressed_size );
     }
@@ -2128,11 +2233,6 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
       const string &n = filenames[i];
       maxnumchars = std::max( maxnumchars, n.size() );
       
-      if( n.size() >= 4
-          && SpecUtils::iequals_ascii(n.substr(n.size()-4), ".zip" ) )
-        continue;
-      if( n.size() < 1 )
-        continue;
       //selection->addItem( n );
       
       {
@@ -2334,6 +2434,26 @@ SpecMeasManager::classifyNonSpecFileHeader( const uint8_t *header,
     return (headerLen >= magic_len) && (0 == memcmp(header, magic, magic_len));
   };
 
+  // Whether the first element of an XML file starts with `tag`; a byte-order mark, the XML declaration, and comments may
+  //  come before it.
+  auto first_element_is = [header, headerLen]( const std::string &tag ) -> bool {
+    const string text( (const char *)header, headerLen );
+    size_t pos = SpecUtils::starts_with( text, "\xEF\xBB\xBF" ) ? 3 : 0;
+    while( (pos = text.find_first_not_of( " \t\r\n", pos )) != string::npos )
+    {
+      const bool is_comment = (text.compare( pos, 4, "<!--" ) == 0);
+      if( !is_comment && (text.compare( pos, 2, "<?" ) != 0) )
+        return (text.compare( pos, tag.size(), tag ) == 0);
+
+      const string end_str = is_comment ? "-->" : "?>";
+      pos = text.find( end_str, pos );
+      if( pos == string::npos )
+        return false;
+      pos += end_str.size();
+    }
+    return false;
+  };
+
   // --- ICD2 check: an XML file containing N42-derivative-of-ICD2 markers. ---
   //  Treated as unambiguous: ICD2 files contain '<' early on and would otherwise be
   //  misclassified as a DRF/ShieldingSource XML.  Return immediately with one candidate.
@@ -2355,7 +2475,7 @@ SpecMeasManager::classifyNonSpecFileHeader( const uint8_t *header,
   const uint8_t zip_mn[]    = { 0x50, 0x4B, 0x03, 0x04 };
   const uint8_t rar4_mn[]   = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00 };
   const uint8_t rar5_mn[]   = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00 };
-  const uint8_t tar_mn[]    = { 0x75, 0x73, 0x74, 0x61, 0x72 };
+  const uint8_t tar_mn[]    = { 0x75, 0x73, 0x74, 0x61, 0x72 };  // "ustar", at offset 257
   const uint8_t zip7_mn[]   = { 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C };
   const uint8_t gz_mn[]     = { 0x1F, 0x8B };
 
@@ -2383,9 +2503,12 @@ SpecMeasManager::classifyNonSpecFileHeader( const uint8_t *header,
     return result;
   }
 
+  const bool is_tar = (headerLen >= 257 + sizeof(tar_mn))
+                       && (0 == memcmp( tar_mn, header + 257, sizeof(tar_mn) ));
+
   if( starts_with_bytes( rar4_mn, sizeof(rar4_mn) )
      || starts_with_bytes( rar5_mn, sizeof(rar5_mn) )
-     || starts_with_bytes( tar_mn,  sizeof(tar_mn) )
+     || is_tar
      || starts_with_bytes( zip7_mn, sizeof(zip7_mn) )
      || starts_with_bytes( gz_mn,   sizeof(gz_mn) ) )
   {
@@ -2447,21 +2570,15 @@ SpecMeasManager::classifyNonSpecFileHeader( const uint8_t *header,
   }
 
   // --- Standalone PeakFitDetPrefs XML ---
-  {
-    const int pfp_pos = position_in_header( "<PeakFitDetPrefs" );
-    if( (pfp_pos >= 0) && (pfp_pos <= 20) && (fileSize < 10*1024) )
-      result.candidates.push_back( NonSpecFileKind::PeakFitDetPrefsXml );
-  }
+  if( first_element_is( "<PeakFitDetPrefs" ) && (fileSize < 10*1024) )
+    result.candidates.push_back( NonSpecFileKind::PeakFitDetPrefsXml );
 
   // --- Single DRF: InterSpec rel-eff CSV or <DetectorPeakResponse> XML ---
   if( header_contains( "# Detector Response Function" ) )
     result.candidates.push_back( NonSpecFileKind::DrfRelEffCsv );
 
-  {
-    const int xml_drf_pos = position_in_header( "<DetectorPeakResponse" );
-    if( (xml_drf_pos >= 0) && (xml_drf_pos <= 20) )
-      result.candidates.push_back( NonSpecFileKind::DrfXml );
-  }
+  if( first_element_is( "<DetectorPeakResponse" ) )
+    result.candidates.push_back( NonSpecFileKind::DrfXml );
 
   // --- Multi-DRF / GammaQuant DRF CSV ---
   if( header_contains( "Relative Eff" ) )
@@ -2559,12 +2676,8 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
   const size_t filesize = infile.tellg();
   infile.seekg( 0 );
 
-  if( filesize <= 128 )
+  if( filesize == 0 )
   {
-    // Too short for anything else, but a hand-written batch-decay list can be ("Cs137, 1 uCi").
-    if( tryOpenBatchDecayCsv( infile, filesize ) )
-      return true;
-
     passMessage( WString::tr("smm-empty-file"), 2 );
     return true;
   }
@@ -2579,8 +2692,21 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
   }
   infile.seekg( 0 );
 
-  const NonSpecFileClassification cls
-                = classifyNonSpecFileHeader( header, headerLen, filesize );
+  NonSpecFileClassification cls = classifyNonSpecFileHeader( header, headerLen, filesize );
+
+  // A DETECTOR.txt can start with more comment lines than the header holds
+  if( cls.candidates.empty()
+     && DetEffG2kPar::startsWithDetectorTxtComment( string( (const char *)header, headerLen ) ) )
+  {
+    try
+    {
+      if( DetEffG2kPar::isCandidateDetectorTxt( *DrfImport::readFile( fileLocation ) ) )
+        cls.candidates.push_back( NonSpecFileKind::DrfImportFile );
+    }catch( std::exception & )
+    {
+      // Too large to be one
+    }
+  }//if( a file not recognized starts with a comment )
 
   const shared_ptr<const SpecUtils::Measurement> currdata
                 = m_viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
@@ -2590,6 +2716,8 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
   // we reset the stream and try the next.  This preserves the pre-refactor fall-through
   // behavior — most real files match only one kind, but ambiguous content-pattern matches
   // (e.g., file that looks like both an XML DRF and an XML PeakFitDetPrefs) cleanly cascade.
+  string drf_error;
+  const char *no_foreground_msg = nullptr;
   for( const NonSpecFileKind kind : cls.candidates )
   {
     // Reset stream before each attempt.  Handlers leave it in arbitrary state.
@@ -2597,6 +2725,7 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
     infile.seekg( 0 );
 
     bool handled = false;
+    string error;  //only for files that look like a detector efficiency
     switch( kind )
     {
       case NonSpecFileKind::Icd2:
@@ -2628,6 +2757,8 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
       case NonSpecFileKind::PeakCsvGadras:
         if( currdata )
           handled = tryFitPeaksFromCsv( kind, infile, displayName, filesize, type );
+        else
+          no_foreground_msg = "smm-peak-csv-no-fore";
         break;
 
       case NonSpecFileKind::PeakFitDetPrefsXml:
@@ -2636,15 +2767,15 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
 
       case NonSpecFileKind::DrfRelEffCsv:
       case NonSpecFileKind::DrfXml:
-        handled = tryLoadSingleDrf( kind, fileLocation, infile );
+        handled = tryLoadSingleDrf( kind, fileLocation, infile, error );
         break;
 
       case NonSpecFileKind::DrfMultipleCsv:
-        handled = handleMultipleDrfCsv( infile, displayName, fileLocation );
+        handled = handleMultipleDrfCsv( infile, displayName, fileLocation, error );
         break;
 
       case NonSpecFileKind::DrfGammaQuantCsv:
-        handled = handleGammaQuantDrfCsv( infile, displayName, fileLocation );
+        handled = handleGammaQuantDrfCsv( infile, displayName, fileLocation, error );
         break;
 
       case NonSpecFileKind::CalpFile:
@@ -2652,6 +2783,9 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
         {
           handled = runWithNonSpecDialog( displayName, filesize, infile, type, /*undoRedo=*/false,
             [this, &infile]( SimpleDialog *d ){ return handleCALpFile( infile, d, false ); } );
+        }else
+        {
+          no_foreground_msg = "smm-CALp-no-fore";
         }
         break;
 
@@ -2661,6 +2795,9 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
         {
           handled = runWithNonSpecDialog( displayName, filesize, infile, type, /*undoRedo=*/false,
             [this, &infile]( SimpleDialog *d ){ return handleRelActAutoXmlFile( infile, d ); } );
+        }else
+        {
+          no_foreground_msg = "smm-rel-act-no-fore";
         }
         break;
 #else
@@ -2679,7 +2816,7 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
           break;
         }
 
-        handled = openDrfImportDialog( displayName, data, infile, type );
+        handled = openDrfImportDialog( displayName, data, infile, type, error );
         break;
       }//case NonSpecFileKind::DrfImportFile:
 
@@ -2713,11 +2850,12 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
         {
           LlmConfig::loadApiAndMcpConfigs( fileLocation );
           m_viewer->openLlmConfigForImport( fileLocation );
-        }catch( std::exception & )
+        }catch( std::exception &e )
         {
           SimpleDialog *errdialog = SimpleDialog::make<SimpleDialog>(
                                               WString::tr("smm-llm-config-invalid-title") );
-          errdialog->contents()->addNew<WText>( WString::tr("smm-llm-config-invalid-msg") );
+          errdialog->contents()->addNew<WText>( WString::tr("smm-llm-config-invalid-msg")
+                                                  .arg( Wt::Utils::htmlEncode( string(e.what()) ) ) );
           errdialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
         }//try / catch
         handled = true;
@@ -2733,7 +2871,32 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
 
     if( handled )
       return true;
+
+    if( drf_error.empty() )
+      drf_error = error;
   }//for( each candidate )
+
+  // Nothing could use the file, but it may only be because there is no foreground.
+  if( no_foreground_msg )
+  {
+    showNonSpecInfoDialog( WString::tr(no_foreground_msg), displayName, filesize, infile, type );
+    return true;
+  }
+
+  // Nothing could use the file, but if it looks like a detector efficiency, we can say what is wrong with it.
+  if( !drf_error.empty() )
+  {
+    displayInvalidFileMsg( displayName, drf_error, true );
+    return true;
+  }
+
+  // Hand-written files can be short (e.g., "Cs137, 1 uCi"), but if it doesnt look like anything we know, there is likely
+  //  nothing of use in it.
+  if( (filesize <= 128) && cls.candidates.empty() )
+  {
+    passMessage( WString::tr("smm-empty-file"), 2 );
+    return true;
+  }
 
   return false;
 }//bool handleNonSpectrumFile(...)
@@ -3129,13 +3292,17 @@ bool SpecMeasManager::tryLoadPeakFitDetPrefsXml( std::ifstream &infile )
 
 bool SpecMeasManager::tryLoadSingleDrf( const NonSpecFileKind kind,
                                         const std::string &fileLocation,
-                                        std::ifstream &infile )
+                                        std::ifstream &infile,
+                                        std::string &error_msg )
 {
+  vector<string> notes;
   shared_ptr<DetectorPeakResponse> det;
 
   if( kind == NonSpecFileKind::DrfRelEffCsv )
   {
-    det = DrfSelect::parseInterSpecRelEffCsvFile( fileLocation );
+    det = DrfSelect::parseInterSpecRelEffCsvFile( fileLocation, &notes );
+    if( !det && !notes.empty() )
+      error_msg = notes.back();
   }
   else
   {
@@ -3150,7 +3317,7 @@ bool SpecMeasManager::tryLoadSingleDrf( const NonSpecFileKind kind,
 
     try
     {
-      // The classifier already saw "<DetectorPeakResponse" at the very start of the file, so the
+      // The classifier already saw "<DetectorPeakResponse" is the first element of the file, so the
       //  only question is whether it is sane to read whole: a Monte-Carlo characterized detector
       //  carries ~100 KB of response tables, so the cap has to be well above that.
       if( filesize > 16*1024*1024 )
@@ -3170,9 +3337,13 @@ bool SpecMeasManager::tryLoadSingleDrf( const NonSpecFileKind kind,
     catch( std::exception &e )
     {
       det.reset();
+      error_msg = e.what();
       log("info") << "Failed to parse perspective XML DRF file as DRF: " << e.what();
     }
   }
+
+  if( det && !det->isValid() )
+    error_msg = "It does not define a valid detector.";
 
   if( !det || !det->isValid() )
     return false;
@@ -3182,8 +3353,12 @@ bool SpecMeasManager::tryLoadSingleDrf( const NonSpecFileKind kind,
   // TODO: handle GADRAS style Efficiency.csv files
   // TODO: allow users to rename the DRF.
 
+  string notesHtml;
+  for( const string &s : notes )
+    notesHtml += "<div class=\"WarnTxt\"><b>Warning</b>: " + Wt::Utils::htmlEncode(s) + "</div>";
+
   const string name = Wt::Utils::htmlEncode( det->name() );
-  DrfSelect::createChooseDrfDialog( {det}, WString::tr("smm-file-is-drf").arg(name), "" );
+  DrfSelect::createChooseDrfDialog( {det}, WString::tr("smm-file-is-drf").arg(name), notesHtml );
 
   return true;
 }//tryLoadSingleDrf(...)
@@ -3251,15 +3426,20 @@ bool SpecMeasManager::tryImportColorThemeJson( std::ifstream &infile, const size
 
 bool SpecMeasManager::handleMultipleDrfCsv( std::istream &input,
                                            const std::string &displayName,
-                                           const std::string &fileLocation )
+                                           const std::string &fileLocation,
+                                           std::string &error_msg )
 {
-  vector<string> credits;
+  vector<string> credits, warnings;
   vector<shared_ptr<DetectorPeakResponse>> drfs;
   
-  DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs );
+  DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs, &warnings );
   
   if( drfs.empty() )
+  {
+    if( !warnings.empty() )
+      error_msg = warnings.front();
     return false;
+  }
   
   vector<char> fileContents;
 #if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER )
@@ -3352,7 +3532,9 @@ bool SpecMeasManager::handleMultipleDrfCsv( std::istream &input,
     for( const string &s : credits )
       creditsHtml += "<div>" + Wt::Utils::htmlEncode(s) + "</div>";
   }//if( credits.size() )
-  
+
+  for( const string &s : warnings )
+    creditsHtml += "<div class=\"WarnTxt\"><b>Warning</b>: " + Wt::Utils::htmlEncode(s) + "</div>";
   
   DrfSelect::createChooseDrfDialog( drfs, dialogmsg, creditsHtml, saveDrfFile );
   
@@ -3362,7 +3544,8 @@ bool SpecMeasManager::handleMultipleDrfCsv( std::istream &input,
 
 bool SpecMeasManager::handleGammaQuantDrfCsv( std::istream &input,
                            const std::string &displayName,
-                           const std::string &fileLocation )
+                           const std::string &fileLocation,
+                           std::string &error_msg )
 {
   vector<string> credits, warnings;
   vector<shared_ptr<DetectorPeakResponse>> drfs;
@@ -3370,8 +3553,12 @@ bool SpecMeasManager::handleGammaQuantDrfCsv( std::istream &input,
   try
   {
     DetectorPeakResponse::parseGammaQuantRelEffDrfCsv( input, drfs, credits, warnings );
+  }catch( std::invalid_argument & )
+  {
+    return false; // Not a GammaQuant file
   }catch( std::exception &e )
   {
+    error_msg = e.what();
     return false;
   }
   
@@ -3471,91 +3658,81 @@ bool SpecMeasManager::handleCALpFile( std::istream &infile, SimpleDialog *dialog
   const size_t num_display_channel = currdata->num_gamma_channels();
   map<string,shared_ptr<const SpecUtils::EnergyCalibration>> det_to_cal;
 
-  const std::streampos start_pos = infile.tellg();
+  // Detectors may have a different number of channels than the displayed data.  Returns zero if the foreground doesnt have
+  //  the detector.
+  auto num_det_channels = [&]( const string &det_name ) -> size_t {
+    for( const set<int> * const samples : { &fore_samples, &foreground->sample_numbers() } )
+    {
+      for( const int sample_num : *samples )
+      {
+        const shared_ptr<const SpecUtils::Measurement> m = foreground->measurement( sample_num, det_name );
+        if( m && (m->num_gamma_channels() > 3) )
+          return m->num_gamma_channels();
+      }
+    }
+    return 0;
+  };//num_det_channels lambda
 
-  while( infile.good() )
+  int cal_num = 0;
+  bool have_cal = false;
+  WString cal_error, unused_cal_error;
+  string cal_text, name;
+  size_t num_energies = 0;
+  while( cal_error.empty() && next_CALp_calibration( infile, cal_text, name, num_energies ) )
   {
-    string name;
-
-    // Note that num_display_channel is for the displayed data - the individual detectors may
-    //  have different numbers of channels - we'll fix this up after initially loading the cal
-    //  (we need to know the detectors name the cal is for in order to fix it up)
-    shared_ptr<SpecUtils::EnergyCalibration> cal;
+    ++cal_num;
+    const size_t num_det_channel = name.empty() ? num_display_channel : num_det_channels( name );
+    const size_t num_channel = num_det_channel ? num_det_channel : num_display_channel;
 
     try
     {
-      cal = SpecUtils::energy_cal_from_CALp_file( infile, num_display_channel, name );
-      assert( cal && cal->valid() );
-    }
-    catch( std::exception & )
-    {
-      // Display message to user to let them know it was a CALp file, but we couldn't use it.
-      //  TODO: improve this error message with details, ex if it was a lower-channel-energy CALp,
-      //  and number of channels didnt match, we should display this to the user.
-      if( det_to_cal.empty() )
-      {
-        infile.seekg( start_pos, ios::beg );
+      string parsed_name;
+      stringstream cal_strm( cal_text );
+      const shared_ptr<const SpecUtils::EnergyCalibration> cal
+                                     = SpecUtils::energy_cal_from_CALp_file( cal_strm, num_channel, parsed_name );
+      if( !cal || !cal->valid() )
+        throw runtime_error( "Invalid energy calibration" );
 
-        build_dialog_frame();
-        add_centered_text( WString::tr("smm-CALp-invalid") );
-        dialog->contents()->setOverflow( Overflow::Visible,
-                                         Wt::Orientation::Horizontal | Wt::Orientation::Vertical );
-        return true;
+      // If there are more exact energies than needed (the upper energy of the last channel is optional), only the first ones
+      //  got used, but they are for data with a different number of channels.
+      if( num_energies > (num_channel + 1) )
+        throw runtime_error( WString::tr( name.empty() ? "ect-CALp-num-channel-mismatch" : "ect-CALp-nchannel-mismatch-det" )
+                               .arg( static_cast<int>(num_energies) )
+                               .arg( static_cast<int>(num_channel) )
+                               .arg( name ).toUTF8() );
+
+      det_to_cal[name] = cal;
+      have_cal = true;
+    }catch( std::exception &e )
+    {
+      const WString msg = WString::tr("smm-CALp-invalid-cal").arg( cal_num )
+                            .arg( Wt::Utils::htmlEncode( string(e.what()) ) );
+
+      // A detector the foreground doesnt have doesnt need its calibration, but keep track that the file isnt for only the
+      //  other detectors.
+      if( num_det_channel )
+      {
+        cal_error = msg;
+      }else
+      {
+        unused_cal_error = msg;
+        det_to_cal[name] = nullptr;
       }
-
-      break;
     }//try / catch
+  }//while( there are more calibrations in the file )
 
-    // The calibration may not be for the correct number of channels, for files that have detectors
-    //  with different num channels; we'll check for this here and fix the calibration up for this
-    //  case.
-    //  We could also do this for `name.empty()` case, but we shouldnt need to, I dont think.
-    if( !name.empty() )
-    {
-      for( const int sample_num : fore_samples )
-      {
-        const shared_ptr<const SpecUtils::Measurement> m = foreground->measurement( sample_num, name );
-        const size_t nchan = m ? m->num_gamma_channels() : size_t(0);
-        if( nchan <= 3 )
-          continue;
-
-        if( nchan != num_display_channel )
-        {
-          try
-          {
-            switch( cal->type() )
-            {
-              case SpecUtils::EnergyCalType::Polynomial:
-              case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
-                cal->set_polynomial( nchan, cal->coefficients(), cal->deviation_pairs() );
-                break;
-
-              case SpecUtils::EnergyCalType::FullRangeFraction:
-                cal->set_full_range_fraction( nchan, cal->coefficients(), cal->deviation_pairs() );
-                break;
-
-              case SpecUtils::EnergyCalType::LowerChannelEdge:
-              case SpecUtils::EnergyCalType::InvalidEquationType:
-                break;
-            }
-          }
-          catch( std::exception &e )
-          {
-            cerr << "Failed to change number of channels for energy calibration: " << e.what() << endl;
-          }
-        }//if( nchan != num_display_channel )
-
-        break;
-      }//for( sample_num )
-    }//if( !name.empty() )
-
-    det_to_cal[name] = cal;
-  }//while( infile.good() )
-
-  if( det_to_cal.empty() )
+  // If there is a problem with any of the calibrations, dont use the others, as when there is only one, it gets applied to
+  //  all of the detectors.
+  if( !have_cal || !cal_error.empty() )
   {
-    infile.seekg( start_pos, ios::beg );
-    return false;
+    // Let the user know it was a CALp file, but we couldn't use it.
+    build_dialog_frame();
+    add_centered_text( WString::tr("smm-CALp-invalid") );
+    if( !cal_error.empty() || !unused_cal_error.empty() )
+      add_centered_text( cal_error.empty() ? unused_cal_error : cal_error );
+    dialog->contents()->setOverflow( Overflow::Visible,
+                                     Wt::Orientation::Horizontal | Wt::Orientation::Vertical );
+    return true;
   }
 
 
@@ -3687,9 +3864,9 @@ bool SpecMeasManager::handleCALpFile( std::istream &infile, SimpleDialog *dialog
         msg += (type == SpecUtils::EnergyCalType::FullRangeFraction) ? "FullRangeFrac:" : "Polynomial:";
 
         for( size_t i = 0; i < cal->coefficients().size() && i < 4; ++i )
-          msg += SpecUtils::printCompact( cal->coefficients()[i], 4 );
+          msg += (i ? ", " : " ") + SpecUtils::printCompact( cal->coefficients()[i], 4 );
         if( cal->coefficients().size() > 4 )
-          msg += "...";
+          msg += ", ...";
 
         if( cal->deviation_pairs().size() )
           msg += "<br />Plus " + std::to_string( cal->deviation_pairs().size() ) + " deviation pairs";
@@ -3772,6 +3949,7 @@ bool SpecMeasManager::handleRelActAutoXmlFile( std::istream &input, SimpleDialog
 {
   // blah blah blah add undo/redo support
   WString error_msg;
+  vector<char> data; // Defined here, since `rapidxml::parse_error` points into it
   try
   {
     input.seekg(0, ios::end);
@@ -3781,7 +3959,7 @@ bool SpecMeasManager::handleRelActAutoXmlFile( std::istream &input, SimpleDialog
     if( filesize > 10*1024*1024 )
       throw runtime_error( "Input file larger than expected." );
     
-    vector<char> data( filesize + 1, 0x0 );
+    data.resize( filesize + 1, 0x0 );
     
     if( !input.read( &(data[0]), filesize ) )
       throw runtime_error( "Failed to read file data." );
@@ -3800,20 +3978,16 @@ bool SpecMeasManager::handleRelActAutoXmlFile( std::istream &input, SimpleDialog
     return true;
   }catch( rapidxml::parse_error &e )
   {
-    error_msg = WString::tr("smm-err-load-xml-iso-by-nuc").arg( e.what() );
-    
-    error_msg = "Error parsing config XML: " + string(e.what());
+    string location;
     const char * const position = e.where<char>();
     if( position && *position )
     {
-      const char *end_pos = position;
-      for( size_t i = 0; (*end_pos) && (i < 80); ++i )
-        end_pos += 1;
-      error_msg.arg( "<br />&nbsp;&nbsp;At: " + std::string(position, end_pos) );
-    }else
-    {
-      error_msg.arg( "" );
-    }//if( position ) / else
+      location = string( position, strnlen( position, 80 ) );
+      SpecUtils::utf8_limit_str_size( location, 79 );  // the cut may be within a character
+      location = "<br />&nbsp;&nbsp;At: " + Wt::Utils::htmlEncode( location );
+    }//if( position )
+    
+    error_msg = WString::tr("smm-err-load-xml-iso-by-nuc").arg( Wt::Utils::htmlEncode( string(e.what()) ) ).arg( location );
   }catch( std::exception &e )
   {
     error_msg = WString::tr("smm-err-load-iso-by-nuc").arg( e.what() ).toUTF8();
@@ -3847,15 +4021,17 @@ bool SpecMeasManager::handleRelActAutoXmlFile( std::istream &input, SimpleDialog
 bool SpecMeasManager::openDrfImportDialog( const std::string &displayName,
                                            std::shared_ptr<const std::string> data,
                                            std::ifstream &infile,
-                                           const SpecUtils::SpectrumType type )
+                                           const SpecUtils::SpectrumType type,
+                                           std::string &error_msg )
 {
   // Parsed before the dialog is made, as making it closes any other one.
   shared_ptr<const DrfImport::ParsedFile> parsed;
   try
   {
     parsed = DrfImport::parseFile( SpecUtils::filename( displayName ), data, false );
-  }catch( std::exception & )
+  }catch( std::exception &e )
   {
+    error_msg = e.what();
     return false;
   }
 
@@ -4391,19 +4567,20 @@ void SpecMeasManager::handleBatchDialogFinished()
 #endif
 
 #if( USE_QR_CODES )
-void SpecMeasManager::handleSpectrumUrl( std::string &&unencoded )
+void SpecMeasManager::handleSpectrumUrl( const std::string &url )
 {
   try
   {
     if( m_previousStatesDialog )
       handleCancelPreviousStatesDialog( m_previousStatesDialog.get() );
     
-    //Remove everything leading up to "RADDATA://G0/"
-    const size_t uri_pos = SpecUtils::ifind_substr_ascii( unencoded, "RADDATA://" );
-    if( (uri_pos != string::npos) && (uri_pos > 0) )
-      unencoded = unencoded.substr( 0, uri_pos );
+    //Removes everything leading up to "RADDATA://G0/"
+    const auto start_at_uri = []( const string &text ) -> string {
+      const size_t uri_pos = SpecUtils::ifind_substr_ascii( text, "RADDATA://" );
+      return (uri_pos == string::npos) ? text : text.substr( uri_pos );
+    };
     
-    
+    string unencoded = start_at_uri( Wt::Utils::urlDecode( url ) );
     SpecUtils::EncodedSpectraInfo info;
     
     try
@@ -4411,17 +4588,39 @@ void SpecMeasManager::handleSpectrumUrl( std::string &&unencoded )
       info = SpecUtils::get_spectrum_url_info( unencoded );
     }catch( std::exception &e )
     {
-      // We'll try one extra URL decode
-      string second_chance = SpecUtils::url_decode( unencoded );
-      try
+      // We'll try one extra URL decode, and then the text as it is: the text of "lossy" QR codes isnt
+      //  percent-encoded, so decoding alters its data, if that has a '+', or a '%' followed by two hex digits.
+      const string as_is = start_at_uri( url );
+      
+      // When iOS or macOS make a link of such text, they encode its spaces, and each '%' that isnt followed by
+      //  two hex digits, but leave the rest (e.g., '+' and "%DE") alone; so last we'll undo just those two.
+      //  (this fails for the about 1 in 50 spectra whose data happens to have a "%20" or "%25" itself)
+      string from_link;
+      for( size_t i = 0; i < as_is.size(); ++i )
       {
-        info = SpecUtils::get_spectrum_url_info( second_chance );
-        unencoded = second_chance;
-      }catch( std::exception & )
+        const bool is_space = (as_is.compare( i, 3, "%20" ) == 0);
+        const bool is_percent = (as_is.compare( i, 3, "%25" ) == 0);
+        from_link += is_space ? ' ' : as_is[i];
+        if( is_space || is_percent )
+          i += 2;
+      }//for( loop over characters of as_is )
+      
+      bool decoded = false;
+      for( const string &other : { SpecUtils::url_decode( unencoded ), as_is, from_link } )
       {
-        // No go - give up
-        throw runtime_error( e.what() );
-      }
+        try
+        {
+          info = SpecUtils::get_spectrum_url_info( other );
+          unencoded = other;
+          decoded = true;
+          break;
+        }catch( std::exception & )
+        {
+        }
+      }//for( loop over other possible decodings )
+      
+      if( !decoded )
+        throw runtime_error( e.what() );  // No go - give up
     }//try / catch, SpecUtils::get_spectrum_url_info
     
     
@@ -4582,7 +4781,7 @@ void SpecMeasManager::multiSpectrumDialogDone()
 #endif
 
 
-void SpecMeasManager::displayInvalidFileMsg( std::string filename, std::string errormsg )
+void SpecMeasManager::displayInvalidFileMsg( std::string filename, std::string errormsg, const bool looks_like_drf )
 {
   //make sure we dont display the whole path
   string lastpart = SpecUtils::filename(filename);
@@ -4597,12 +4796,12 @@ void SpecMeasManager::displayInvalidFileMsg( std::string filename, std::string e
   lastpart = Wt::Utils::htmlEncode(lastpart);
   errormsg = Wt::Utils::htmlEncode(errormsg);
   
-  WString msg = WString::tr("smm-err-parse-spec").arg(lastpart).arg(errormsg);
+  WString msg = WString::tr( looks_like_drf ? "smm-err-parse-drf" : "smm-err-parse-spec" ).arg(lastpart).arg(errormsg);
   
   SimpleDialog *dialog = SimpleDialog::make( WString::tr("smm-err-parse-spec-title"), msg );
   dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
   wApp->triggerUpdate();
-}//void displayInvalidFileMsg( std::string filename, std::string errormsg )
+}//void displayInvalidFileMsg(...)
 
 
 std::map<std::shared_ptr<SpectraFileHeader>,std::set<int>>
@@ -4770,28 +4969,23 @@ void SpecMeasManager::startQuickUpload()
 void SpecMeasManager::finishQuickUpload( Wt::WFileUpload *upload,
                                          const SpecUtils::SpectrumType type )
 {
-  const string spool_path = upload->spoolFileName();
+  if( m_previousStatesDialog )
+    handleCancelPreviousStatesDialog( m_previousStatesDialog.get() );
+  
+  const string spool_path = AppUtils::utf8_spool_path( upload->spoolFileName() );
   const string display_name = upload->clientFileName().toUTF8();
   
-  try
+  // `upload` deletes the file when it is deleted, but the user may first have to choose what to open from a ZIP file.
+  if( isZipFile( spool_path ) )
   {
-    std::shared_ptr<SpecMeas> measurement;
-    std::shared_ptr<SpectraFileHeader> header;
-    const int result = setFile( display_name, spool_path, header, measurement, SpecUtils::ParserType::Auto );
-    if( m_treeView )
-      m_treeView->setSelectedIndexes( WModelIndexSet() );
-
-    const bool checkIfPreviouslyOpened = true;
-    const bool doPreviousEnergyRangeCheck = true;
-    displayFile( result, measurement, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck,
-              SpecMeasManager::VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets );
-  }catch( const std::exception &e )
-  {
-    const bool known_type = handleNonSpectrumFile( display_name, spool_path, type );
-    
-    if( !known_type )
-      displayInvalidFileMsg( display_name, e.what() );
-  }// try/catch
+    upload->stealSpooledFile();
+    m_uploadedZipFiles.push_back( spool_path );
+  }
+  
+  if( m_treeView )
+    m_treeView->setSelectedIndexes( WModelIndexSet() );
+  
+  handleFileDropWorker( display_name, spool_path, type, wApp );
 }//void finishQuickUpload(...)
 
 
@@ -5335,6 +5529,21 @@ void SpecMeasManager::displayFile( int row,
   
   if( checkIfPreviouslyOpened && wApp )
   {
+    // The entry may have to be read again from the database, e.g., after the file could not be stored
+    const auto stored_unmodified = [this]( const Dbo::ptr<UserFileInDb> &entry ) -> bool {
+      try
+      {
+        DataBaseUtils::DbTransaction transaction( *m_sql );
+        const bool modified = entry->userHasModified;
+        transaction.commit();
+        return !modified;
+      }catch( std::exception &e )
+      {
+        cerr << "SpecMeasManager::displayFile: failed to read database entry: " << e.what() << endl;
+      }
+      return false;
+    };//stored_unmodified lambda
+    
     //Lets check to see if the user has loaded this same spectrum in this same
     //  session, but hasnt made any changes - if so we'll switch to this
     //  SpectraFileHeader, and essentially delete the passed in
@@ -5348,7 +5557,7 @@ void SpecMeasManager::displayFile( int row,
           && !header->m_uuid.empty()
           && (oldheader->m_uuid == header->m_uuid)
           && oldheader->m_fileDbEntry
-          && !oldheader->m_fileDbEntry->userHasModified )
+          && stored_unmodified( oldheader->m_fileDbEntry ) )
       {
         // If the old copy cant be read back (e.g., from its temporary file), we'll just use the
         //  just-opened copy.
@@ -7268,23 +7477,6 @@ int SpecMeasManager::setFile( const std::string &displayName,
 } // int SpecMeasManager::setFile(...)
 
 
-int SpecMeasManager::dataUploaded2( Wt::WFileUpload *upload , SpecUtils::SpectrumType type)
-{
-  std::shared_ptr<SpecMeas> measurement;
-  int row= dataUploaded( upload, measurement );
-  displayFile( row, measurement, type, true, true, 
-              SpecMeasManager::VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets );
-  return row;
-} // int SpecMeasManager::dataUploaded( Wt::WFileUpload )
-
-
-int SpecMeasManager::dataUploaded( Wt::WFileUpload *upload )
-{
-  std::shared_ptr<SpecMeas> measurement;
-  return dataUploaded( upload, measurement );
-} // int SpecMeasManager::dataUploaded( Wt::WFileUpload )
-
-
 bool SpecMeasManager::loadFromFileSystem( const string &name, SpecUtils::SpectrumType type,
                                          SpecUtils::ParserType parseType )
 {
@@ -7326,12 +7518,7 @@ bool SpecMeasManager::loadFromFileSystem( const string &name, SpecUtils::Spectru
   }catch( const std::exception &e )
   {
     {
-      ifstream test( name.c_str(), ios::in | ios::binary );
-      const bool iszip = (test.get()==0x50 && test.get()==0x4B
-                          && test.get()==0x03 && test.get()==0x04);
-      test.close();
-      
-      if( iszip
+      if( isZipFile( name )
          /*&& SpecUtils::iequals_ascii( origName.substr(origName.length()-4), ".zip")*/
          && handleZippedFile( origName, name, type ) )
       return true;
@@ -7346,34 +7533,6 @@ bool SpecMeasManager::loadFromFileSystem( const string &name, SpecUtils::Spectru
   
   return true;
 }//void loadFromFileSystem( std::string filename )
-
-
-int SpecMeasManager::dataUploaded( Wt::WFileUpload *upload, std::shared_ptr<SpecMeas> &measurement )
-{
-  if( m_previousStatesDialog )
-    handleCancelPreviousStatesDialog( m_previousStatesDialog.get() );
-  
-  const string fileName = upload->spoolFileName();
-  const WString clientFileName = upload->clientFileName();
-  const string origName = clientFileName.toUTF8();
-
-  try
-  {
-    std::shared_ptr<SpectraFileHeader> header;
-    int result = setFile( origName, fileName, header, measurement, SpecUtils::ParserType::Auto );
-    if( m_treeView )
-      m_treeView->setSelectedIndexes( WModelIndexSet() );
-
-    //passMessage( "Successfully opened file.", 0 );
-
-    return result;
-  }catch( const std::exception &e )
-  {
-    displayInvalidFileMsg(origName,e.what());
-  }// try/catch
-
-  return -1;
-} // int SpecMeasManager::dataUploaded()
 
 
 void SpecMeasManager::clearTempSpectrumInfoCache()

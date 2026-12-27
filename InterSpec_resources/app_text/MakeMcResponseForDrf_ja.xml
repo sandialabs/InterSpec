@@ -266,9 +266,10 @@
   <message id="dgi-bore-diam-ph">直径</message>
   <message id="dgi-bore-depth-ph">深さ</message>
   <message id="dgi-bore-rounded">先端を丸める</message>
-  <message id="dgi-dead-layer">不感層（前面、側面）:</message>
+  <message id="dgi-dead-layer">不感層（前面、側面、背面）:</message>
   <message id="dgi-dead-front-ph">前面</message>
   <message id="dgi-dead-side-ph">側面</message>
+  <message id="dgi-dead-back-ph">背面</message>
   <message id="dgi-layers-label">エンドキャップ/ハウジング層（内側から順に）:</message>
   <message id="dgi-layer-material">材料</message>
   <message id="dgi-layer-material-ph">空欄 = 真空</message>
@@ -297,6 +298,7 @@
   <message id="dgi-fld-bore-depth">中心孔の深さ</message>
   <message id="dgi-fld-dead-front">前面不感層</message>
   <message id="dgi-fld-dead-side">側面不感層</message>
+  <message id="dgi-fld-dead-back">背面不感層</message>
   <message id="dgi-fld-layer-front">層の前面厚さ</message>
   <message id="dgi-fld-layer-side">層の側面厚さ</message>
   <message id="dgi-fld-layer-back">層の背面厚さ</message>

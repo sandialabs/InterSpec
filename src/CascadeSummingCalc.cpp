@@ -63,6 +63,7 @@
 #include "SandiaDecay.h"
 
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/StringAlgo.h"
 
 #include "io/DetectorResponse.h"
 #include "cascade/CascadeTypes.h"
@@ -491,7 +492,11 @@ std::shared_ptr<const DetectorPeakResponse> CascadeSummingCalc::exampleDetector(
   try
   {
     const string path = SpecUtils::append_path( data_dir, "cascade_summing_example_response.xml" );
+#ifdef _WIN32
+    std::ifstream input( SpecUtils::convert_from_utf8_to_utf16(path).c_str(), std::ios::in | std::ios::binary );
+#else
     std::ifstream input( path.c_str(), std::ios::in | std::ios::binary );
+#endif
     if( !input.is_open() )
       throw std::runtime_error( "could not open '" + path + "'" );
 

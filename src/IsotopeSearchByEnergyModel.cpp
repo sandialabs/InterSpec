@@ -619,7 +619,7 @@ void IsotopeSearchByEnergyModel::nuclidesWithAllEnergies(
         if( !found && (energy < 125.0*PhysicalUnits::keV) )
         {//lets look through the fluorescent x-rays for this element
           double minxraydist = 999.9;
-          SandiaDecay::EnergyIntensityPair closest_xray(0.0,0.0);
+          const SandiaDecay::EnergyIntensityPair *closest_xray = nullptr;
           const SandiaDecay::Element *el = db->element( nm.first->atomicNumber );
           const vector<SandiaDecay::EnergyIntensityPair> &xrays = el->xrays;
           for( size_t j = 0; j < xrays.size(); ++j )
@@ -628,16 +628,16 @@ void IsotopeSearchByEnergyModel::nuclidesWithAllEnergies(
             if( dist <= minxraydist )
             {
               minxraydist = dist;
-              closest_xray = xrays[j];
+              closest_xray = &(xrays[j]);
             }//if( dist <= minxraydist )
-            
-            if( minxraydist <= de )
-            {
-              found = true;
-              energy_xray_is_for.push_back( i );
-              matching_xrays.push_back( &(xrays[j]) );
-            }//if( minxraydist <= de )
           }//for( loop iver x-rays )
+          
+          if( closest_xray && (minxraydist <= de) )
+          {
+            found = true;
+            energy_xray_is_for.push_back( i );
+            matching_xrays.push_back( closest_xray );
+          }//if( closest_xray && (minxraydist <= de) )
         }//if( !found && (energy < 115.0*PhysicalUnits::keV) )
         
         if( !found )
@@ -1440,7 +1440,7 @@ const SandiaDecay::Nuclide *IsotopeSearchByEnergyModel::nuclide( const WModelInd
   const int row = index.row();
   const size_t matchNum = static_cast<size_t>( row / m_energies.size() );
   
-  if( matchNum>m_matches.size() )
+  if( matchNum>=m_matches.size() )
     return NULL;
   
   return m_matches[matchNum].at(0).m_nuclide;
@@ -1452,7 +1452,7 @@ const SandiaDecay::Element *IsotopeSearchByEnergyModel::xrayElement( const WMode
   const int row = index.row();
   const size_t matchNum = static_cast<size_t>( row / m_energies.size() );
   
-  if( matchNum>m_matches.size() )
+  if( matchNum>=m_matches.size() )
     return NULL;
   
   return m_matches[matchNum].at(0).m_element;
@@ -1464,7 +1464,7 @@ const ReactionGamma::Reaction *IsotopeSearchByEnergyModel::reaction( const WMode
   const int row = index.row();
   const size_t matchNum = static_cast<size_t>( row / m_energies.size() );
   
-  if( matchNum>m_matches.size() )
+  if( matchNum>=m_matches.size() )
     return NULL;
   
   return m_matches[matchNum].at(0).m_reaction;
@@ -1476,7 +1476,7 @@ double IsotopeSearchByEnergyModel::assumedAge( const Wt::WModelIndex &index ) co
   const int row = index.row();
   const size_t matchNum = static_cast<size_t>( row / m_energies.size() );
   
-  if( matchNum>m_matches.size() )
+  if( matchNum>=m_matches.size() )
     return -1.0;
   
   return m_matches[matchNum].at(0).m_age;
@@ -1491,7 +1491,7 @@ Wt::cpp17::any IsotopeSearchByEnergyModel::data( const WModelIndex &index, Wt::I
   const size_t energyNum = static_cast<size_t>( row % m_energies.size() );
   
   
-  if( (role!=Wt::ItemDataRole::Display) || (matchNum>m_matches.size())
+  if( (role!=Wt::ItemDataRole::Display) || (matchNum>=m_matches.size())
      || (col>=NumColumns) )
     return Wt::cpp17::any();
   

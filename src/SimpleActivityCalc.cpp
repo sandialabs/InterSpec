@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
 #include <string>
 #include <vector>
 #include <limits>
@@ -71,6 +72,7 @@
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/SpecMeasManager.h"
@@ -184,6 +186,51 @@ namespace
     sm_cleanup_timer->async_wait( [](const boost::system::error_code &ec){ if(!ec) free_scatter_table_worker(); } );
   }//void schedule_scatter_table_free()
 #endif
+  
+  
+  /** Returns the radius of the self-attenuating sphere to start its fit at, which is about where it gives the counts of the peak,
+   or zero if there is no radius that does.
+   
+   The expected counts go up with the radius, but drop again once the surface gets close to the detector.  So there may be a second,
+   meaningless, radius that also gives the counts, which the fit can end up at if it is not started close to the first one.
+   
+   @param pars The parameters of `fcn`, of which only the radius is fit.
+   */
+  double self_atten_start_radius( const GammaInteractionCalc::ShieldingSourceChi2Fcn &fcn,
+                                  const ShieldingSourceFitCalc::FitParameters &pars, const double distance )
+  {
+    const vector<ShieldingSourceFitCalc::FitParameter> &parameters = pars.parameters();
+    const auto radius_pos = std::find_if( begin(parameters), end(parameters),
+                                []( const ShieldingSourceFitCalc::FitParameter &par ){ return !par.is_const; } );
+    assert( (radius_pos != end(parameters)) && (pars.numVariable() == 1) );
+    if( radius_pos == end(parameters) )
+      throw logic_error( "Radius of self-attenuating source is not being fit" );
+    
+    vector<double> values = pars.values();
+    double &radius = values[radius_pos - begin(parameters)];
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache cache;
+    
+    // Double the radius, and then halve the distance of the surface to the detector
+    double prev_radius = 0.0, prev_expected = 0.0;
+    for( radius = 0.1*PhysicalUnits::mm; radius < 0.99*distance;
+         radius = ((radius < 0.25*distance) ? 2.0*radius : 0.5*(radius + distance)) )
+    {
+      const vector<GammaInteractionCalc::PeakResultPlotInfo> info = fcn.energy_chi_contributions( values, {}, cache );
+      if( info.size() != 1 )
+        throw logic_error( "Unexpected number of peaks for self-attenuating source" );
+      
+      const double observed = info.front().observedCounts, expected = info.front().expectedCounts;
+      if( (expected >= observed) && (prev_expected > 0.0) )
+        return prev_radius * std::pow( radius/prev_radius, std::log(observed/prev_expected)/std::log(expected/prev_expected) );
+      if( expected >= observed )
+        return radius;
+      
+      prev_radius = radius;
+      prev_expected = expected;
+    }//for( loop over radii )
+    
+    return 0.0;
+  }//double self_atten_start_radius(...)
 }//namespace
 
 
@@ -343,7 +390,8 @@ void SimpleActivityCalcState::decodeFromUrl( const std::string &uri )
     const auto energy_iter = values.find( "E" );
     if( energy_iter != end(values) )
     {
-      peakEnergy = std::stod( energy_iter->second );
+      if( !XmlUtils::parse_number( energy_iter->second, peakEnergy ) )
+        throw runtime_error( "Invalid peak energy '" + energy_iter->second + "'." );
     }
     
     const auto nuc_iter = values.find( "N" );
@@ -388,90 +436,84 @@ void SimpleActivityCalcState::decodeFromUrl( const std::string &uri )
     const auto mat_iter = values.find( "MAT" );
     const auto thick_iter = values.find( "THICK" );
     
+    // An activity for less shielding than the URL is for would be wrong, so all problems with it are errors
+    if( ((an_iter == end(values)) != (ad_iter == end(values)))
+       || ((mat_iter == end(values)) != (thick_iter == end(values))) )
+      throw runtime_error( "The shielding is incomplete." );
+    
     bool has_generic_shielding = (an_iter != end(values)) && (ad_iter != end(values));
     bool has_material_shielding = (mat_iter != end(values)) && (thick_iter != end(values));
     
     if( has_generic_shielding )
     {
-      try
-      {
-        shielding = ShieldingSourceFitCalc::ShieldingInfo();
-        
-        double an, ad;
-        if( !SpecUtils::parse_double(an_iter->second.c_str(), an_iter->second.size(), an) )
-          throw runtime_error( "Unable to parse AN." );
-        
-        if( !SpecUtils::parse_double(ad_iter->second.c_str(), ad_iter->second.size(), ad) )
-          throw runtime_error( "Unable to parse AD." );
-        
-        shielding->m_geometry = GammaInteractionCalc::GeometryType::Spherical;
-        shielding->m_isGenericMaterial = true;
-        shielding->m_forFitting = false;
-        shielding->m_material.reset();
-        
-        // Set atomic number and areal density
-        shielding->m_dimensions[0] = an;
-        shielding->m_dimensions[1] = ad * PhysicalUnits::g_per_cm2;
-        shielding->m_dimensions[2] = 0.0;
-        
-        // Initialize fit dimensions to false
-        shielding->m_fitDimensions[0] = false;
-        shielding->m_fitDimensions[1] = false;
-        shielding->m_fitDimensions[2] = false;
-      }catch( const std::exception & )
-      {
-        shielding.reset();
-      }
+      shielding = ShieldingSourceFitCalc::ShieldingInfo();
+      
+      double an, ad;
+      if( !XmlUtils::parse_number( an_iter->second, an )
+         || (an < MassAttenuation::sm_min_xs_atomic_number) || (an > MassAttenuation::sm_max_xs_atomic_number) )
+        throw runtime_error( "Invalid shielding atomic number '" + an_iter->second + "'." );
+      
+      if( !XmlUtils::parse_number( ad_iter->second, ad )
+         || (ad < 0.0) || (ad > GammaInteractionCalc::sm_max_areal_density_g_cm2) )
+        throw runtime_error( "Invalid shielding areal density '" + ad_iter->second + "'." );
+      
+      shielding->m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+      shielding->m_isGenericMaterial = true;
+      shielding->m_forFitting = false;
+      shielding->m_material.reset();
+      
+      // Set atomic number and areal density
+      shielding->m_dimensions[0] = an;
+      shielding->m_dimensions[1] = ad * PhysicalUnits::g_per_cm2;
+      shielding->m_dimensions[2] = 0.0;
+      
+      // Initialize fit dimensions to false
+      shielding->m_fitDimensions[0] = false;
+      shielding->m_fitDimensions[1] = false;
+      shielding->m_fitDimensions[2] = false;
     }else if( has_material_shielding )
     {
-      try
+      shielding = ShieldingSourceFitCalc::ShieldingInfo();
+      shielding->m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+      shielding->m_isGenericMaterial = false;
+      shielding->m_forFitting = false;
+      
+      // Material name with URL decoding
+      string mat_name = mat_iter->second;
+      SpecUtils::ireplace_all(mat_name, "%23", "#");
+      SpecUtils::ireplace_all(mat_name, "%26", "&");
+      
+      // Look up material in MaterialDB, or parse it as a chemical formula
+      const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+      std::shared_ptr<const Material> material = MaterialDB::materialFromNameOrFormula( mat_name, db );
+      if( !material )
+        throw std::runtime_error( "Shielding material '" + mat_name + "' is not known." );
+      
+      // A user-modified density is only present when it differs from the materials default
+      const auto dens_iter = values.find( "MATDENS" );
+      if( dens_iter != end(values) )
       {
-        shielding = ShieldingSourceFitCalc::ShieldingInfo();
-        shielding->m_geometry = GammaInteractionCalc::GeometryType::Spherical;
-        shielding->m_isGenericMaterial = false;
-        shielding->m_forFitting = false;
+        double density_g_cm3 = 0.0;
+        if( !XmlUtils::parse_number( dens_iter->second, density_g_cm3 ) || (density_g_cm3 <= 0.0) )
+          throw std::runtime_error( "Invalid material density '" + dens_iter->second + "'" );
         
-        // Material name with URL decoding
-        string mat_name = mat_iter->second;
-        SpecUtils::ireplace_all(mat_name, "%23", "#");
-        SpecUtils::ireplace_all(mat_name, "%26", "&");
-        
-        // Look up material in MaterialDB, or parse it as a chemical formula
-        const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-        std::shared_ptr<const Material> material = MaterialDB::materialFromNameOrFormula( mat_name, db );
-        if( !material )
-          throw std::runtime_error( "Material '" + mat_name + "' not found in MaterialDB" );
-        
-        // A user-modified density is only present when it differs from the materials default
-        const auto dens_iter = values.find( "MATDENS" );
-        if( dens_iter != end(values) )
-        {
-          double density_g_cm3 = 0.0;
-          if( !SpecUtils::parse_double( dens_iter->second.c_str(), dens_iter->second.size(), density_g_cm3 )
-             || (density_g_cm3 <= 0.0) )
-            throw std::runtime_error( "Invalid material density '" + dens_iter->second + "'" );
-          
-          auto modified = std::make_shared<Material>( *material );
-          modified->density = static_cast<float>( density_g_cm3 * PhysicalUnits::g / PhysicalUnits::cm3 );
-          material = modified;
-        }//if( a density was specified )
-        
-        shielding->m_material = material;
-        
-        // Set thickness
-        const double thick = PhysicalUnits::stringToDistance( thick_iter->second );
-        shielding->m_dimensions[0] = thick;
-        shielding->m_dimensions[1] = 0.0;
-        shielding->m_dimensions[2] = 0.0;
-        
-        // Initialize fit dimensions to false
-        shielding->m_fitDimensions[0] = false;
-        shielding->m_fitDimensions[1] = false;
-        shielding->m_fitDimensions[2] = false;
-      }catch( const std::exception & )
-      {
-        shielding.reset();
-      }
+        auto modified = std::make_shared<Material>( *material );
+        modified->density = static_cast<float>( density_g_cm3 * PhysicalUnits::g / PhysicalUnits::cm3 );
+        material = modified;
+      }//if( a density was specified )
+      
+      shielding->m_material = material;
+      
+      // Set thickness
+      const double thick = PhysicalUnits::stringToDistance( thick_iter->second );
+      shielding->m_dimensions[0] = thick;
+      shielding->m_dimensions[1] = 0.0;
+      shielding->m_dimensions[2] = 0.0;
+      
+      // Initialize fit dimensions to false
+      shielding->m_fitDimensions[0] = false;
+      shielding->m_fitDimensions[1] = false;
+      shielding->m_fitDimensions[2] = false;
     }
     else
     {
@@ -735,6 +777,7 @@ SimpleActivityCalc::SimpleActivityCalc( InterSpec *specViewer )
   m_geometryRow( nullptr ),
   m_backgroundSubtractRow( nullptr ),
   m_currentPeak( nullptr ),
+  m_ageNuclide( nullptr ),
   m_previous_state{}
 {
   if( !MaterialDB::instance() )
@@ -789,6 +832,9 @@ void SimpleActivityCalc::init()
   m_ageEdit = m_ageRow->addNew<WLineEdit>();
   ageLabel->setBuddy( m_ageEdit );
   m_ageEdit->addStyleClass( "input" );
+  auto ageValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_timeDurationHalfLiveOptionalRegex );
+  ageValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+  m_ageEdit->setValidator( ageValidator );
   m_ageEdit->changed().connect( this, &SimpleActivityCalc::handleAgeChanged );
   m_ageRow->hide(); // Initially hidden
 
@@ -938,6 +984,7 @@ void SimpleActivityCalc::render( WFlags<RenderFlag> flags )
     updateResult();
 
   m_renderFlags = WFlags<RenderActions>();
+  m_peakBeforeChanges.reset();
   
   if( !m_haveRendered )
   {
@@ -947,19 +994,35 @@ void SimpleActivityCalc::render( WFlags<RenderFlag> flags )
 }//void render( WFlags<RenderFlag> flags )
 
 
-void SimpleActivityCalc::setPeakFromEnergy( const double energy )
+bool SimpleActivityCalc::setPeakFromEnergy( const double energy, const SandiaDecay::Nuclide * const nuclide )
 {
   // Find the peak with the closest energy
+  int best_index = -1;
+  bool best_is_nuclide = false;
+  double best_diff = 1.0; // within 1 keV
+  
+  assert( m_peakEnergies.size() == m_peakNuclides.size() );
   for( size_t i = 0; i < m_peakEnergies.size(); ++i )
   {
-    if( std::abs(m_peakEnergies[i] - energy) < 1.0 ) // within 1 keV
+    const double diff = std::abs( m_peakEnergies[i] - energy );
+    const bool is_nuclide = (nuclide && (m_peakNuclides[i] == nuclide));
+    const bool is_better = (is_nuclide == best_is_nuclide) ? (diff < best_diff) : is_nuclide;
+    if( (diff < 1.0) && is_better )
     {
-      m_peakSelect->setCurrentIndex( static_cast<int>(i) );
-      handlePeakChanged();
-      break;
+      best_index = static_cast<int>( i );
+      best_is_nuclide = is_nuclide;
+      best_diff = diff;
     }
+  }//for( size_t i = 0; i < m_peakEnergies.size(); ++i )
+  
+  if( best_index >= 0 )
+  {
+    m_peakSelect->setCurrentIndex( best_index );
+    handlePeakChanged();
   }
-}//void setPeakFromEnergy( const double energy )
+  
+  return best_is_nuclide;
+}//bool setPeakFromEnergy( const double energy, const SandiaDecay::Nuclide *nuclide )
 
 
 void SimpleActivityCalc::handleAppUrl( const std::string &query_str )
@@ -1017,7 +1080,7 @@ std::shared_ptr<SimpleActivityCalcState> SimpleActivityCalc::currentState() cons
   {
     try
     {
-      state->shielding = m_shieldingSelect->toShieldingInfo();
+      state->shielding = m_shieldingSelect->toShieldingInfo( true );
     }catch( const std::exception &e )
     {
       // If error getting shielding, leave it as empty optional
@@ -1040,14 +1103,23 @@ std::shared_ptr<SimpleActivityCalcState> SimpleActivityCalc::currentState() cons
 
 void SimpleActivityCalc::setState( const SimpleActivityCalcState &state )
 {
-  updatePeakList();
+  updatePeakListAndSelection();
   
   // Set peak based on energy and nuclide name
+  bool has_peak = true;
   if( (state.peakEnergy > 0) && !state.nuclideName.empty() )
-    setPeakFromEnergy( state.peakEnergy );
+  {
+    const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+    has_peak = setPeakFromEnergy( state.peakEnergy, db->nuclide( state.nuclideName ) );
+    if( !has_peak )
+      passMessage( WString::tr("sac-warn-no-such-peak").arg( Wt::Utils::htmlEncode(state.nuclideName) )
+                      .arg( SpecUtils::printCompact(state.peakEnergy, 6) ), WarningWidget::WarningMsgHigh );
+  }//if( the state has a peak )
   
-  // Set age string
-  m_ageEdit->setText( WString::fromUTF8(state.nuclideAgeStr) );
+  // Set age string; an age for another nuclide doesnt make sense
+  if( has_peak )
+    m_ageEdit->setText( WString::fromUTF8(state.nuclideAgeStr) );
+  updateNuclideInfo();
   
   // Set distance string
   if( !state.distanceStr.empty() )
@@ -1056,13 +1128,7 @@ void SimpleActivityCalc::setState( const SimpleActivityCalcState &state )
   // Set shielding info first (before geometry, so geometry options can be updated appropriately)
   if( state.shielding.has_value() )
   {
-    try
-    {
-      m_shieldingSelect->fromShieldingInfo( state.shielding.value() );
-    }catch( const std::exception &e )
-    {
-      m_shieldingSelect->setToNoShielding();
-    }
+    m_shieldingSelect->fromShieldingInfo( state.shielding.value() );
   }else
   {
     // No shielding in state - set to no shielding
@@ -1105,6 +1171,7 @@ void SimpleActivityCalc::updatePeakList()
 {
   m_peakSelect->clear();
   m_peakEnergies.clear();
+  m_peakNuclides.clear();
   
   if( !m_viewer )
     return;
@@ -1126,6 +1193,7 @@ void SimpleActivityCalc::updatePeakList()
       
       // Store the peak energy in member vector
       m_peakEnergies.push_back( peak->mean() );
+      m_peakNuclides.push_back( nuc );
     }
   }//for( const auto &peak : *peaks )
   
@@ -1134,6 +1202,7 @@ void SimpleActivityCalc::updatePeakList()
     m_peakSelect->addItem( "No peaks with assigned nuclides" );
     m_peakSelect->setEnabled( false );
     m_peakEnergies.push_back( -1.0 );
+    m_peakNuclides.push_back( nullptr );
     
     // Clear nuclide info and result when no peaks available
     m_nuclideInfo->setText( "" );
@@ -1147,9 +1216,57 @@ void SimpleActivityCalc::updatePeakList()
   }
 }
 
+
+void SimpleActivityCalc::updatePeakListAndSelection()
+{
+  // Store reference to current peak before updating
+  if( !m_peakBeforeChanges && m_currentPeak )
+  {
+    m_peakBeforeChanges = m_currentPeak;
+    m_ageBeforeChanges = m_ageEdit->text();
+  }
+  const std::shared_ptr<const PeakDef> previousPeak = m_peakBeforeChanges;
+  
+  // Update the peak list
+  updatePeakList();
+  
+  // Try to find the best replacement peak if we had a selection before
+  if( previousPeak && (m_peakSelect->count() > 0) && m_peakSelect->isEnabled() )
+  {
+    int bestIndex = findBestReplacementPeak( previousPeak );
+    if( bestIndex >= 0 )
+    {
+      m_peakSelect->setCurrentIndex( bestIndex );
+    }else if( m_peakSelect->count() > 0 )
+    {
+      // Fallback to first available peak
+      m_peakSelect->setCurrentIndex( 0 );
+    }
+  }else if( m_peakSelect->count() > 0 && m_peakSelect->isEnabled() )
+  {
+    // If we didn't have a selection before but now have peaks, select the first one
+    m_peakSelect->setCurrentIndex( 0 );
+  }
+  
+  // Update the current peak tracking after selection
+  m_currentPeak = getCurrentPeak();
+  
+  // The age may have been replaced by the one for a peak that was selected in between
+  if( previousPeak && m_currentPeak && (previousPeak->parentNuclide() == m_currentPeak->parentNuclide()) )
+  {
+    m_ageEdit->setText( m_ageBeforeChanges );
+    m_ageNuclide = m_currentPeak->parentNuclide();
+  }
+  
+  // Update displays
+  updateNuclideInfo();
+}//void updatePeakListAndSelection()
+
+
 void SimpleActivityCalc::handlePeakChanged()
 {
   m_fit_background_peak.reset();
+  m_peakBeforeChanges.reset();
   
   // Update the current peak tracking
   std::shared_ptr<const PeakDef> old_peak = m_currentPeak;
@@ -1181,12 +1298,16 @@ void SimpleActivityCalc::updateNuclideInfo()
     m_nuclideInfo->setText( "" );
     m_ageRow->hide();
     m_resultText->setText( "" );
-    m_resultText->hide();
     m_errorText->setText( WString::tr("sac-error-no-peak") );
     m_errorText->show();
     return;
   }//if( !nuc || (m_peakSelect->currentIndex() < 0) )
     
+  // An age entered for another nuclide doesnt make sense for this one
+  if( m_ageNuclide && (m_ageNuclide != nuc) )
+    m_ageEdit->setText( "" );
+  m_ageNuclide = nuc;
+  
   const double energy = peak->mean();
   const double gamma_energy = peak->gammaParticleEnergy();
   
@@ -1217,14 +1338,13 @@ void SimpleActivityCalc::updateNuclideInfo()
   double age = 0.0;
   try
   {
-    age = PhysicalUnits::stringToTimeDuration( m_ageEdit->text().toUTF8() );
-  }catch( std::exception &e )
+    age = enteredAge( nuc );
+  }catch( std::exception & )
   {
-    age = PeakDef::defaultDecayTime( nuc );
-    m_ageEdit->setText( PhysicalUnits::printToBestTimeUnits(age) );
+    // Leave the text for the user to correct; `updateResult()` will give the error.
+    m_nuclideInfo->setText( "" );
+    return;
   }
-  
-  
   
   const double activity = 1.0*PhysicalUnits::bq;
   const double real_time = 1.0;
@@ -1284,6 +1404,23 @@ std::shared_ptr<const PeakDef> SimpleActivityCalc::getCurrentPeak() const
   
   return nullptr;
 }//std::shared_ptr<const PeakDef> getCurrentPeak() const
+
+
+double SimpleActivityCalc::enteredAge( const SandiaDecay::Nuclide * const nuclide ) const
+{
+  double age = -1.0;
+  try
+  {
+    age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( m_ageEdit->text().toUTF8(), nuclide->halfLife );
+  }catch( std::exception & )
+  {
+  }
+  
+  if( !(age >= 0.0) )
+    throw runtime_error( WString::tr("sac-error-invalid-age").toUTF8() );
+  
+  return age;
+}//double enteredAge( const SandiaDecay::Nuclide * const nuclide ) const
 
 
 int SimpleActivityCalc::findBestReplacementPeak( std::shared_ptr<const PeakDef> targetPeak ) const
@@ -1441,6 +1578,8 @@ std::shared_ptr<const PeakDef> SimpleActivityCalc::findOverlappingBackgroundPeak
 
 void SimpleActivityCalc::handleAgeChanged()
 {
+  m_peakBeforeChanges.reset();
+  updateNuclideInfo();  // For the branching ratio at this age, and to fill in the default age if there is none now
   scheduleRender( UpdateResult );
   scheduleRender( AddUndoRedoStep );
 }
@@ -1481,7 +1620,7 @@ void SimpleActivityCalc::handleShieldingChanged()
 void SimpleActivityCalc::handleSpectrumChanged()
 {
   m_fit_background_peak.reset();
-  updatePeakList();
+  updatePeakListAndSelection();
   updateBackgroundSubtractVisibility();
   scheduleRender( UpdateResult );
 }
@@ -1719,35 +1858,7 @@ void SimpleActivityCalc::handlePeaksChanged()
 {
   m_fit_background_peak.reset();
   
-  // Store reference to current peak before updating
-  std::shared_ptr<const PeakDef> previousPeak = m_currentPeak;
-  
-  // Update the peak list
-  updatePeakList();
-  
-  // Try to find the best replacement peak if we had a selection before
-  if( previousPeak && (m_peakSelect->count() > 0) && m_peakSelect->isEnabled() )
-  {
-    int bestIndex = findBestReplacementPeak( previousPeak );
-    if( bestIndex >= 0 )
-    {
-      m_peakSelect->setCurrentIndex( bestIndex );
-    }else if( m_peakSelect->count() > 0 )
-    {
-      // Fallback to first available peak
-      m_peakSelect->setCurrentIndex( 0 );
-    }
-  }else if( m_peakSelect->count() > 0 && m_peakSelect->isEnabled() )
-  {
-    // If we didn't have a selection before but now have peaks, select the first one
-    m_peakSelect->setCurrentIndex( 0 );
-  }
-  
-  // Update the current peak tracking after selection
-  m_currentPeak = getCurrentPeak();
-  
-  // Update displays
-  updateNuclideInfo();
+  updatePeakListAndSelection();
   
   scheduleRender( UpdateResult );
 }//void handlePeaksChanged()
@@ -1783,7 +1894,9 @@ void SimpleActivityCalc::updateResult()
     return;
   }
   
-  if( m_distanceEdit && (m_distanceEdit->validate() != Wt::ValidationState::Valid) )
+  // The distance is not shown, or used, for fixed-geometry detectors
+  if( !m_detectorDisplay->detector()->isFixedGeometry()
+     && m_distanceEdit && (m_distanceEdit->validate() != Wt::ValidationState::Valid) )
   {
     m_errorText->setText( WString::tr("sac-error-invalid-distance") );
     m_errorText->show();
@@ -1816,9 +1929,11 @@ void SimpleActivityCalc::updateResult()
         case SimpleActivityGeometryType::TraceSrc:
         case SimpleActivityGeometryType::SelfAttenuating:
         {
-          resultStr = "<span class=\"Activity\">Activity: " + PhysicalUnits::printToBestActivityUnits(result.activity, 2, !useBq );
+          // For fixed-geometry detectors, the activity may be per area or mass
+          const string &postfix = DetectorPeakResponse::det_eff_geom_type_postfix( input.detector->geometryType() );
+          resultStr = "<span class=\"Activity\">Activity: " + PhysicalUnits::printToBestActivityUnits(result.activity, 2, !useBq ) + postfix;
           if( result.activityUncertainty > 0.0 )
-            resultStr += " ± " + PhysicalUnits::printToBestActivityUnits(result.activityUncertainty, 2, !useBq );
+            resultStr += " ± " + PhysicalUnits::printToBestActivityUnits(result.activityUncertainty, 2, !useBq ) + postfix;
           resultStr += "</span>";
           
           if( input.geometryType == SimpleActivityGeometryType::SelfAttenuating )
@@ -1878,11 +1993,11 @@ void SimpleActivityCalc::updateResult()
           
           const double activity_cm2 = result.activity * PhysicalUnits::cm2;
             
-          resultStr = "<span class=\"Activity\">Act/cm<sup>2</sup>: " + PhysicalUnits::printToBestActivityUnits(activity_cm2);
+          resultStr = "<span class=\"Activity\">Act/cm<sup>2</sup>: " + PhysicalUnits::printToBestActivityUnits(activity_cm2, 2, !useBq );
           if( result.activityUncertainty > 0.0 )
           {
             const double uncert_cm2 = result.activityUncertainty * PhysicalUnits::cm2;
-            resultStr += " ± " + PhysicalUnits::printToBestActivityUnits(uncert_cm2);
+            resultStr += " ± " + PhysicalUnits::printToBestActivityUnits(uncert_cm2, 2, !useBq );
           }
           resultStr += "</span>";
           
@@ -1994,6 +2109,9 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
   {
     input.distance = 0.0;
     input.geometryType = SimpleActivityGeometryType::Point;
+    
+    if( !m_shieldingSelect->isNoShielding() )
+      input.shielding.push_back( m_shieldingSelect->toShieldingInfo() );
   }else
   {
     try
@@ -2080,7 +2198,7 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
           if( has_element )
           {
             // TODO: currently we are just putting the isotope as given in the material... need to give the user an option to set this
-            massFraction = nuc_frac.second;
+            massFraction = nuc_frac.second / info.m_material->massFractionOfElementInMaterial( el );
             break;
           }
         }//
@@ -2136,15 +2254,7 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
 
   input.age = nuc_ageable ? PeakDef::defaultDecayTime( nuc ) : AgeSensitivity::fixed_age( nuc );
   if( line_ages )
-  {
-    try
-    {
-      input.age = PhysicalUnits::stringToTimeDuration( m_ageEdit->text().toUTF8() );
-    }catch( const std::exception &e )
-    {
-      // Use default age on error
-    }
-  }//if( we want an age )
+    input.age = enteredAge( nuc );
   
   return input;
 }//createCalcInput()
@@ -2187,9 +2297,11 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     fit_options.same_age_isotopes = false;
 
     // Propagate the efficiency uncertainty (the stated part, and any geometry-model part - see
-    //  ShieldingSourceFitOptions::drf_uncert_include_assumed) - but only ask when the DRF reports one,
-    //  else the fit warns it was requested and unavailable.
-    const DrfModifyCalc::UncertSummary drf_uncert = DrfModifyCalc::uncertSummary( *input.detector );
+    //  ShieldingSourceFitOptions::drf_uncert_include_assumed) - but only ask when the DRF reports one
+    //  at the energy of the peak, else the fit warns it was requested and unavailable.
+    const double gamma_energy = input.peak->gammaParticleEnergy();
+    const DrfModifyCalc::UncertSummary drf_uncert
+                = DrfModifyCalc::uncertSummary( *input.detector, static_cast<float>(gamma_energy), input.distance );
     fit_options.drf_uncert_method = (drf_uncert.valid && (drf_uncert.total > 0.0))
                                     ? ShieldingSourceFitCalc::DrfUncertaintyMethod::ErrorPropagation
                                     : ShieldingSourceFitCalc::DrfUncertaintyMethod::None;
@@ -2369,10 +2481,6 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
       }//case SimpleActivityGeometryType::TraceSrc:
     }//switch( input.geometryType )
     
-    if( input.detector->isFixedGeometry() )
-      geometry = GammaInteractionCalc::GeometryType::NumGeometryType;
-  
-      
     vector<ShieldingSourceFitCalc::SourceFitDef> src_definitions( 1, source );
     
     
@@ -2403,6 +2511,31 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
 
     pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars =
       GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
+    
+    // If the source does not give counts in the peak, the fit would just give back the activity it starts with
+    const WString no_counts_msg = WString::tr("sac-error-no-counts-expected")
+                                    .arg( nuc->symbol ).arg( SpecUtils::printCompact(gamma_energy, 5) );
+    SandiaDecay::NuclideMixture mixture;
+    mixture.addNuclideByActivity( nuc, GammaInteractionCalc::ShieldingSourceChi2Fcn::sm_activityUnits );
+    map<double,double> gamma_yield;
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::cluster_peak_activities( gamma_yield,
+              GammaInteractionCalc::ShieldingSourceChi2Fcn::observedPeakEnergyWidths( {*input.peak} ),
+              mixture, PhysicalUnits::bq, input.age, fit_options.photopeak_cluster_sigma,
+              gamma_energy, false, 1.0, nullptr );
+    if( !(gamma_yield[gamma_energy] > 0.0) )
+      throw std::runtime_error( no_counts_msg.toUTF8() );
+    
+    const bool self_atten = (input.geometryType == SimpleActivityGeometryType::SelfAttenuating);
+    const WString too_many_counts_msg = WString::tr("sac-error-too-many-counts")
+                                          .arg( nuc->symbol ).arg( SpecUtils::printCompact(gamma_energy, 5) );
+    if( self_atten )
+    {
+      const double radius = self_atten_start_radius( *fcn_pars.first, fcn_pars.second, input.distance );
+      if( radius <= 0.0 )
+        throw std::runtime_error( too_many_counts_msg.toUTF8() );
+      chi_input.config.shieldings.front().m_dimensions[0] = radius;
+      fcn_pars = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
+    }//if( self_atten )
     
     const shared_ptr<ShieldingSourceFitCalc::FitParameters> inputPrams
                     = make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second );
@@ -2436,7 +2569,18 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     
     if( fitResult.nuclide != source.nuclide )
       throw std::runtime_error( "Fit result nuclide mismatch" );
-      
+    
+    // The expected counts are proportional to the activity (or go up with the radius, for self-attenuating sources), so should
+    //  now be the observed ones, unless there are so few of them that the fit didnt really change the activity
+    const auto &comparisons = fit_results->peak_comparisons;
+    if( comparisons && (comparisons->size() == 1) )
+    {
+      const GammaInteractionCalc::PeakResultPlotInfo &peak_info = comparisons->front();
+      if( (peak_info.observedCounts > 0.0) && (fabs(peak_info.numSigmaOff) > 0.1)
+         && (fabs(peak_info.expectedCounts - peak_info.observedCounts) > 0.01*peak_info.observedCounts) )
+        throw std::runtime_error( (self_atten ? too_many_counts_msg : no_counts_msg).toUTF8() );
+    }
+    
     result.successful = true;
     result.activity = fitResult.activity;
     result.activityUncertainty = fitResult.activityUncertainty.value_or(-1.0);
@@ -2464,7 +2608,9 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     result.nuclideMass = (result.activity / nuc->activityPerGram()) * PhysicalUnits::gram;
     
     // Check if this is self-attenuating
-    result.isSelfAttenuating = (input.geometryType == SimpleActivityGeometryType::SelfAttenuating);
+    result.isSelfAttenuating = self_atten;
+    if( self_atten && !fit_results->final_shieldings.empty() )
+      result.sourceDimensions = fit_results->final_shieldings.front().m_dimensions[0]; //radius
     
     if( (input.geometryType == SimpleActivityGeometryType::Point)
        && !input.detector->isFixedGeometry()
@@ -2551,11 +2697,12 @@ void SimpleActivityCalc::updateGeometryOptions()
   
   if( nuclide && m_shieldingSelect && !m_shieldingSelect->isNoShielding() )
   {
-    const ShieldingSourceFitCalc::ShieldingInfo shielding = m_shieldingSelect->toShieldingInfo();
+    const ShieldingSourceFitCalc::ShieldingInfo shielding = m_shieldingSelect->toShieldingInfo( true );
     
     // Check if we should allow trace source option
-    // Allow TraceSrc if we have non-generic shielding with non-zero thickness (radius)
-    allowTraceSrc = (!shielding.m_isGenericMaterial && shielding.m_material && (shielding.m_dimensions[0] > 1.0e-6));
+    // Allow TraceSrc if we have non-generic shielding; its thickness (radius) is not zero here, but may not be understood
+    //  yet, for which there will be an error, and which should not change the geometry the user selected
+    allowTraceSrc = (!shielding.m_isGenericMaterial && shielding.m_material);
     
     // Check if the shielding material contains the same element as the peak nuclide
     if( shielding.m_material  )

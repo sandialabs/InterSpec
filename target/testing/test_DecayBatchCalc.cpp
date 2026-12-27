@@ -39,7 +39,19 @@
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <algorithm>
 #include <stdexcept>
+#include <functional>
+
+#include <Wt/WSpinBox.h>
+#include <Wt/WApplication.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Test/WTestEnvironment.h>
+
+#include <Wt/WText.h>
+#include <Wt/WApplication.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Test/WTestEnvironment.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
@@ -48,9 +60,13 @@
 #include "SandiaDecay/SandiaDecay.h"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DecayBatchCalc.h"
+#include "InterSpec/InterSpecApp.h"
+#include "InterSpec/DecayBatchCalcWidget.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/DecayBatchCalcWidget.h"
 
 using namespace std;
 using namespace DecayBatchCalc;
@@ -548,6 +564,49 @@ BOOST_AUTO_TEST_CASE( grouped_csv_format )
 // ---------------------------------------------------------------------------------------------
 // 4. The lower-activity cut.
 // ---------------------------------------------------------------------------------------------
+// The time in the labels of the grouped output has to be the time of the step; it used to be "+1.5e+1y" for 1.5e10 years.
+BOOST_AUTO_TEST_CASE( grouped_time_labels )
+{
+  init_data_dirs();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE( db );
+
+  BatchNuclide input;
+  input.nuclide = db->nuclide( "Th232" );
+  BOOST_REQUIRE( input.nuclide );
+  input.nuclide_str = "Th232";
+  input.activity = 1.0E3 * PhysicalUnits::becquerel;
+  input.location = "A";
+
+  for( const double span : { 48.0*PhysicalUnits::hour, 10.0*PhysicalUnits::day, 100.0*PhysicalUnits::year, 1234.5*PhysicalUnits::year,
+                             2.0E10*PhysicalUnits::year, 1.5E10*PhysicalUnits::year, 2.25E10*PhysicalUnits::year } )
+  {
+    BatchDecayOptions opts;
+    opts.time_span = span;
+    opts.num_steps = 2;
+    const BatchDecayResult result = DecayBatchCalc::decay( { input }, opts );
+    BOOST_REQUIRE( !result.rows.empty() );
+
+    set<string> labels;  //e.g., "0s" and "48h"
+    for( const vector<string> &row : result.rows )
+    {
+      BOOST_REQUIRE( row.size() > 1 );
+      const size_t pos = row[1].find( '+' );
+      BOOST_REQUIRE_MESSAGE( pos != string::npos, row[1] );
+      labels.insert( row[1].substr( pos + 1 ) );
+    }
+    labels.erase( "0s" );
+    BOOST_REQUIRE_EQUAL( labels.size(), 1 );
+
+    double label_time = 0.0;
+    BOOST_CHECK_NO_THROW( label_time = PhysicalUnits::stringToTimeDuration( *begin(labels) ) );
+    BOOST_CHECK_MESSAGE( fabs(label_time - span) < 1.0E-6*span, "The label for " << PhysicalUnits::printToBestTimeUnits(span,6)
+                         << " is '" << *begin(labels) << "'" );
+  }//for( loop over time spans )
+}//BOOST_AUTO_TEST_CASE( grouped_time_labels )
+
+
 BOOST_AUTO_TEST_CASE( min_activity_cut )
 {
   const vector<BatchNuclide> inputs = probe_results();
@@ -1410,6 +1469,110 @@ BOOST_AUTO_TEST_CASE( parse_csv_quoted_cells )
 }
 
 
+// A unit in a cell of its own must be used, or refused; not dropped, leaving the number as becquerel.
+BOOST_AUTO_TEST_CASE( unit_in_own_cell )
+{
+  init_data_dirs();
+
+  const double uCi = 1.0E-6 * PhysicalUnits::curie, Bq = PhysicalUnits::becquerel;
+
+  // {file contents, activity}
+  const vector<pair<string,double>> good = {
+    { "Cs137, 5, uCi\n", 5.0*uCi },
+    { "Cs137\t5\tuCi\n", 5.0*uCi },
+    { "Cs137, 5, uCi, some note\n", 5.0*uCi },
+    { "Cs137, 5, Bq\n", 5.0*Bq },
+    { "Cs137, 5 uCi, some note\n", 5.0*uCi },
+    { "Cs137, 5\n", 5.0*Bq },
+    { "Product,Value,Units\nCs137,5,uCi\n", 5.0*uCi },
+    { "Units,Value,Product\nuCi,5,Cs137\n", 5.0*uCi },
+    { "Probe,Product,Value,UNITS\nA,Cs137,5,uCi/m2\nA,Co60,1,uCi/m2\n", 5.0*uCi },
+    // "Unit" is used, and not "Units", unless it is the location
+    { "Product,Value,Unit,Units\nCs137,5,uCi,\n", 5.0*uCi },
+    { "Product,Value,Unit,Units\nCs137,5,uCi,3\n", 5.0*uCi },
+    { "Units,Product,Value,Unit\n3,Cs137,5,uCi\n3,Co60,1,uCi\n", 5.0*uCi },
+    { "Unit,Product,Value,Units\nFacility A,Cs137,5,uCi\nFacility A,Co60,1,uCi\n", 5.0*uCi },
+    // Not named as the unit, but reading the value as becquerel is right.
+    { "Product,Value,Activity unit\nCs137,5,Bq\n", 5.0*Bq },
+    { "Product,Value,Activity unit\nCs137,5,dps\n", 5.0*Bq },
+    { "Product,Value,Unit,Units\nCs137,5,,Bq\n", 5.0*Bq },
+    // Text that only somewhat looks like a unit
+    { "Product,Value,Place\nCs137,5,Facility C\n", 5.0*Bq },
+    { "Product,Value,Shield\nCs137,5,Cu\n", 5.0*Bq }
+  };
+
+  for( const pair<string,double> &input : good )
+  {
+    vector<BatchNuclide> parsed;
+    BOOST_CHECK_NO_THROW( parsed = parse_csv( input.first ) );
+    BOOST_REQUIRE_MESSAGE( !parsed.empty(), "Not parsed: " << input.first );
+    BOOST_CHECK_MESSAGE( fabs(parsed[0].activity - input.second) < 1.0E-9*input.second,
+                        "Got " << parsed[0].activity/Bq << " Bq from: " << input.first );
+  }
+
+  const vector<string> bad = {
+    "Cs137, 1,000 uCi\n",
+    "Cs137, 1,000\n",
+    "Cs137,1,5 uCi\n",
+    "Cs137, 5, Facility C\n",
+    "Cs137, 5, uCi/m2\n",
+    "Product,Value,Activity unit\nCs137,5,uCi\n",
+    "Product,Value,Activity unit\nCs137,5,Bq\nCo60,5,mCi/m2\n",
+    "Product,Value,Activity unit\nCs137,5,\xC2\xB5" "Ci\n",
+    "Product,Value,Activity unit\nCs137,5,dpm\n",
+    "Product,Value,Activity unit\nCs137,5,DPM/100cm2\n",
+    "Product,Value,Unit\nCs137,5,dpm\n",
+    "Product,Value,Unit,Units\nCs137,5,,uCi\n",
+    "Cs137, 5, dpm\n",
+    "Product,Value\nCs137,5,uCi\n",
+    "Probe,Product,Value,Activity unit\nA,Cs137,5,uCi\n"
+  };
+
+  for( const string &text : bad )
+    BOOST_CHECK_EXCEPTION( parse_csv( text ), std::runtime_error, []( const std::runtime_error &e ){
+      return SpecUtils::icontains( e.what(), "unit" );
+    } );
+
+  BOOST_CHECK( is_candidate_file( "Cs137, 5, uCi\n", true ) );
+  BOOST_CHECK( is_candidate_file( "Product,Value,Units\nCs137,5,uCi\n", true ) );
+}//BOOST_AUTO_TEST_CASE( unit_in_own_cell )
+
+
+// A row with a blank "Unit" is becquerel, so if some other column of the row has a unit like uCi, that must not be ignored.
+BOOST_AUTO_TEST_CASE( blank_unit_but_unit_elsewhere )
+{
+  init_data_dirs();
+
+  const auto says_unit = []( const std::runtime_error &e ){ return SpecUtils::icontains( e.what(), "unit" ); };
+
+  for( const string text : { "Product,Value,Unit,Activity unit\nCs137,5,,uCi\n",
+                             "Product,Value,Unit,Activity unit\nCo60,1,uCi,uCi\nCs137,5,,mCi/m2\n",
+                             "Product\tValue\tUnit\t\nCs137\t5\t\tuCi\n",
+                             "Probe,Product,Value,Unit,Activity unit\nA,Cs137,5,,uCi\nA,Co60,1,,uCi\n" } )
+  {
+    BOOST_TEST_CONTEXT( text )
+    {
+      BOOST_CHECK_EXCEPTION( parse_csv( text ), std::runtime_error, says_unit );
+    }
+  }
+
+  // The other column does not matter if there is a unit, or says the same as no unit does
+  const double uCi = 1.0E-6 * PhysicalUnits::curie, Bq = PhysicalUnits::becquerel;
+  const vector<pair<string,double>> good = {
+    { "Product,Value,Unit,MDA unit\nCs137,5,uCi,pCi\n", 5.0*uCi },
+    { "Product,Value,Unit,Activity unit\nCs137,5,,Bq\n", 5.0*Bq },
+    { "Product,Value,Unit,Notes\nCs137,5,,no unit\n", 5.0*Bq },
+  };
+  for( const pair<string,double> &input : good )
+  {
+    vector<BatchNuclide> parsed;
+    BOOST_CHECK_NO_THROW( parsed = parse_csv( input.first ) );
+    BOOST_REQUIRE_MESSAGE( !parsed.empty(), "Not parsed: " << input.first );
+    BOOST_CHECK_CLOSE( parsed[0].activity, input.second, 1.0E-9 );
+  }
+}//BOOST_AUTO_TEST_CASE( blank_unit_but_unit_elsewhere )
+
+
 // Tab-separated input (e.g. pasted from a spreadsheet) must parse the same as its CSV equivalent.
 BOOST_AUTO_TEST_CASE( parse_tab_separated )
 {
@@ -1670,3 +1833,136 @@ BOOST_AUTO_TEST_CASE( solve_past_activities_statuses )
   const PastActivitySolution b = solve_past_activities( { ba140, la140 }, { 0.0, 0.01 }, { 0.0, 0.0 }, day, false );
   BOOST_CHECK_CLOSE( a.past_activities[1] + b.past_activities[1], unclamped.past_activities[1], 1.0E-6 );
 }//BOOST_AUTO_TEST_CASE( solve_past_activities_statuses )
+
+
+/** A number of steps that is not between 1 and 1000 must not be replaced by another number, in a link, or typed in. */
+BOOST_AUTO_TEST_CASE( unusable_number_of_steps )
+{
+  init_data_dirs();
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  InterSpec * const interspec = app->viewer();
+  BOOST_REQUIRE( interspec );
+  interspec->useMessageResourceBundle( "DecayBatchCalc" );
+  DecayBatchCalcWidget * const tool = app->root()->addNew<DecayBatchCalcWidget>( interspec );
+
+  std::function<Wt::WSpinBox *(Wt::WWidget *)> find_spin = [&find_spin]( Wt::WWidget *widget ) -> Wt::WSpinBox * {
+    Wt::WSpinBox *spin = dynamic_cast<Wt::WSpinBox *>( widget );
+    for( Wt::WWidget * const child : widget->children() )
+      spin = spin ? spin : find_spin( child );
+    return spin;
+  };
+  Wt::WSpinBox * const steps_spin = find_spin( tool );
+  BOOST_REQUIRE( steps_spin );
+
+  // The number of steps the displayed results are for; 0 if there are no results
+  const auto num_steps_shown = [tool]() -> int {
+    const string csv = tool->currentResultCsv();
+    if( csv == DecayBatchCalc::result_to_csv( BatchDecayResult() ) )
+      return 0;
+    return static_cast<int>( std::count( begin(csv), begin(csv) + csv.find('\n'), ',' ) );
+  };
+
+  const string before = "time=1 y&steps=3&nuc=U238&act=1 uCi";
+  for( const string steps : { "3000000000", "-3000000000", "0", "-5", "abc", "5x" } )
+  {
+    tool->handleAppUrl( "calc", before );
+    BOOST_REQUIRE_EQUAL( num_steps_shown(), 3 );
+    tool->handleAppUrl( "calc", "time=1 y&steps=" + steps + "&nuc=U238&act=1 uCi" );
+    BOOST_CHECK_MESSAGE( num_steps_shown() == 0, "A link with steps=" << steps << " gave results for " << num_steps_shown()
+                         << " steps, and the field shows '" << steps_spin->text().toUTF8() << "'" );
+
+    // What the browser sends when the user types it: the text is kept, but the value only changes if the text is an integer
+    tool->handleAppUrl( "calc", before );
+    BOOST_REQUIRE_EQUAL( num_steps_shown(), 3 );
+    if( (steps == "0") || (steps == "-5") )
+      steps_spin->setValue( std::stoi(steps) );
+    steps_spin->Wt::WLineEdit::setText( steps );
+    steps_spin->changed().emit();
+    BOOST_CHECK_MESSAGE( num_steps_shown() == 0, "Typing " << steps << " steps gave results for " << num_steps_shown()
+                         << " steps, and the field shows '" << steps_spin->text().toUTF8() << "'" );
+
+    // Undo and redo use the link of the tool, so it must have the text
+    string link = tool->encodeStateToUrl();
+    link = link.substr( link.find( '?' ) );
+    tool->handleAppUrl( "calc", before );
+    tool->handleAppUrl( "calc", link );
+    BOOST_CHECK_EQUAL( num_steps_shown(), 0 );
+    BOOST_CHECK_EQUAL( steps_spin->text().toUTF8(), steps );
+  }//for( loop over steps )
+
+  tool->handleAppUrl( "calc", "time=1 y&steps=4&nuc=U238&act=1 uCi" );
+  BOOST_CHECK_EQUAL( num_steps_shown(), 4 );
+  BOOST_CHECK( tool->encodeStateToUrl().find( "&steps=4&" ) != string::npos );
+  tool->handleAppUrl( "calc", "time=1 y&nuc=U238&act=1 uCi" );
+  BOOST_CHECK_EQUAL( num_steps_shown(), 4 );
+}//BOOST_AUTO_TEST_CASE( unusable_number_of_steps )
+
+
+/** The number of steps, and of blank rows, a URL may ask for is limited. */
+BOOST_AUTO_TEST_CASE( url_step_and_row_limits )
+{
+  init_data_dirs();
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  InterSpec * const interspec = app->viewer();
+  BOOST_REQUIRE( interspec );
+  interspec->useMessageResourceBundle( "DecayBatchCalc" );
+  DecayBatchCalcWidget * const tool = app->root()->addNew<DecayBatchCalcWidget>( interspec );
+
+  std::function<bool(Wt::WWidget *, const string &)> has_text = [&has_text]( Wt::WWidget *widget, const string &key ) -> bool {
+    const Wt::WText * const text = dynamic_cast<Wt::WText *>( widget );
+    if( text && (text->text().key() == key) )
+      return true;
+    for( Wt::WWidget * const child : widget->children() )
+    {
+      if( has_text( child, key ) )
+        return true;
+    }
+    return false;
+  };
+
+  const auto num_rows = [tool]() -> int {
+    const string url = tool->encodeStateToUrl();
+    const size_t pos = url.find( "&rows=" );
+    BOOST_REQUIRE( pos != string::npos );
+    return std::stoi( url.substr( pos + 6 ) );
+  };
+
+  const string nuc = "&nuc=U238&act=1 uCi";
+
+  // The steps; the result has a column for the nuclide, and one for each step
+  for( const int steps : { 1, 1000 } )
+  {
+    tool->handleAppUrl( "calc", "time=1 y&steps=" + std::to_string(steps) + nuc );
+    const string csv = tool->currentResultCsv();
+    BOOST_CHECK_EQUAL( std::count( begin(csv), begin(csv) + csv.find('\n'), ',' ), steps );
+    BOOST_CHECK( !has_text( tool, "dbc-invalid-steps" ) );
+  }
+
+  for( const int steps : { 1001, 5000 } )
+  {
+    tool->handleAppUrl( "calc", "time=1 y&steps=" + std::to_string(steps) + nuc );
+    BOOST_CHECK_EQUAL( DecayBatchCalc::result_to_csv( BatchDecayResult() ), tool->currentResultCsv() );
+    BOOST_CHECK( has_text( tool, "dbc-invalid-steps" ) );
+  }
+
+  // Blank rows, in all, and of a location
+  tool->handleAppUrl( "calc", "time=1 y&steps=1&rows=1500" + nuc );
+  BOOST_CHECK_EQUAL( num_rows(), 1001 );
+  tool->handleAppUrl( "calc", "time=1 y&steps=1&loc=A&grows=800" + nuc + "&loc=B&grows=800" + nuc );
+  BOOST_CHECK_EQUAL( num_rows(), 1002 );
+
+  // Blank rows are kept by the URL (used for undo and redo)
+  tool->handleAppUrl( "calc", "time=1 y&steps=3&loc=A&grows=4" + nuc + "&loc=B&grows=2" + nuc );
+  BOOST_CHECK_EQUAL( num_rows(), 6 );
+  const string url = tool->encodeStateToUrl();
+  tool->handleAppUrl( "calc", url.substr( url.find('?') + 1 ) );
+  BOOST_CHECK_EQUAL( tool->encodeStateToUrl(), url );
+}//BOOST_AUTO_TEST_CASE( url_step_and_row_limits )

@@ -1009,6 +1009,7 @@ BOOST_AUTO_TEST_CASE( ReportsRender )
 
     BOOST_CHECK_MESSAGE( txt.find( "Random (pile-up) summing corrected for: resolving time" ) != string::npos, txt );
     BOOST_CHECK_MESSAGE( txt.find( "Sum peak 1323.31 keV (661.657 + 661.657, Cs137)" ) != string::npos, txt );
+    BOOST_CHECK_MESSAGE( txt.find( "\n    Sum peak 2122.48 keV (661.657 + 1460.82)" ) != string::npos, txt );  //on its own line
     BOOST_CHECK( txt.find( "random summing multiplier" ) != string::npos );
     BOOST_CHECK( html.find( "RandomSumSummary" ) != string::npos );
     BOOST_CHECK( html.find( "no fitted peak at 900" ) != string::npos );

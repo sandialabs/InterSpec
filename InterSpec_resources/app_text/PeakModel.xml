@@ -10,6 +10,13 @@
   <message id="pm-err-use-fit-no-nuc">You must associate a nuclide with the peak before using it for shielding/source-fitting.</message>
   <message id="pm-err-use-cal-no-nuc">You must associate a nuclide, x-ray, or reaction with the peak before using it for calibration.</message>
   <message id="pm-err-use-rel-act-no-nuc">Only peaks associated with a nuclides gamma can be used for relative activity analysis.</message>
+  <message id="pm-err-not-a-number">'{1}' was not used, as it is not a number InterSpec can read. Please use a period for the decimal, and no thousands separator, like 1332.5</message>
+  <message id="pm-err-fwhm-not-positive">The FWHM must be larger than zero.</message>
+  <message id="pm-err-mean-outside-spectrum">The mean was not changed, as {1} keV is outside of the spectrum, which goes from {2} to {3} keV.</message>
+  <message id="pm-err-mean-outside-roi">The mean was not changed, as the peak shares its region with other peaks, so must stay between {1} and {2} keV.</message>
+  <message id="pm-err-roi-limits-reversed">The region was not changed, as its lower energy must be below its upper energy.</message>
+  <message id="pm-err-roi-without-peak">The region was not changed, as the means of its peaks would then be outside of it.</message>
+  <message id="pm-err-source-not-set">'{1}' was not used, as it is not a known nuclide, x-ray, or reaction, or does not have any gammas or x-rays.</message>
   <message id="pm-sum-peak">Sum</message>
   <message id="pm-src-sum-peak">{1} sum</message>
   <message id="pm-warn-use-xray-fit">Warning: using x-rays for fitting source nuclides is not usually a great idea, so please use caution.</message>

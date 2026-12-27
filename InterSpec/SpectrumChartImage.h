@@ -73,6 +73,8 @@ namespace Wt
  - Fonts: give an explicit generic family (e.g. `Wt::FontFamily::SansSerif`) - an SVG with no
    font-family is drawn in the browser's default font, usually a serif one.  (The browser path adds a
    sans-serif default to the root `<svg>` as a backstop.)
+ - Colors: pass those from users or files through `ColorTheme::withRgb(...)`, as Wt's `WRasterImage`
+   draws a color given by name (e.g., "yellow"), or as "hsl(...)", black.
  - Images drawn into a painter must be data URIs, not files or URLs, to survive the browser path, and
    nothing may use `foreignObject` (Safari would refuse to rasterize it).
  - Use one `WPainter` per device (or at least no clipping in any but the last): Wt's Direct2D

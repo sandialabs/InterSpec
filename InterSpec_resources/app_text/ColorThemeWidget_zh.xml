@@ -76,7 +76,7 @@
   <message id="ctwidget-time-background">时间图背景</message>
   <message id="ctwidget-time-background-desc">时间图的背景颜色</message>
   <message id="ctwidget-time-margins">时间图边距</message>
-  <message id="ctwidget-time-margins-desc">谱图边距的颜色</message>
+  <message id="ctwidget-time-margins-desc">时间图边距的颜色</message>
   <message id="ctwidget-same-as-background">与本底相同</message>
   <message id="ctwidget-time-text">时间图文本</message>
   <message id="ctwidget-time-text-desc">时间图的文本颜色（x和y轴标签）</message>

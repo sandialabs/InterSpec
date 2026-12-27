@@ -508,6 +508,8 @@ BOOST_AUTO_TEST_CASE( invalidInput )
   BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Fe\" isotopic=\"true\"><line energy=\"846.78\" yield=\"100\"/></target>" ) ) );
   BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Fe\"><line energy=\"846.78\" yield=\"100\" iso=\"Fe556\"/></target>" ) ) );
   BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Xx\"><line energy=\"846.78\" yield=\"100\"/></target>" ) ) );
+  // An unknown isotope is not the natural element
+  BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Fe99\"><line energy=\"846.78\" yield=\"100\"/></target>" ) ) );
   // An isotope of another element
   BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Fe\"><line energy=\"846.78\" yield=\"100\" iso=\"Cd113\"/></target>" ) ) );
   // Energies and yields that are not positive (an unknown yield is left out, not zero)

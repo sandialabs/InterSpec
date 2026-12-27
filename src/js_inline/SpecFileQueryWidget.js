@@ -69,7 +69,7 @@ function( divid, parentid, additional_filters )
     id: 'Detector name',
     label: 'Detector name',
     type: 'string',
-    placeholder: '(Detector name within detection system. Ex. "Aa1", "Ba2", etc.)',
+    placeholder: '(Detector name within detection system. Ex. &quot;Aa1&quot;, &quot;Ba2&quot;, etc.)',
     operators: ['contains', 'equal', 'not equal', 'does not contain', 'begins with', 'does not begin with', 'ends with', 'does not end with', 'regex' ],
     validation: { callback: is_valid_str }
   },{
@@ -184,7 +184,7 @@ function( divid, parentid, additional_filters )
     label: 'Location name',
     type: 'string',
     size: 65,
-    placeholder: '(ex. "Lane 3", "Test Site", etc.)',
+    placeholder: '(ex. &quot;Lane 3&quot;, &quot;Test Site&quot;, etc.)',
     operators: ['contains', 'equal', 'not equal', 'does not contain', 'begins with', 'does not begin with', 'ends with', 'does not end with', 'regex' ],
     validation: { callback: is_valid_str }
   },{
@@ -215,8 +215,8 @@ function( divid, parentid, additional_filters )
     operators: ['contains', 'does not contain' ],
     validation: { callback: is_valid_str }
   },{
-    id: 'Aquisition mode',
-    label: 'Aquisition mode',
+    id: 'Acquisition mode',
+    label: 'Acquisition mode',
     type: 'integer',
     input: 'radio',
     values: {
@@ -273,7 +273,7 @@ function( divid, parentid, additional_filters )
     label: 'Sum live time',
     type: 'string',
     size: 65,
-    placeholder: '(ex. "300s", "1h 5 min 8 sec", "01:14:16", etc)',
+    placeholder: '(ex. &quot;300s&quot;, &quot;1h 5 min 8 sec&quot;, &quot;01:14:16&quot;, etc)',
     validation: timeValObj,
     operators: ['greater','less','equal','not_equal']
   },{
@@ -281,7 +281,7 @@ function( divid, parentid, additional_filters )
     label: 'Sum real time',
     type: 'string',
     size: 65,
-    placeholder: '(ex. "300s", "1h 5 min 8 sec", "01:14:16", etc)',
+    placeholder: '(ex. &quot;300s&quot;, &quot;1h 5 min 8 sec&quot;, &quot;01:14:16&quot;, etc)',
     validation: timeValObj,
     operators: ['greater','less','equal','not_equal']
   },{
@@ -289,7 +289,7 @@ function( divid, parentid, additional_filters )
     label: 'Spectrum live time',
     type: 'string',
     size: 65,
-    placeholder: '(ex. "300s", "1h 5 min 8 sec", "01:14:16", etc)',
+    placeholder: '(ex. &quot;300s&quot;, &quot;1h 5 min 8 sec&quot;, &quot;01:14:16&quot;, etc)',
     validation: timeValObj,
     operators: ['greater','less','equal','not_equal']
   },{
@@ -297,7 +297,7 @@ function( divid, parentid, additional_filters )
     label: 'Spectrum real time',
     type: 'string',
     size: 65,
-    placeholder: '(ex. "300s", "1h 5 min 8 sec", "01:14:16", etc)',
+    placeholder: '(ex. &quot;300s&quot;, &quot;1h 5 min 8 sec&quot;, &quot;01:14:16&quot;, etc)',
     validation: timeValObj,
     operators: ['greater','less','equal','not_equal']
   },{

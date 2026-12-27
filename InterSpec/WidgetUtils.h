@@ -35,6 +35,7 @@ namespace Wt
   class WString;
   class WWidget;
   class WDateEdit;
+  class WLineEdit;
   class WFormWidget;
   class WPushButton;
   class WContainerWidget;
@@ -77,8 +78,8 @@ namespace WidgetUtils
    Required when a widget is removed in response to its OWN signal (e.g. a rows "remove"
    button): destroying it synchronously would free the emitting signal while Wt is still
    emitting it, which is a use-after-free.  Detaching immediately keeps the model/UI in
-   sync; the returned unique_ptr is kept alive in a posted task and dropped (destroying the
-   widget) once the emit has unwound.
+   sync; the application keeps the widget (see `InterSpecApp::widgetsToDestroy`) until a posted task
+   destroys it, once the emit has unwound, or until the session ends.
    */
   void removeWidgetLater( Wt::WWidget *child );
 
@@ -211,6 +212,12 @@ namespace WidgetUtils
    middle of its scroll area and focuses it.  Safe to call with a null `w`.
    */
   void revealAndFocus( Wt::WFormWidget *w );
+
+  /** Makes an input of a distance add " cm" to a number the user enters without a unit, which
+   PhysicalUnits::sm_distanceUnitOptionalRegex allows, but PhysicalUnits::stringToDistance does not.
+   Call before connecting what reads the input to its signals.
+   */
+  void addMissingDistanceUnit( Wt::WLineEdit *edit );
 
   /** For a container whose WGridLayout has a resizable row, when built against Wt < 4.13.3: Wt's
    layout reserves 10px for each row-resize handle but positions with 5px, leaking 5px out of the

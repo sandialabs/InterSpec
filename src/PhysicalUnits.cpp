@@ -26,6 +26,7 @@
 #include <cmath>
 #include <string>
 #include <cctype>
+#include <algorithm>
 
 #include <boost/regex.hpp>
 #include <boost/date_time/posix_time/posix_time.hpp>
@@ -44,11 +45,15 @@ namespace PhysicalUnits
 
 #define DECIMAL_REGEX "\\s*[\\+\\-]?\\s*((\\d+(\\.\\d*)?)|(\\.\\d*))\\s*(?:[Ee][+\\-]?\\d+)?\\s*"
 #define POS_DECIMAL_REGEX "\\s*\\+?\\s*((\\d+(\\.\\d*)?)|(\\.\\d*))\\s*(?:[Ee][+\\-]?\\d+)?\\s*"
-#define DIST_UNITS_REGEX "(meter|cm|km|mm|um|nm|m|ft|feet|'|inches|inch|in|\")"
-#define METRIC_PREFIX_UNITS "m|M|k|g|G|t|T|u|" MU_CHARACTER_1 "|" MU_CHARACTER_2 "|p|n|f|milli|micro|pico|nano|femto|kilo|mega|giga|terra"
+#define DIST_UNITS_REGEX "(meters|meter|metres|metre|cms|cm|kms|km|mms|mm|um|nm|m|ft|feet|'|inches|inchs|inch|ins|in|\")"
+#define METRIC_PREFIX_UNITS "m|M|k|g|G|t|T|u|" MU_CHARACTER_1 "|" MU_CHARACTER_2 "|p|n|f|milli|micro|pico|nano|femto|kilo|killo|mega|giga|tera|terra|peta"
 
 #define PLUS_MINUS_REGEX "(\\xC2?\\xB1|\\+\\-\\s*|\\-\\+\\s*)"
-#define TIME_UNIT_REGEX "(years|year|yr|y|days|day|d|hrs|hours|hour|h|minute|minutes|min|m|second|seconds|sec|s|ms|microseconds|us|nanosecond|nanoseconds|ns)"
+// A unit has to be before the shorter ones it starts with (e.g., "ms" before "m"), for uses that do not match a whole text;
+//  `PhysicalUnitsLocalized` relies on "years" being the first unit, and "ns" the last.
+#define TIME_UNIT_REGEX "(years|year|yrs|yr|y|months|month|days|day|d|hours|hour|hrs|hr|h|minutes|minute|mins|min" \
+                        "|(?:milli|micro|nano|pico)-*sec(?:ond)?s?|ms|m|seconds|second|secs|sec|s" \
+                        "|us|" MU_CHARACTER_1 "s|" MU_CHARACTER_2 "s|ps|ns)"
 #define HALF_LIFE_REGEX "(hl|halflife|halflives|half-life|half-lives|half lives|half lifes|half live|halflive|half life)"
 #define ACTIVITY_UNIT_REGEX "(bq|becquerel|ci|cu|curie|c)"
 #define ABSORBED_DOSE_UNIT_REGEX "(gray|Gy|gy|rad|erg|erg\\/g|erg per gram)"
@@ -188,70 +193,82 @@ const UnitNameValuePairV sm_doseRateUnitHtmlNameValues{
 
 namespace
 {
+  /** The value of a prefix of #METRIC_PREFIX_UNITS.
+
+   Upper and lower case are only told apart for "m" and "M".  An upper-case "P" is refused, as it could be peta, or
+   pico typed in capitals.
+   */
   double metrix_prefix_value( const string &prefix )
   {
-    if( prefix == "" )
-      return 1.0;
-    if( prefix == "u" || prefix == "micro" || prefix == MU_CHARACTER_1 || prefix == MU_CHARACTER_2 )
-      return 1.0E-6;
-    if( prefix == "m" || prefix == "milli" )
+    if( prefix == "m" )
       return 1.0E-3;
-    if( prefix == "k" || prefix == "kilo" )
-      return 1.0E3;
-    if( prefix == "M" || prefix == "mega" )
+    if( prefix == "M" )
       return 1.0E6;
-    if( prefix == "g" || prefix == "giga" )
-      return 1.0E9;
-    if( prefix == "t" || prefix == "terra" )
-      return 1.0E12;
-    if( prefix == "n" || prefix == "nano" )
-      return 1.0E-9;
-    if( prefix == "p" || prefix == "pico" )
+    if( prefix == "p" )
       return 1.0E-12;
+    
+    const string lower = SpecUtils::to_lower_ascii_copy( prefix );
+    if( lower == "" )
+      return 1.0;
+    if( lower == "f" || lower == "femto" )
+      return 1.0E-15;
+    if( lower == "pico" )
+      return 1.0E-12;
+    if( lower == "n" || lower == "nano" )
+      return 1.0E-9;
+    if( lower == "u" || lower == "micro" || lower == MU_CHARACTER_1 || lower == MU_CHARACTER_2 )
+      return 1.0E-6;
+    if( lower == "milli" )
+      return 1.0E-3;
+    if( lower == "k" || lower == "kilo" || lower == "killo" ) //"killo" is what the Units Converter used to say to type
+      return 1.0E3;
+    if( lower == "mega" )
+      return 1.0E6;
+    if( lower == "g" || lower == "giga" )
+      return 1.0E9;
+    if( lower == "t" || lower == "tera" || lower == "terra" )
+      return 1.0E12;
+    if( lower == "peta" )
+      return 1.0E15;
     
     throw std::runtime_error( "Unrecognized prefix: '" + prefix + "'" );
   }//double metrix_prefix_value( const string &prefix )
 
-  /** Function that takes in a metric prefix string, and returns its numeric value. */
-  double prefix_str_to_val( const string &letters )
+
+  /** Converts the text matched by #DECIMAL_REGEX or #POS_DECIMAL_REGEX, which allow spaces within the number (e.g.,
+   "+ 5" and "5 E3") that std::stod would fail, or stop, at.
+   */
+  double parse_number( string str )
   {
-    if( letters.empty() )
-      return 1.0;
+    str.erase( std::remove_if( begin(str), end(str), []( const char c ) -> bool {
+      return isspace( static_cast<unsigned char>(c) );
+    } ), end(str) );
     
-    if( SpecUtils::istarts_with(letters, "f" ) )
-      return 1.0E-15;
+    double value = 0.0;
+    size_t num_used = 0;
+    try
+    {
+      value = std::stod( str, &num_used );
+    }catch( std::exception & )
+    {
+      num_used = 0;
+    }
     
-    if( SpecUtils::istarts_with(letters, "p" ) )
-      return 1.0E-12;
+    if( !num_used || (num_used != str.size()) )
+      throw std::runtime_error( "'" + str + "' is not a number" );
     
-    if( SpecUtils::istarts_with(letters, "n" ) )
-      return 1.0E-9;
-    
-    if( SpecUtils::istarts_with(letters, "u" )
-             || SpecUtils::istarts_with(letters, "micro" )
-             || SpecUtils::starts_with(letters, MU_CHARACTER_1 )
-             || SpecUtils::starts_with(letters, MU_CHARACTER_2 ) )
-      return 1.0E-6;
-    
-    if( SpecUtils::starts_with(letters, "m" )
-             || SpecUtils::istarts_with(letters, "milli" ) )
-      return 1.0E-3;
-    
-    if( SpecUtils::istarts_with(letters, "k" ) )
-      return 1.0E+3;
-    
-    if( SpecUtils::starts_with(letters, "M" )
-             || SpecUtils::istarts_with(letters, "mega" ) )
-      return 1.0E+6;
-    
-    if( SpecUtils::starts_with(letters, "G" ) )
-      return 1.0E+9;
-    
-    if( SpecUtils::starts_with(letters, "T" ) )
-      return 1.0E+12;
-    
-    throw std::runtime_error( "'" + letters + "' is not a recognized prefix unit" );
-  }//double prefix_str_to_val( const string &letters )
+    return value;
+  }//double parse_number( string str )
+
+
+  /** The functions that read text call themselves for each further value (e.g., for "1m 2ft 3in"), so text with
+   thousands of them would overflow the stack.
+   */
+  void check_text_length( const string &str )
+  {
+    if( str.size() > 256 )
+      throw std::runtime_error( "Text with " + std::to_string(str.size()) + " characters is too long for a quantity" );
+  }//void check_text_length( const string &str )
 }//namespace
 
 
@@ -368,26 +385,27 @@ std::string printToBestActivityUnits( double activity,
     activity /= curie;
   else
     activity /= becquerel;
+  const double magnitude = fabs( activity );  //the unit follows the magnitude; a negative keeps its sign
 
   if( activity == 0 )
     snprintf(buffer, sizeof(buffer), "0 %s", unitstr );
-  else if( activity < 1.0E-12 )
+  else if( magnitude < 1.0E-12 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E15), "f" );
-  else if( activity < 1.0E-9 )
+  else if( magnitude < 1.0E-9 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E12), "p" );
-  else if( activity < 1.0E-6 )
+  else if( magnitude < 1.0E-6 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E9), "n" );
-  else if( activity < 1.0E-3 )
+  else if( magnitude < 1.0E-3 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E6), "u" );
-  else if( activity < 1.0 )
+  else if( magnitude < 1.0 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E3), "m" );
-  else if( activity < 1.0E3 )
+  else if( magnitude < 1.0E3 )
     snprintf(buffer, sizeof(buffer), formatflag, activity, "" );
-  else if( activity < 1.0E6 )
+  else if( magnitude < 1.0E6 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-3), "k" );
-  else if( activity < 1.0E9 )
+  else if( magnitude < 1.0E9 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-6), "M" );
-  else if( activity < 1.0E12 )
+  else if( magnitude < 1.0E12 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-9), "G" );
   else
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-12), "T" );
@@ -415,26 +433,27 @@ std::string printToBestActivityUnitsWithUncert( double activity,
     activity /= curie;
   else
     activity /= becquerel;
+  const double magnitude = fabs( activity );  //the unit follows the magnitude; a negative keeps its sign
   
   if( activity == 0 && uncert == 0 )
     snprintf(buffer, sizeof(buffer), "0 ± 0 %s", unitstr );
-  else if( activity < 1.0E-12 )
+  else if( magnitude < 1.0E-12 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E15), (uncert*1.0E15), "f" );
-  else if( activity < 1.0E-9 )
+  else if( magnitude < 1.0E-9 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E12), (uncert*1.0E12), "p" );
-  else if( activity < 1.0E-6 )
+  else if( magnitude < 1.0E-6 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E9), (uncert*1.0E9), "n" );
-  else if( activity < 1.0E-3 )
+  else if( magnitude < 1.0E-3 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E6), (uncert*1.0E6), "u" );
-  else if( activity < 1.0 )
+  else if( magnitude < 1.0 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E3), (uncert*1.0E3), "m" );
-  else if( activity < 1.0E3 )
+  else if( magnitude < 1.0E3 )
     snprintf(buffer, sizeof(buffer), formatflag, activity, uncert, "" );
-  else if( activity < 1.0E6 )
+  else if( magnitude < 1.0E6 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-3), (uncert*1.0E-3), "k" );
-  else if( activity < 1.0E9 )
+  else if( magnitude < 1.0E9 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-6), (uncert*1.0E-6), "M" );
-  else if( activity < 1.0E12 )
+  else if( magnitude < 1.0E12 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-9), (uncert*1.0E-9), "G" );
   else
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-12), (uncert*1.0E-12), "T" );
@@ -466,7 +485,8 @@ std::string printToBestTimeUnits( double time,
     snprintf(buffer, sizeof(buffer), formatflag, (time/second), "s");
   }else if( fabs(time) > 1.0E3*year )
   {
-    snprintf(formatflag, sizeof(formatflag), "%%.%ig y", maxDecimal );
+    //The precision is now the number of significant figures: keep the digits before the decimal point
+    snprintf(formatflag, sizeof(formatflag), "%%.%ig y", maxDecimal + 4 );
     snprintf(buffer, sizeof(buffer), formatflag, (time/year) );
   }else if( fabs(time) > 0.99*year )
   {
@@ -533,6 +553,24 @@ std::string printToBestTimeUnits( double time,
   return buffer;
 }//printToBestTimeUnits(...)
 
+
+int numDecimalsToKeepTime( const double time )
+{
+  for( int num_decimal = 2; num_decimal < 10; num_decimal += 2 )
+  {
+    try
+    {
+      if( fabs( stringToTimeDuration( printToBestTimeUnits( time, num_decimal ) ) - time ) <= 1.0E-6*fabs(time) )
+        return num_decimal;
+    }catch( std::exception & )
+    {
+      return 2; // Not a time that can be read back; e.g., infinity
+    }
+  }//for( loop over number of decimals )
+  
+  return 10;
+}//int numDecimalsToKeepTime( const double time )
+
   
 std::string printToBestMassUnits( const double mass,
                                    const int maxDecimal,
@@ -542,19 +580,20 @@ std::string printToBestMassUnits( const double mass,
   
   if( IsInf(mass_grams) || IsNan(mass_grams) )
     return "Nan";
+  const double magnitude = fabs( mass_grams );  //the unit follows the magnitude; a negative keeps its sign
   
   char formatflag[32], massstr[64];
   snprintf(formatflag, sizeof(formatflag), "%%.%if %%s", maxDecimal );
   
-  if( mass_grams < 1.0E-9 )
+  if( magnitude < 1.0E-9 )
     snprintf( massstr, sizeof(massstr), formatflag, (1.0E12 * mass_grams), "pg" );
-  else if( mass_grams < 1.0E-6 )
+  else if( magnitude < 1.0E-6 )
     snprintf( massstr, sizeof(massstr), formatflag, (1.0E9 * mass_grams), "ng" );
-  else if( mass_grams < 1.0E-3 )
+  else if( magnitude < 1.0E-3 )
     snprintf( massstr, sizeof(massstr), formatflag, (1.0E6 * mass_grams), "ug" );
-  else if( mass_grams < 1.0E0 )
+  else if( magnitude < 1.0E0 )
     snprintf( massstr, sizeof(massstr), formatflag, (1.0E3 * mass_grams), "mg" );
-  else if( mass_grams < 1.0E3 )
+  else if( magnitude < 1.0E3 )
     snprintf( massstr, sizeof(massstr), formatflag, (1.0E0 * mass_grams), "g" );
   else// if( mass_grams < 1.0E6 )
     snprintf( massstr, sizeof(massstr), formatflag, (1.0E-3 * mass_grams), "kg" );
@@ -581,16 +620,17 @@ string printToBestEquivalentDoseRateUnits( double dose, const int maxNpostDecima
     dose /= (sievert/hour);
   else
     dose /= (rem/hour);
+  const double magnitude = fabs( dose );  //the unit follows the magnitude; a negative keeps its sign
   
-  if( dose < 1.0E-6 )
+  if( magnitude < 1.0E-6 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E9), "n" );
-  else if( dose < 1.0E-3 )
+  else if( magnitude < 1.0E-3 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E6), "u" );
-  else if( dose < 1.0 )
+  else if( magnitude < 1.0 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E3), "m" );
-  else if( dose < 1.0E3 )
+  else if( magnitude < 1.0E3 )
     snprintf(buffer, sizeof(buffer), formatflag, dose, "" );
-  else if( dose < 1.0E6 )
+  else if( magnitude < 1.0E6 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E-3), "k" );
   else
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E-6), "M" );
@@ -611,16 +651,17 @@ std::string printToBestEquivalentDoseUnits( double dose, const int maxNpostDecim
   snprintf(formatflag, sizeof(formatflag), "%%.%if %%s%s", maxNpostDecimal, unitstr );
   
   dose /= (use_sievert ? sievert : rem);
+  const double magnitude = fabs( dose );  //the unit follows the magnitude; a negative keeps its sign
   
-  if( dose < 1.0E-6 )
+  if( magnitude < 1.0E-6 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E9), "n" );
-  else if( dose < 1.0E-3 )
+  else if( magnitude < 1.0E-3 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E6), "u" );
-  else if( dose < 1.0 )
+  else if( magnitude < 1.0 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E3), "m" );
-  else if( dose < 1.0E3 )
+  else if( magnitude < 1.0E3 )
     snprintf(buffer, sizeof(buffer), formatflag, dose, "" );
-  else if( dose < 1.0E6 )
+  else if( magnitude < 1.0E6 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E-3), "k" );
   else
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E-6), "M" );
@@ -640,16 +681,17 @@ std::string printToBestAbsorbedDoseUnits( double dose, const int maxNpostDecimal
   snprintf(formatflag, sizeof(formatflag), "%%.%if %%s%s", maxNpostDecimal, unitstr );
   
   dose /= (use_gray ? gray : rad);
+  const double magnitude = fabs( dose );  //the unit follows the magnitude; a negative keeps its sign
   
-  if( dose < 1.0E-6 )
+  if( magnitude < 1.0E-6 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E9), "n" );
-  else if( dose < 1.0E-3 )
+  else if( magnitude < 1.0E-3 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E6), "u" );
-  else if( dose < 1.0 )
+  else if( magnitude < 1.0 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E3), "m" );
-  else if( dose < 1.0E3 )
+  else if( magnitude < 1.0E3 )
     snprintf(buffer, sizeof(buffer), formatflag, dose, "" );
-  else if( dose < 1.0E6 )
+  else if( magnitude < 1.0E6 )
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E-3), "k" );
   else
     snprintf(buffer, sizeof(buffer), formatflag, (dose*1.0E-6), "M" );
@@ -799,6 +841,8 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
   if( second_def <= 0.0 )
     throw runtime_error( "Second definition must be larger than zero" );
   
+  check_text_length( str );
+  
   SpecUtils::trim( str );
   SpecUtils::to_lower_ascii( str );
   
@@ -917,15 +961,7 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
   
 
   const string time_regex ="\\s*((\\+|\\-)?((\\d+(\\.\\d*)?)|(\\.\\d*))(?:[Ee][+\\-]?\\d+)?)"
-                            "\\s*("
-                            "ps|picosecond|pico\\-*sec|pico\\-*second"
-                            "|ns|nano\\-*second|nano\\-*sec"
-                            "|us|micro\\-*sec|micro\\-*second"
-                            "|ms|milli\\-*sec|milli\\-*second"
-                            "|second|seconds|sec|s|minute|minutes|min|m"
-                            "|hours|hour|hrs|h|days|day|d|year|years|yr|yrs|y"
-                            "|hl|halflife|halflives|half\\-life|half\\-lives|half\\slives|half\\slife"
-                            ")"
+                            "\\s*(" TIME_UNIT_REGEX "|" HALF_LIFE_REGEX ")"
                             "\\s*((\\+|\\-)?(((\\d+(\\.\\d*)?)|(\\.\\d*)).*))?";
   
   boost::smatch matches;
@@ -967,10 +1003,12 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
       unit = minute;
     else if( letters=="h"
              || SpecUtils::contains(letters, "hour" )
-             || SpecUtils::contains(letters, "hrs" ) )
+             || SpecUtils::contains(letters, "hr" ) )
       unit = hour;
     else if( letters=="d" || SpecUtils::contains(letters, "day" ) )
       unit = day;
+    else if( SpecUtils::starts_with(letters, "month" ) )
+      unit = month;
     else if( letters=="y"
              || SpecUtils::contains(letters, "yr" )
              || SpecUtils::contains(letters, "year" ) )
@@ -987,8 +1025,8 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
 
     time_dur += value*unit*(second_def/second);
 
-    if( matches[8].length() > 0 )
-      time_dur += stringToTimeDurationPossibleHalfLife( matches[8], hl, second_def );
+    if( matches[10].length() > 0 )
+      time_dur += stringToTimeDurationPossibleHalfLife( matches[10], hl, second_def );
   }else
   {
     //If we are here, it may be the case the user didnt enter any units
@@ -1014,131 +1052,39 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
 double stringToActivity( std::string str, double bq_def )
 {
   SpecUtils::trim( str );
+  
+  // Letters after the unit are ignored (e.g., "5 curies"), except after a lone "c", which is how GADRAS writes curie
+  //  (e.g., "10uC").
   boost::smatch mtch;
-  boost::regex expr( "(" POS_DECIMAL_REGEX ")" "\\s*([a-zA-Z \\-]+)" );
+  static const boost::regex expr( "(" POS_DECIMAL_REGEX ")(" METRIC_PREFIX_UNITS ")?[\\s\\-]*((?:bq|bec|ci|cu)[a-z \\-]*|c)",
+                                  boost::regex::ECMAScript|boost::regex::icase );
+  if( !boost::regex_match( str, mtch, expr ) )
+    throw std::runtime_error( "'" + str + "' is not appropriate activity string" );
   
-  /*
-   // 20231113: A shorter and probably more robust implementation of this function is commented
-   //           out here - it passes unit-tests, but I didnt enable yet incase unit-tests dont fully
-   //           cover possibilities.
-  boost::smatch test_mtch;
-  boost::regex test_expr( "(" POS_DECIMAL_REGEX ")" "\\s*((" METRIC_PREFIX_UNITS ")*[\\s\\-]*(bq|ci|bec.*|cu.*))" );
-  if( !boost::regex_match( str, test_mtch, test_expr ) )
-    throw std::runtime_error( std::string("'") + str + "' is not appropriate activity string" );
+  assert( mtch.size() == 8 );
+  const string prefix = mtch[6].str();
+  const string letters = mtch[7].str();
   
-  string number = SpecUtils::trim_copy( string( test_mtch[1].first, test_mtch[1].second ) );
-  string prefix = SpecUtils::trim_copy( string( test_mtch[7].first, test_mtch[7].second ) );
-  string units = SpecUtils::trim_copy( string( test_mtch[8].first, test_mtch[8].second ) );
-    
-  const double prefix_val = prefix_str_to_val( prefix );
-    
-  const bool hasb = (SpecUtils::icontains(units, "bq" ) || SpecUtils::icontains(units, "bec" ));
-  const bool hasc = (SpecUtils::icontains(units, "ci" ) || SpecUtils::icontains(units, "cu" ));
-    
+  const bool hasb = (SpecUtils::icontains(letters, "bq" ) || SpecUtils::icontains(letters, "bec" ));
+  const bool hasc = (SpecUtils::icontains(letters, "ci" ) || SpecUtils::icontains(letters, "cu" )
+                      || SpecUtils::iequals_ascii(letters, "c" ));
   if( hasb == hasc )
-    throw runtime_error( "didnt contain unit specification (bq or ci) in '" + units + "'" );
-    
-  return std::stod(number) * prefix_val * (hasb ? becquerel : curie) * bq_def / becquerel;
-  */
-
-  if( boost::regex_match( str, mtch, expr ) )
-  {
-#if( PERFORM_DEVELOPER_CHECKS )
-    if( mtch.size() != 7 )
-    {
-      char buffer[512];
-      snprintf( buffer, sizeof(buffer),
-               "stringToActivity(..) regex yields %i matches instead of 6",
-                static_cast<int>(mtch.size()) );
-      log_developer_error( __func__, buffer );
-    }
-#endif
-    
-    assert( mtch.size() == 7 );
-    
-    //cout << "mtch.size()=" << mtch.size() << endl;
-    //for( size_t i = 0; i < mtch.size(); ++i )
-    //  cout << "\t" << string( mtch[i].first, mtch[i].second ) << endl;
-    //cout << endl;
-    
-    string number = string( mtch[1].first, mtch[1].second );
-    string letters = string( mtch[6].first, mtch[6].second );
-    
-    const double value = std::stod( number );
-    double unit = 0.0;
-    
-    if( SpecUtils::istarts_with(letters, "f" ) )
-      unit = 1.0E-15;
-    else if( SpecUtils::istarts_with(letters, "p" ) )
-      unit = 1.0E-12;
-    else if( SpecUtils::istarts_with(letters, "n" ) )
-      unit = 1.0E-9;
-    else if( SpecUtils::istarts_with(letters, "u" )
-             || SpecUtils::istarts_with(letters, "micro" )
-             || SpecUtils::starts_with(letters, MU_CHARACTER_1 )
-             || SpecUtils::starts_with(letters, MU_CHARACTER_2 ) )
-      unit = 1.0E-6;
-    else if( SpecUtils::starts_with(letters, "m" )
-             || SpecUtils::istarts_with(letters, "milli" ) )
-      unit = 1.0E-3;
-    else if( ((letters.size() == 1) && (letters[0]=='b' || letters[0]=='B' || letters[0]=='c' || letters[0]=='C'))
-            || SpecUtils::istarts_with(letters, "bq")
-            || SpecUtils::istarts_with(letters, "becq")
-            || SpecUtils::istarts_with(letters, "ci")
-            || SpecUtils::istarts_with(letters, "cu") )
-      unit = 1.0;
-    else if( SpecUtils::istarts_with(letters, "k" ) )
-      unit = 1.0E+3;
-    else if( SpecUtils::starts_with(letters, "M" )
-             || SpecUtils::istarts_with(letters, "mega" ) )
-      unit = 1.0E+6;
-    else if( SpecUtils::starts_with(letters, "G" ) )
-      unit = 1.0E+9;
-    else if( SpecUtils::starts_with(letters, "T" ) )
-      unit = 1.0E+12;
-    else
-      throw std::runtime_error( "'" + letters + "' is not a recognized activity unit" );
-    
-    //There is no need for a prefix
-    //else
-    //{
-      //std::string msg = "didnt contain valid prefix specification in '";
-      //msg += letters + "'";
-      //std::cerr << msg << endl;
-      //throw runtime_error( msg );
-    //}
-
-    const bool hasb = (SpecUtils::icontains(letters, "bq" )
-                      || SpecUtils::icontains(letters, "bec" ));
-    const bool hasc = (SpecUtils::icontains(letters, "ci" )
-                       || SpecUtils::icontains(letters, "curi" )
-                       || SpecUtils::icontains(letters, "cu" ) );
-
-    if( hasb && !hasc )
-     unit *= becquerel;
-    else if( hasc && !hasb )
-     unit *= curie;
-    else
-    {
-      std::string msg = "didnt contain unit specification (bq or ci) in '";
-      msg += letters + "'";
-      throw runtime_error( msg );
-    }
-
-    return value * unit * bq_def / becquerel;
-  }else
-  {
-    throw std::runtime_error( std::string("'") + str
-                              + "' is not appropriate activity string" );
-  } //if( boost::regex_match( substr, mtch, expr ) ) / else
-
-  return 0.0;
+    throw runtime_error( "didnt contain unit specification (bq or ci) in '" + letters + "'" );
+  
+  // "PBq" is peta-becquerel, but no source is a peta-curie, so "PCi" is taken as pico-curie typed in capitals.
+  double unit = (prefix != "P") ? metrix_prefix_value( prefix ) : (hasb ? 1.0E15 : 1.0E-12);
+  unit *= hasb ? becquerel : curie;
+  
+  return parse_number( mtch[1].str() ) * unit * bq_def / becquerel;
 }//double stringToActivity( std::string str, double bq_def )
 
 
 
-double stringToDistance( std::string str, double cm_definition )
+/** Implements #stringToDistance; `ignore_bad_end` is for #savedDistanceText. */
+static double parse_distance( std::string str, const double cm_definition, const bool ignore_bad_end )
 {
+  check_text_length( str );
+  
   double distance = 0.0;
 
   string::size_type openParan = str.find( '(' );
@@ -1154,8 +1100,9 @@ double stringToDistance( std::string str, double cm_definition )
   const char * const regex_str
   = "\\s*(([+\\-]?\\s*0\\s*)|(((" POS_DECIMAL_REGEX ")\\s*(" DIST_UNITS_REGEX "))(\\s*" POS_DECIMAL_REGEX ".+)*\\s*))";
   
+  // Only made once, as that takes much longer than a match, and MakeDrfCalc tries many parts of a text
+  static const boost::regex expression( regex_str, boost::regex::ECMAScript|boost::regex::icase );
   boost::smatch matches;
-  boost::regex expression( regex_str, boost::regex::ECMAScript|boost::regex::icase );
 
   if( !boost::regex_match( str, matches, expression ) )
   {
@@ -1172,9 +1119,6 @@ double stringToDistance( std::string str, double cm_definition )
   string floatstr( matches[5].first, matches[5].second );
   string unitstr( matches[10].first, matches[10].second );
   const string leftover = SpecUtils::trim_copy( string(matches[12].first, matches[12].second) );
-  SpecUtils::trim( floatstr );
-  SpecUtils::ireplace_all(floatstr, " ", "");
-  SpecUtils::ireplace_all(floatstr, "\t", "");
   SpecUtils::trim( unitstr );
   SpecUtils::to_lower_ascii( unitstr );
   
@@ -1189,17 +1133,17 @@ double stringToDistance( std::string str, double cm_definition )
   }
 
   double unitval = 0.0;
-  if( unitstr == "meter" )       unitval = m;
-  else if( unitstr == "cm" )     unitval = cm;
-  else if( unitstr == "km" )     unitval = 1000.0*m;
-  else if( unitstr == "mm" )     unitval = mm;
+  if( SpecUtils::starts_with( unitstr, "met" ) ) unitval = m;  //"meter", "meters", "metre", or "metres"
+  else if( unitstr == "cm" || unitstr == "cms" )  unitval = cm;
+  else if( unitstr == "km" || unitstr == "kms" )  unitval = 1000.0*m;
+  else if( unitstr == "mm" || unitstr == "mms" )  unitval = mm;
   else if( unitstr == "um" )     unitval = 0.001*mm;
   else if( unitstr == "nm" )     unitval = 0.000001*mm;
   else if( unitstr == "m" )      unitval = m;
   else if( unitstr == "ft" )     unitval = 12.0*2.54*cm;
   else if( unitstr == "'" )      unitval = 12.0*2.54*cm;
   else if( unitstr == "feet" )   unitval = 12.0*2.54*cm;
-  else if( unitstr == "in" )     unitval = 2.54*cm;
+  else if( unitstr == "in" || unitstr == "ins" )  unitval = 2.54*cm;
   else if( unitstr == "\"" )     unitval = 2.54*cm;
   else if( unitstr == "i" )      unitval = 2.54*cm;
   else if( unitstr == "in" )     unitval = 2.54*cm;
@@ -1213,25 +1157,48 @@ double stringToDistance( std::string str, double cm_definition )
 
   unitval *= (cm_definition / cm);
 
-  distance = std::stod( floatstr );  //shouldnt ever throw, right?
+  distance = parse_number( floatstr );
   distance *= unitval;
 
-  //if there are characters past what we needed for a match, maybe they are
-  //  another distance string, lets try to add them on
-  if( leftover.length() > 1 )
+  //if there are characters past what we needed for a match, they must be
+  //  another distance string (ex. not the "10" of "5' 10"), so add them on
+  if( !leftover.empty() )
   {
     try
     {
-      distance += stringToDistance( leftover, cm_definition );
-    }catch(...)
-    {}
-  }//if( string(matches[4]).length() )
+      distance += parse_distance( leftover, cm_definition, ignore_bad_end );
+    }catch( std::exception & )
+    {
+      if( !ignore_bad_end )
+        throw;
+    }
+  }//if( !leftover.empty() )
 
 //  cerr << str << " = " << distance/cm_definition << " cm, or "
 //       << distance/cm_definition/2.54 << " inches" << endl;
 
   return distance;
+}//double parse_distance(...)
+
+
+double stringToDistance( std::string str, double cm_definition )
+{
+  return parse_distance( str, cm_definition, false );
 }//double stringToDistance( std::string str )
+
+
+std::string savedDistanceText( const std::string &str )
+{
+  try
+  {
+    stringToSignedDistance( str );
+    return str;
+  }catch( std::exception & )
+  {
+  }
+  
+  return printToBestLengthUnitsCompact( parse_distance( str, cm, true ), 9 );
+}//std::string savedDistanceText( const std::string &str )
 
 
 double stringToSignedDistance( const std::string &str, const double cm_definition )
@@ -1264,11 +1231,13 @@ double stringToAbsorbedDose( const std::string &str, const double gray_definitio
   }
   */
   
-  const string regex_str ="\\s*\\+?(\\d+(\\.\\d*)?(?:[Ee][+\\-]?\\d+)?)"
-                            "\\s*(" METRIC_PREFIX_UNITS ")*?"
-                            "\\s*\\-*\\s*"
-                            ABSORBED_DOSE_UNIT_REGEX
-                            "\\s*(\\d.+)?";
+  check_text_length( str );
+  
+  const string regex_str = "(" POS_DECIMAL_REGEX ")"
+                           "(" METRIC_PREFIX_UNITS ")?"
+                           "\\s*\\-*\\s*"
+                           ABSORBED_DOSE_UNIT_REGEX
+                           "\\s*(" POS_DECIMAL_REGEX ".+)?";
   
   boost::smatch matches;
   boost::regex expression( regex_str, boost::regex::ECMAScript|boost::regex::icase );
@@ -1286,13 +1255,13 @@ double stringToAbsorbedDose( const std::string &str, const double gray_definitio
   //  cerr << "stringToDistance Match " << i << " is " << string( matches[i].first, matches[i].second ) << endl;
   
   string floatstr( matches[1].first, matches[1].second );
-  string prefix( matches[3].first, matches[3].second );
-  string unitstr( matches[4].first, matches[4].second );
-  string trailingstr( matches[5].first, matches[5].second );
-  SpecUtils::trim( floatstr );  //These trims may not be necassary, but whatever
-  SpecUtils::trim( prefix );
+  string prefix( matches[6].first, matches[6].second );
+  string unitstr( matches[7].first, matches[7].second );
+  string trailingstr( matches[8].first, matches[8].second );
+  SpecUtils::trim( prefix );  //These trims may not be necassary, but whatever
   SpecUtils::trim( unitstr );
   SpecUtils::to_lower_ascii( unitstr );
+  SpecUtils::trim( trailingstr );
   
   //cout << "\n\"" << str << "\" : {number->" << floatstr << ", prefix->" << prefix
   //     << ", unit->" << unitstr << ", trailing->" << trailingstr << "}" << endl;
@@ -1304,20 +1273,14 @@ double stringToAbsorbedDose( const std::string &str, const double gray_definitio
   else
     throw runtime_error( "Unexpeced absorbed dose unit: '" + unitstr + "'" );
 
-  double dose = unitval * std::stod( floatstr );  //shouldnt ever throw, right?
+  double dose = unitval * parse_number( floatstr );
   dose *= metrix_prefix_value( prefix );
   dose *= (gray_definition / gray);
 
-  //if there are characters past what we needed for a match, maybe they are
-  //  another distance string, lets try to add them on
-  if( trailingstr.length() > 2 )
-  {
-    try
-    {
-      dose += stringToAbsorbedDose( trailingstr, gray_definition );
-    }catch(...)
-    {}
-  }//if( string(matches[4]).length() )
+  //if there are characters past what we needed for a match, they must be
+  //  another dose string, so add them on
+  if( !trailingstr.empty() )
+    dose += stringToAbsorbedDose( trailingstr, gray_definition );
 
   return dose;
 }//double stringToAbsorbedDose( std::string str, double gray_definition );
@@ -1338,11 +1301,13 @@ double stringToEquivalentDose( const std::string &str, const double sievert_defi
                << " and " << PhysicalUnits::printToBestEquivalentDoseUnits(val,4,false) << std::endl;
    }
    */
-  const string regex_str = "\\s*\\+?(\\d+(\\.\\d*)?(?:[Ee][+\\-]?\\d+)?)"
-                             "\\s*(" METRIC_PREFIX_UNITS ")*?"
-                             "\\s*\\-*\\s*"
-                             EQUIVALENT_DOSE_UNIT_REGEX
-                             "\\s*(\\d.+)?";
+  check_text_length( str );
+  
+  const string regex_str = "(" POS_DECIMAL_REGEX ")"
+                           "(" METRIC_PREFIX_UNITS ")?"
+                           "\\s*\\-*\\s*"
+                           EQUIVALENT_DOSE_UNIT_REGEX
+                           "\\s*(" POS_DECIMAL_REGEX ".+)?";
   
   boost::smatch matches;
   boost::regex expression( regex_str, boost::regex::ECMAScript|boost::regex::icase );
@@ -1360,13 +1325,13 @@ double stringToEquivalentDose( const std::string &str, const double sievert_defi
   //  cerr << "stringToDistance Match " << i << " is " << string( matches[i].first, matches[i].second ) << endl;
   
   string floatstr( matches[1].first, matches[1].second );
-  string prefix( matches[3].first, matches[3].second );
-  string unitstr( matches[4].first, matches[4].second );
-  string trailingstr( matches[5].first, matches[5].second );
-  SpecUtils::trim( floatstr );  //These trims may not be necassary, but whatever
-  SpecUtils::trim( prefix );
+  string prefix( matches[6].first, matches[6].second );
+  string unitstr( matches[7].first, matches[7].second );
+  string trailingstr( matches[8].first, matches[8].second );
+  SpecUtils::trim( prefix );  //These trims may not be necassary, but whatever
   SpecUtils::trim( unitstr );
   SpecUtils::to_lower_ascii( unitstr );
+  SpecUtils::trim( trailingstr );
   
   //cout << "\n\"" << str << "\" : {number->" << floatstr << ", prefix->" << prefix
   //     << ", unit->" << unitstr << ", trailing->" << trailingstr << "}" << endl;
@@ -1379,20 +1344,14 @@ double stringToEquivalentDose( const std::string &str, const double sievert_defi
   else
     throw runtime_error( "Unexpeced equivalent dose unit: '" + unitstr + "'" );
 
-  double dose = unitval * std::stod( floatstr );  //shouldnt ever throw, right?
+  double dose = unitval * parse_number( floatstr );
   dose *= metrix_prefix_value( prefix );
   dose *= (sievert_definition / sievert);
 
-  //if there are characters past what we needed for a match, maybe they are
-  //  another distance string, lets try to add them on
-  if( trailingstr.length() > 2 )
-  {
-    try
-    {
-      dose += stringToEquivalentDose( trailingstr, sievert_definition );
-    }catch(...)
-    {}
-  }//if( string(matches[4]).length() )
+  //if there are characters past what we needed for a match, they must be
+  //  another dose string, so add them on
+  if( !trailingstr.empty() )
+    dose += stringToEquivalentDose( trailingstr, sievert_definition );
 
   return dose;
 }//double stringToEquivalentDose( std::string str, double gray_definition )
@@ -1400,9 +1359,11 @@ double stringToEquivalentDose( const std::string &str, const double sievert_defi
 
 double stringToMass( const std::string &str, const double gram_def )
 {
+  check_text_length( str );
+  
   const string regex_str =
   "(" DECIMAL_REGEX ")\\s*"
-  "(" METRIC_PREFIX_UNITS ")*?"
+  "(" METRIC_PREFIX_UNITS ")?"
   "\\s*\\-*\\s*"
   "(gram|grams|g|ounces|ounce|oz|grain|grains|pounds|pound|lbs|lb|stone|stones)\\s*"
   "(" DECIMAL_REGEX ".+)?";
@@ -1423,9 +1384,7 @@ double stringToMass( const std::string &str, const double gram_def )
   string unitstr( matches[7].first, matches[7].second );
   string trailingstr( matches[8].first, matches[8].second );
   
-  SpecUtils::ireplace_all(floatstr, " ", ""); //The string could be like "+ 2.1", which will cause stod to throw
-  SpecUtils::trim( floatstr );  //These trims may not be necessary, but whatever
-  SpecUtils::trim( prefix );
+  SpecUtils::trim( prefix );  //These trims may not be necessary, but whatever
   SpecUtils::trim( unitstr );
   SpecUtils::to_lower_ascii( unitstr );
   SpecUtils::trim( trailingstr );
@@ -1444,7 +1403,7 @@ double stringToMass( const std::string &str, const double gram_def )
   else
     throw runtime_error( "Unexpected mass unit: '" + unitstr + "'" );
 
-  double mass = unitval * std::stod( floatstr );  //shouldnt ever throw, right?
+  double mass = unitval * parse_number( floatstr );
   
   mass *= metrix_prefix_value( prefix );
   mass *= (gram_def / gram);
@@ -1458,8 +1417,10 @@ double stringToMass( const std::string &str, const double gram_def )
 
 double stringToEnergy( const std::string &str, const double keV_def )
 {
+  check_text_length( str );
+  
   const string regex_str = "(" DECIMAL_REGEX ")"
-                           "\\s*(k|M|killo|mega)?"
+                           "\\s*(k|M|kilo|mega)?"
                            "\\s*\\-*\\s*"
                            "(eV|electron-volts|electronvolts)"
                            "\\s*(" DECIMAL_REGEX ".+)?";
@@ -1491,17 +1452,20 @@ double stringToEnergy( const std::string &str, const double keV_def )
 
   string floatstr( matches[1].first, matches[1].second );
   string prefix( matches[6].first, matches[6].second );
-  SpecUtils::trim( floatstr );
   SpecUtils::trim( prefix );
+  
+  // Milli-eV are not used here, so "1.332 mev" is MeV
+  if( prefix == "m" )
+    prefix = "M";
   
 #if( !defined(NDEBUG) )
   string unitstr( matches[7].first, matches[7].second );
   SpecUtils::trim( unitstr );
   SpecUtils::to_lower_ascii( unitstr );
-  assert( unitstr == "ev" );
+  assert( (unitstr == "ev") || SpecUtils::istarts_with(unitstr, "electron") );
 #endif
 
-  double energy = std::stod( floatstr );  //shouldnt ever throw, right?
+  double energy = parse_number( floatstr );
   energy *= metrix_prefix_value( prefix ) * 0.001;
   energy *= (keV_def / keV);
 

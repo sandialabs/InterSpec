@@ -177,6 +177,11 @@ or sum it (see §3.4), an infix is added just before the extension so the result
 land in their own files: `foo.n42` becomes `foo_sample3.n42` for each sample, or `foo_summed.n42`
 when the samples are summed.
 
+The template's name, without `tmplt` / `template`, is then added: for `foo.n42`, both
+`my_report.tmplt.html` and `my_report.html` write `foo_my_report.html`.  A summary report has no
+spectrum name in front, so `my_summary.tmplt.html` writes `my_summary.html`; if that would be the
+name of the template itself, `_report` is added (`my_summary.html` writes `my_summary_report.html`).
+
 ### 3.4 Batch CLI overrides
 
 The batch CLI (`InterSpec --batch-act-fit ...` or `--batch-peak-fit ...`) accepts:
@@ -195,7 +200,8 @@ The batch CLI (`InterSpec --batch-act-fit ...` or `--batch-peak-fit ...`) accept
 - `--summary-report-template <name-or-path>` — a multi-file summary template (uses the
   `Files[]` wrapper described in §5.16 / §6.3). Same accepted values.
 - `--report-template-include-dir <dir>` — an additional directory to search and to use
-  as the search root for any `{% include %}` directives the template uses. The special
+  as the search root for any `{% include %}` directives the template uses, after the
+  folder of the template (see §8.5). The special
   tokens `default` (use the bundled directory) and `none` (disable file includes) are
   also accepted.
 
@@ -725,7 +731,7 @@ structure is built by `BatchInfoLog::add_basic_src_details()` plus a per-source
 | `SelfAttenShieldIndex`          | int    |     | Index into `Shieldings.Shields[]` of the host layer. Only present if `IsSelfAttenSource`. |
 | `SelfAttenShieldName`           | string |     | Name of the host layer. Only present if `IsSelfAttenSource`. |
 | `SelfAttenIsVariableMassFrac`   | bool   |     | The mass fraction of this nuclide in the host layer was a free parameter. Only present if `IsSelfAttenSource`. |
-| `SelfAttenMassFrac`             | number | 0–1 | Mass fraction in the host layer. Only present if `IsSelfAttenSource`. |
+| `SelfAttenMassFrac`             | number | 0–1 | Fraction, by mass, of its element in the host layer (e.g., 0.2 for U235 in 20% enriched UO2); it is not the fraction of the whole layer. Only present if `IsSelfAttenSource`. |
 | `SelfAttenMassFracUncert`       | number | 0–1 | Mass-fraction uncertainty. Only present if `IsSelfAttenSource` and `SelfAttenIsVariableMassFrac`. |
 | `PeaksThisNucContributesTo`     | array[object] | | See §5.7. May be empty if no peaks were assigned to this nuclide. |
 
@@ -910,7 +916,7 @@ Gamma-specific fields:
 | `NumberShieldings` | int            | Length of `Shields[]`. |
 | `NumDimensions`    | int            | 1 (sphere), 2 (cylinder), or 3 (rectangular). |
 | `DimensionMeanings`| array[string]  | Per-axis labels, e.g. `["Radius"]`, `["Radius","Length"]`, `["Width","Height","Depth"]`. |
-| `Shields`          | array[object]  | One element per layer, ordered innermost → outermost. |
+| `Shields`          | array[object]  | One element per layer, ordered innermost → outermost. Only present if there is any shielding; guard with `existsIn(Shieldings, "Shields")`. |
 
 Each element of `Shields[]`:
 
@@ -950,8 +956,8 @@ Each element of `Shields[]`:
 | `CompositionStr`        | string  |          | Human-readable composition by mass fraction, largest first, e.g. `"N 75.5%, O 23.2%, Ar 1.29%"`. Only present if `!IsGeneric`. |
 | `Density_gPerCm3`       | number  | g/cm³    | Only present if `!IsGeneric`. The value is from a single-precision float, so prints with spurious digits (e.g. `0.0012900000896201534`); use `DensityStr` or `printCompact(...)` for display. |
 | `DensityStr`            | string  |          | Best-units density. Only present if `!IsGeneric`. |
-| `AN`                    | string  |          | Effective atomic number, formatted. Only present if `IsGeneric` and AN > 0. |
-| `AD`                    | string  |          | Areal density, formatted. Only present if `IsGeneric` and AD > 0. |
+| `AN`                    | string  |          | Effective atomic number, formatted. Always present if `IsGeneric`. |
+| `AD`                    | string  |          | Areal density, formatted; may be `"0"`. Always present if `IsGeneric`. |
 | `FitAN`                 | bool    |          | True if AN was fit. Only present if `IsGeneric`. |
 | `FitAD`                 | bool    |          | True if AD was fit. Only present if `IsGeneric`. |
 | `Thickness`             | string  |          | Best-units scalar thickness (geometry-appropriate). |
@@ -999,7 +1005,7 @@ Each element duplicates **all `add_basic_src_details()` fields** from §5.6 (so 
 |---|---|---|
 | `Nuclide`                 | string  | Symbol. |
 | `IsFittingMassFraction`   | bool    | The mass fraction was a free parameter. |
-| `MassFraction`            | number  | Mass fraction (0–1) of this nuclide in the host layer. |
+| `MassFraction`            | number  | Fraction (0–1), by mass, that this nuclide is of its element in the host layer; it is not the fraction of the whole layer. |
 | `MassFractionStr`         | string  | Formatted via `printFixed(..., 6)`. |
 | `MassFractionUncert`      | number  | Only present if `IsFittingMassFraction`. |
 | `MassFractionUncertStr`   | string  | Only present if `IsFittingMassFraction`. |
@@ -1240,7 +1246,7 @@ Descriptions — always present:
 
 | Field | Type | Notes |
 |---|---|---|
-| `ShortDescription` | string | Table-cell sized; e.g. `"1.05x fitted"`.  Empty when no implied activity was derived. |
+| `ShortDescription` | string | Table-cell sized; e.g. `"1.05x fitted"`: the implied activity over the fitted one, which for a peak shared with other sources differs from `RatioToFitActivity`.  Empty when no implied activity was derived. |
 | `ResultSummary`    | string | A sentence with the numbers in it.  Empty when no implied activity was derived. |
 | `Caveats`          | string | Notes about anything that makes the comparison less reliable; may be empty. |
 | `HasCaveats`       | bool | Whether `Caveats` is non-empty.  Render caveats in their own `.MdaCaveat` span rather than burying them in the paragraph. |
@@ -1252,19 +1258,19 @@ have been fit, not used in the fit, and its nuclide to have a non-zero fitted ac
 | Field | Type | Notes |
 |---|---|---|
 | `HasNominalActivity`         | bool | Always present.  Guard every field below with it. |
-| `ImpliedActivity`            | string | The activity this peak alone implies, formatted with units and any fixed-geometry postfix (e.g. `"1.23 uCi"`). |
+| `ImpliedActivity`            | string | The activity this peak alone implies, formatted with units and any fixed-geometry postfix (e.g. `"1.23 uCi"`).  Zero or negative (e.g. `"-1.23 uCi"`) if the peak has fewer counts than expected from the other sources, or from the background. |
 | `ImpliedActivityUncert`      | string | Its uncertainty, likewise formatted. |
 | `FitActivity`                | string | The fitted activity of this peak's nuclide, for comparison. |
 | `FitActivityUncert`          | string | Its uncertainty. |
 | `<any of the above>_bq`, `_kBq`, `_MBq`, `_ci`, `_mCi`, `_uCi` | double | The same activity as a plain number in that unit — e.g. `ImpliedActivity_bq`.  Use these for arithmetic and for CSV columns. |
 | `ActivityPostFix`            | string | Postfix carried by the formatted strings for fixed-geometry detector responses, e.g. `"/cm2"`.  Empty in the usual case. |
-| `RatioToFitActivity`         | double | Observed counts divided by the counts the model predicts.  1.0 means perfect agreement. |
+| `RatioToFitActivity`         | double | Observed counts divided by the counts the model predicts, from all sources together.  1.0 means perfect agreement. |
 | `RatioToFitActivityUncert`   | double | Its uncertainty. |
 | `RatioToFitActivityStr`      | string | `RatioToFitActivity` pre-formatted to 4 significant figures. |
 | `NumSigmaOff`                | double | How many standard deviations the observed counts sit from the model prediction. |
 | `NumSigmaOffStr`             | string | The above, pre-formatted to 3 significant figures. |
 
-Note that an activity family member is **omitted entirely** when the value works out non-positive —
+Note that an activity family member other than `ImpliedActivity` is **omitted entirely** when the value works out non-positive —
 `printToBestActivityUnits` renders those as an unreadable string of femtocuries.  Guard individual
 members with `existsIn(peak,"ImpliedActivityUncert")` when a zero uncertainty is possible.
 
@@ -1534,7 +1540,7 @@ fields are detailed here.
 | `ExemplarHasPeaks`      | bool    | The exemplar had any peaks at all. |
 | `ExemplarFile`          | string  | Path to the exemplar file. |
 | `ExemplarSampleNumbers` | array[int] | Sample numbers used from the exemplar. |
-| `foreground` / `background` | object | See §5.4. |
+| `foreground` / `background` | object | See §5.4. `foreground` is not present for a file that could not be read; guard with `HasSpectrum`. |
 
 ### 6.2 `PeakFitOptions`
 
@@ -1957,7 +1963,8 @@ right after the `%}`; see §8.7 before relying on whitespace around `{% %}` tags
 ## endif
 ```
 
-> **⚠️ Markdown footgun.** Inja treats **any** line that begins with `##` as a
+> **⚠️ Markdown footgun.** Inja treats **any** line that begins with `##` (in the
+> first column; an indented `##` is just text) as a
 > control statement — including Markdown H2/H3/H4 headings (`## Heading`,
 > `### Heading`, `#### Heading`). Writing a Markdown `## Results` line in a
 > `.tmplt.md` file produces `parser_error: ... expected statement, got 'Results'`.
@@ -1978,7 +1985,7 @@ right after the `%}`; see §8.7 before relying on whitespace around `{% %}` tags
 
 Built-in Inja functions usable in expressions: `length(arr)`, `range(n)` (`0`..`n-1`),
 `exists("key")`, `existsIn(obj, "key")`, `upper(s)`, `lower(s)`, `default(x, fallback)`,
-`at(arr, index)`, `first(arr)`, `last(arr)`, `min(a, b)`, `max(a, b)`, `round(x, digits)`,
+`at(arr, index)`, `first(arr)`, `last(arr)`, `min(arr)`, `max(arr)`, `round(x, digits)`,
 `sort(arr)`, `join(arr, sep)`, `int(x)`, `float(x)`, `even(x)`, `odd(x)`,
 `divisibleBy(x, n)`, `isString(x)` / `isArray(x)` / `isObject(x)` / `isNumber(x)` /
 `isBoolean(x)` / `isFloat(x)` / `isInteger(x)`, `capitalize(s)`, `replace(s, old, new)`.
@@ -2000,7 +2007,7 @@ Prefer `at(arr, expr)` whenever the index isn't a literal.
 ### 8.2 Expression-side arithmetic is fragile
 
 The Inja expression evaluator parses numbers via JSON and is finicky about types,
-NaN / inf, and operator precedence. Things like `{{ src.Activity_uCi * 1000 }}` or
+and NaN / inf. Things like `{{ src.Activity_uCi * 1000 }}` or
 `{{ x / y }}` will sometimes succeed and sometimes throw a parse error, particularly
 when an operand is null or comes from a callback. **Prefer the pre-computed unit
 variants** — e.g. use `src.Activity_pCi` instead of `src.Activity_uCi * 1e6`. When you
@@ -2012,13 +2019,17 @@ do need a derived value, compute it in C++ and add a field, or use `printFixed` 
 Inja does not HTML-escape interpolated values. Most fields in the payload are
 machine-generated and safe, but user-supplied strings (`SpectrumTitle`,
 `SpectrumRemarks`, `PeakUserLabel`, `SourceName`, etc.) could in principle contain `<`
-or `&`. If you embed those in an HTML report, sanitise them in C++ before adding to
-the JSON, or accept that they will be rendered as raw markup.
+or `&`. If you embed those in an HTML report, use `htmlEscape` (§9), e.g.
+`{{ htmlEscape(peak.PeakUserLabel) }}`; otherwise they will be rendered as raw markup.
 
 ### 8.4 Compound conditionals can surprise
 
 Inja does support `and` / `or` / `not`, but mixing them with callbacks or array access
 sometimes produces a parse error. If you hit one, split into nested `{% if %}` blocks.
+
+They are evaluated in the same order as in Jinja and Python: `not a == b` is `not (a == b)`,
+and `a or b and c` is `a or (b and c)`. InterSpec 1.0.14 and earlier evaluated these as
+`(not a) == b` and `(a or b) and c`, so use parentheses if the template may be used with them.
 
 ### 8.5 `{% include %}` path requirements
 
@@ -2030,6 +2041,9 @@ Custom templates can `{% include "name" %}` either:
 When InterSpec opens a custom user template, the include-dir is set to the directory
 containing the template, **with a trailing path separator**. If you author a custom
 include, place it alongside the master template and reference it by relative path.
+This also works when a batch analysis is given the path of the template; files that are
+not beside the template are then looked for in the directory given by
+`--report-template-include-dir`, and with `none` no files are included.
 
 ### 8.6 Markdown headings (`##`, `###`, …) collide with the `##` line-statement
 
@@ -2098,7 +2112,9 @@ Next line
 renders as `3.15 uCiwith uncertainty 76.4 nCiNext line`.  Worse, the bundled templates are not
 always parsed the same way: the GUI calculation-log dialog parses the template files with
 `get_default_inja_env()` (trim on), while batch renders `"html"` / `"txt"` through the
-pre-registered includes, which are parsed without trimming.  The bundled templates are written to
+pre-registered includes, which are parsed without trimming.  The command line batch tools also dont
+trim a template of your own that is given by its path, unless `--report-template-include-dir` is
+`none`; one found by name in the include directory is trimmed.  The bundled templates are written to
 come out the same either way:
 
 - Put a needed space *before* the `{%`, not after the `%}`: `{{ a }} {% if b %}with ...`.
@@ -2110,7 +2126,7 @@ come out the same either way:
 
 ## 9. Custom callbacks
 
-`BatchInfoLog::get_default_inja_env()` registers six callbacks for this tool. (The
+`BatchInfoLog::get_default_inja_env()` registers seven callbacks for this tool. (The
 Isotopics-by-Nuclides tool has additional callbacks like `pct`, `safe_html`,
 `scientific`, etc. — those are **not** registered for ShieldSourceFitLog and must not
 be used.)
@@ -2123,6 +2139,7 @@ be used.)
 | `nuclideUpper(name)`              | (string)      | string | Upper-case, dashed form of a nuclide, or the upper-case symbol of an element. Accepts any nuclide spelling InterSpec does (`"Co60"`, `"Tc-99m"`, `"tc99m"`, `"238U"` …) and any element symbol or name (`"Pb"`, `"u"`, `"uranium"`), including the `"lead x-ray"` form used for x-ray peak sources' `SourceName`. E.g. `nuclideUpper("Tc-99m")` → `"TC-99M"`; `nuclideUpper("Co60")` → `"CO-60"`; `nuclideUpper("lead x-ray")` → `"PB"`. Anything else (reactions, unknown names) is returned unchanged. |
 | `removeExtension(name)`           | (string)      | string | Removes the last file extension, keeping any directory part. E.g. `removeExtension("some_file.n42")` → `"some_file"`; `removeExtension(Filepath)` → `"/data/spectra/cs137_pb_shielded"`; `removeExtension("a.b.n42")` → `"a.b"`. A name without an extension, or a dot-file like `".profile"`, is returned unchanged. |
 | `htmlEscape(text)`                | (string)      | string | Escapes `&`, `<`, `>`, `"` and `'` as HTML entities. Use it in HTML templates for text from the input files or the user — `Filename`, `SpectrumTitle`, `SerialNumber`, shielding and detector names, warnings, etc. — so it can not be taken as markup. E.g. `htmlEscape("A&B <x>")` → `"A&amp;B &lt;x&gt;"`. A non-string value is printed as JSON first. |
+| `csvField(text)` or `csvField(text, " ")` | (string [, string]) | string | Use it in CSV templates for text that may have a comma, quote, or line break in it — `Filename`, `SourceName` (e.g. `H(n,g)`), `PeakUserLabel`, warnings, etc. Such text is put in quotes, with the quotes in it doubled: `csvField("H(n,g)")` → `"H(n,g)"`, with the quotes. Other text is returned unchanged, after the second argument if there is one: programs only recognize a quote right after the comma, so if you write a space after each comma, use `,{{ csvField(SourceName, " ") }}`. |
 
 Prefer these callbacks over Inja expression arithmetic for any formatting that
 involves a decimal point or scientific notation.
@@ -2143,23 +2160,25 @@ for bracket-indexing with a variable index (§8.1):
 ```jinja
 ## for src in Sources
   - {{ src.Nuclide }}: {{ printCompact(src.Activity_uCi, 5) }} µCi
-    {% if src.ActivityIsFit %}± {{ printCompact(src.ActivityUncert_uCi, 3) }} µCi ({{ src.ActivityUncertPercent }}%){% endif %}
-    {% if src.AgeIsSettable %}, age {{ printCompact(src.AgeDays, 4) }} d{% if src.AgeIsFit %} ± {{ printCompact(src.AgeUncertDays, 3) }} d{% endif %}{% endif %}
+    {% if src.ActivityIsFit %}± {{ printCompact(src.ActivityUncert_uCi, 3) }} µCi ({{ src.ActivityUncertPercent }}%){% endif %}{{ "" }}
+    {% if src.AgeIsSettable %}, age {{ printCompact(src.AgeDays, 4) }} d{% if src.AgeIsFit %}{{ " ± " }}{{ printCompact(src.AgeUncertDays, 3) }} d{% endif %}{% endif %}{{ "" }}
 ## endfor
 ```
 
 ### 10.2 Activity / Shielding — walk shieldings, branch on generic vs material
 
 ```jinja
+## if existsIn(Shieldings, "Shields")
 ## for shield in Shieldings.Shields
   Layer {{ loop.index1 }}: {{ shield.Name }}
   {% if shield.IsGeneric %}
     Generic: AN = {{ shield.AN }}, AD = {{ shield.AD }} (fit: AN={{ shield.FitAN }}, AD={{ shield.FitAD }})
   {% else %}
     Material: {{ shield.Formula }}, density {{ shield.DensityStr }}
-    Thickness: {{ shield.Thickness }}{% if shield.DimensionIsFit.0 %} (fit){% endif %}
+    Thickness: {{ shield.Thickness }}{% if shield.DimensionIsFit.0 %}{{ " (fit)" }}{% endif %}{{ "" }}
   {% endif %}
 ## endfor
+## endif
 ```
 
 ### 10.3 Activity / Shielding — per-gamma counts attribution
@@ -2197,8 +2216,8 @@ nuclide contributing to that peak:
 ```jinja
 {% if EnergyCalIsRefit %}
   Energy-cal refit ({{ EnergyCalRefitResult.Original.Type }} → {{ EnergyCalRefitResult.Refit.Type }}):
-    Original coefficients: {% for c in EnergyCalRefitResult.Original.Coefficients %}{{ printCompact(c, 6) }} {% endfor %}
-    Refit coefficients:    {% for c in EnergyCalRefitResult.Refit.Coefficients %}{{ printCompact(c, 6) }} {% endfor %}
+    Original coefficients: {% for c in EnergyCalRefitResult.Original.Coefficients %}{{ printCompact(c, 6) }} {% endfor %}{{ "" }}
+    Refit coefficients:    {% for c in EnergyCalRefitResult.Refit.Coefficients %}{{ printCompact(c, 6) }} {% endfor %}{{ "" }}
 {% endif %}
 ```
 
@@ -2207,9 +2226,9 @@ nuclide contributing to that peak:
 ```jinja
 {% if exists("Files") %}
   Batch run: {{ length(Files) }} files
-  ## for file in Files
+## for file in Files
     - {{ file.Filename }}: {{ file.Success }}
-  ## endfor
+## endfor
 {% else %}
   Single file: {{ Filename }}
 {% endif %}
@@ -2304,16 +2323,26 @@ Fit:      χ² = {{ printFixed(FitChi2, 2) }}, dof = {{ NumDof }}, fcn calls = {
 -- Sources --
 ## for src in Sources
 {{ src.Nuclide }}:
-  Activity: {{ src.Activity }}{% if src.ActivityIsFit %} ± {{ src.ActivityUncert }} ({{ src.ActivityUncertPercent }}%){% endif %}
-  Age:      {{ src.Age }}{% if src.AgeIsFit %} ± {{ src.AgeUncert }}{% endif %}{% if not src.AgeIsFittable %} (not fittable){% endif %}
-  {% if src.IsTraceSource %}Trace:    {{ src.TraceDisplayActivity }} ({{ src.TraceActivityType }}){% endif %}
-  {% if src.IsSelfAttenSource %}Self-att: in layer "{{ src.SelfAttenShieldName }}", mass-frac {{ printFixed(src.SelfAttenMassFrac, 6) }}{% endif %}
+  Activity: {{ src.Activity }}{% if src.ActivityIsFit %}{{ " ± " }}{{ src.ActivityUncert }} ({{ src.ActivityUncertPercent }}%){% endif %}{{ "" }}
+  Age:      {{ src.Age }}{% if src.AgeIsFit %}{{ " ± " }}{{ src.AgeUncert }}{% endif %}{% if not src.AgeIsFittable %}{{ " (not fittable)" }}{% endif %}{{ "" }}
+## if src.IsTraceSource
+  Trace:    {{ src.TraceDisplayActivity }} ({{ src.TraceActivityType }})
+## endif
+## if src.IsSelfAttenSource
+  Self-att: in layer "{{ src.SelfAttenShieldName }}", mass-frac {{ printFixed(src.SelfAttenMassFrac, 6) }}
+## endif
 ## endfor
 
 -- Shieldings ({{ Shieldings.Geometry }}, {{ Shieldings.NumberShieldings }} layers) --
+## if existsIn(Shieldings, "Shields")
 ## for shield in Shieldings.Shields
-[{{ loop.index1 }}] {{ shield.Name }}: thickness {{ shield.Thickness }}{% if shield.DimensionIsFit.0 %} (fit){% endif %}{% if not shield.IsGeneric %}, ρ = {{ shield.DensityStr }}{% else %}, AN = {{ shield.AN }}, AD = {{ shield.AD }}{% endif %}
+## if shield.IsGeneric
+[{{ loop.index1 }}] {{ shield.Name }}: AN = {{ shield.AN }}, AD = {{ shield.AD }} g/cm2
+## else
+[{{ loop.index1 }}] {{ shield.Name }}: thickness {{ shield.Thickness }}{% if shield.DimensionIsFit.0 %}{{ " (fit)" }}{% endif %}, ρ = {{ shield.DensityStr }}
+## endif
 ## endfor
+## endif
 
 -- Per-peak goodness of fit --
 {% for p in PeakToModelComparison.UsedPeaks %}
@@ -2334,24 +2363,24 @@ and fail (see §8.6).
 ```jinja
 # Peak-fit results — {{ Filename }}
 
-- Exemplar: `{{ ExemplarFile }}` (samples {{ ExemplarSampleNumbers }})
+- Exemplar: `{{ ExemplarFile }}`{% if exists("ExemplarSampleNumbers") %}{{ " (samples " }}{{ ExemplarSampleNumbers }}){% endif %}{{ "" }}
 - Spectrum: {{ foreground.LiveTime }} live ({{ foreground.NumberChannels }} channels, {{ printFixed(foreground.LowerSpectrumEnergy, 1) }} – {{ printFixed(foreground.UpperSpectrumEnergy, 1) }} keV)
 - All exemplar peaks converged: **{{ FitAllPeaks }}**
 {% if EnergyCalIsRefit %}- Energy calibration refit during fit.{% endif %}
 
+{% if FitAnyPeak %}
 {{ "## " }}Fitted peaks
 
 | Energy (keV) | FWHM (keV) | Area | Area uncert | χ²/dof | Source |
 |---:|---:|---:|---:|---:|---|
-{% for i in FitPeaks.PeakSortIndex_Energy_Ascend %}
-{% set peak = at(FitPeaks.Peaks, i) %}
-| {{ printFixed(peak.PeakMean, 2) }} | {{ printFixed(peak.PeakFwhm, 3) }} | {{ printCompact(peak.PeakAmplitude, 5) }} | {{ printCompact(peak.PeakAmplitudeUncert, 3) }} | {% if peak.HasChi2Dof %}{{ printFixed(peak.Chi2Dof, 2) }}{% else %}—{% endif %} | {% if peak.HasSourceAssigned %}{{ peak.SourceName }} ({{ peak.SourceType }}){% else %}—{% endif %} |
+{% for i in FitPeaks.PeakSortIndex_Energy_Ascend %}{% set peak = at(FitPeaks.Peaks, i) %}| {{ printFixed(peak.PeakMean, 2) }} | {{ printFixed(peak.PeakFwhm, 3) }} | {{ printCompact(peak.PeakAmplitude, 5) }} | {{ printCompact(peak.PeakAmplitudeUncert, 3) }} | {% if peak.HasChi2Dof %}{{ printFixed(peak.Chi2Dof, 2) }}{% else %}—{% endif %} | {% if peak.HasSourceAssigned %}{{ peak.SourceName }} ({{ peak.SourceType }}){% else %}—{% endif %} |
 {% endfor %}
+{% endif %}
 
-{% if existsIn(NotFitPeaks, "Peaks") and length(NotFitPeaks.Peaks) > 0 %}
+{% if exists("NotFitPeaks") %}
 {{ "## " }}Peaks that did not converge
-{% for p in NotFitPeaks.Peaks %}
-- {{ printFixed(p.PeakMean, 2) }} keV (exemplar){% if existsIn(p, "Mda") %} — {{ p.Mda.Description }}{% endif %}
+
+{% for p in NotFitPeaks.Peaks %}- {{ printFixed(p.PeakMean, 2) }} keV (exemplar){% if existsIn(p, "Mda") %}{{ " — " }}{{ p.Mda.Description }}{% endif %}{{ "" }}
 {% endfor %}
 {% endif %}
 

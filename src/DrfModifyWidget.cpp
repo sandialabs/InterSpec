@@ -148,23 +148,11 @@ void uncert_for_energy( const shared_ptr<const DetectorEfficiencyUncert> &uncert
 }//uncert_for_energy(...)
 
 
-/** Parses a line edit as a number; `ok` is set false (and the value left alone) on a non-empty cell
- that is not a number, so a typo is reported rather than silently skipping the row.
+/** Whole-cell parse: `std::stod` alone would take "0.4x" as 0.4, which is a silent
+ reinterpretation of something the user can see is wrong.
  */
-bool read_double( const WLineEdit * const edit, double &value, bool &was_blank )
+bool read_double( const string &text, double &value )
 {
-  was_blank = true;
-  if( !edit )
-    return true;
-
-  const string text = edit->text().toUTF8();
-  if( text.empty() )
-    return true;
-
-  was_blank = false;
-
-  // Whole-cell parse: `std::stod` alone would take "0.4x" as 0.4, which is a silent
-  //  reinterpretation of something the user can see is wrong.
   size_t used = 0;
   try
   {
@@ -181,6 +169,24 @@ bool read_double( const WLineEdit * const edit, double &value, bool &was_blank )
     return false;
 
   return !(std::isnan(value) || std::isinf(value));
+}//read_double(...)
+
+
+/** Parses a line edit as a number; returns false (and the value is not to be used) on a non-empty cell
+ that is not a number, so a typo is reported rather than silently skipping the row.
+ */
+bool read_double( const WLineEdit * const edit, double &value, bool &was_blank )
+{
+  was_blank = true;
+  if( !edit )
+    return true;
+
+  const string text = edit->text().toUTF8();
+  if( text.empty() )
+    return true;
+
+  was_blank = false;
+  return read_double( text, value );
 }//read_double(...)
 }//namespace
 
@@ -716,6 +722,7 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
         char buf[32];
         snprintf( buf, sizeof(buf), "%.4g", refDistCm );
         m_anchorRefDistance->setText( buf );
+        m_seedRefDistance = refDistCm * PhysicalUnits::cm;
       }
       distRow->addNew<WLabel>( WString::tr("dmw-anchor-cm") );
       // Only the absolute reference curve is anchored at one distance; a re-fit takes each point's
@@ -1046,7 +1053,7 @@ void DrfModifyWidget::addAnchorRow( const float energy, const float efficiency,
 {
   const int row = m_anchorTable->rowCount();  //row 0 is the header
 
-  auto make_edit = [this,row]( const int col, const float value, const bool asPercent ) -> WLineEdit * {
+  auto make_edit = [this,row,energy]( const int col, const float value, const bool asPercent ) -> WLineEdit * {
     WTableCell * const cell = m_anchorTable->elementAt(row,col);
     // The Efficiency column is hidden by CSS for a formula curve; WTableColumn::setStyleClass does
     //  not reach the cells, so each one carries the class itself.
@@ -1055,7 +1062,9 @@ void DrfModifyWidget::addAnchorRow( const float energy, const float efficiency,
     WLineEdit *edit = cell->addNew<WLineEdit>();
     edit->setTextSize( 9 );
     const float shown = asPercent ? 100.0f*value : value;
-    if( shown != 0.0f )
+    // A curve can have an efficiency of zero (e.g., below the lowest energy the detector sees)
+    const bool zero_eff = ((col == 1) && (energy > 0.0f) && (m_editor == DrfModifyCalc::AnchorEditor::CurvePairs));
+    if( (shown != 0.0f) || zero_eff )
     {
       char buf[32];
       snprintf( buf, sizeof(buf), "%.6g", shown );
@@ -1095,6 +1104,19 @@ void DrfModifyWidget::addAnchorRow( const float energy, const float efficiency,
     r.dist->changed().connect( this, &DrfModifyWidget::markEdited );
   }//if( anchorHasSourceCols() )
   m_anchors.push_back( r );
+
+  if( !m_seedState )
+  {
+    // What the dialog opens with: the cells only show some of the digits; see collectPointRows()
+    DrfModifyCalc::PointRow seed;
+    seed.energy = energy;
+    seed.efficiency = efficiency;
+    seed.fracStat = fracStatUncert;
+    seed.fracCert = fracCertUncert;
+    seed.distance = distance;
+    m_seedRows.push_back( seed );
+  }//if( !m_seedState )
+
   if( m_removeAnchor )
     m_removeAnchor->setEnabled( !m_anchors.empty() );
 }//addAnchorRow(...)
@@ -1209,9 +1231,30 @@ bool DrfModifyWidget::collectPointRows( std::vector<DrfModifyCalc::PointRow> &ro
       continue;
     }
 
+    // A cell that still has its original text also keeps its original value, which can have more
+    //  digits than are shown: editing one cell must not round all the others.
+    if( m_seedState && (i < m_seedRows.size()) && (i < m_seedState->anchors.size()) )
+    {
+      const DrfModifyCalc::PointRow &seed = m_seedRows[i];
+      const std::array<std::string,6> &seed_cells = m_seedState->anchors[i].cells;
+      const auto keep_seed = [&seed_cells]( const size_t cell, const WLineEdit * const edit,
+                                            const double seed_value, double &value ){
+        if( edit && !seed_cells[cell].empty() && (edit->text().toUTF8() == seed_cells[cell]) )
+          value = seed_value;
+      };//keep_seed lambda
+
+      keep_seed( 0, r.energy, seed.energy, row.energy );
+      keep_seed( 1, r.eff, seed.efficiency, row.efficiency );
+      keep_seed( 2, r.stat, seed.fracStat, row.fracStat );
+      keep_seed( 3, r.cert, seed.fracCert, row.fracCert );
+      keep_seed( 5, r.dist, seed.distance, row.distance );
+    }//if( the dialog opened with this row )
+
     // Values that parse but cannot describe a point.  The calc layer drops these, so if they are not
     //  caught here the apply quietly writes fewer points than are on screen.
-    if( (row.energy <= 0.0) || (need_efficiency && (row.efficiency <= 0.0)) )
+    const bool zero_allowed = (m_editor == DrfModifyCalc::AnchorEditor::CurvePairs);
+    if( (row.energy <= 0.0)
+        || (need_efficiency && ((row.efficiency < 0.0) || (!zero_allowed && (row.efficiency == 0.0)))) )
     {
       problems.push_back( DrfModifyCalc::Problem( "dmw-err-nonpositive-row",
                                                   std::to_string(row_number) ) );
@@ -1259,7 +1302,10 @@ DrfModifyCalc::AnchorOptions DrfModifyWidget::anchorOptions() const
   {
     bool blank = true;
     double dist_cm = 0.0;
-    if( read_double( m_anchorRefDistance, dist_cm, blank ) && !blank && (dist_cm > 0.0) )
+    if( m_seedState && (m_seedRefDistance > 0.0)
+        && (m_anchorRefDistance->text().toUTF8() == m_seedState->anchorRefDistance) )
+      options.refDistance = m_seedRefDistance;  //the text only has some of its digits
+    else if( read_double( m_anchorRefDistance, dist_cm, blank ) && !blank && (dist_cm > 0.0) )
       options.refDistance = dist_cm * PhysicalUnits::cm;
   }
 
@@ -1301,8 +1347,12 @@ bool DrfModifyWidget::applyAnchorTab( DetectorPeakResponse &working,
       //     covariance at all, so it is never written.
       const bool terms_changed = (m_seedState
                                   && (m_coefEdits.size() != m_seedState->coefficients.size()));
-      const bool write_cov = m_coefCovTouched
-                             || (!m_coefCovIsPlaceholder && !terms_changed);
+      // And one that is unchanged needs no writing: composing it again from the sigmas and
+      //  correlations would round it, which matters for an equation in keV.
+      const bool cov_changed = coefCovarianceEdited()
+                               || (equationEnergyUnits() != m_seedState->efficiencyEnergyUnits);
+      const bool write_cov = cov_changed && (m_coefCovTouched
+                                             || (!m_coefCovIsPlaceholder && !terms_changed));
 
       return DrfModifyCalc::applyCoefficients( working, coefs, m_coefSigmas, m_coefRho,
                                                equationEnergyUnits(), write_cov, problems );
@@ -2310,7 +2360,7 @@ std::shared_ptr<DetectorPeakResponse> DrfModifyWidget::buildWorkingDrf( const bo
     }else if( txt.empty() )
     {
       working->setPileupResolvingTime( std::nullopt );
-    }else if( SpecUtils::parse_double( txt.c_str(), txt.size(), value_us ) && (value_us > 0.0) && (value_us <= 50.0) )
+    }else if( read_double( txt, value_us ) && (value_us > 0.0) && (value_us <= 50.0) )
     {
       // An entered value, with no uncertainty; what the sum peaks gave, if they did, is kept as the record
       DetectorPeakResponse::PileupResolvingTime tau;
@@ -2913,9 +2963,10 @@ void DrfModifyWidget::seedCoefCovFromUncert( const std::shared_ptr<const Detecto
   m_coefCovIsPlaceholder = false;
 
   const size_t n = m_coefEdits.size();
-  if( uncert && n )
+  if( uncert && n && m_orig )
   {
-    const vector<float> &cov = uncert->coefficientCovariance();
+    const vector<double> cov = DetectorEfficiencyUncert::coefCovarianceInUnits( uncert->coefficientCovariance(),
+                                             uncert->coefficientCovarianceUnits(), m_orig->efficiencyEnergyUnits() );
     if( cov.size() == (n*n) )
       DrfModifyCalc::sigmaRhoFromCovariance( cov, m_coefSigmas, m_coefRho );
   }//if( uncert && n )
@@ -3106,21 +3157,33 @@ void DrfModifyWidget::removeCoefficient()
 }//removeCoefficient()
 
 
+void DrfModifyWidget::refuseCovCell( const std::string &text )
+{
+  passMessage( WString::tr("dmw-err-cov-cell").arg( Wt::Utils::htmlEncode( WString::fromUTF8(text) ) ),
+               WarningWidget::WarningMsgHigh );
+  m_renderFlags |= RenderActions::RebuildCovTable;
+  scheduleRender();
+}//refuseCovCell(...)
+
+
 void DrfModifyWidget::covSigmaChanged( const std::size_t i, const std::string &text )
 {
   const size_t n = m_coefEdits.size();
   if( (i >= n) || (m_coefSigmas.size() != n) )
     return;
 
-  m_coefCovTouched = true;
-
   double s_new = 0.0;
-  try{ s_new = std::stod( text ); }
-  catch( std::exception & ){ m_renderFlags |= RenderActions::RebuildCovTable; scheduleRender(); return; }
+  if( !read_double( text, s_new ) || (s_new < 0.0) )
+  {
+    refuseCovCell( text );
+    return;
+  }
+
+  m_coefCovTouched = true;
 
   // Only this sigma changes; the correlations live in their own matrix, so typing 0 here (and then
   //  typing the value back) cannot destroy them - which it did when the shadow was a covariance.
-  m_coefSigmas[i] = std::max( 0.0, s_new );
+  m_coefSigmas[i] = s_new;
 
   m_renderFlags |= RenderActions::RebuildCovTable;
   markEdited();
@@ -3133,13 +3196,14 @@ void DrfModifyWidget::covRhoChanged( const std::size_t i, const std::size_t j, c
   if( (i >= n) || (j >= n) || (i == j) || (m_coefRho.size() != (n*n)) )
     return;
 
-  m_coefCovTouched = true;
-
   double rho = 0.0;
-  try{ rho = std::stod( text ); }
-  catch( std::exception & ){ m_renderFlags |= RenderActions::RebuildCovTable; scheduleRender(); return; }
-  if( rho < -1.0 ) rho = -1.0;
-  if( rho >  1.0 ) rho =  1.0;
+  if( !read_double( text, rho ) || (rho < -1.0) || (rho > 1.0) )
+  {
+    refuseCovCell( text );
+    return;
+  }
+
+  m_coefCovTouched = true;
 
   m_coefRho[i*n + j] = rho;
   m_coefRho[j*n + i] = rho;

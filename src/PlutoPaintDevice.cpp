@@ -43,6 +43,7 @@
 #include <Wt/WPainterPath.h>
 #include <Wt/WFontMetrics.h>
 
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/PlutoPaintDevice.h"
 
 using namespace Wt;
@@ -120,8 +121,9 @@ PlutoPaintDevice::PlutoPaintDevice( const int width, const int height, const WCo
   if( !m_surface )
     throw std::runtime_error( "PlutoPaintDevice: could not create the image" );
 
+  const WColor back = ColorTheme::withRgb( background );
   plutovg_color_t color;
-  plutovg_color_init_rgba8( &color, background.red(), background.green(), background.blue(), background.alpha() );
+  plutovg_color_init_rgba8( &color, back.red(), back.green(), back.blue(), back.alpha() );
   plutovg_surface_clear( m_surface, &color );
 
   m_canvas = plutovg_canvas_create( m_surface );
@@ -238,8 +240,9 @@ void PlutoPaintDevice::setTransform( const WTransform &t )
 }
 
 
-void PlutoPaintDevice::setColor( const WColor &c )
+void PlutoPaintDevice::setColor( const WColor &color )
 {
+  const WColor c = ColorTheme::withRgb( color );
   plutovg_canvas_set_rgba( m_canvas, c.red() / 255.0f, c.green() / 255.0f, c.blue() / 255.0f, c.alpha() / 255.0f );
 }
 

@@ -1097,6 +1097,8 @@ const char *geometryProblemMsgId( const ceelo::GeometryProblem problem )
   switch( problem )
   {
     case ceelo::GeometryProblem::DimensionsMissing:     return "dgi-err-dims";
+    case ceelo::GeometryProblem::CrystalMaterialMissing: return "dgi-err-crystal";
+    case ceelo::GeometryProblem::DeadLayerNotFinite:   return "dgi-err-dead-invalid";
     case ceelo::GeometryProblem::DeadLayerTooThick:    return "dgi-err-dead-thick";
     case ceelo::GeometryProblem::BulletOnNonCylinder:  return "dgi-err-bullet-shape";
     case ceelo::GeometryProblem::BulletNotFinite:       return "dgi-err-bullet-invalid";
@@ -1110,7 +1112,9 @@ const char *geometryProblemMsgId( const ceelo::GeometryProblem problem )
     case ceelo::GeometryProblem::BoreTipTooBlunt:       return "dgi-err-bore-round";
     case ceelo::GeometryProblem::BoreOutsideFillet:     return "dgi-err-bore-fillet";
     case ceelo::GeometryProblem::BoreInsideDeadLayer:   return "dgi-err-bore-dead";
+    case ceelo::GeometryProblem::LayerInvalid:          return "dgi-err-layer-invalid";
     case ceelo::GeometryProblem::AperturePlateInvalid:  return "dgi-err-aperture-plate";
+    case ceelo::GeometryProblem::MaterialInvalid:       return "dgi-err-material-invalid";
   }//switch( problem )
 
   assert( 0 );  //a GeometryProblem was added without a message for it
@@ -1141,16 +1145,20 @@ void relaxGeometryFeatures( ceelo::GeometryDescriptor &gd,
         drop_round_tip = true;
         break;
 
-      // Everything else is about the crystal, bore or dead layer themselves,
+      // Everything else is about the crystal, bore, dead layer or layers themselves,
       //  which we won't silently rewrite - left for the caller to report.
       case ceelo::GeometryProblem::DimensionsMissing:
+      case ceelo::GeometryProblem::CrystalMaterialMissing:
+      case ceelo::GeometryProblem::DeadLayerNotFinite:
       case ceelo::GeometryProblem::DeadLayerTooThick:
       case ceelo::GeometryProblem::BoreOnNonCylinder:
       case ceelo::GeometryProblem::BoreNotFinite:
       case ceelo::GeometryProblem::BoreTooWide:
       case ceelo::GeometryProblem::BoreTooDeep:
       case ceelo::GeometryProblem::BoreInsideDeadLayer:
+      case ceelo::GeometryProblem::LayerInvalid:
       case ceelo::GeometryProblem::AperturePlateInvalid:
+      case ceelo::GeometryProblem::MaterialInvalid:
         break;
     }//switch( problem )
   }//for( const ceelo::GeometryProblem problem : problems )
@@ -1194,6 +1202,20 @@ void relaxGeometryFeatures( ceelo::GeometryDescriptor &gd,
   }
 #endif //PERFORM_DEVELOPER_CHECKS
 }//relaxGeometryFeatures(...)
+
+
+namespace
+{
+/** Throws, with a message for the user, if the geometry of an imported file can not be used, after what
+ #relaxGeometryFeatures can leave out. */
+void throwIfUnusable( const ceelo::GeometryDescriptor &gd )
+{
+  const std::vector<ceelo::GeometryProblem> problems = gd.problems();
+  if( !problems.empty() )
+    throw runtime_error( "The detector's geometry in the file can not be used: "
+                         + string(ceelo::to_string(problems.front())) + "." );
+}//throwIfUnusable(...)
+}//namespace
 
 
 ceelo::GeometryDescriptor buildAngleGeometry( const AngleOutxContents &contents,
@@ -1490,6 +1512,7 @@ ceelo::GeometryDescriptor buildAngleGeometry( const AngleOutxContents &contents,
   //  the import rather than failing it.  Done last, since the fillet check
   //  needs the dead layer.
   relaxGeometryFeatures( gd, warnings );
+  throwIfUnusable( gd );
 
 #if( PERFORM_DEVELOPER_CHECKS )
   // Self-consistency check on the assembled endcap-front offset: since every
@@ -2241,6 +2264,7 @@ ceelo::GeometryDescriptor buildGadrasGeometry( const GadrasDetectorDat &dat,
                         " as its efficiency multiple." );
 
   relaxGeometryFeatures( gd, warnings );
+  throwIfUnusable( gd );
 
 #if( PERFORM_DEVELOPER_CHECKS )
   // The whole distance convention rests on this: GADRAS measures its source
@@ -2257,11 +2281,6 @@ ceelo::GeometryDescriptor buildGadrasGeometry( const GadrasDetectorDat &dat,
                 " (%.5f cm) - the crystal recess is wrong.", got, expect );
       log_developer_error( __func__, msg );
     }
-
-    const vector<ceelo::GeometryProblem> problems = gd.problems();
-    for( const ceelo::GeometryProblem problem : problems )
-      log_developer_error( __func__, ("buildGadrasGeometry produced a descriptor"
-                    " with problem: " + std::string(ceelo::to_string(problem))).c_str() );
   }
 #endif //PERFORM_DEVELOPER_CHECKS
 
@@ -2883,34 +2902,43 @@ bool parseGenericAttenuatorName( const std::string &text, double &atomic_number,
                                  double &areal_density_g_cm2 )
 {
   // "AN=13.2, AD=1.35 g/cm2" - tolerant of spacing, case, and a missing unit.
-  string t = text;
-  SpecUtils::trim( t );
-  SpecUtils::to_lower_ascii( t );
+  const string t = SpecUtils::to_lower_ascii_copy( text );
+  const char * const spaces = " \t\r\n";
 
-  const size_t an_pos = t.find( "an" );
-  const size_t ad_pos = t.find( "ad" );
-  if( (an_pos == string::npos) || (ad_pos == string::npos) || (ad_pos < an_pos) )
+  // Reads the number of the first "`label` = number" at or past `pos`, and moves `pos` to its end
+  auto read_value = [&t,spaces]( const char * const label, size_t &pos, double &out ) -> bool {
+    for( pos = t.find( label, pos ); pos != string::npos; pos = t.find( label, pos + 1 ) )
+    {
+      const size_t equal = t.find_first_not_of( spaces, pos + strlen(label) );
+      if( (equal == string::npos) || (t[equal] != '=') )
+        continue;
+
+      const size_t start = std::min( t.find_first_not_of( spaces, equal + 1 ), t.size() );
+      pos = std::min( t.find_first_not_of( "0123456789.e+-", start ), t.size() );
+      stringstream strm( t.substr( start, pos - start ) );
+      if( !(strm >> out) || !strm.eof() )
+        return false;
+      // "1,5" may be meant as 1.5
+      return ((pos + 1) >= t.size()) || (t[pos] != ',') || !std::isdigit( static_cast<unsigned char>(t[pos+1]) );
+    }//for( loop over occurrences of label )
+
+    return false;
+  };//read_value lambda
+
+  size_t pos = 0;
+  double an = 0.0, ad = 0.0;
+  if( !read_value( "an", pos, an ) || !read_value( "ad", pos, ad ) )
     return false;
 
-  auto value_after = []( const string &s, size_t from, double &out ) -> bool {
-    const size_t eq = s.find( '=', from );
-    if( eq == string::npos )
-      return false;
-    size_t i = eq + 1;
-    while( (i < s.size()) && std::isspace( static_cast<unsigned char>(s[i]) ) )
-      i += 1;
-    const size_t start = i;
-    while( (i < s.size())
-           && (std::isdigit( static_cast<unsigned char>(s[i]) ) || (s[i] == '.')
-               || (s[i] == 'e') || (s[i] == '+') || (s[i] == '-')) )
-      i += 1;
-    if( i == start )
-      return false;
-    return !!(stringstream( s.substr(start, i - start) ) >> out);
-  };//value_after lambda
-
-  double an = 0.0, ad = 0.0;
-  if( !value_after( t, an_pos, an ) || !value_after( t, ad_pos, ad ) )
+  string unit = t.substr( pos );
+  SpecUtils::erase_any_character( unit, spaces );
+  SpecUtils::ireplace_all( unit, "^2", "2" );
+  SpecUtils::ireplace_all( unit, "\xC2\xB2", "2" );  //superscript two
+  if( unit == "mg/cm2" )
+    ad *= 1.0E-3;
+  else if( unit == "kg/m2" )
+    ad *= 0.1;
+  else if( !unit.empty() && (unit != "g/cm2") )
     return false;
 
   if( (an < 1.0) || (an > ceelo::kMaxZ) || (ad <= 0.0) )

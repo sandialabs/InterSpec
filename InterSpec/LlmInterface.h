@@ -772,6 +772,9 @@ private:
   
   /** Execute tool calls requested by the LLM, and sends the LLM back a response with the results.
 
+   `content` is the text the LLM wrote along with the calls.  A call with a true "cut_off" is not run, but the LLM is told
+   its arguments were not complete.
+
    Returns the number of tool calls processed.
    */
   std::pair<std::shared_ptr<LlmToolRequest>, std::shared_ptr<LlmToolResults>>
@@ -779,6 +782,7 @@ private:
                                          const std::shared_ptr<LlmInteraction> &convo,
                                          const int requestId,
                                          const std::string &rawResponseContent,
+                                         const std::string &content,
                                          const std::string &thinkingContent,
                                          const std::string &thinkingSignature,
                                          const std::string &reasoningContent,
@@ -788,10 +792,13 @@ private:
   
   /** Parse text content for tool call requests (for models that don't support structured tool calls)
 
+   `cutOff` is if the text was ended by a length limit; see ParsedLlmResponse::cutOff.
+
    Returns the number of tool calls processed.
    */
   std::pair<std::shared_ptr<LlmToolRequest>, std::shared_ptr<LlmToolResults>>
   parseContentForToolCallsAndSendResults( const std::string &content,
+                                                const bool cutOff,
                                                 const std::shared_ptr<LlmInteraction> &convo,
                                                 const int requestId,
                                                 const std::string &rawResponseContent,
@@ -799,9 +806,6 @@ private:
                                                 const std::string &thinkingSignature,
                                                 const std::string &reasoningContent,
                                                 const std::string &reasoningDetails );
-  
-  /** Strip <think>...</think> content from LLM responses */
-  static std::string stripThinkingContent(const std::string& content);
   
   /** Extract thinking content and clean content from LLM responses */
   static std::pair<std::string, std::string> extractThinkingAndContent(const std::string& content);

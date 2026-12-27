@@ -655,7 +655,7 @@ ColorThemeWidget::ColorThemeWidget()
   }
 
   if( m_noSpectrumMargin )
-    m_noSpectrumMargin->changed().connect( this, [this](){ newColorSelectedCallback( TimeChartMargins ); } );
+    m_noSpectrumMargin->changed().connect( this, [this](){ newColorSelectedCallback( SpectrumChartMargins ); } );
 
   if( m_noTimeBackground )
   {
@@ -672,7 +672,14 @@ ColorThemeWidget::ColorThemeWidget()
 
 	for( SelectableColor color = SelectableColor(0); color < NumSelectableColors; color = SelectableColor(color + 1) )
 	{
-		m_colorSelects[color]->cssColorChanged().connect( this, [this, color](){ newColorSelectedCallback( color ); } );
+    // Picking a color for the margins of a chart means they are not "same as" its background; clearing it, that they are
+    WCheckBox * const same_cb = (color == SpectrumChartMargins) ? m_specMarginSameAsBackground
+                                : ((color == TimeChartMargins) ? m_timeMarginSameAsBackground : nullptr);
+    m_colorSelects[color]->cssColorChanged().connect( this, [this, color, same_cb](){
+      if( same_cb )
+        same_cb->setChecked( m_colorSelects[color]->color().isDefault() );
+      newColorSelectedCallback( color );
+    } );
 	}
 }//ColorThemeWidget( constructor )
 
@@ -795,7 +802,6 @@ void ColorThemeWidget::setTheme(const ColorTheme *theme, const bool modifieable)
   const bool timeMarginSame = theme->timeChartMargins.isDefault();
   m_colorSelects[TimeChartMargins]->setColor( theme->timeChartMargins );
   m_timeMarginSameAsBackground->setChecked( timeMarginSame );
-  m_timeMarginSameAsBackground->setHidden( !timeMarginSame );
   if( m_noTimeMargin )
   {
     m_colorSelects[TimeChartMargins]->setHidden( (timeMarginSame && !noTimeBack) );
@@ -989,15 +995,15 @@ void ColorThemeWidget::newColorSelectedCallback(const ColorThemeWidget::Selectab
           m_noTimeMargin->setChecked( false );
       
         if( m_timeMarginSameAsBackground->isChecked() || m_noTimeMargin->isChecked() )
-          m_currentTheme->timeChartBackground = WColor();
+          m_currentTheme->timeChartMargins = WColor();
         else
-          m_currentTheme->timeChartBackground = m_colorSelects[color]->color();
+          m_currentTheme->timeChartMargins = m_colorSelects[color]->color();
       }else
       {
         if( m_timeMarginSameAsBackground->isChecked() )
-          m_currentTheme->timeChartBackground = WColor();
+          m_currentTheme->timeChartMargins = WColor();
         else
-          m_currentTheme->timeChartBackground = m_colorSelects[color]->color();
+          m_currentTheme->timeChartMargins = m_colorSelects[color]->color();
       }
       break;
       

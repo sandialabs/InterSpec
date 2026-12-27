@@ -810,7 +810,6 @@ void BatchGuiPeakFitWidget::optionsChanged()
   m_refit_energy_cal->setHidden( fit_all_peaks );
   m_exemplar_input->setHidden( fit_all_peaks && !m_use_exemplar_energy_cal->isChecked() );
   // m_use_exemplar_energy_cal->setHidden( fit_all_peaks );
-  m_background_input->setHidden( fit_all_peaks );
   m_show_nonfit_peaks->setHidden( fit_all_peaks );
   m_use_existing_background_peaks->setHidden( fit_all_peaks );
   m_use_exemplar_energy_cal_for_background->setHidden( fit_all_peaks );
@@ -1142,7 +1141,8 @@ BatchPeak::BatchPeakFitOptions BatchGuiPeakFitWidget::getPeakFitOptions() const
     answer.background_subtract_file = get<1>( background_info );
     answer.background_subtract_samples = get<2>( background_info );
     answer.use_existing_background_peaks = m_use_existing_background_peaks->isChecked();
-    answer.use_exemplar_energy_cal_for_background = m_use_exemplar_energy_cal_for_background->isChecked();
+    // (the option is not shown when fitting all peaks, and there may not be an exemplar then)
+    answer.use_exemplar_energy_cal_for_background = (!answer.fit_all_peaks && m_use_exemplar_energy_cal_for_background->isChecked());
   }
 
   answer.create_csv_output = m_create_csv_output->isChecked();

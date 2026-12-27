@@ -136,16 +136,7 @@ namespace
       }
     }
 
-    const string name = McpSessionManager::uniqueFilename( dir, filename );
-    std::error_code ec;
-    fs::rename( tmp_path, SpecUtils::append_path( dir, name ), ec );
-    if( ec )
-    {
-      fs::remove( tmp_path, ec );
-      throw runtime_error( "Could not save the file." );
-    }
-
-    return sub_dir + "/" + name;
+    return sub_dir + "/" + McpSessionManager::moveToUniqueName( tmp_path, dir, filename );
   }//write_session_file(...)
 
 
@@ -368,22 +359,24 @@ nlohmann::json exportAnalysis( InterSpec *viewer, const std::string &handle, con
     throw runtime_error( "No foreground spectrum is loaded; load one with load_spectrum_file first." );
 
   vector<string> items;
-  if( args.contains( "items" ) && args["items"].is_array() )
+  if( args.contains( "items" ) && !args["items"].is_null() )
   {
-    for( const json &item : args["items"] )
+    // A single name is taken as a list of one.
+    const json given = args["items"].is_string() ? json::array( { args["items"] } ) : args["items"];
+    if( !given.is_array() )
+      throw runtime_error( "'items' must be a list of n42, peaks_csv, or spectrum_html." );
+
+    for( const json &item : given )
     {
-      if( item.is_string() )
-        items.push_back( item.get<string>() );
+      const string name = item.is_string() ? item.get<string>() : item.dump();
+      if( (name != "n42") && (name != "peaks_csv") && (name != "spectrum_html") )
+        throw runtime_error( "Unknown export item '" + name + "'; use n42, peaks_csv, or spectrum_html." );
+      items.push_back( name );
     }
-  }
+  }//if( items were given )
+
   if( items.empty() )
     items.push_back( "n42" );
-
-  for( const string &item : items )
-  {
-    if( (item != "n42") && (item != "peaks_csv") && (item != "spectrum_html") )
-      throw runtime_error( "Unknown export item '" + item + "'; use n42, peaks_csv, or spectrum_html." );
-  }
 
   string basename = args.value( "basename", string() );
   if( basename.empty() )

@@ -440,8 +440,10 @@ private:
   /** Build the full chat UI (creates the LlmInterface, hooks signals, calls initializeUI). */
   void buildConfiguredUi( const std::shared_ptr<const LlmConfig> &config );
 
-  /** Build the "not configured" panel (message + a button to open the settings window). */
-  void buildUnconfiguredUi();
+  /** Build the "not configured" panel (message + a button to open the settings window).  If the
+   configuration could not be read, `config_error` is why, and is shown instead of the usual message.
+   */
+  void buildUnconfiguredUi( const std::string &config_error = std::string() );
 
   /** Build the getting-started panel into m_conversationContainer and store m_welcomeMessage.
    No-op if it already exists or the container is gone. */

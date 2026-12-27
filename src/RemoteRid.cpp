@@ -31,6 +31,7 @@
 
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
 #include <cstdlib>
+#include <future>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -132,10 +133,14 @@ std::string run_external_command( const string &exe, const vector<string> &args 
   bp::child c( exe, bp::args(args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr );
 #endif
   
-  c.wait();
+  // Both pipes must be read until the program closes them, as it can not finish while either one is full.
+  std::future<string> error_reader = std::async( std::launch::async, [&proc_stderr](){
+    return string( std::istreambuf_iterator<char>(proc_stderr), {} );
+  } );
+  const string output( std::istreambuf_iterator<char>(proc_stdout), {} );
+  const string error = error_reader.get();
 
-  string output( std::istreambuf_iterator<char>(proc_stdout), {});
-  string error( std::istreambuf_iterator<char>(proc_stderr), {});
+  c.wait();
   
   int result = c.exit_code();
   
@@ -202,6 +207,18 @@ std::string run_external_command( const string &exe, const vector<string> &args 
    */
 }
 
+
+/** Returns if _anyone_ can execute the file - we are not checking if _we_ can execute the file, which would require
+ determining if _we_ or our group can execute.  On Windows this depends on the extension of the file (e.g., ".exe" or ".bat").
+ */
+bool is_executable_file( const std::string &path )
+{
+  namespace fs = boost::filesystem;
+  const fs::file_status status = fs::status( path );
+  return fs::exists( status )
+         && ((status.permissions() & (fs::perms::owner_exe | fs::perms::group_exe | fs::perms::others_exe)) != 0);
+}
+
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
 }//namespace
 
@@ -255,13 +272,7 @@ ExternalRidResults json_to_results( const string &input )
    */
   
   Json::Object result;
-  try
-  {
-    Json::parse( input, result );
-  }catch( std::exception &e )
-  {
-    throw runtime_error( "Error parsing analysis results: <code>" + string(e.what()) + "</code>" );
-  }
+  Json::parse( input, result );
   
   Json::Value code = result.contains("code") ? result["code"].toNumber() : Json::Value::Null;
   if( code.isNull() )
@@ -285,14 +296,15 @@ ExternalRidResults json_to_results( const string &input )
   answer.isotopeString = result["isotopeString"].orIfNull("");
   answer.analysisType = result["analysisType"].orIfNull("AnalysisTypeNotSpecified");
   
-  if( result.contains("analysisWarnings") )
+  // The arrays are null, instead of empty, if there is nothing to go in them
+  if( !result["analysisWarnings"].isNull() )
   {
     const Json::Array &warnings = result["analysisWarnings"];
     for( const Json::Value &warning : warnings )
       answer.analysisWarnings.push_back( warning.orIfNull( "invalid-warning" ) );
-  }//if( result.contains("analysisWarnings") )
+  }//if( we have warnings )
   
-  if( result.contains("isotopes") )
+  if( !result["isotopes"].isNull() )
   {
     const Json::Array &isotopes = result["isotopes"];
     for( size_t i = 0; i < isotopes.size(); ++i )
@@ -310,7 +322,7 @@ ExternalRidResults json_to_results( const string &input )
       
       answer.isotopes.push_back( iso );
     }//for( size_t i = 0; i < isotopes.size(); ++i )
-  }//if( result.contains("isotopes") )
+  }//if( we have isotopes )
   
   return answer;
 }//ExternalRidResults json_to_results(string)
@@ -419,6 +431,28 @@ protected:
 
   RestRidInterface *m_rest_interface;
   
+  /** Returns the entries of the "ExternalRidUrl" or "ExternalRidExe" preference, most recent first.
+
+   Entries are separated by a ';', so one that is part of an entry is saved as "\;" (see #escapeUrlForPref).
+   */
+  static vector<string> splitUrlsPref( const string &pref_value )
+  {
+    vector<string> answer( 1 );
+    for( size_t i = 0; i < pref_value.size(); ++i )
+    {
+      if( (pref_value[i] == '\\') && ((i+1) < pref_value.size()) && (pref_value[i+1] == ';') )
+        answer.back() += pref_value[++i];
+      else if( pref_value[i] == ';' )
+        answer.push_back( "" );
+      else
+        answer.back() += pref_value[i];
+    }//for( size_t i = 0; i < pref_value.size(); ++i )
+
+    answer.erase( std::remove( begin(answer), end(answer), string() ), end(answer) );
+    return answer;
+  }//vector<string> splitUrlsPref( const string &pref_value )
+  
+  
   void setMostRecentUrl( const string &url )
   {
     try
@@ -436,8 +470,7 @@ protected:
       }//switch( m_type )
       
       const string prev_urls = UserPreferences::preferenceValue<string>( prefname, m_interspec );
-      vector<string> prev;
-      SpecUtils::split( prev, prev_urls, ";" );
+      vector<string> prev = splitUrlsPref( prev_urls );
       
       if( !prev.empty() && (prev.front() == url) )
         return;
@@ -448,9 +481,10 @@ protected:
       string new_url;
       for( size_t i = 0; i < prev.size(); ++i )
       {
-        if( (new_url.size() + 1 + prev[i].size()) >= UserOption::sm_max_value_str_len )
+        const string entry = escapeUrlForPref( prev[i] );
+        if( (new_url.size() + 1 + entry.size()) >= UserOption::sm_max_value_str_len )
           break;
-        new_url += (i ? ";" : "") + prev[i];
+        new_url += (i ? ";" : "") + entry;
       }
       
       UserPreferences::setPreferenceValue( prefname, new_url, m_interspec );
@@ -463,6 +497,14 @@ protected:
   
   
 public:
+  /** Returns the URL, or executable path, in the form it has in the user preferences; see #splitUrlsPref. */
+  static std::string escapeUrlForPref( std::string url )
+  {
+    SpecUtils::ireplace_all( url, ";", "\\;" );
+    return url;
+  }//std::string escapeUrlForPref( std::string url )
+  
+  
   static std::string mostRecentUserUrl( const ServiceType type, InterSpec *interspec )
   {
     const char *prefname = "";
@@ -504,8 +546,7 @@ public:
     try
     {
       const string prev_urls = UserPreferences::preferenceValue<string>( prefname, interspec );
-      vector<string> prev;
-      SpecUtils::split( prev, prev_urls, ";" );
+      const vector<string> prev = splitUrlsPref( prev_urls );
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
       if( prev.empty() )
         return check_for_default();
@@ -993,7 +1034,7 @@ public:
             results.reset();
           }else
           {
-            message = "rr-gadras-rid-no-id";
+            message = WString::tr("rr-gadras-rid-no-id");
             results.reset();
           }
         }else
@@ -1020,6 +1061,7 @@ public:
       }catch( std::exception &e )
       {
         message = WString::tr("rr-gadras-fail-parse");
+        results.reset();
         
         cerr << "displayAutoRidAnaResult: Failed to parse results from GADRAS: "
         << e.what() << endl;
@@ -1696,6 +1738,7 @@ public:
     {
       m_error->setText( "Error parsing analysis results: " + Wt::Utils::htmlEncode(std::string(e.what())) );
       m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_error) );
+      return;
     }
 
     try
@@ -1784,30 +1827,7 @@ public:
         string url = m_url->text().toUTF8();
         try
         {
-          if( !AppUtils::locate_file(url, false, 0, true) )
-            return false;
-          
-          const boost::filesystem::file_status status = boost::filesystem::status(url);
-          if( !boost::filesystem::exists(status) )
-          {
-            assert( 0 );
-            return false;
-          }
-          
-          const boost::filesystem::perms p = status.permissions();
-          
-          // We'll check if _anyone_ can execute the file, and if so return true - we are not
-          //  checking if _we_ can execute the file, which would require determining if _we_
-          //  or our group can execute
-          if( (p & boost::filesystem::perms::owner_exe)
-             || (p & boost::filesystem::perms::group_exe)
-             || (p & boost::filesystem::perms::others_all)
-             )
-          {
-            return true;
-          }
-          
-          return false;
+          return AppUtils::locate_file(url, false, 0, true) && is_executable_file(url);
         }catch( std::exception & )
         {
           return false;
@@ -1851,18 +1871,18 @@ public:
     auto spec = m_interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
     
     const bool validUrl = isValidUrl();
-    const char *errmsg = "";
+    WString errmsg;
     switch( m_type )
     {
       case ServiceType::Rest:
       {
-        errmsg = "Invalid URL";
+        errmsg = WString::tr("rr-invalid-url");
         break;
       }//case ServiceType::Rest:
         
       case ServiceType::Exe:
       {
-        errmsg = "Invalid path to executable.";
+        errmsg = WString::tr("rr-invalid-exe-path");
         
         const char *invalid_style_class = "Wt-invalid";
         if( validUrl )
@@ -1891,7 +1911,7 @@ public:
       m_submit->hide();
       m_retrieve_drfs_btn->hide();
       m_retrieve_drfs_btn->disable();
-      m_status->setText( "Invalid URL" );
+      m_status->setText( errmsg );
       m_submit->disable();
     }//if( !validUrl ) / else
     
@@ -2837,7 +2857,7 @@ void RemoteRid::handleAppUrl( std::string query_str )
   if( parts.count("PATH") && parts.count("URL") )
     throw runtime_error( "interspec://remoterid?... URI can not contain both PATH and URL parameters." );
   
-  if( !parts.count("PATH") && !parts.count("URL") )
+  if( !parts.count("NONE") && !parts.count("PATH") && !parts.count("URL") )
     throw runtime_error( "interspec://remoterid?... URI must contain either PATH or URL parameters." );
   
   const bool always_call = parts.count("ALWAYS")
@@ -2887,12 +2907,15 @@ void RemoteRid::handleAppUrl( std::string query_str )
 #else
   if( !exe_path.empty() )
   {
-    if( SpecUtils::icontains(exe_path,"http")
-       || (exe_path.find(",;#<$+%>!`&*'\"|{?\"=}@") != string::npos) )
+    // We only refuse characters that wont be in the path of an actual executable; e.g., a '+', '&', '$', or '{' can be.
+    if( exe_path.find_first_of("<>|*?\"`") != string::npos )
       throw runtime_error( "Filename contained invalid characters." );
     
     if( !AppUtils::locate_file(exe_path, false, 0, true) )
       throw runtime_error( "Could not find the '" + exe_path + "' executable asked for on your system." );
+    
+    if( !is_executable_file(exe_path) )
+      throw runtime_error( "The file '" + exe_path + "' is not an executable." );
   }//if( !exe_path.empty() )
 #endif
   
@@ -2939,9 +2962,11 @@ void RemoteRid::handleAppUrl( std::string query_str )
     UserPreferences::setPreferenceValue( "AlwaysCallExternalRid", static_cast<int>(pref_value), interspec );
     //UserPreferences::setPreferenceValue( "ExternalRidWarn", false, interspec );
     if( !url_path.empty() )
-      UserPreferences::setPreferenceValue( "ExternalRidUrl", url_path, interspec );
+      UserPreferences::setPreferenceValue( "ExternalRidUrl",
+                            RestRidImp::ExternalRidWidget::escapeUrlForPref(url_path), interspec );
     if( !exe_path.empty() )
-      UserPreferences::setPreferenceValue( "ExternalRidExe", exe_path, interspec );
+      UserPreferences::setPreferenceValue( "ExternalRidExe",
+                            RestRidImp::ExternalRidWidget::escapeUrlForPref(exe_path), interspec );
     passMessage( "External-RID preferences have been updated.", WarningWidget::WarningMsgInfo );
   };//set_to_new_prefs
   

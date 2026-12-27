@@ -25,8 +25,11 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
+#include <cctype>
 #include <cstdio>
 #include <string>
+#include <vector>
 #include <assert.h>
 #include <stdexcept>
 
@@ -117,6 +120,103 @@ namespace XmlUtils
   }//append_version_attrib(...)
 
 
+  /** Checks that text is one decimal number, like "-1.5e+3" (or without decimals or exponent, if `is_integer`), which may
+   have whitespace around it, but nothing else.
+
+   Does not use a regex, since the text can be of any length, and some `std::regex` implementations recurse for each
+   character, so a long enough value would overflow the stack.
+   */
+  inline bool is_number_text( const std::string &value, const bool is_integer )
+  {
+    const char *pos = value.c_str();
+    const auto skip_space = [&pos](){
+      while( std::isspace( static_cast<unsigned char>(*pos) ) )
+        ++pos;
+    };
+    const auto skip_sign = [&pos](){
+      if( (*pos == '+') || (*pos == '-') )
+        ++pos;
+    };
+    const auto skip_digits = [&pos]() -> bool {  // Returns if there were any
+      const char * const start = pos;
+      while( (*pos >= '0') && (*pos <= '9') )
+        ++pos;
+      return (pos != start);
+    };
+    
+    skip_space();
+    skip_sign();
+    bool valid = skip_digits();
+    if( !is_integer )
+    {
+      if( *pos == '.' )
+      {
+        ++pos;
+        const bool has_decimals = skip_digits();
+        valid = (valid || has_decimals);
+      }
+      
+      if( valid && ((*pos == 'e') || (*pos == 'E')) )
+      {
+        ++pos;
+        skip_sign();
+        valid = skip_digits();
+      }
+    }//if( !is_integer )
+    skip_space();
+    
+    return valid && (pos == (value.c_str() + value.size()));
+  }//is_number_text(...)
+
+
+  /** Parses the value of an XML node or attribute that should be only a number, returning false if it is not, or if it is
+   not finite.
+
+   `SpecUtils::parse_double(...)` ignores any text after the number, so would read "0,05" as 0, and "5%" as 5.
+   */
+  inline bool parse_number( const std::string &value, double &answer )
+  {
+    return is_number_text( value, false )
+           && SpecUtils::parse_double( value.c_str(), value.size(), answer )
+           && std::isfinite( answer );
+  }//parse_number( double )
+
+
+  /** Same as above, but for integers. */
+  inline bool parse_number( const std::string &value, int &answer )
+  {
+    return is_number_text( value, true ) && SpecUtils::parse_int( value.c_str(), value.size(), answer );
+  }//parse_number( int )
+
+
+  /** Reads a float, like `SpecUtils::parse_float(...)`, but always gives back the float that was written with nine digits;
+   `SpecUtils::parse_float(...)` and `SpecUtils::split_to_floats(...)`, which are made for speed, can be off in the last one.
+   */
+  inline bool parse_exact_float( const char *input, const size_t length, float &answer )
+  {
+    double value = 0.0;
+    const bool parsed = SpecUtils::parse_double( input, length, value );
+    answer = static_cast<float>( value );
+    return parsed;
+  }//parse_exact_float(...)
+
+
+  /** Same as above, for a list of numbers.  Returns false if there is anything else in the list, but then gives the numbers
+   before it, as `SpecUtils::split_to_floats(...)` does.
+   */
+  inline bool parse_exact_floats( const char *input, const size_t length, std::vector<float> &answer )
+  {
+    const bool parsed = SpecUtils::split_to_floats( input, length, answer );
+
+    std::vector<std::string> words;
+    SpecUtils::split( words, std::string( input, length ), " ,\t\r\n" );
+    for( size_t i = 0; parsed && (words.size() == answer.size()) && (i < words.size()); ++i )
+      parse_exact_float( words[i].c_str(), words[i].size(), answer[i] );
+
+    return parsed;
+  }//parse_exact_floats(...)
+
+
   template<size_t n>
   inline double get_float_node_value( const rapidxml::xml_node<char> * const parent_node, const char (&name)[n] )
   {
@@ -131,9 +231,9 @@ namespace XmlUtils
       throw std::runtime_error( "Missing node '" + std::string(name) + "'" );
     
     double answer;
-    if( !SpecUtils::parse_double(node->value(), node->value_size(), answer) )
+    if( !parse_number( SpecUtils::xml_value_str(node), answer ) )
       throw std::runtime_error( "Value ('" + SpecUtils::xml_value_str(node) + "') of node '"
-                          + std::string(name) + "' was a valid float." );
+                          + std::string(name) + "' is not a valid number." );
     
     return answer;
   }//double get_float_node_value(...)
@@ -174,7 +274,7 @@ namespace XmlUtils
       throw std::runtime_error( "Missing attribute '" + std::string(name) + "'" );
     
     int answer;
-    if( !SpecUtils::parse_int(att->value(), att->value_size(), answer) )
+    if( !parse_number( SpecUtils::xml_value_str(att), answer ) )
       throw std::runtime_error( "Invalid integer value in attribute '" + std::string(name) + "' with value '"
                                + SpecUtils::xml_value_str(att) + "'" );
     
@@ -193,8 +293,8 @@ namespace XmlUtils
       throw std::runtime_error( "Missing node '" + std::string(name) + "'" );
     
     int answer;
-    if( !SpecUtils::parse_int(node->value(), node->value_size(), answer) )
-      throw std::runtime_error( "Invalid integer value in attribute '" + std::string(name) + "' with value '"
+    if( !parse_number( SpecUtils::xml_value_str(node), answer ) )
+      throw std::runtime_error( "Invalid integer value in node '" + std::string(name) + "' with value '"
                                + SpecUtils::xml_value_str(node) + "'" );
     
     return answer;
@@ -216,6 +316,25 @@ namespace XmlUtils
     
     return SpecUtils::xml_value_str(node);
   }//int get_int_attribute(...)
+  
+
+  /** Returns all the text directly in an element, including its CDATA sections, which `xml_value_str(...)` does not give,
+   without the whitespace around it.
+
+   If the XML was parsed with `rapidxml::parse_trim_whitespace`, spaces between plain text and a CDATA section are lost.
+   */
+  inline std::string get_element_text( const rapidxml::xml_node<char> * const node )
+  {
+    std::string answer;
+    for( const rapidxml::xml_node<char> *child = node ? node->first_node() : nullptr; child; child = child->next_sibling() )
+    {
+      if( (child->type() == rapidxml::node_data) || (child->type() == rapidxml::node_cdata) )
+        answer += SpecUtils::xml_value_str( child );
+    }
+    
+    SpecUtils::trim( answer );
+    return answer;
+  }//get_element_text(...)
   
 
   inline void check_xml_version( const rapidxml::xml_node<char> * const node, const int required_version )

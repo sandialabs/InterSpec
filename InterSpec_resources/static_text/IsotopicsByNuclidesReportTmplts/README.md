@@ -68,7 +68,7 @@ a user-supplied list of energy regions (ROIs) to consider, jointly fits:
   geometry attenuate gammas as a function of energy;
 - the **relative activities** of each nuclide (i.e., the activity of each nuclide *expressed as
   a fraction of the total* — not absolute Bq);
-- optionally, an **energy-calibration adjustment** (offset, gain, sometimes cubic) and per-pair
+- optionally, an **energy-calibration adjustment** (offset, gain) and per-pair
   **deviation pairs**, FWHM coefficients, peak-skew parameters, and per-nuclide **ages**.
 
 A fit may fail for a bad configuration or no numerical convergence. The output is the `RelActAutoSolution` C++ struct that `solution_to_json()` serialises to JSON, that the Inja templating engine then applies to the report template that this file describes how to create.
@@ -445,7 +445,8 @@ Two flavours appear, distinguished by `is_floating`:
 - **Nuclide-assigned peaks** (`is_floating: false`) — the fit constrained the peak's amplitude
   through the relative-activity / rel-eff machinery. `nuclide` names the source (a nuclide
   symbol, an element symbol for x-rays, or a reaction name); `yield`, `cps_over_yield`,
-  `fit_rel_eff`, and `fit_rel_eff_uncert_pct` are meaningful.
+  `fit_rel_eff`, and `fit_rel_eff_uncert_pct` are only given for nuclides; for x-rays and reactions
+  they have the same values as for free-floating peaks.
 - **Free-floating peaks** (`is_floating: true`) — peaks the user explicitly told the solver to
   fit *without* tying their amplitude to any nuclide's relative activity. They appear in the
   spectrum (they were observed) and need to be modelled so they don't pollute neighbouring
@@ -473,7 +474,7 @@ fill (see e.g. `std_rel_eff_summary.tmplt.html`).
   "nuclide": "Mn56",                         // or element symbol or reaction name; "" for floating
   "source_type": "nuclide",                  // "nuclide" | "element" | "reaction" | "floating"
   "continuum": {
-    "type": "pct-linear",                    // "Linear" | "Quadratic" | "Cubic" | "FlatStep" | "LinearStep" | "BiLinearStep" | "External" | "NoOffset"
+    "type": "Linear",                        // "Linear" | "Quadratic" | "Cubic" | "FlatStep" | "LinearStep" | "BiLinearStep" | "External" | "NoOffset"
     "lower_energy": 836.45,
     "upper_energy": 855.05
   }
@@ -504,11 +505,11 @@ fill (see e.g. `std_rel_eff_summary.tmplt.html`).
   "energy_cal_type": "NonLinearFit",
   "adjustments": [
     {
-      "parameter_index": 1,                       // 0=offset, 1=gain, 2=cubic
+      "parameter_index": 1,                       // 0=offset, 1=gain (2=quadratic is not currently fit)
       "physical_value": 2.228e-05,
       "physical_value_str": "2.22803E-05",
       "raw_value": 1.0036504066868457,
-      "type": "gain",                              // "offset" | "gain" | "cubic"
+      "type": "gain",                              // "offset" | "gain" | "quadratic"
       "type_long": "gain adjustment",
       "units": "keV/chnl",                         // short
       "units_long": "keV/channel",                 // long (HTML-friendly)
@@ -586,7 +587,7 @@ are the resulting ROIs the fit actually used - all `"Fixed"`.  Input ROIs additi
 {
   "lower_energy": 836.4,
   "upper_energy": 855.0,
-  "continuum_type": "pct-linear",
+  "continuum_type": "Linear",
   "range_limits_type": "Fixed"
 }
 ```
@@ -615,9 +616,7 @@ strings appear in `peaks[i].continuum.type`.
 | `"FlatStepCDF"`, `"LinearStepCDF"`, `"BiLinearStepCDF"` | As the step forms above, but with the step proportional to the cumulative area of the peaks (fit along with the continuum) |
 | `"External"`     | Continuum determined by an external fit (rare) |
 
-The string `"pct-linear"` and similar dashed/lower-case forms appear when the spectrum file's
-internal i18n key was not translated (the solver was run outside a Wt session); they are
-synonymous with the canonical capitalised form for that continuum type.
+InterSpec 1.0.14 and earlier gave these as `"pct-linear"`, `"pct-flat-step"`, etc.
 
 #### `range_limits_type` values
 
@@ -723,7 +722,7 @@ or non-identifiable local Gaussian is never rendered as a giant symmetric `±` v
   "peaks": [
     {
       "amplitude": 26178.9, "amplitude_uncertainty": 164.8, "amplitude_uncertainty_percent": 0.63,
-      "continuum": { "lower_energy": 836.45, "type": "pct-linear", "upper_energy": 855.05 },
+      "continuum": { "lower_energy": 836.45, "type": "Linear", "upper_energy": 855.05 },
       "cps_over_yield": 14.71, "energy": 846.75, "fit_rel_eff": 1.0245, "fit_rel_eff_uncert_pct": 1.68,
       "is_floating": false, "nuclide": "Mn56", "rel_eff_index": 0, "source_type": "nuclide",
       "yield": 0.989
@@ -760,11 +759,11 @@ or non-identifiable local Gaussian is never rendered as a giant symmetric `±` v
     }
   ],
   "input_rois": [
-    { "auto_continuum": false, "continuum_type": "pct-linear", "lower_energy": 836.4,
+    { "auto_continuum": false, "continuum_type": "Linear", "lower_energy": 836.4,
       "range_limits_type": "Fixed", "upper_energy": 855.0 }
   ],
   "rois": [
-    { "continuum_type": "pct-linear", "lower_energy": 836.4, "range_limits_type": "Fixed",
+    { "continuum_type": "Linear", "lower_energy": 836.4, "range_limits_type": "Fixed",
       "upper_energy": 855.0 }
   ],
   "spectrum_chart": { "have_spectrum": false },
@@ -847,7 +846,10 @@ in templates:
    `{{ safe_html(s) }}` for any string that might contain `<`, `>`, `&`, or quotes (e.g.
    warnings or user-supplied titles). Embedded JS/CSS blobs like `assets.SpectrumChart_JS` are
    *meant* to be raw — interpolate them inside `<script>` / `<style>` tags as-is.
-4. **Compound `{% if a and b %}`** can have ordering oddities; prefer nested `{% if %}` blocks.
+4. **Compound conditions** are evaluated in the same order as in Jinja and Python: `not a == b` is
+   `not (a == b)`, and `a or b and c` is `a or (b and c)`. InterSpec 1.0.14 and earlier evaluated
+   these as `(not a) == b` and `(a or b) and c`, so use parentheses if the template may be used
+   with them.
 5. **`{% include %}` requires a registered name or, with a custom template directory, a
    filename relative to that directory.** Web builds (`BUILD_FOR_WEB_DEPLOYMENT`) disable
    filesystem includes via `set_search_included_templates_in_files(false)`.
@@ -889,8 +891,9 @@ InterSpec-specific.
 | `pct(value)` or `pct(value, sigfigs)` | `number [, int]` | string | `pct(nuc.enrichment, 4)` -> `"99.33"` |
 | `safe_html(str)` | `string` | string | `safe_html(warnings.0)` |
 | `scientific(value, prec)` | `number, int` | string | `scientific(rel_act, 6)` -> `"1.43692e+01"` |
+| `csvField(text)` or `csvField(text, " ")` | `string [, string]` | string | `csvField("H(n,g)")` -> `"H(n,g)"`, with the quotes |
 | `format(fmt, value)` | `string, number` | string | `format("%.4f", chi2)` |
-| `default(val, fallback)` | `value, value` | string | `default(opts.title, "Untitled")` |
+| `default(val, fallback)` | `value, value` | value | `default(opts.title, "Untitled")` |
 | `existsIn(obj, "key")` | `object, string` | bool | `existsIn(nuc, "enrichment")` |
 | `length(arr)` | `array or string` | int | `length(warnings)` |
 
@@ -942,11 +945,18 @@ InterSpec-specific.
   needed in practice; `printCompact` chooses scientific automatically when values get small or
   large.
 
-- **`format(fmt, x)`** — printf-style. Useful for unusual specifiers (`format("%5.2e", chi2)`)
-  but **the format string is passed straight to `snprintf`**: only ever pass a literal string,
-  never user-controlled data, or you create a format-string injection vulnerability.
+- **`csvField(s)` / `csvField(s, " ")`** — for text in CSV templates that may have a comma, quote, or
+  line break in it (file names, reactions like `H(n,g)`, warnings): puts such text in quotes, with
+  the quotes in it doubled. Other text is returned unchanged, after the second argument if there is
+  one: programs only recognize a quote right after the comma, so if you write a space after each
+  comma, use `,{{ csvField(nuc.name, " ") }}`.
 
-- **`default(v, fallback)`** — if `v` is null / empty, returns `fallback`. Convenient for
+- **`format(fmt, x)`** — printf-style. Useful for unusual specifiers (`format("%5.2e", chi2)`).
+  The format may have text in it, and one of `%f`, `%e`, `%g`, `%a` (or upper-case) for any number,
+  or `%d` for a whole number, dropping any decimals; use `%%` for a percent sign. Anything else,
+  like `%s`, gives an error.
+
+- **`default(v, fallback)`** — if `v` is missing / null / empty, returns `fallback`. Convenient for
   optional metadata fields. Most numeric callbacks already return `"--"` on null, so this is
   mostly useful for strings.
 
@@ -1304,7 +1314,7 @@ loop, *with the single exception that asset references stay top-level*.
 4. **Don't `safe_html(file.assets.*)` or `safe_html(rel_eff_chart_json)`.** Those are JS / CSS /
    JSON literals meant to be interpolated raw inside `<script>` / `<style>` tags. Apply
    `safe_html` only to user-supplied strings (`file.spectrum_title`, `file.ErrorMessage`,
-   warnings).
+   warnings, and names of curves, like `curve_label`).
 
 ### 11.3 Minimal multi-file CSV summary (example)
 
