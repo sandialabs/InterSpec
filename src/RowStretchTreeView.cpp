@@ -37,8 +37,12 @@ using namespace std;
 WT_DECLARE_WT_MEMBER(TreeViewCheckWidth, Wt::JavaScriptFunction, "TreeViewCheckWidth",
   function(el){
     var w = -1, sw = -1;
+    // `el` is null if the tree view was removed before its JavaScript got to run.
+    if( !el || !el.isConnected )
+      return;
+
     el._isData = el._isData || {};
-    if( el._isData.noadj || !el.isConnected )
+    if( el._isData.noadj )
       return;
 
     // Wt drops (and logs "not exposed") signals from disabled widgets, and from widgets outside
