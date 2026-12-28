@@ -197,6 +197,17 @@ shared_ptr<SpecUtils::Measurement> spectrum( const vector<Emitter> &emitters, co
   return meas;
 }//spectrum(...)
 
+/** Gives a spectrum a curved energy scale: what is at an energy shows at `seen_at( energy )`. */
+void bend_scale( SpecUtils::Measurement &meas, const std::function<double(double)> &seen_at )
+{
+  vector<float> edges( *meas.channel_energies() );
+  for( float &e : edges )
+    e = static_cast<float>( seen_at( std::max( e, 1.0f ) ) );
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_lower_channel_energy( meas.num_gamma_channels(), std::move( edges ) );
+  meas.set_energy_calibration( cal );
+}//bend_scale(...)
+
 vector<shared_ptr<const PeakDef>> search( const shared_ptr<const SpecUtils::Measurement> &fg,
                                           const PeakFitUtils::CoarseResolutionType det_type = nai )
 {
@@ -385,13 +396,15 @@ BOOST_AUTO_TEST_CASE( much_better_resolution_than_the_class )
 BOOST_AUTO_TEST_CASE( widths_that_do_not_grow_like_the_class )
 {
   const PeakFitUtils::CoarseResolutionType czt = PeakFitUtils::CoarseResolutionType::CZT;
-  const auto h3d_fwhm = []( const double energy ) -> double {
-    const vector<pair<double,double>> seen{ { 150.0, 2.6 }, { 580.0, 4.4 }, { 766.0, 6.0 }, { 1001.0, 8.6 }, { 2614.0, 50.0 } };
+  const auto fwhm_through = []( const vector<pair<double,double>> &seen, const double energy ) -> double {
     size_t i = 1;
     while( ((i + 1) < seen.size()) && (energy > seen[i].first) )
       ++i;
     const double t = std::log( std::max( energy, 150.0 )/seen[i-1].first ) / std::log( seen[i].first/seen[i-1].first );
     return seen[i-1].second * std::pow( seen[i].second/seen[i-1].second, t );
+  };
+  const auto h3d_fwhm = [&fwhm_through]( const double energy ) -> double {
+    return fwhm_through( { { 150.0, 2.6 }, { 580.0, 4.4 }, { 766.0, 6.0 }, { 1001.0, 8.6 }, { 2614.0, 50.0 } }, energy );
   };
   const auto class_fwhm = [czt]( const double energy ){ return FitPeaksForNuclides::detail::class_shape_fwhm( czt, energy ); };
   const auto is_wider = []( const JointPeakPlanner::Result &result ) -> bool {
@@ -419,6 +432,29 @@ BOOST_AUTO_TEST_CASE( widths_that_do_not_grow_like_the_class )
     BOOST_CHECK_EQUAL( p->parentNuclide()->symbol, emitter.name );
     BOOST_CHECK_MESSAGE( std::fabs( p->fwhm()/h3d_fwhm( energy ) - 1.0 ) < 0.25, energy << " keV: " << p->fwhm() << " keV wide, not " << h3d_fwhm( energy ) );
     BOOST_CHECK_MESSAGE( std::fabs( p->amplitude() - area ) < 0.2*area, energy << " keV: " << p->amplitude() << " counts, not " << area );
+  }
+
+  // The widest peak may be off its line as well (an H3D showed it at 2635 keV), by more than twice the width the fit
+  //  first expects there: it must be recognized all the same, as only it tells how wide such peaks are
+  const auto other_h3d_fwhm = [&fwhm_through]( const double energy ) -> double {
+    return fwhm_through( { { 150.0, 2.6 }, { 580.0, 4.6 }, { 766.0, 6.9 }, { 1001.0, 8.0 }, { 2614.0, 40.0 } }, energy );
+  };
+  const auto seen_at = []( const double e ) -> double {
+    return e * (1.0 + 0.012*std::clamp( std::log( e/1000.0 )/std::log( 2614.5/1000.0 ), 0.0, 1.0 ));
+  };
+  const shared_ptr<SpecUtils::Measurement> straight = spectrum( emitters, 50.0, 3000, 1, 1.0, 1.0, other_h3d_fwhm );
+  const shared_ptr<SpecUtils::Measurement> bent = spectrum( emitters, 50.0, 3000, 1, 1.0, 1.0, other_h3d_fwhm );
+  bend_scale( *bent, seen_at );
+  const JointPeakPlanner::Result expected = fit( straight, names, nullptr, {}, czt ), off = fit( bent, names, nullptr, {}, czt );
+  BOOST_REQUIRE_MESSAGE( expected.ok, expected.error );
+  BOOST_REQUIRE_MESSAGE( off.ok, off.error );
+  for( const double energy : { 766.4, 1001.0, 2614.5 } )
+  {
+    const PeakDef * const p = peak_at( off.peaks, seen_at( energy ) ), * const q = peak_at( expected.peaks, energy );
+    BOOST_REQUIRE_MESSAGE( p && q, "no peak for " << energy << " keV" );
+    BOOST_CHECK_SMALL( p->mean() - seen_at( energy ), 0.1*p->fwhm() );
+    BOOST_CHECK_MESSAGE( std::fabs( p->amplitude() - q->amplitude() ) < 0.1*q->amplitude(),
+                         energy << " keV: " << p->amplitude() << " counts, not " << q->amplitude() );
   }
 }
 
@@ -535,12 +571,7 @@ BOOST_AUTO_TEST_CASE( curved_energy_scale )
   };
   const vector<Emitter> emitters{ { "Th228", 20000.0 } };
   const shared_ptr<SpecUtils::Measurement> straight = spectrum( emitters, 2.0 ), bent = spectrum( emitters, 2.0 );
-  vector<float> edges( *bent->channel_energies() );
-  for( float &e : edges )
-    e = static_cast<float>( seen_at( std::max( e, 1.0f ) ) );
-  auto cal = make_shared<SpecUtils::EnergyCalibration>();
-  cal->set_lower_channel_energy( 1024, std::move( edges ) );
-  bent->set_energy_calibration( cal );
+  bend_scale( *bent, seen_at );
 
   const JointPeakPlanner::Result expected = fit( straight, { "Th228" } ), result = fit( bent, { "Th228" } );
   BOOST_REQUIRE_MESSAGE( expected.ok, expected.error );

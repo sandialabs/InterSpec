@@ -1372,7 +1372,11 @@ public:
         if( (p.z > sk_curve_min_z) && (!nearest || (std::fabs( p.mean - b.energy ) < std::fabs( nearest->mean - b.energy ))) )
           nearest = &p;
       }
-      if( !nearest || (std::fabs( nearest->mean - b.energy ) > std::min( sk_curve_max_fwhm*b.fwhm, sk_curve_max_fraction*b.energy )) )
+      if( !nearest )
+        continue;
+      // The wider of the two widths: the fit's own may be far too narrow (an H3D CZT at 2.6 MeV), and only a paired peak corrects it
+      const double reach = std::min( sk_curve_max_fwhm*std::max( b.fwhm, nearest->fwhm ), sk_curve_max_fraction*b.energy );
+      if( std::fabs( nearest->mean - b.energy ) > reach )
         continue;
       const bool is_its_nearest = std::none_of( begin(blends), end(blends), [&]( const SeenLine &other ){
         return std::fabs( nearest->mean - other.energy ) < std::fabs( nearest->mean - b.energy );
