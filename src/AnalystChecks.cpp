@@ -858,11 +858,11 @@ namespace AnalystChecks
     if( options.nonBackgroundPeaksOnly )
     {
       if( options.specType != SpecUtils::SpectrumType::Foreground )
-        throw std::runtime_error("nonBackgroundPeaksOnly may only be specified for Foreground spectrum");
+        throw std::runtime_error( "Only peaks of the Foreground can be asked for as being above background." );
 
       std::shared_ptr<const SpecUtils::Measurement> background = interspec->displayedHistogram(SpecUtils::SpectrumType::Background);
       if( !background )
-        throw std::runtime_error("nonBackgroundPeaksOnly may only be specified when a Background spectrum is loaded");
+        throw std::runtime_error( "No Background spectrum is loaded, so which peaks are above background is not known; get all peaks instead." );
     }
 
     std::shared_ptr<SpecMeas> meas = interspec->measurment(options.specType);

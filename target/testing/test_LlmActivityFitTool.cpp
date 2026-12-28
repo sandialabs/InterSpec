@@ -1428,7 +1428,7 @@ BOOST_AUTO_TEST_CASE( test_removeShieldingWithSource )
 
       modify( "set_geometry", set_geometry );
       modify( "add_shielding", { {"material", c.material}, {"radius", "10 cm"}, {"length", "5 cm"} } );
-      json fit = call( "activity_fit", json::object() );
+      json fit = call( "activity_fit", {{"detail", "full"}} );
       BOOST_CHECK_EQUAL( fit["status"].get<string>(), "success" );
       BOOST_REQUIRE_EQUAL( fit["sources"].size(), 1 );
       BOOST_CHECK( fit["sources"][0]["activity"]["was_fit"].get<bool>() );
@@ -1458,7 +1458,7 @@ BOOST_AUTO_TEST_CASE( test_activityFitOneOffInputs )
   add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"}, {185.7, 1.2, 1.0E4, "U235 185.7 keV"},
                                  {1001.0, 1.7, 1.0E4, "U238 1001 keV"} } );
 
-  const json base = { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+  const json base = { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "Spherical"}, {"detail", "full"} };
   const auto with = [&base]( const json &fields ) -> json {
     json params = base;
     params.update( fields );
@@ -1741,7 +1741,7 @@ BOOST_AUTO_TEST_CASE( test_selfAttenuatingMassFractions )
   BOOST_CHECK_MESSAGE( fabs(sum_frac - 1.0) < 0.01, "U235 and U238 are " << sum_frac << " of the uranium: " << self_atten.dump() );
 
   json fit;
-  BOOST_REQUIRE_NO_THROW( fit = registry.executeTool( "activity_fit", json::object(), interspec ) );
+  BOOST_REQUIRE_NO_THROW( fit = registry.executeTool( "activity_fit", {{"detail", "full"}}, interspec ) );
   BOOST_REQUIRE_MESSAGE( fit["status"].get<string>() == "success", fit.dump() );
   const SandiaDecay::Nuclide * const u238 = DecayDataBaseServer::database()->nuclide( "U238" );
   const double mass_gram = fit["shielding"]["shields"].at(0)["density_g_per_cm3"].get<double>() * 4.0*3.14159265/3.0;
@@ -2655,6 +2655,7 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_SinglePeak )
   BOOST_CHECK_THROW( registry->executeTool( "activity_fit", select_params, interspec ), std::exception );
 
   json fit_params;
+  fit_params["detail"] = "full";
 
   json result;
   try
@@ -2876,7 +2877,7 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_WithAge )
   
   // Perform fit from app state
   json fit_params;
-  fit_params["mode"] = "from_app_state";
+  fit_params["detail"] = "full";
   
   json result;
   BOOST_REQUIRE_NO_THROW( result = registry->executeTool( "activity_fit", fit_params, interspec ) );
@@ -2984,6 +2985,8 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_CustomMode )
 
   // Select the peaks we want
   fit_params["peak_energies"] = peak_energies;
+
+  fit_params["detail"] = "full";
 
   json result;
   try {
@@ -3634,7 +3637,6 @@ BOOST_AUTO_TEST_CASE( test_executeCloseActivityShieldingDisplay )
 
   // First, ensure the GUI is open by calling activity_fit in from_app_state mode
   json fit_params;
-  fit_params["mode"] = "from_app_state";
 
   // This should create the GUI (even if fit fails due to no sources)
   try
@@ -3714,7 +3716,8 @@ BOOST_AUTO_TEST_CASE( test_activityFitOneOff_exactly_determined_matches_observed
     {"distance", "50 cm"},
     {"geometry", "Spherical"},
     {"peak_energies", json::array( {e401, e681} )},
-    {"shielding", json::array( { json{ {"material", "Pb"}, {"fit_thickness", true} } } )}
+    {"shielding", json::array( { json{ {"material", "Pb"}, {"fit_thickness", true} } } )},
+    {"detail", "full"}
   };
 
   json result;
@@ -3734,6 +3737,25 @@ BOOST_AUTO_TEST_CASE( test_activityFitOneOff_exactly_determined_matches_observed
                          << comp["observed_over_predicted"].get<double>() );
     BOOST_CHECK_SMALL( comp["num_sigma_off"].get<double>(), 0.05 );
   }
+
+  // Without "detail": "full", there is a table with a row per peak, and activities are text with units
+  json compact_params = fit_params, compact;
+  compact_params.erase( "detail" );
+  BOOST_REQUIRE_NO_THROW( compact = registry.executeTool( "activity_fit_one_off", compact_params, interspec ) );
+  BOOST_REQUIRE( compact["solution_to_peak_comparison"].contains( "rows" ) );
+  BOOST_CHECK_EQUAL( compact["solution_to_peak_comparison"]["rows"].size(), 2 );
+  BOOST_CHECK_EQUAL( compact["solution_to_peak_comparison"]["rows"][0].size(), compact["solution_to_peak_comparison"]["columns"].size() );
+  BOOST_CHECK( !compact["sources"][0].contains( "peaks_this_source_contributes_to" ) );
+  const string activity_str = compact["sources"][0]["activity"]["str"].get<string>();
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( activity_str, "Bq" ) && SpecUtils::contains( activity_str, "Ci" ), activity_str );
+  BOOST_CHECK_LT( compact.dump().size(), result.dump().size() );
+
+  // The other tools call it "thickness", which is used here too, so it must not be said not to be
+  json thickness_params = compact_params, thickness;
+  thickness_params["shielding"] = json::array( { json{ {"material", "Pb"}, {"thickness", "1 mm"} } } );
+  BOOST_REQUIRE_NO_THROW( thickness = registry.executeTool( "activity_fit_one_off", thickness_params, interspec ) );
+  BOOST_CHECK_MESSAGE( !thickness.contains( "argumentsNotUsed" ), thickness.dump() );
+  BOOST_CHECK_CLOSE( thickness["shielding"]["shields"].at(0)["thickness_cm"].get<double>(), 0.1, 0.01 );
 
   // The per-peak entries agree, and carry the net count rate the fit used
   BOOST_REQUIRE( result.contains( "sources" ) && !result["sources"].empty() );

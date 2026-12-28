@@ -19,8 +19,8 @@ Naturally Occurring Radioactive Material present in virtually all spectra:
 
 ### Common NORM Nuclides
 - **K-40**: Single gamma at 1460.83 keV. Always present.
-- **Ra-226** (U-238 chain): Key peaks from daughters Pb-214 (295.2, 351.9 keV) and Bi-214 (609.3, 1120.3, 1764.5 keV).
-- **Th-232**: Key peaks from daughters Ac-228 (338.3, 911.2, 968.9 keV), Tl-208 (583.2, 2614.5 keV), Bi-212 (727.3 keV).
+- **Ra-226** (U-238 chain): Key peaks from progeny Pb-214 (295.2, 351.9 keV) and Bi-214 (609.3, 1120.3, 1764.5 keV).
+- **Th-232**: Key peaks from progeny Ac-228 (338.3, 911.2, 968.9 keV), Tl-208 (583.2, 2614.5 keV), Bi-212 (727.3 keV).
 - **U-238**: Pa-234m at 1001 keV (weak but distinctive).
 
 ### Expected NORM Ratios
@@ -30,11 +30,11 @@ Naturally Occurring Radioactive Material present in virtually all spectra:
 - U-238 activity should be consistent with Ra-226 if in secular equilibrium (disequilibrium is common in some materials).
 
 ### Fitting NORM Peaks
-Use `add_analysis_peaks_for_source` with `{source: null, options: ["FitNormPeaks"]}` to fit all common NORM peaks at once. This uses K-40, Ra-226 (age ~19 days), Th-232 (age ~28.75 years), and U-238 (age ~120.5 days).
+Use `add_analysis_peaks_for_source` with `{source: ["K40", "Ra226", "Th232", "U238"]}` to fit all common NORM peaks at once. The `FitNormPeaks` option, for fitting them besides another source, gives them a relative efficiency of their own, but can take many minutes; it uses K-40, Ra-226 (age ~19 days), Th-232 (age ~28.75 years), and U-238 (age ~120.5 days).
 
 ## The Ultimate Parent Rule
 
-Do not assign peaks to short-lived daughters. Determine the ultimate parent:
+Do not assign peaks to short-lived progeny. Determine the ultimate parent:
 
 | If you see peaks from... | The source is likely... | Unless... |
 |---|---|---|
@@ -101,7 +101,7 @@ Load one: `load_detector_efficiency_function` by name, path, formula, or energy/
 - **Spherical**: Point source with spherical shielding. Default assumption.
 - **CylinderSideOn**: Cylindrical source viewed from the side. For pipes, rods.
 - **CylinderEndOn**: Cylindrical source viewed from the end. Also used for ground/surface contamination modeling.
-- **Rectangular**: Rectangular source geometry.
+- **Rectangular**: Rectangular source geometry. The tools can not add layers to it (the user can, in the app); use CylinderEndOn for a source that is itself a box or plate.
 
 ### Source Types
 - **Point**: Discrete source at center of shielding.
@@ -109,4 +109,4 @@ Load one: `load_detector_efficiency_function` by name, path, formula, or energy/
 - **Intrinsic**: Self-attenuating source (nuclide is part of the shielding material itself).
 
 ### Surface/Ground Contamination
-Model using CylinderEndOn geometry with thin (~5 mm) "Air" shielding containing a trace source. Use large radius (~30 m) unless dimensions are specified.
+Model using CylinderEndOn geometry with thin (~1 cm) "Air" shielding containing a trace source. Use large radius (~100 m) unless dimensions are specified.

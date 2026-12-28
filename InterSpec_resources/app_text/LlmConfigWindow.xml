@@ -112,7 +112,7 @@
   <message id="lcw-tier-small">Small</message>
   <message id="lcw-tier-medium">Medium</message>
   <message id="lcw-tier-frontier">Frontier</message>
-  <message id="lcw-tier-tip">The capability tier the assistant's instructions are tailored to: smaller models get more explicit, step-by-step instructions. Auto uses the tier InterSpec knows for this model (shown in parentheses), or Medium if it does not know the model.</message>
+  <message id="lcw-tier-tip">The capability tier the assistant's instructions are tailored to: smaller models get more explicit, step-by-step instructions. Auto uses the tier InterSpec knows for this model (shown in parentheses), or if it does not know the model, one guessed from the size in its name (e.g. "31b") and whether it is run locally.</message>
   <message id="lcw-anthropic-needs-max"><![CDATA[Anthropic requires <strong>Max tokens</strong> &mdash; set a value above.]]></message>
 
   <!-- MCP -->

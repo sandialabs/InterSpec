@@ -357,13 +357,14 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     eqn_form = parseEqnForm( params["eqn_form"].get<string>() );
   
   size_t eqn_order = 3;
-  if( isGiven( params, "eqn_order" ) )
+  const bool eqn_order_given = isGiven( params, "eqn_order" );
+  if( eqn_order_given )
   {
     const double order = toNumber( params["eqn_order"], "'eqn_order'" );
     if( !(order >= 0.0) || (order > 8.0) || (order != std::floor(order)) )
       throw runtime_error( "'eqn_order' must be a whole number, no more than 8 (received " + params["eqn_order"].dump() + ")." );
     eqn_order = static_cast<size_t>( order );
-  }//if( isGiven( params, "eqn_order" ) )
+  }//if( eqn_order_given )
 
   if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
     eqn_order = 0;  //Not used for this form, and the solver requires it to be zero
@@ -691,7 +692,13 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     peak.m_counts = p->peakArea();
     peak.m_counts_uncert = p->peakAreaUncert();
     peak.m_base_rel_eff_uncert = add_uncert_val;
-    
+
+    if( peak.m_counts <= 0.0 )
+    {
+      warnings.push_back( "The peak at " + SpecUtils::printCompact( p->mean(), 6 ) + " keV was not used, as it has no area." );
+      continue;
+    }
+
     // Use gamma particle energy instead of fit mean if available
     if( p->gammaParticleEnergy() > 0.0 )
       peak.m_energy = p->gammaParticleEnergy();
@@ -745,6 +752,29 @@ nlohmann::json executePeakBasedRelativeEfficiency(
      && (PeakFitUtils::effective_det_type( spec->peakFitDetPrefs(), foreground, spec )
            == PeakFitUtils::CoarseResolutionType::High) )
     warnings.push_back( RelActCalc::broad_reaction_lines_warning( broad_lines ) );
+
+  if( eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel )
+  {
+    if( peak_infos.size() < 2 )
+    {
+      string msg = "A relative efficiency curve needs at least two peaks, but there is only one to use"
+                   " - so this can not check a source that has a single peak.";
+      for( const string &warning : warnings )
+        msg += "  " + warning;
+      throw runtime_error( msg );
+    }
+
+    // The default order is for sources with many peaks; with few, leave a degree of freedom if possible.  The fit has as
+    //  many parameters as there are sources, plus the order.
+    if( !eqn_order_given )
+    {
+      set<const void *> sources;
+      for( const shared_ptr<const PeakDef> &p : selected_peaks )
+        sources.insert( p->parentNuclide() ? static_cast<const void *>( p->parentNuclide() ) : static_cast<const void *>( p->reaction() ) );
+      const size_t num_other_pars = sources.size() + 1;
+      eqn_order = std::min( eqn_order, (peak_infos.size() > num_other_pars) ? (peak_infos.size() - num_other_pars) : size_t(1) );
+    }//if( !eqn_order_given )
+  }//if( not the physical model )
   
   // Build nuclides_to_match_to
   vector<SandiaDecayNuc> nuclides_to_match_to;
@@ -1230,6 +1260,9 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   quality["dof"] = solution.m_dof;
   quality["chi2_per_dof"] = (solution.m_dof > 0) ? (solution.m_chi2 / solution.m_dof) : -1.0;
   result["fit_quality"] = quality;
+  if( solution.m_dof <= 0 )
+    result["no_degrees_of_freedom"] = "The curve has as many parameters as there are peaks, so it goes through all"
+                                      " of them whether or not they are from the assigned sources.";
   
   // Relative efficiency equation text
   try

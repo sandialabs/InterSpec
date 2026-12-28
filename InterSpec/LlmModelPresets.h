@@ -154,9 +154,18 @@ struct LlmModelPresets
                                             const std::string &endpoint = std::string() ) const;
 
   /** The tier to tailor instructions to for `model` at `endpoint`: its own `modelTier`, unless that is
-   Auto, in which case the tier these presets give it, or Medium if they give none.  Never returns Auto.
+   Auto, in which case the tier these presets give it, or `guessTier(...)` if they give none.  Never
+   returns Auto.
    */
   ModelTier tierFor( const LlmConfig::LlmApi::ModelInfo &model, const std::string &endpoint ) const;
+
+  /** The most parameters, in billions, a model `guessTier(...)` calls small can have. */
+  static constexpr double sm_maxSmallModelBillionParameters = 150.0;
+
+  /** Guesses the tier of a model these presets do not know, from the size its name gives ("-31b-"), a word
+   like "nano" or "lite" in it, or its being served from this computer or the local network; else Medium.
+   */
+  static ModelTier guessTier( const std::string &modelId, const std::string &endpoint );
 
   /** Case-insensitive glob match, where '*' matches any (possibly empty) sequence of characters. */
   static bool globMatch( const std::string &pattern, const std::string &str );

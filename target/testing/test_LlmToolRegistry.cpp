@@ -530,21 +530,16 @@ BOOST_AUTO_TEST_CASE( test_executeAvailableDetectors )
     throw;
   }
 
-  // Should return an object with a "detectors" array (plus currentlyLoadedDetector/suggestedDetector)
+  // Should return an object with "detectors" (plus currentlyLoadedDetector/suggestedDetector), which has
+  //  an array of names for each place detectors come from
   BOOST_CHECK( result.is_object() );
   BOOST_REQUIRE( result.contains("detectors") );
-  BOOST_CHECK( result["detectors"].is_array() );
-  const json &detectors = result["detectors"];
-
-  // If there are any detectors, check their structure
-  if( !detectors.empty() )
-  {
-    const json &detector = detectors[0];
-    BOOST_CHECK( detector.contains("name") );
-    BOOST_CHECK( detector.contains("source") );
-    BOOST_CHECK( detector["name"].is_string() );
-    BOOST_CHECK( detector["source"].is_string() );
-  }
+  BOOST_REQUIRE( result["detectors"].is_object() );
+  BOOST_REQUIRE( result["detectors"].contains("DefaultAvailable") );
+  const json &detectors = result["detectors"]["DefaultAvailable"];
+  BOOST_REQUIRE( detectors.is_array() && !detectors.empty() );
+  for( const json &name : detectors )
+    BOOST_CHECK( name.is_string() );
 
   // Check for presence of specific commonly-used detectors
   const std::vector<std::string> expected_detectors = {
@@ -558,15 +553,7 @@ BOOST_AUTO_TEST_CASE( test_executeAvailableDetectors )
 
   for( const auto &expected_name : expected_detectors )
   {
-    bool found = false;
-    for( const auto &detector : detectors )
-    {
-      if( detector.contains("name") && detector["name"].get<std::string>() == expected_name )
-      {
-        found = true;
-        break;
-      }
-    }
+    const bool found = (std::find( begin(detectors), end(detectors), json(expected_name) ) != end(detectors));
     BOOST_CHECK_MESSAGE( found, "Expected detector '" << expected_name << "' not found in available detectors" );
   }
 }
@@ -1136,7 +1123,6 @@ BOOST_AUTO_TEST_CASE( test_executePeakDetection )
     BOOST_CHECK( roi.contains("continuumType") );
     BOOST_CHECK( roi.contains("lowerEnergy") );
     BOOST_CHECK( roi.contains("upperEnergy") );
-    BOOST_CHECK( roi.contains("roiID") );
     
     for( const auto &peak : roi["peaks"] )
     {
@@ -1961,7 +1947,8 @@ BOOST_AUTO_TEST_CASE( test_executeSearchSourcesByEnergy )
   // Check basic structure
   BOOST_CHECK( result.is_object() );
   BOOST_CHECK( result.contains("sources") );
-  BOOST_CHECK( result.contains("search_parameters") );
+  BOOST_REQUIRE( result.contains("windows_keV") );
+  BOOST_CHECK( result["windows_keV"] == json::array( { 0.5, 0.75 } ) );
   BOOST_CHECK( result["sources"].is_array() );
   BOOST_CHECK( !result["sources"].empty() );
 
@@ -1972,16 +1959,12 @@ BOOST_AUTO_TEST_CASE( test_executeSearchSourcesByEnergy )
     for( const auto& source : result["sources"] )
     {
       BOOST_CHECK( source.contains("source") );
-      BOOST_CHECK( source.contains("source_type") && source["source_type"].is_string() ); //"nuclide", "x-ray", "reaction"
-      BOOST_CHECK( source.contains("sum_energy_difference") && source["sum_energy_difference"].is_number() );
       BOOST_CHECK( source.contains("profile_score") && source["profile_score"].is_number() );
       BOOST_CHECK( source.contains("energy_matches") );
       BOOST_CHECK( source["energy_matches"].is_array() );
 
       // Print source information to stdout
-      std::cout << "\nSource: " << source["source"].get<std::string>()
-                << " (type: " << source["source_type"].get<std::string>() << ")\n";
-      std::cout << "  Sum energy difference: " << source["sum_energy_difference"].get<double>() << "\n";
+      std::cout << "\nSource: " << source["source"].get<std::string>() << "\n";
       std::cout << "  Profile score: " << source["profile_score"].get<double>() << "\n";
       std::cout << "  Energy matches (" << source["energy_matches"].size() << "):\n";
       for( const auto& match : source["energy_matches"] )
@@ -1996,7 +1979,6 @@ BOOST_AUTO_TEST_CASE( test_executeSearchSourcesByEnergy )
       if( source_name == "Co60" )
       {
         found_co60 = true;
-        BOOST_CHECK_EQUAL( source["source_type"].get<std::string>(), "nuclide" );
         BOOST_CHECK( source.contains("half_life") );
         BOOST_CHECK( source.contains("assumed_age") );
         BOOST_CHECK_EQUAL( source["energy_matches"].size(), 2 );
@@ -2058,6 +2040,19 @@ BOOST_AUTO_TEST_CASE( test_executeSearchSourcesByEnergy )
   params["energies"] = energies_array;
   params["source_category"] = "InvalidCategory";
   BOOST_CHECK_THROW( registry.executeTool("search_sources_by_energy", params, fixture.m_interspec), std::runtime_error );
+
+  // Every documented category, and the labels results give in "categories", can be used as the category
+  const vector<string> category_names = {
+    "Nuclides + X-rays", "Nuclides, X-rays, Reactions", "Fluorescence x-rays", "Medical Nuclides",
+    "Industrial Nuclides", "SNM", "NORM", "Field Encountered Sources", "Field Encountered Nuclides",
+    "Nuclear Reactions", "Fission Products", "Alphas", "Beta Endpoint", "Un-aged Nuclides",
+    "Medical", "Industrial", "Common", "Fission", "Reactions", "medical nuclides"
+  };
+  for( const string &name : category_names )
+  {
+    params["source_category"] = name;
+    BOOST_CHECK_NO_THROW( registry.executeTool("search_sources_by_energy", params, fixture.m_interspec) );
+  }
 
   // Test error handling - invalid half-life format
   params["source_category"] = "Nuclides + X-rays";
@@ -2708,8 +2703,8 @@ BOOST_AUTO_TEST_CASE( test_toolSchemaConditionsDescribedInText )
     num_tools_with_rules += has_rules;
   }//for( const auto &[toolName, tool] : registry.getTools() )
 
-  // modify_shielding_source_config currently has top-level rules; make sure we actually test something.
-  BOOST_CHECK_GE( num_tools_with_rules, 1 );
+  // No tool should need them: they are not accepted by all providers, so go in the description instead.
+  BOOST_CHECK_EQUAL( num_tools_with_rules, 0 );
 }//test_toolSchemaConditionsDescribedInText
 
 
@@ -4229,12 +4224,12 @@ BOOST_AUTO_TEST_CASE( test_decayCalculator_ErrorCases )
     BOOST_CHECK_THROW( registry.executeTool( "decay_calculator", params, fixture.m_interspec ), std::exception );
   }
 
-  // Only start_date, missing end_date
+  // A date that can not be parsed
   {
     json params;
     params["nuclide"] = "Co60";
     params["activity"] = "1 mCi";
-    params["start_date"] = "2020-01-01";
+    params["start_date"] = "a while ago";
     BOOST_CHECK_THROW( registry.executeTool( "decay_calculator", params, fixture.m_interspec ), std::exception );
   }
 
@@ -5964,6 +5959,37 @@ BOOST_AUTO_TEST_CASE( test_analyst_checks_json )
   BOOST_CHECK_EQUAL( result["status"].get<string>(), "not_significant" );
   BOOST_CHECK( result.contains( "reason" ) );
   BOOST_CHECK( result.contains( "fixedPositionFit" ) );
+
+  // When the search finds a neighboring peak instead, that must not read as there being a peak at the energy
+  bool found_neighbor = false;
+  for( double energy = 281.5; energy < 285.0; energy += 0.5 )
+  {
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "add_analysis_peak",
+                                    json{ {"energy", energy}, {"DoNotAddToAnalysisPeaks", true} }, fixture.m_interspec ) );
+    const string status = result["status"].get<string>();
+    if( status == "not_significant" )
+      continue;
+
+    BOOST_REQUIRE( result.contains( "roi" ) && !result["roi"]["peaks"].empty() );
+    const double offset = fabs( result["fitPeakEnergy"].get<double>() - energy );
+    const double fwhm = result["roi"]["peaks"][0]["fwhm"].get<double>();
+    BOOST_TEST_MESSAGE( "Probe at " << energy << " keV: " << status << ", " << offset << " keV off, FWHM " << fwhm );
+    if( offset > 1.05*fwhm )
+    {
+      found_neighbor = true;
+      BOOST_CHECK_EQUAL( status, "not_at_requested_energy" );
+      BOOST_CHECK( result.contains( "warnings" ) && !result["warnings"].empty() );
+    }else if( offset < 0.95*fwhm )
+    {
+      BOOST_CHECK_EQUAL( status, "success" );
+    }
+  }//for( loop over energies next to the 279 keV peak )
+  BOOST_CHECK( found_neighbor );
+
+  // Without a detector efficiency function, it is said that the efficiencies are only of the shielding
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "photopeak_detection_efficiency",
+                                    json{ {"energies", {100, 1000}} }, fixture.m_interspec ) );
+  BOOST_CHECK( result.contains( "note" ) );
 }//test_analyst_checks_json
 
 
@@ -6139,7 +6165,7 @@ BOOST_AUTO_TEST_CASE( test_argument_names )
   BOOST_CHECK( SpecUtils::icontains( error_of( "modify_shielding_source_config",
                                 {{"operation", "add_shielding"}, {"material", "Fe"}, {"thickness", "2 cm"}} ), "radial_thickness" ) );
   BOOST_CHECK( SpecUtils::icontains( error_of( "get_counts_in_energy_range",
-                                {{"lowerEnergy", 600}, {"upperEnergy", 700}, {"max_channels", 10}} ), "'max_channels'" ) );
+                                {{"lowerEnergy", 600}, {"upperEnergy", 700}, {"channel_limit", 10}} ), "'channel_limit'" ) );
   BOOST_CHECK( SpecUtils::icontains( error_of( "activity_fit", {{"distance", "50 cm"}} ), "'distance'" ) );
 
   // Names that are not in the descriptions of the tools, but are understood
@@ -6162,8 +6188,8 @@ BOOST_AUTO_TEST_CASE( test_argument_names )
     return error_of( "fit_energy_calibration", params );
   };
   BOOST_CHECK( SpecUtils::icontains( calibration_error( {{"fit_coefficients", "gain"}} ), "'fit_coefficients'" ) );
-  BOOST_CHECK( SpecUtils::icontains( calibration_error( {{"propagate_to", "Background"}} ), "'propagate_to'" ) );
-  BOOST_CHECK( SpecUtils::icontains( calibration_error( {{"propagate_to", {"Everything"}}} ), "'Everything'" ) );
+  for( const json &everything : { json("Everything"), json::array( {"Everything"} ) } )  // a lone value is taken as a list of one
+    BOOST_CHECK( SpecUtils::icontains( calibration_error( {{"propagate_to", everything}} ), "'Everything'" ) );
   BOOST_CHECK_EQUAL( calibration_error( {{"fit_coefficients", "[false, true]"}, {"propagate_to", "[]"}} ), "" );
 
   // Some clients always give an argument
@@ -6251,7 +6277,11 @@ BOOST_AUTO_TEST_CASE( test_efficiency_and_mda_argument_types )
   const json unshielded = currie( json::object() );
   const json lead = {{"Material", "Pb"}, {"Thickness", "2 cm"}}, iron = {{"Material", "Fe"}, {"Thickness", "1 cm"}};
   const json shielded = currie( {{"shielding", lead}} );
-  BOOST_CHECK_GT( shielded["detectionLimitActivity"].get<double>(), 5.0*unshielded["detectionLimitActivity"].get<double>() );
+  const auto limit_of = []( const json &result ) -> double {
+    const string text = result.value( "detectionLimitActivity", "" );  // like "12.3 kBq (0.33 uCi)"
+    return PhysicalUnits::stringToActivity( SpecUtils::trim_copy( text.substr( 0, text.find( '(' ) ) ) );
+  };
+  BOOST_CHECK_GT( limit_of( shielded ), 5.0*limit_of( unshielded ) );
   BOOST_CHECK( currie( {{"shielding", lead.dump()}} ) == shielded );
   BOOST_CHECK( currie( {{"shielding", json::array( {lead} )}} ) == shielded );
   BOOST_CHECK( currie( {{"distance", "1 m"}} ) == unshielded );
@@ -6479,7 +6509,7 @@ BOOST_AUTO_TEST_CASE( test_search_sources_category_and_sort_types )
     if( name )
       params[name] = value;
     const json result = registry.executeTool( "search_sources_by_energy", params, fixture.m_interspec );
-    BOOST_TEST_MESSAGE( params.dump() << " gave " << result["search_parameters"].dump() << ", " << result["sources"].size() << " sources" );
+    BOOST_TEST_MESSAGE( params.dump() << " gave " << result.value( "sources", json::array() ).size() << " sources" );
     return result;
   };
 
@@ -6511,7 +6541,7 @@ BOOST_AUTO_TEST_CASE( test_search_sources_category_and_sort_types )
       BOOST_TEST_CONTEXT( "Language '" << language << "', category " << name )
         BOOST_CHECK_NO_THROW( search( "source_category", name ) );
     }
-    BOOST_CHECK_THROW( search( "source_category", "Medical" ), std::exception );
+    BOOST_CHECK_NO_THROW( search( "source_category", "Medical" ) );  //what results call it
   }
   BOOST_CHECK_NO_THROW( search( "source_category", "Nucl\xC3\xA9ides m\xC3\xA9""dicaux" ) );  //the name in the window
 }//test_search_sources_category_and_sort_types
@@ -6552,15 +6582,10 @@ BOOST_AUTO_TEST_CASE( test_previously_used_detector_not_utf8 )
   BOOST_REQUIRE_NO_THROW( listed = registry.executeTool( "available_detector_efficiency_functions", json::object(), interspec ) );
   BOOST_CHECK_NO_THROW( listed.dump() );
   const string name = "Vieux d\xC3\xA9tecteur";
-  json found;
-  for( const json &detector : listed["detectors"] )
-  {
-    if( detector.value( "name", "" ) == name )
-      found = detector;
-  }
-  BOOST_REQUIRE_MESSAGE( found.is_object(), "'" << name << "' is not listed" );
-  BOOST_CHECK_EQUAL( found.value( "source", "" ), "UserPreviouslyUsed" );
-  BOOST_CHECK_EQUAL( found.value( "description", "" ), "\xC3\x89talon" );
+  const json previous = listed["detectors"].value( "UserPreviouslyUsed", json::array() );
+  BOOST_REQUIRE_MESSAGE( std::find( begin(previous), end(previous), json(name) ) != end(previous), "'" << name << "' is not listed" );
+  BOOST_REQUIRE( listed.contains( "detectorDescriptions" ) );
+  BOOST_CHECK_EQUAL( listed["detectorDescriptions"].value( name, "" ), "\xC3\x89talon" );
 
   // It must load by the listed name, and be the same detector
   json info;
@@ -6931,7 +6956,7 @@ BOOST_AUTO_TEST_CASE( test_descriptions_ask_for_unit )
   for( const auto &name_tool : fixture.llmToolRegistry().getTools() )
     check( name_tool.first, name_tool.second.parameters_schema );
 
-  for( const pair<string,string> &place : vector<pair<string,string>>{ {"currie_mda_calc", "distance"}, {"photopeak_detection_efficiency", "Distance"},
+  for( const pair<string,string> &place : vector<pair<string,string>>{ {"currie_mda_calc", "distance"}, {"photopeak_detection_efficiency", "distance"},
         {"load_detector_efficiency_function", "detectorDiameter"}, {"load_detector_efficiency_function", "characterizationDistance"},
         {"activity_fit_one_off", "distance"} } )
   {
@@ -7064,7 +7089,7 @@ BOOST_AUTO_TEST_CASE( test_listed_value_spellings )
     { { "escape_peak_check", {{"energy", 776.52}}, "/specType" }, "Foreground", { "foreground" }, { "fore" } },
     { { "source_photons", {{"source", "Ba133"}}, "/sortOrder" }, "intensity", { "Intensity", " INTENSITY" }, { "intensities", "int" } },
     { { "search_sources_by_energy", search, "/source_category" }, "Medical Nuclides",
-      { "medical nuclides", "Medical_Nuclides", " medical-nuclides " }, { "Medical", "Nuclides" } },
+      { "medical nuclides", "Medical_Nuclides", " medical-nuclides " }, { "Medicine", "Nuclides" } },
     { { "search_sources_by_energy", search, "/sort_by" }, "SumEnergyDifference", { "sumenergydifference" }, { "EnergyDifference" } },
     { { "load_detector_efficiency_function", formula, "/geometryType" }, "FarFieldAbsolute", { "farfieldabsolute", " FarFieldAbsolute " }, { "FarField" } },
     { { "load_detector_efficiency_function", formula, "/energyUnits" }, "MeV", { "mev", " MeV " }, { "M" } },
@@ -7122,3 +7147,613 @@ BOOST_AUTO_TEST_CASE( test_agent_name_spellings )
   for( const string name : { "Nuclide", "" } )
     BOOST_CHECK( SpecUtils::starts_with( error_of( name ), "Unknown agent type" ) );
 }//test_agent_name_spellings
+
+
+// A weak line can be the peak when shielding removes the source's stronger lines, so these are given with it
+BOOST_AUTO_TEST_CASE( test_searchGivesStrongerLines )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "search_sources_by_energy",
+                      json{ {"energies", {302.85, 383.85}}, {"window", 0.5}, {"max_results", 50} }, fixture.m_interspec ) );
+
+  bool found_xe133 = false, found_ba133 = false;
+  for( const json &source : result["sources"] )
+  {
+    const string name = source["source"].get<string>();
+    const json &match = source["energy_matches"][0];
+    if( name == "Xe133" )
+    {
+      found_xe133 = true;
+      BOOST_CHECK_LT( match["relative_br"].get<double>(), 0.01 );
+      BOOST_REQUIRE( match.contains( "stronger_lines_keV" ) );
+      BOOST_TEST_MESSAGE( "Xe133 303 keV: stronger lines " << match["stronger_lines_keV"].dump() );
+      BOOST_CHECK_LT( match["stronger_lines_keV"][0].get<double>(), 302.85 );
+      BOOST_REQUIRE( match.contains( "stronger_lines_hidden_by" ) );
+      BOOST_TEST_MESSAGE( "Xe133: stronger lines are hidden by " << match["stronger_lines_hidden_by"] );
+      BOOST_CHECK( SpecUtils::contains( match["stronger_lines_hidden_by"].get<string>(), "Pb" ) );
+    }else if( name == "Ba133" )
+    {
+      found_ba133 = true;
+      // No shield hides 356 keV while leaving 303 keV
+      BOOST_CHECK( match.contains( "stronger_lines_keV" ) );
+      BOOST_CHECK( !match.contains( "stronger_lines_hidden_by" ) );
+    }
+  }//for( const json &source : result["sources"] )
+  BOOST_CHECK( found_xe133 );
+  BOOST_CHECK( found_ba133 );
+
+  // K42's 312.6 keV line is weak too, but its strongest line is at higher energy, where shielding does less
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "search_sources_by_energy",
+                      json{ {"energies", {312.6}}, {"window", 0.5}, {"max_results", 100} }, fixture.m_interspec ) );
+  bool found_k42 = false;
+  for( const json &source : result["sources"] )
+  {
+    if( source["source"] != "K42" )
+      continue;
+    found_k42 = true;
+    BOOST_CHECK( source["energy_matches"][0].contains( "stronger_lines_keV" ) );
+    BOOST_CHECK( !source["energy_matches"][0].contains( "stronger_lines_hidden_by" ) );
+  }
+  BOOST_CHECK( found_k42 );
+
+  // Xe133 is made together with Xe133m, and outlives it, so there can be more of it than has grown in: hiding its stronger lines
+  //  is then enough, and there is no need to also hide the 233 keV line of Xe133m.  Peaks of both are seen together, behind lead.
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "search_sources_by_energy",
+                      json{ {"energies", {233.22, 302.85, 383.85}}, {"window", 0.5}, {"max_results", 50} }, fixture.m_interspec ) );
+  bool found_xe133m = false;
+  for( const json &source : result["sources"] )
+  {
+    if( source["source"] != "Xe133m" )
+      continue;
+    found_xe133m = true;
+    const json &matches = source["energy_matches"];
+    BOOST_REQUIRE_EQUAL( matches.size(), 3 );
+
+    // Xe133m emits this line itself
+    BOOST_REQUIRE( matches[0].contains( "stronger_lines_hidden_by" ) );
+    BOOST_CHECK( !SpecUtils::contains( matches[0]["stronger_lines_hidden_by"].get<string>(), "grows in" ) );
+
+    for( size_t i = 1; i < 3; ++i )
+    {
+      BOOST_CHECK_CLOSE( matches[i]["stronger_lines_keV"][0].get<double>(), 233.2, 0.1 );
+      BOOST_REQUIRE( matches[i].contains( "stronger_lines_hidden_by" ) );
+      const string hidden_by = matches[i]["stronger_lines_hidden_by"].get<string>();
+      BOOST_TEST_MESSAGE( "Xe133m, " << matches[i]["matched_energy"] << " keV: " << hidden_by );
+      BOOST_CHECK( SpecUtils::contains( hidden_by, "more Xe133 than grows in from Xe133m" ) );
+      const double mm_needed = std::stod( hidden_by );
+      BOOST_CHECK( (mm_needed > 3.0) && (mm_needed < 7.0) );
+    }
+  }//for( const json &source : result["sources"] )
+  BOOST_CHECK( found_xe133m );
+
+  // This is only for isomers: more Tl208 or U235 than comes from these sources would be evidence of some other source
+  const vector<pair<string,double>> not_isomers{ {"Th232", 583.19}, {"Pu239", 205.31} };
+  for( const pair<string,double> &name_energy : not_isomers )
+  {
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "search_sources_by_energy",
+          json{ {"energies", {name_energy.second}}, {"window", 0.5}, {"max_results", 500} }, fixture.m_interspec ) );
+    bool found = false;
+    for( const json &source : result["sources"] )
+    {
+      if( source["source"] != name_energy.first )
+        continue;
+      found = true;
+      BOOST_CHECK( source["energy_matches"][0].contains( "stronger_lines_keV" ) );
+      BOOST_CHECK( !source["energy_matches"][0].contains( "stronger_lines_hidden_by" ) );
+    }
+    BOOST_CHECK_MESSAGE( found, name_energy.first << " is not in the results" );
+  }//for( loop over sources with progeny that are not their ground state )
+}//test_searchGivesStrongerLines
+
+
+// What LLMs were seen to get slightly wrong is fixed, or they are told, rather than being ignored
+BOOST_AUTO_TEST_CASE( test_argumentsMatchedToSchema )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  load_analyst_test_foreground( fixture.m_interspec, sm_q567 );
+
+  const auto count_peaks = []( const json &result ) -> size_t {
+    size_t num_peaks = 0;
+    for( const json &roi : result["rois"] )
+      num_peaks += roi["peaks"].size();
+    return num_peaks;
+  };
+
+  json all, result;
+  BOOST_REQUIRE_NO_THROW( all = registry.executeTool( "get_peaks", json::object(), fixture.m_interspec ) );
+  const size_t num_all = count_peaks( all );
+  BOOST_REQUIRE_GT( num_all, 4 );
+  BOOST_CHECK( !all.contains( "smallerPeaksNotShown" ) );
+  BOOST_CHECK( !all.contains( "argumentsNotUsed" ) );
+
+  // A name and an enum value that differ in case and underscores, and a number as a string; the limit
+  //  applies to every filter, and what is left out is said
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "get_peaks",
+                          json{ {"max_results", "3"}, {"spec_type", "foreground"} }, fixture.m_interspec ) );
+  BOOST_CHECK_EQUAL( count_peaks( result ), 3 );
+  BOOST_REQUIRE( result.contains( "smallerPeaksNotShown" ) );
+  BOOST_CHECK_EQUAL( result["smallerPeaksNotShown"].get<size_t>(), num_all - 3 );
+  BOOST_CHECK( !result.contains( "argumentsNotUsed" ) );
+
+  double smallest_shown = std::numeric_limits<double>::max();
+  for( const json &roi : result["rois"] )
+  {
+    for( const json &peak : roi["peaks"] )
+      smallest_shown = std::min( smallest_shown, peak["amplitude"].get<double>() );
+  }
+  size_t num_larger = 0;
+  for( const json &roi : all["rois"] )
+  {
+    for( const json &peak : roi["peaks"] )
+      num_larger += (peak["amplitude"].get<double>() > smallest_shown);
+  }
+  BOOST_CHECK_EQUAL( num_larger, 2 );
+
+  // An argument the tool does not have is refused, with the ones it does have (see also test_argument_names)
+  try
+  {
+    registry.executeTool( "get_peaks", json{ {"minimum", 100} }, fixture.m_interspec );
+    BOOST_ERROR( "get_peaks with an argument it does not have should fail" );
+  }catch( const std::exception &e )
+  {
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( e.what(), "'minimum'" ), e.what() );
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( e.what(), "'lowerEnergy'" ), e.what() );
+  }
+
+  try
+  {
+    registry.executeTool( "get_expected_fwhm", json{ {"keV", 661.7} }, fixture.m_interspec );
+    BOOST_ERROR( "get_expected_fwhm without an energy should fail" );
+  }catch( const std::exception &e )
+  {
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( e.what(), "'keV'" ), e.what() );
+  }
+
+  // Units added to a name are not a reason to lose the argument, but how it was taken is said
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "get_expected_fwhm", json{ {"energy_keV", 661.7} }, fixture.m_interspec ) );
+  BOOST_CHECK_CLOSE( result["energy"].get<double>(), 661.7, 0.001 );
+  BOOST_CHECK( result.contains( "argumentsInterpreted" ) );
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "sum_peak_check", json{ {"energy", 558.34}, {"distance_cm", 20} },
+                                                         fixture.m_interspec ) );
+  BOOST_REQUIRE( result.contains( "argumentsInterpreted" ) );
+  BOOST_CHECK( SpecUtils::contains( result["argumentsInterpreted"][0].get<string>(), "'distance'" ) );
+
+  // ... though anything else added can mean something else
+  BOOST_CHECK_THROW( registry.executeTool( "get_peaks", json{ {"lowerEnergyUncertainty", 2500} }, fixture.m_interspec ), std::exception );
+
+  // An array as a string, plain energies, and a lone value for an array
+  for( const json &energies : { json( "[279.2]" ), json::array( { 279.2 } ), json( 279.2 ),
+                                json::array( { json{ {"energy", 279.2}, {"window", 1.0} } } ) } )
+  {
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "search_sources_by_energy",
+                            json{ {"energies", energies}, {"window", 1.0} }, fixture.m_interspec ) );
+    BOOST_CHECK( !result["sources"].empty() );
+    BOOST_CHECK( result["windows_keV"] == json::array( { 1.0 } ) );
+  }
+
+  // Numbers do not have the digits past the precision of a float
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "currie_mda_calc", json{ {"energy", 59.54} }, fixture.m_interspec ) );
+  BOOST_CHECK_EQUAL( result["gammaEnergy"].dump(), "59.54" );
+
+  // A tool that does not exist
+  try
+  {
+    registry.executeTool( "get_peak_checkpoint", json::object(), fixture.m_interspec );
+    BOOST_ERROR( "A tool that does not exist should fail" );
+  }catch( const std::exception &e )
+  {
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( e.what(), "create_peak_checkpoint" ), e.what() );
+  }
+}//test_argumentsMatchedToSchema
+
+
+BOOST_AUTO_TEST_CASE( test_countsInSeveralRanges )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  load_analyst_test_foreground( fixture.m_interspec, sm_q567 );
+
+  json table, single;
+  BOOST_REQUIRE_NO_THROW( table = registry.executeTool( "get_counts_in_energy_range",
+                          json{ {"ranges", json::array( { json::array({270, 290}), json::array({390, 410}) } )} }, fixture.m_interspec ) );
+  BOOST_REQUIRE_EQUAL( table["rows"].size(), 2 );
+  BOOST_CHECK_EQUAL( table["columns"].size(), table["rows"][0].size() );
+
+  BOOST_REQUIRE_NO_THROW( single = registry.executeTool( "get_counts_in_energy_range",
+                                   json{ {"lowerEnergy", 390}, {"upperEnergy", 410} }, fixture.m_interspec ) );
+  BOOST_CHECK_EQUAL( table["rows"][1][0].get<double>(), single["lowerEnergy"].get<double>() );
+  BOOST_CHECK_CLOSE( table["rows"][1][2].get<double>(), single["foregroundCounts"].get<double>(), 0.5 );
+
+  BOOST_CHECK_THROW( registry.executeTool( "get_counts_in_energy_range", json{ {"ranges", json::array( { 270, 290 } )} },
+                                           fixture.m_interspec ), std::exception );
+  BOOST_CHECK_THROW( registry.executeTool( "get_counts_in_energy_range", json::object(), fixture.m_interspec ), std::exception );
+}//test_countsInSeveralRanges
+
+
+BOOST_AUTO_TEST_CASE( test_mdaUnitsAndMissingInputs )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  load_analyst_test_foreground( fixture.m_interspec, sm_q567 );
+
+  // Without a distance the limits are still given in counts, with why there is no activity
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "currie_mda_calc",
+                          json{ {"energy", 661.66}, {"nuclide", "Cs137"} }, fixture.m_interspec ) );
+  BOOST_CHECK( result.contains( "detectionLimit" ) );
+  BOOST_CHECK( result.contains( "noActivityGiven" ) );
+  BOOST_CHECK( !result.contains( "detectionLimitActivity" ) );
+
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "load_detector_efficiency_function",
+                          json{ {"identifier", "ORTEC Detective-EX100_LANL_025cm (40%)"} }, fixture.m_interspec ) );
+
+  // The ways a shielding layer gets written all give the same answer, which has its units
+  const vector<json> same_layers = {
+    json{ {"material", "Fe"}, {"thickness", "1 cm"} },
+    json{ {"Material", "Fe"}, {"Thickness", "10 mm"} },
+    json{ {"material", "Fe"}, {"arealDensity", 7.874} },
+    json{ {"material", "Fe"}, {"thickness", "7.874 g/cm2"} }
+  };
+
+  double first_transmission = -1.0;
+  for( const json &layer : same_layers )
+  {
+    json params{ {"energy", 661.66}, {"nuclide", "Cs137"}, {"distance", "1 m"}, {"shielding", json::array( { layer } )} };
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "currie_mda_calc", params, fixture.m_interspec ) );
+    BOOST_REQUIRE( result.contains( "shieldingTransmission" ) );
+    const double transmission = result["shieldingTransmission"].get<double>();
+    if( first_transmission < 0.0 )
+      first_transmission = transmission;
+    BOOST_CHECK_CLOSE( transmission, first_transmission, 0.5 );
+
+    BOOST_REQUIRE( result["detectionLimitActivity"].is_string() );
+    const string limit = result["detectionLimitActivity"].get<string>();
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( limit, "Bq" ) && SpecUtils::contains( limit, "Ci" ), limit );
+
+    params["energies"] = json::array( { 661.66 } );
+    params.erase( "energy" );
+    params.erase( "nuclide" );
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "photopeak_detection_efficiency", params, fixture.m_interspec ) );
+    BOOST_CHECK_CLOSE( result["results"][0]["shieldingAttenuations"][0].get<double>(), first_transmission, 0.5 );
+  }//for( const json &layer : same_layers )
+
+  // Two layers multiply
+  const json two_layers{ {"energy", 661.66}, {"nuclide", "Cs137"}, {"distance", "1 m"},
+                         {"shielding", json::array( { same_layers[0], same_layers[1] } )} };
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "currie_mda_calc", two_layers, fixture.m_interspec ) );
+  BOOST_CHECK_CLOSE( result["shieldingTransmission"].get<double>(), first_transmission*first_transmission, 1.0 );
+
+  const json bad_layer{ {"energy", 661.66}, {"nuclide", "Cs137"}, {"distance", "1 m"}, {"shielding", json{ {"material", "Fe"} } } };
+  BOOST_CHECK_THROW( registry.executeTool( "currie_mda_calc", bad_layer, fixture.m_interspec ), std::exception );
+
+  // An areal density given as the thickness, for the dose tool
+  const json dose_params{ {"nuclide", "Co60"}, {"distance", "1 m"}, {"activity", "1 mCi"}, {"material", "Fe"} };
+  json with_ad = dose_params, with_thickness = dose_params, dose_ad, dose_thickness;
+  with_ad["arealDensity"] = 20;
+  with_thickness["thickness"] = "20 g/cm2";
+  BOOST_REQUIRE_NO_THROW( dose_ad = registry.executeTool( "calculate_dose", with_ad, fixture.m_interspec ) );
+  BOOST_REQUIRE_NO_THROW( dose_thickness = registry.executeTool( "calculate_dose", with_thickness, fixture.m_interspec ) );
+  BOOST_CHECK_CLOSE( dose_ad["dose_rate_Sv_per_hr"].get<double>(), dose_thickness["dose_rate_Sv_per_hr"].get<double>(), 0.01 );
+}//test_mdaUnitsAndMissingInputs
+
+
+BOOST_AUTO_TEST_CASE( test_decayToToday )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  const json params{ {"nuclide", "Co60"}, {"activity", "10 uCi"}, {"start_date", "2020-01-15"} };
+  json with_today = params, implied, today;
+  with_today["end_date"] = "today";
+  BOOST_REQUIRE_NO_THROW( implied = registry.executeTool( "decay_calculator", params, fixture.m_interspec ) );
+  BOOST_REQUIRE_NO_THROW( today = registry.executeTool( "decay_calculator", with_today, fixture.m_interspec ) );
+  BOOST_CHECK_EQUAL( implied["direction"].get<string>(), "forward" );
+  BOOST_CHECK_EQUAL( implied["start_date"].get<string>(), "2020-01-15" );
+  BOOST_CHECK_EQUAL( implied["end_date"].get<string>(), today["end_date"].get<string>() );
+  BOOST_CHECK( implied["final_activities"] == today["final_activities"] );
+
+  // An activity given for today, and an earlier date, decays back
+  const json back{ {"nuclide", "Co60"}, {"activity", "10 uCi"}, {"end_date", "2020-01-15"} };
+  BOOST_REQUIRE_NO_THROW( today = registry.executeTool( "decay_calculator", back, fixture.m_interspec ) );
+  BOOST_CHECK_EQUAL( today["direction"].get<string>(), "back_decay" );
+
+  // Progeny are listed strongest first, without ones some 1E-20 of the parent
+  const json chain{ {"nuclide", "Pu241"}, {"activity", "1 Ci"}, {"time_duration", "20 y"}, {"include_progeny", true} };
+  BOOST_REQUIRE_NO_THROW( today = registry.executeTool( "decay_calculator", chain, fixture.m_interspec ) );
+  BOOST_REQUIRE_GE( today["final_activities"].size(), 2 );
+  BOOST_CHECK_EQUAL( today["final_activities"][0]["nuclide"].get<string>(), "Pu241" );
+  BOOST_CHECK_EQUAL( today["final_activities"][1]["nuclide"].get<string>(), "Am241" );
+  BOOST_CHECK( today.contains( "progeny_below_1E-12_not_listed" ) );
+}//test_decayToToday
+
+
+BOOST_AUTO_TEST_CASE( test_loadDetectorByPartOfName )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  load_analyst_test_foreground( fixture.m_interspec, sm_q567 );
+
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "load_detector_efficiency_function",
+                                    json{ {"identifier", "Detective-X"} }, fixture.m_interspec ) );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( result.dump(), "Detective-X_LANL" ), result.dump() );
+  BOOST_REQUIRE( result.contains( "warnings" ) );
+  BOOST_CHECK( SpecUtils::contains( result["warnings"].dump(), "Detective-X" ) );
+
+  // Another relative efficiency is another detector: it is suggested, but not loaded
+  const shared_ptr<const DetectorPeakResponse> before = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground )->detector();
+  try
+  {
+    registry.executeTool( "load_detector_efficiency_function", json{ {"identifier", "Canberra Falcon5000_LANL_025cm (40%)"} },
+                          fixture.m_interspec );
+    BOOST_ERROR( "A detector of another efficiency was loaded" );
+  }catch( const std::exception &e )
+  {
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( e.what(), "Canberra Falcon5000_LANL_025cm (18%)" ), e.what() );
+  }
+  BOOST_CHECK( fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground )->detector() == before );
+
+  // Part of a word, or a part several detectors share, does not say which is meant
+  for( const char * const name : { "HPGe 4", "HPGe" } )
+    BOOST_CHECK_THROW( registry.executeTool( "load_detector_efficiency_function", json{ {"identifier", name} },
+                                             fixture.m_interspec ), std::exception );
+}//test_loadDetectorByPartOfName
+
+
+// The arguments a tool uses are not said to be unused, or refused, for how they are written; and ones it does not use are not
+//  quietly left out.
+BOOST_AUTO_TEST_CASE( test_otherSpellingsOfArguments )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  const auto result_of = [&]( const string &tool, const json &params ) -> json {
+    json result;
+    BOOST_TEST_CONTEXT( tool << " " << params.dump() )
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( tool, params, interspec ) );
+    return result;
+  };
+  const auto error_of = [&]( const string &tool, const json &params ) -> string {
+    try
+    {
+      registry.executeTool( tool, params, interspec );
+    }catch( const std::exception &e )
+    {
+      return e.what();
+    }
+    return "";
+  };
+
+  result_of( "load_detector_efficiency_function", {{"identifier", "ORTEC Detective-EX100_LANL_025cm (40%)"}} );
+
+  // Shielding layers
+  const auto transmission = [&]( const json &layer ) -> double {
+    const json result = result_of( "photopeak_detection_efficiency", {{"energies", {661.66}}, {"distance", "1 m"},
+                                                                      {"shielding", json::array( { layer } )}} );
+    BOOST_CHECK_MESSAGE( !result.contains( "argumentsNotUsed" ), result.dump() );
+    return result["results"][0]["shieldingAttenuations"][0].get<double>();
+  };
+  const double generic = transmission( {{"arealDensity", 20}, {"atomicNumber", 26}} );
+  BOOST_CHECK_EQUAL( transmission( {{"AD", 20}, {"AN", 26}} ), generic );
+  BOOST_CHECK_EQUAL( transmission( {{"material", ""}, {"thickness", 0}, {"arealDensity", 20}, {"atomicNumber", 26}} ), generic );
+  const double iron = transmission( {{"material", "Fe"}, {"thickness", "1 cm"}} );
+  BOOST_CHECK_EQUAL( transmission( {{"material", "Fe"}, {"radial_thickness", "1 cm"}} ), iron );
+  BOOST_CHECK_EQUAL( transmission( {{"material", "Fe"}, {"thickness", "1 cm"}, {"arealDensity", 0}, {"atomicNumber", 0}} ), iron );
+  BOOST_CHECK_EQUAL( transmission( {{"material", "Fe"}, {"thickness", "1 cm"}, {"arealDensity", ""}, {"atomicNumber", nullptr}} ), iron );
+  BOOST_CHECK( SpecUtils::contains( error_of( "photopeak_detection_efficiency", {{"energies", {661.66}},
+                                       {"shielding", {{{"material", "Fe"}, {"depth", "1 cm"}}}}} ), "'depth'" ) );
+
+  // A list as text; not if it can also be read as one number
+  for( const char * const energies : { "911,969", "1,332.5" } )
+    BOOST_CHECK( SpecUtils::contains( error_of( "photopeak_detection_efficiency", {{"energies", energies}, {"distance", "1 m"}} ), "JSON array" ) );
+  const json listed = result_of( "photopeak_detection_efficiency", {{"energies", "911, 969"}, {"distance_cm", "100"}, {"includeAirAttenuation", false}} );
+  BOOST_REQUIRE_EQUAL( listed["results"].size(), 2 );
+  BOOST_CHECK_EQUAL( listed["results"][0]["energy"].get<double>(), 911.0 );
+  BOOST_CHECK_CLOSE( listed["results"][0]["finalEfficiency"].get<double>(),
+                     result_of( "photopeak_detection_efficiency", {{"energies", {911}}, {"distance", "1 m"}, {"IncludeAirAttenuation", false}}
+                              )["results"][0]["finalEfficiency"].get<double>(), 0.001 );
+
+  // An "m" added to the name of a time is not meters
+  BOOST_CHECK( SpecUtils::contains( error_of( "decay_calculator", {{"nuclide", "Co60"}, {"activity", "1 uCi"}, {"time_duration_m", 6}} ),
+                                    "'time_duration_m'" ) );
+
+  // Two spellings of one argument: neither quietly wins
+  BOOST_CHECK( !error_of( "get_peaks", {{"max_results", 5}, {"max-results", 9}} ).empty() );
+
+  // Much too deeply nested JSON is refused, rather than overflowing the stack
+  BOOST_CHECK( !error_of( "search_sources_by_energy", {{"energies", string( 200000, '[' )}} ).empty() );
+
+  // A tool's own explanation is given for arguments that belong to another tool
+  BOOST_CHECK( SpecUtils::contains( error_of( "activity_fit", {{"distance", "50 cm"}} ), "modify_shielding_source_config" ) );
+  BOOST_CHECK( SpecUtils::contains( error_of( "get_peaks", {{"minimum", 100}} ), "was not made" ) );
+
+  // The shape of a peak, named like the result gives it; but not other names
+  BOOST_REQUIRE_EQUAL( result_of( "add_analysis_peak", {{"energy", 776.5}, {"source", "Br82"}} )["status"].get<string>(), "success" );
+  const json shape = result_of( "set_peak_shape", {{"energy", 776.5}, {"skewType", "Bortel"}, {"skewParams", {{"skewPar0", 1.25}}},
+                                                   {"fit_for_skew_par0", false}} );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( shape.dump(), "\"skewPar0\":1.25" ), shape.dump() );
+  BOOST_CHECK( SpecUtils::contains( error_of( "set_peak_shape", {{"energy", 776.5}, {"skewParam0", 1.25}} ), "'skewParam0'" ) );
+  BOOST_CHECK( SpecUtils::contains( error_of( "set_peak_shape", {{"energy", 776.5}, {"skewPar9", 1.25}} ), "'skewPar9'" ) );
+}//test_otherSpellingsOfArguments
+
+
+// Seven digits of a longitude can be off by tens of meters
+BOOST_AUTO_TEST_CASE( test_positionsKeepTheirDigits )
+{
+  InterSpecTestFixture fixture;
+  const shared_ptr<SpecMeas> meas = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( meas );
+  BOOST_REQUIRE( !meas->measurements().empty() );
+  meas->set_position( -106.5234567, 35.0567891, SpecUtils::time_point_t{}, meas->measurements().front() );
+  fixture.m_interspec->setSpectrum( meas, meas->sample_numbers(), SpecUtils::SpectrumType::Foreground, {} );
+
+  json info;
+  BOOST_REQUIRE_NO_THROW( info = fixture.llmToolRegistry().executeTool( "get_spectrum_info", json::object(), fixture.m_interspec ) );
+  BOOST_REQUIRE_MESSAGE( info.contains( "gpsLongitude" ), info.dump() );
+  BOOST_CHECK_SMALL( info["gpsLongitude"].get<double>() - -106.5234567, 1.0E-6 );
+  BOOST_CHECK_SMALL( info["gpsLatitude"].get<double>() - 35.0567891, 1.0E-6 );
+}//test_positionsKeepTheirDigits
+
+
+// Lines of Th232 that are only background are not evidence of it, or of any other source; and of a source, Th228 is told from Th232
+//  only by lines that should have been seen.
+BOOST_AUTO_TEST_CASE( test_backgroundLevelPeaks )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  const auto load_foreground = [&]( const string &filename ){
+    const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                                "reference_spectra/Common_Field_Nuclides/Detective X/" + filename );
+    const shared_ptr<SpecMeas> meas = make_shared<SpecMeas>();
+    BOOST_REQUIRE( meas->load_file( path, SpecUtils::ParserType::Auto, path ) );
+    interspec->setSpectrum( meas, meas->sample_numbers(), SpecUtils::SpectrumType::Foreground, {} );
+  };
+  const auto fit = [&]( const json &params ) -> json {
+    json result;
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "add_analysis_peaks_for_source", params, interspec ) );
+    BOOST_REQUIRE_MESSAGE( result.contains( "peaks" ) && !result["peaks"].empty(), params.dump() << ": " << result.dump() );
+    BOOST_TEST_MESSAGE( "At background level: " << result.value( "backgroundLevelPeaks_keV", json::array() ).dump()
+                        << "; " << result.value( "backgroundLevelPeaks_note", "" ) << "; " << result.value( "Th228_or_Th232", "" ) );
+    return result;
+  };
+
+  // The background's peaks have not been searched for: that is said, rather than looking like all peaks are above it
+  const json natural = {{"source", nullptr}, {"options", {"FitNormPeaks"}}};
+  load_foreground( "background.txt" );
+  const shared_ptr<SpecMeas> background = interspec->measurment( SpecUtils::SpectrumType::Background );
+  BOOST_REQUIRE( background );
+  if( !background->automatedSearchPeaks( interspec->displayedSamples( SpecUtils::SpectrumType::Background ) ) )
+    BOOST_CHECK( SpecUtils::contains( fit( natural ).value( "backgroundLevelPeaks_note", "" ), "Not checked" ) );
+
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "get_peaks", {{"specType", "Background"}}, interspec ) );
+  BOOST_REQUIRE( background->automatedSearchPeaks( interspec->displayedSamples( SpecUtils::SpectrumType::Background ) ) );
+
+  const json of_background = fit( natural );
+  BOOST_CHECK( of_background.value( "backgroundLevelPeaks_keV", json::array() ).size() > 10 );
+  BOOST_CHECK( !of_background.contains( "Th228_or_Th232" ) );
+
+  const vector<pair<const char *,bool>> sources = { {"Th228_Unshielded.txt", true}, {"Th228_Shielded.txt", true},
+                                                    {"Th232_Unshielded.txt", false}, {"Th232_Shielded.txt", false} };
+  for( const pair<const char *,bool> &source : sources )
+  {
+    load_foreground( source.first );
+    BOOST_REQUIRE_NO_THROW( registry.executeTool( "get_peaks", json::object(), interspec ) );
+    BOOST_CHECK_MESSAGE( fit( {{"source", "Th232"}} ).contains( "Th228_or_Th232" ) == source.second, source.first );
+  }
+}//test_backgroundLevelPeaks
+
+
+// The default list of lines has the ones a shielded source is seen by, however weak they are next to the strongest
+BOOST_AUTO_TEST_CASE( test_sourcePhotonsOfShieldedSources )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  const auto energies = [&]( const json &params ) -> vector<double> {
+    json result;
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "source_photons", params, fixture.m_interspec ) );
+    vector<double> answer;
+    for( const json &row : result["photons"]["rows"] )
+      answer.push_back( row[0].get<double>() );
+    if( result.contains( "weakerLinesNotShown" ) )
+      BOOST_TEST_MESSAGE( params.dump() << ": " << answer.size() << " lines, " << result["weakerLinesNotShown"] << " not shown" );
+    return answer;
+  };
+  const auto has = []( const vector<double> &lines, const double energy ) -> bool {
+    return std::any_of( begin(lines), end(lines), [energy]( const double e ){ return fabs(e - energy) < 0.6; } );
+  };
+
+  const vector<pair<string,vector<double>>> expected = {
+    { "Pu239", { 51.6, 129.3, 375.0, 413.7, 645.9, 658.9, 717.7, 769.1 } },
+    { "Am241", { 59.5, 662.4, 722.0 } },
+    { "Pu241", { 148.6, 208.0, 662.4, 722.0 } },
+    { "U235", { 143.8, 185.7, 205.3 } },
+    { "U238", { 63.3, 766.4, 1001.0, 1737.7, 1831.3 } },
+    { "Ra226", { 186.2, 351.9, 609.3, 1764.5, 2204.1, 2447.7 } },
+    { "Th232", { 238.6, 583.2, 911.2, 969.0, 1588.2, 2614.5 } },
+    { "Eu152", { 121.8, 344.3, 1408.0 } }
+  };
+  for( const pair<string,vector<double>> &source : expected )
+  {
+    const vector<double> lines = energies( {{"source", source.first}} );
+    BOOST_CHECK_LE( lines.size(), 100 );
+    for( const double energy : source.second )
+      BOOST_CHECK_MESSAGE( has( lines, energy ), source.first << " list does not have " << energy << " keV" );
+  }
+
+  // A number that is asked for is of the most intense lines
+  const vector<double> three = energies( {{"source", "Ba133"}, {"maxResults", 3}, {"minEnergy", 100}} );
+  BOOST_REQUIRE_EQUAL( three.size(), 3 );
+  BOOST_CHECK( has( three, 356.0 ) && has( three, 302.9 ) && has( three, 383.8 ) );
+}//test_sourcePhotonsOfShieldedSources
+
+
+// For a fixed geometry the activity needs no distance, and is per what the efficiency is for
+BOOST_AUTO_TEST_CASE( test_mdaFixedGeometry )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  load_analyst_test_foreground( fixture.m_interspec, sm_q567 );
+
+  json detector{ {"formula", "0.01"}, {"geometryType", "FixedGeomTotalAct"} }, result;
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "load_detector_efficiency_function", detector, fixture.m_interspec ) );
+  const json params{ {"energy", 661.66}, {"nuclide", "Cs137"} };
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "currie_mda_calc", params, fixture.m_interspec ) );
+  BOOST_CHECK( !result.contains( "noActivityGiven" ) );
+  BOOST_REQUIRE_MESSAGE( result.contains( "detectionLimitActivity" ), result.dump() );
+
+  // The limit in counts, over the efficiency, intensity, and live time
+  const double live_time = fixture.m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground )->live_time();
+  const string limit = result["detectionLimitActivity"].get<string>();
+  const double activity = PhysicalUnits::stringToActivity( limit.substr( 0, limit.find( " (" ) ) ) / PhysicalUnits::becquerel;
+  BOOST_CHECK_CLOSE( activity, result["detectionLimit"].get<double>() / (0.01 * result["branchRatio"].get<double>() * live_time), 0.5 );
+
+  json with_distance = params;
+  with_distance["distance"] = "1 m";
+  BOOST_CHECK_THROW( registry.executeTool( "currie_mda_calc", with_distance, fixture.m_interspec ), std::exception );
+
+  detector["geometryType"] = "FixedGeomActPerM2";
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "load_detector_efficiency_function", detector, fixture.m_interspec ) );
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "currie_mda_calc", params, fixture.m_interspec ) );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( result["detectionLimitActivity"].get<string>(), "Bq/m2" ), result["detectionLimitActivity"] );
+
+  // An energy the nuclide has no line at is an error, also when there would be no activity
+  BOOST_CHECK_THROW( registry.executeTool( "currie_mda_calc", json{ {"energy", 700}, {"nuclide", "Cs137"} }, fixture.m_interspec ), std::exception );
+}//test_mdaFixedGeometry
+
+
+// Stronger lines are only given for gammas and x-rays, and only ones that could be in the spectrum
+BOOST_AUTO_TEST_CASE( test_strongerLinesThatCanBeSeen )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "search_sources_by_energy",
+                json{ {"energies", {5443.0}}, {"window", 5}, {"source_category", "Alphas"}, {"max_results", 50} }, fixture.m_interspec ) );
+  BOOST_REQUIRE( !result["sources"].empty() );
+  for( const json &source : result["sources"] )
+    BOOST_CHECK_MESSAGE( !source["energy_matches"][0].contains( "stronger_lines_keV" ), source.dump() );
+
+  const shared_ptr<const SpecUtils::Measurement> spectrum = fixture.m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "search_sources_by_energy",
+                json{ {"energies", {662.0}}, {"window", 1}, {"max_results", 100}, {"min_branching_ratio", 0} }, fixture.m_interspec ) );
+  size_t num_checked = 0;
+  for( const json &source : result["sources"] )
+  {
+    for( const json &energy : source["energy_matches"][0].value( "stronger_lines_keV", json::array() ) )
+    {
+      num_checked += 1;
+      BOOST_CHECK_GE( energy.get<double>(), spectrum->gamma_energy_min() - 0.1 );
+      BOOST_CHECK_LE( energy.get<double>(), spectrum->gamma_energy_max() + 0.1 );
+    }
+  }
+  BOOST_CHECK_GT( num_checked, 10 );
+}//test_strongerLinesThatCanBeSeen

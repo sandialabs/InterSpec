@@ -207,7 +207,7 @@ public:
 
      Purely an input to the Inja instruction-template rendering (see LlmPromptTemplate); it is never
      sent on the wire.  Exposed to templates as `model.tier` ("small"/"medium"/"frontier").  `Auto`
-     uses the tier llm_model_presets.xml gives the model (see `LlmModelPresets::tierFor`), else Medium.
+     uses the tier llm_model_presets.xml gives the model, or a guess (see `LlmModelPresets::tierFor`).
      */
     enum class ModelTier
     {

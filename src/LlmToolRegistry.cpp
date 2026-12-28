@@ -29,6 +29,7 @@
 #include <Wt/WPushButton.h>
 #include <Wt/WSvgImage.h>
 #include <Wt/WApplication.h>
+#include <Wt/WLocalDateTime.h>
 #include <Wt/Dbo/Dbo.h>
 
 
@@ -390,6 +391,11 @@ namespace {
    */
   const int sm_fit_peaks_for_source_timeout_ms = 900000;  // 15 minutes
 
+  /** How many unidentified peaks are listed when the LLM does not say.  Small models leave this at its
+   default, and then take the list to be all of the peaks, so it is enough for all but the most complex
+   spectra (and when it is not, the result gives the number not shown). */
+  const size_t sm_default_max_unidentified_peaks = 25;
+
   // JSON conversion for SpecUtils::SpectrumType enum
   NLOHMANN_JSON_SERIALIZE_ENUM(SpecUtils::SpectrumType, {
       {SpecUtils::SpectrumType::Foreground, "Foreground"},
@@ -686,12 +692,38 @@ namespace {
   }//std::optional<json> get_array( const json &params, const string &name )
 
 
-  /** Returns the arguments a tool was called with, using the names in `names` (whatever the case they were given with), and without
-   the ones that are null, as LLMs give null for arguments they do not use (but for the two where null is a value: it removes the
-   attenuation from an isotopics configuration).
+  /** Returns the arguments a tool was called with, but with those that an LLM put inside of an object of their own put with the others;
+   LLMs sometimes make up such an object, e.g., `{"arguments": {"energy": 661.7}}` or `{"image_range": {"energy_range": {...}}}`.
 
-   Throws if there is an argument that is not in `names`, as it would otherwise quietly not be used; except if it is an object that
-   only has arguments of the tool in it, as LLMs sometimes make up (e.g., `{"image_range": {"energy_range": {...}}}`).
+   @param is_known If a name is one of an argument of the tool.
+   */
+  json unwrapped_arguments( const json &params, const std::function<bool(const string &)> &is_known )
+  {
+    json given = params;
+    for( const auto &item : params.items() )
+    {
+      const json &inside = item.value();
+      if( !inside.is_object() || inside.empty() || SpecUtils::starts_with( item.key(), "_" ) || is_known( item.key() ) )
+        continue;
+
+      bool has_arguments = true;
+      for( const auto &field : inside.items() )
+        has_arguments = has_arguments && is_known( field.key() ) && !given.contains( field.key() );
+
+      if( has_arguments )
+      {
+        given.erase( item.key() );
+        given.update( inside );
+      }
+    }//for( loop over arguments given )
+
+    return given;
+  }//json unwrapped_arguments( const json &params, const std::function<bool(const string &)> &is_known )
+
+
+  /** Returns the fields of an object, using the names in `names` (whatever the case they were given with), and without the ones that
+   are null.  Throws if there is a field that is not in `names`, as it would otherwise quietly not be used; see #unwrapped_arguments
+   for the exception.
    */
   json checked_arguments( const json &params, const vector<string> &names, const string &tool_name )
   {
@@ -709,29 +741,13 @@ namespace {
       return "";
     };//known_name
 
-    json given = params;
-    for( const auto &item : params.items() )
-    {
-      const json &inside = item.value();
-      if( !inside.is_object() || inside.empty() || SpecUtils::starts_with( item.key(), "_" ) || !known_name( item.key() ).empty() )
-        continue;
-
-      bool has_arguments = true;
-      for( const auto &field : inside.items() )
-        has_arguments = has_arguments && !known_name( field.key() ).empty() && !given.contains( field.key() );
-
-      if( has_arguments )
-      {
-        given.erase( item.key() );
-        given.update( inside );
-      }
-    }//for( loop over arguments given )
+    const json given = unwrapped_arguments( params, [&known_name]( const string &name ){ return !known_name( name ).empty(); } );
 
     json answer = json::object();
     for( const auto &item : given.items() )
     {
       const string name = known_name( item.key() );
-      if( item.value().is_null() && (name != "self_attenuation") && (name != "external_attenuation") )
+      if( item.value().is_null() )
         continue;
 
       const bool rename = !name.empty() && !given.contains( name );
@@ -747,68 +763,343 @@ namespace {
   }//json checked_arguments(...)
 
 
-  /** Has a tool check the names of its arguments, see #checked_arguments, whether an LLM of ours or an MCP client calls it.
-   (The one tool with a streaming executor in the tools configuration, `drf_generate_mc_response`, does it itself for that executor.)
-   */
-  void check_argument_names( LlmTools::SharedTool &tool, const LlmConfig &config )
+  /** A name without the differences LLMs often introduce - case, underscores, dashes, and spaces - so
+   "max_results" and "maxResults" both give "maxresults". */
+  string canonical_name( const string &name )
   {
-    // Names that are understood besides the ones in the description of the tool.
-    static const map<string,vector<string>> s_other_names = {
-      { "add_analysis_peak", { "energies", "nuclide", "element", "xray", "x-ray", "reaction" } },
-      { "add_analysis_peaks_for_source", { "fitSrcPeaksOptions", "doNotAddPeaksToUserSession" } },
-      { "photopeak_detection_efficiency", { "IncludeAirAttenuation" } },
-      { "search_sources_by_energy", { "energy", "window" } },
-      { "set_workflow_state", { "new_state", "newState", "name" } }
-    };
+    string result;
+    for( const char c : name )
+    {
+      if( std::isalnum( static_cast<unsigned char>(c) ) )
+        result += static_cast<char>( std::tolower( static_cast<unsigned char>(c) ) );
+    }
+    return result;
+  }//string canonical_name( const string &name )
 
-    vector<string> names;
-    const auto add_names = [&names]( const json &schema ){
-      if( schema.contains( "properties" ) )
-      {
-        for( const auto &property : schema["properties"].items() )
-          names.push_back( property.key() );
-      }
-    };//add_names
 
-    add_names( tool.parameters_schema );
+  /** Fixes the harmless ways an LLM's arguments differ from a tool's schema, at any depth: names and
+   enum values that differ only as `canonical_name(...)` ignores, arrays and objects given as JSON
+   strings, a list of numbers given as text ("911, 969"), and a lone value given where an array is wanted.
 
-    // A tool without arguments has nothing to get wrong, and some clients always give an argument
-    if( names.empty() )
+   @param args The arguments (or part of them); modified.
+   @param schema The JSON schema `args` should follow.
+   @param path Prefix for the names put in `unknown`.
+   @param unknown Has the names of arguments that are not in the schema added to it; they are left in `args`.
+   @param renamed Has descriptions of arguments that were taken to be a differently named one added to it.
+   */
+  void conform_to_schema( json &args, const json &schema, const string &path, vector<string> &unknown,
+                          vector<string> &renamed )
+  {
+    if( !schema.is_object() || args.is_null() )
       return;
 
-    const map<string,vector<string>>::const_iterator other_names = s_other_names.find( tool.name );
-    if( other_names != end(s_other_names) )
-      names.insert( end(names), begin(other_names->second), end(other_names->second) );
+    const auto type_iter = schema.find( "type" );
+    const string type = ((type_iter != end(schema)) && type_iter->is_string()) ? type_iter->get<string>() : string();
 
-    // These two take the same arguments, and only have different descriptions.
-    if( (tool.name == "edit_analysis_peak") || (tool.name == "set_peak_shape") )
+    if( args.is_string() && ((type == "array") || (type == "object")) )
     {
-      for( const LlmConfig::ToolConfig &other : config.tools )
+      const string str = SpecUtils::trim_copy( args.get<string>() );
+      if( str.empty() )
+        return;
+
+      if( str.front() == ((type == "array") ? '[' : '{') )
       {
-        if( (other.name == "edit_analysis_peak") || (other.name == "set_peak_shape") )
-          add_names( other.parametersSchema );
+        json parsed = LlmTools::parse_json( str, false );
+        if( !parsed.is_discarded() )
+          args = std::move( parsed );
+      }else if( (type == "array") && (str.find( ',' ) != string::npos) && schema.contains( "items" )
+               && schema["items"].is_object() && (schema["items"].value( "type", string() ) == "number") )
+      {
+        // The commas can be between the numbers of a list, or between thousands: "911,969" and "1,332.5" can not be told apart
+        if( LlmTools::plain_number( str ) )
+          throw runtime_error( "'" + str + "' can be one number, or a list of them; give a list as a JSON array, like [911, 969]." );
+
+        vector<string> fields;
+        SpecUtils::split( fields, str, "," );
+        json numbers = json::array();
+        for( const string &field : fields )
+        {
+          const std::optional<double> number = LlmTools::plain_number( SpecUtils::trim_copy( field ) );
+          if( number )
+            numbers.push_back( *number );
+        }
+
+        if( numbers.size() == fields.size() )
+          args = std::move( numbers );
+      }//if( JSON ) / else if( a list of numbers )
+    }//if( an array or object may have been given as a string )
+
+    if( (type == "array") && !args.is_array() )
+    {
+      json as_array = json::array();
+      as_array.push_back( std::move( args ) );
+      args = std::move( as_array );
+    }
+
+    if( args.is_string() && schema.contains( "enum" ) && schema["enum"].is_array() )
+    {
+      const json &allowed = schema["enum"];
+      if( std::find( begin(allowed), end(allowed), args ) == end(allowed) )
+      {
+        const string wanted = canonical_name( args.get<string>() );
+        const auto pos = std::find_if( begin(allowed), end(allowed), [&wanted]( const json &val ){
+          return val.is_string() && (canonical_name( val.get<string>() ) == wanted);
+        } );
+        if( pos != end(allowed) )
+          args = *pos;
       }
-    }//if( a tool to edit a peak )
+    }//if( an enum value )
 
-    const string tool_name = tool.name;
-    if( tool.executor )
+    if( args.is_array() && schema.contains( "items" ) )
     {
-      tool.executor = [names, tool_name, executor = tool.executor]( const json &params, InterSpec *interspec,
-                                                shared_ptr<LlmInteraction> convo, LlmConversationHistory *history ) -> json {
-        return executor( checked_arguments( params, names, tool_name ), interspec, convo, history );
-      };
-    }//if( tool.executor )
+      for( json &item : args )
+        conform_to_schema( item, schema["items"], path, unknown, renamed );
+    }
 
-    if( tool.asyncExecutor )
+    // With alternatives (oneOf, ...), which names are valid is up to the tool.
+    if( args.is_object() && schema.contains( "properties" ) && schema["properties"].is_object()
+       && !schema.contains( "oneOf" ) && !schema.contains( "anyOf" ) )
     {
-      tool.asyncExecutor = [names, tool_name, executor = tool.asyncExecutor]( const json &params, InterSpec *interspec,
-                                                shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
-                                                LlmTools::SharedTool::AsyncCallback callback, LlmTools::SharedTool::CancelFlag cancel ) {
-        executor( checked_arguments( params, names, tool_name ), interspec, convo, history, std::move(callback), std::move(cancel) );
-      };
-    }//if( tool.asyncExecutor )
-  }//void check_argument_names( LlmTools::SharedTool &tool, const LlmConfig &config )
+      const json &properties = schema["properties"];
 
+      json fixed = json::object();
+      for( const auto &item : args.items() )
+      {
+        string name = item.key();
+        if( !properties.contains( name ) )
+        {
+          const string wanted = canonical_name( name );
+          for( const auto &prop : properties.items() )
+          {
+            if( (canonical_name( prop.key() ) == wanted) && !args.contains( prop.key() ) && !fixed.contains( prop.key() ) )
+            {
+              name = prop.key();
+              break;
+            }
+          }
+        }//if( not a name in the schema )
+
+        json value = item.value();
+
+        // A name with its units added ("energy_keV", "distance_cm") is the name without them, and a number
+        //  for what should be text with units ("distance_cm": 10) is given them.  Nothing else that is added
+        //  is ignored: "amplitudeUncertainty" is not "amplitude"; and a "time_duration_m" is not a length.
+        if( !properties.contains( name ) )
+        {
+          const string wanted = canonical_name( name );
+          for( const auto &prop : properties.items() )
+          {
+            const string candidate = canonical_name( prop.key() );
+            if( !SpecUtils::istarts_with( wanted, candidate ) || args.contains( prop.key() ) || fixed.contains( prop.key() ) )
+              continue;
+
+            const string units = wanted.substr( candidate.size() );
+            const bool is_length = ((units == "mm") || (units == "cm") || (units == "m") || (units == "in") || (units == "ft"));
+            const bool wants_text = (prop.value().is_object() && (prop.value().value( "type", string() ) == "string"));
+            static const char * const s_lengths[] = { "distance", "thickness", "radius", "diameter", "length", "width",
+                                                      "height", "depth" };
+            const bool wants_length = wants_text
+                      && std::any_of( std::begin(s_lengths), std::end(s_lengths), [&candidate]( const char * const name ){
+                           return SpecUtils::contains( candidate, name );
+                         } );
+            if( (units != "kev") && !(is_length && wants_length) )
+              continue;
+
+            if( is_length && value.is_number() )
+              value = value.dump() + " " + units;
+            else if( is_length && value.is_string() && LlmTools::plain_number( SpecUtils::trim_copy( value.get<string>() ) ) )
+              value = SpecUtils::trim_copy( value.get<string>() ) + " " + units;
+
+            renamed.push_back( "'" + path + name + "' was taken to be '" + path + prop.key() + "'" );
+            name = prop.key();
+            break;
+          }//for( const auto &prop : properties.items() )
+        }//if( still not a name in the schema )
+
+        if( properties.contains( name ) )
+          conform_to_schema( value, properties[name], path + name + ".", unknown, renamed );
+        else
+          unknown.push_back( path + name );
+
+        fixed[name] = std::move( value );
+      }//for( const auto &item : args.items() )
+
+      args = std::move( fixed );
+    }//if( an object with known properties )
+  }//void conform_to_schema(...)
+
+
+  /** Returns the name, as the tool spells it, of an argument the tool uses but its schema does not list; empty if `name` is not one.
+   These are ones added by InterSpec itself (which start with an underscore), alternatives some tools accept for what LLMs often
+   write, and ones a tool has its own, more helpful, error for. */
+  string undocumented_argument( const string &tool, const string &name )
+  {
+    static const map<string,vector<string>> accepted = [](){
+      map<string,vector<string>> answer{
+        { "activity_fit", { "peak_energies", "distance", "geometry", "shielding", "sources", "options" } },
+        { "add_analysis_peak", { "energies", "nuclide", "element", "xray", "reaction" } },
+        { "add_analysis_peaks_for_source", { "fitSrcPeaksOptions", "doNotAddPeaksToUserSession" } },
+        { "photopeak_detection_efficiency", { "IncludeAirAttenuation" } },
+        { "search_sources_by_energy", { "energy", "window" } },
+        { "set_workflow_state", { "new_state", "name" } }
+      };
+
+      // These two are one tool to InterSpec; splitting their arguments just keeps the everyday one short
+      vector<string> peak_edits{ "action", "meanEnergy", "fwhm", "amplitude", "fitForMean", "fitForFwhm",
+        "fitForAmplitude", "roiLowerEnergy", "roiUpperEnergy", "source", "color", "userLabel",
+        "useForEnergyCalibration", "useForShieldingSourceFit", "useForManualRelEff",
+        "meanUncertainty", "fwhmUncertainty", "amplitudeUncertainty", "skewType", "continuumType"
+      };
+      for( int i = 0; i < 6; ++i )
+      {
+        peak_edits.push_back( "skewPar" + std::to_string( i ) );
+        peak_edits.push_back( "fitForSkewPar" + std::to_string( i ) );
+      }
+      for( int i = 0; i < 4; ++i )
+      {
+        peak_edits.push_back( "continuumCoef" + std::to_string( i ) );
+        peak_edits.push_back( "fitForContinuumCoef" + std::to_string( i ) );
+      }
+      answer["edit_analysis_peak"] = peak_edits;
+      answer["set_peak_shape"] = peak_edits;
+
+      return answer;
+    }();
+
+    if( !name.empty() && (name.front() == '_') )
+      return name;
+
+    const map<string,vector<string>>::const_iterator pos = accepted.find( tool );
+    if( pos == end(accepted) )
+      return "";
+
+    const string wanted = canonical_name( name );
+    for( const string &candidate : pos->second )
+    {
+      if( canonical_name( candidate ) == wanted )
+        return candidate;
+    }
+    return "";
+  }//string undocumented_argument( const string &tool, const string &name )
+
+
+  /** If a tool itself refuses fields it does not know inside of its arguments (e.g., of a shielding layer), so that ones which are not
+   in its schema, but were not refused, are other spellings that it used. */
+  bool checks_nested_arguments( const string &tool )
+  {
+    static const set<string> tools{ "activity_fit_one_off", "calculate_dose", "currie_mda_calc", "get_spectrum_image",
+                                    "photopeak_detection_efficiency" };
+    return tools.count( tool ) || SpecUtils::starts_with( tool, "drf_" );
+  }//bool checks_nested_arguments( const string &tool )
+
+
+  /** Rounds the floating point numbers of a tool result to 7 significant figures, since the digits past
+   those of a `float` (e.g., "59.540000915527344") only cost the LLM context.  Fields starting with an
+   underscore (images and plots, which are not sent to the LLM) are left as they are, and so are positions,
+   where 7 digits are only good to about 10 m. */
+  void trim_number_digits( json &val )
+  {
+    if( val.is_number_float() )
+    {
+      const double number = val.get<double>();
+      if( std::isfinite( number ) )
+        val = round_to_sig_figs( number, 7 );
+    }else if( val.is_array() )
+    {
+      for( json &item : val )
+        trim_number_digits( item );
+    }else if( val.is_object() )
+    {
+      for( auto iter = val.begin(); iter != val.end(); ++iter )
+      {
+        static const set<string> positions{ "lat", "lon", "latitude", "longitude", "gpsLatitude", "gpsLongitude" };
+        if( iter.key().empty() || ((iter.key().front() != '_') && !positions.count( iter.key() )) )
+          trim_number_digits( iter.value() );
+      }
+    }
+  }//void trim_number_digits( json &val )
+
+
+  /** A shielding layer, from any of the ways LLMs write one, as either {"Material", "Thickness"}, or
+   {"AD", "AN"} (areal density in g/cm2, and effective atomic number).  A material's areal density, or a
+   "thickness" in g/cm2, is converted to a thickness.  Throws if it is not one or the other. */
+  json canonical_shielding( const json &shielding )
+  {
+    if( !shielding.is_object() )
+      throw runtime_error( "Each shielding layer must be an object, like {\"material\": \"Fe\", \"thickness\": \"1 cm\"}"
+                           " or {\"arealDensity\": 20, \"atomicNumber\": 26}." );
+
+    json material, thickness, areal_density, atomic_number;
+    for( const auto &item : shielding.items() )
+    {
+      if( item.value().is_null() || (item.value().is_string() && SpecUtils::trim_copy( item.value().get<string>() ).empty()) )
+        continue;
+
+      const string name = canonical_name( item.key() );
+      if( name == "material" )
+        material = item.value();
+      else if( (name == "thickness") || (name == "radialthickness") )
+        thickness = item.value();
+      else if( (name == "ad") || SpecUtils::istarts_with( name, "arealdensity" ) )
+        areal_density = item.value();
+      else if( (name == "an") || (name == "atomicnumber") )
+        atomic_number = item.value();
+      else
+        throw runtime_error( "Unknown shielding field '" + item.key() + "'; use 'material' and 'thickness', or"
+                             " 'arealDensity' (g/cm2) and 'atomicNumber'." );
+    }//for( const auto &item : shielding.items() )
+
+    // LLMs sometimes fill in every field, with zeros for the way of giving a layer that they do not use
+    const auto is_zero = []( const json &val ){ return val.is_number() && (val.get<double>() == 0.0); };
+    if( !material.is_null() && !thickness.is_null() && is_zero( areal_density ) )
+      areal_density = nullptr;
+    if( !material.is_null() && is_zero( atomic_number ) )
+      atomic_number = nullptr;
+    if( material.is_null() && !areal_density.is_null() && !atomic_number.is_null() && is_zero( thickness ) )
+      thickness = nullptr;
+
+    // Areal density written as a thickness, e.g. "20 g/cm2"
+    if( thickness.is_string() )
+    {
+      const string str = thickness.get<string>();
+      const size_t unit_pos = SpecUtils::to_lower_ascii_copy( str ).find( "g/cm" );
+      if( unit_pos != string::npos )
+      {
+        if( !areal_density.is_null() )
+          throw runtime_error( "Give a shielding layer either a 'thickness' or an 'arealDensity', not both." );
+        areal_density = SpecUtils::trim_copy( str.substr( 0, unit_pos ) );
+        thickness = nullptr;
+      }
+    }//if( thickness.is_string() )
+
+    if( !material.is_null() && atomic_number.is_null() && (thickness.is_null() != areal_density.is_null()) )
+    {
+      if( !material.is_string() )
+        throw runtime_error( "The shielding 'material' must be a string." );
+
+      if( thickness.is_null() )
+      {
+        const double areal_dens = get_double( areal_density );
+        const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();
+        const std::shared_ptr<const Material> mat = materialDB ? materialDB->material( material.get<string>() ) : nullptr;
+        if( !mat || (mat->density <= 0.0) )
+          throw runtime_error( "Material '" + material.get<string>() + "' not found in material database." );
+
+        const double density_g_cm3 = mat->density * PhysicalUnits::cm3 / PhysicalUnits::g;
+        char buffer[64];
+        snprintf( buffer, sizeof(buffer), "%.8g cm", areal_dens / density_g_cm3 );
+        thickness = string( buffer );
+      }//if( an areal density was given )
+
+      return json{ {"Material", material}, {"Thickness", thickness} };
+    }//if( a material )
+
+    if( material.is_null() && thickness.is_null() && !areal_density.is_null() && !atomic_number.is_null() )
+      return json{ {"AD", get_double( areal_density )}, {"AN", get_double( atomic_number )} };
+
+    throw runtime_error( "A shielding layer needs either 'material' with 'thickness' (or 'arealDensity'), or"
+                         " 'arealDensity' (g/cm2) with 'atomicNumber'." );
+  }//json canonical_shielding( const json &shielding )
 
   void from_json(const json& j, AnalystChecks::DetectedPeaksOptions& p) {
     std::string specTypeStr = j.at("specType").get<std::string>();
@@ -1094,7 +1385,15 @@ namespace {
       if( analysis_peaks )
       {
         const bool is_analysis_peak = std::find(analysis_peaks->begin(), analysis_peaks->end(), peak) != analysis_peaks->end();
-        peak_json["isAnalysisPeak"] = is_analysis_peak;
+        if( is_analysis_peak )
+        {
+          peak_json["isAnalysisPeak"] = true;
+        }else
+        {
+          // What to use a peak for only means something once it is an analysis peak
+          for( const char * const key : { "useForEnergyCalibration", "useForShieldingSourceFit", "useForManualRelEff" } )
+            peak_json.erase( key );
+        }
       }
 
       roi_json["peaks"].push_back( peak_json );
@@ -1127,8 +1426,6 @@ namespace {
 
       to_json( roi_json, cont, peaks, meas, analysis_peaks );
 
-      roi_json["roiID"] = static_cast<int>(roi_index);
-
       peak_rois.push_back(roi_json);
     }
   }
@@ -1155,7 +1452,8 @@ namespace {
       // A probe (DoNotAddToAnalysisPeaks) where the automated thresholds accepted no peak: say why,
       //  and give what the data show there.
       j["status"] = "not_significant";
-      j["note"] = "No peak was accepted at this energy with the automated-search thresholds, and none was added.";
+      j["note"] = "No peak passes the automated search's thresholds here, and none was added.  That does not rule out"
+                  " a weak line: compare the netCounts of 'fixedPositionFit' with what the line should have.";
       if( p.diagnostic.has_value() )
       {
         const AnalystChecks::UnfitPeakDiagnostic &d = *p.diagnostic;
@@ -1342,7 +1640,7 @@ namespace {
     // Validate: sources may only be empty when FitNormBkgrndPeaks is set
     const bool fit_norm = (p.fitSrcPeaksOptions & FitPeaksForNuclides::FitSrcPeaksOptions::FitNormBkgrndPeaks);
     if( p.sources.empty() && !fit_norm )
-      throw std::runtime_error( "source must be specified unless FitNormBkgrndPeaks is included in fitSrcPeaksOptions" );
+      throw std::runtime_error( "'source' must be given, unless 'options' has FitNormPeaks." );
   }
 
   /** Helper to extract an optional double from a JSON object if the key is present and non-null. */
@@ -1685,9 +1983,38 @@ namespace {
           " just above it - more consistent with a positron source (e.g. F-18) than a pure"
           " beta-minus emitter.";
         break;
+      case AnalystChecks::BetaContinuumVerdict::NotBremLike:
+      {
+        // "Not beta" is easily read as "nothing there", so say when something is.
+        if( p.continuumElevationSigma < 5.0 )
+          break;
+
+        char buffer[128];
+        snprintf( buffer, sizeof(buffer), "%.0f sigma", p.continuumElevationSigma );
+        if( !p.elevatedGammaPeaks.empty() )
+        {
+          j["Interpretation"] = "No evidence of a beta emitter: the continuum is above background (" + string(buffer)
+                                + "), but so are gamma peaks (ElevatedGammaPeaks), and their Compton scatter makes such a"
+                                " continuum.  This check can not rule out a beta emitter besides them; only a continuum excess"
+                                " well above the highest of those peaks, not from pile-up, would be a sign of something more.";
+        }else
+        {
+          string msg = "Not shaped like a pure beta emitter, but NOT just background: the continuum is "
+                       + string(buffer) + " above it, with no gamma peak (besides any at 511 keV) to explain that.";
+          if( p.terminationEnergy.has_value() && (*p.terminationEnergy > 2700.0) )
+          {
+            snprintf( buffer, sizeof(buffer), "%.0f keV", *p.terminationEnergy );
+            msg += "  An excess reaching " + string(buffer) + " without gamma peaks is what a neutron or spontaneous"
+                   " fission source (e.g. Cf252) looks like: report that as a source if the counts above 2640 keV (or the"
+                   " neutron counts) are above background too, and a high count rate (pile-up) does not explain them.";
+          }
+          j["Interpretation"] = msg;
+        }//if( gamma peaks ) / else
+        break;
+      }//case NotBremLike
+
       case AnalystChecks::BetaContinuumVerdict::BackgroundNotLoaded:
       case AnalystChecks::BetaContinuumVerdict::NoContinuumElevation:
-      case AnalystChecks::BetaContinuumVerdict::NotBremLike:
         break;
     }//switch( verdict )
 
@@ -2194,6 +2521,293 @@ namespace {
     if( !p.standInDrfName.empty() )
       j["standInDrf"] = p.standInDrfName;
   }
+
+
+  /** Adds to a tool result which of the foreground peaks just fit for a source the loaded background has
+   too, at about the same rate.  Fitting, e.g., Th232 to a Th228 source also fits the background's Ac228
+   peaks, which would otherwise look like proof of Th232; if the other lines show that it is not Th232, that
+   is said too.
+   GUI thread; does not start a peak search of the background. */
+  void add_background_level_peaks( json &result, const vector<shared_ptr<const PeakDef>> &fit_peaks,
+                                   const SpecUtils::SpectrumType type, InterSpec *interspec )
+  {
+    const double max_sigma_above = 3.0;
+
+    if( !interspec || (type != SpecUtils::SpectrumType::Foreground) )
+      return;
+
+    const shared_ptr<const SpecUtils::Measurement> foreground = interspec->displayedHistogram( type );
+    const shared_ptr<const SpecUtils::Measurement> background
+                                  = interspec->displayedHistogram( SpecUtils::SpectrumType::Background );
+    const shared_ptr<SpecMeas> back_meas = interspec->measurment( SpecUtils::SpectrumType::Background );
+    if( !foreground || !background || !back_meas || (foreground->live_time() <= 0.0f) || (background->live_time() <= 0.0f) )
+      return;
+
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> back_peaks
+          = back_meas->automatedSearchPeaks( interspec->displayedSamples( SpecUtils::SpectrumType::Background ) );
+    if( !back_peaks )
+    {
+      // Otherwise not having the list below would look like all the peaks are above background
+      if( !fit_peaks.empty() )
+        result["backgroundLevelPeaks_note"] = "Not checked which of these peaks the background has too, as its peaks have"
+                                              " not been searched for yet; compare with the background before using them"
+                                              " as evidence.";
+      return;
+    }
+
+    if( back_peaks->empty() )
+      return;
+
+    const vector<shared_ptr<const PeakDef>> back_peak_vec( begin(*back_peaks), end(*back_peaks) );
+
+    // How much higher the rate of a foreground peak is than that of the background peak at its energy, if there is one
+    struct Excess { double cps, uncert; bool in_background; };
+    const auto excess_of = [&]( const PeakDef &peak, const vector<shared_ptr<const PeakDef>> &fore_peaks ) -> Excess {
+      shared_ptr<const PeakDef> match;
+      for( const shared_ptr<const PeakDef> &candidate : back_peak_vec )
+      {
+        if( !candidate || !candidate->gausPeak() )
+          continue;
+        const double distance = fabs( candidate->mean() - peak.mean() );
+        if( (distance < 0.75*0.5*(candidate->fwhm() + peak.fwhm()))
+           && (!match || (distance < fabs( match->mean() - peak.mean() ))) )
+          match = candidate;
+      }
+
+      const double fore_uncert = AnalystChecks::elevation_test_uncert( peak, fore_peaks, foreground ) / foreground->live_time();
+      if( !match )
+        return { peak.amplitude() / foreground->live_time(), fore_uncert, false };
+
+      const double back_uncert = AnalystChecks::elevation_test_uncert( *match, back_peak_vec, background ) / background->live_time();
+      return { (peak.amplitude() / foreground->live_time()) - (match->amplitude() / background->live_time()),
+               sqrt( fore_uncert*fore_uncert + back_uncert*back_uncert ), true };
+    };//excess_of(...)
+
+    shared_ptr<const PeakDef> tl208_583;
+    json energies = json::array();
+    for( const shared_ptr<const PeakDef> &peak : fit_peaks )
+    {
+      if( !peak || !peak->gausPeak() )
+        continue;
+
+      const Excess excess = excess_of( *peak, fit_peaks );
+      if( excess.in_background && (excess.cps < max_sigma_above*excess.uncert) )
+        energies.push_back( rount_to_hundredth( peak->mean() ) );
+      else if( peak->parentNuclide() && (peak->parentNuclide()->symbol == "Th232") && (fabs( peak->gammaParticleEnergy() - 583.2 ) < 0.5) )
+        tl208_583 = peak;
+    }//for( const shared_ptr<const PeakDef> &peak : fit_peaks )
+
+    // Without the 609 keV line of Bi214 being resolved from it, the excess at 583 keV can be of radium
+    if( tl208_583 && (tl208_583->fwhm() > 0.5*(609.3 - 583.2)) )
+      tl208_583.reset();
+
+    // The one case where the background decides between two common sources: Th228 and U232 have the 583 keV line of Th232, but not its
+    //  911 keV one (from Ac228), which is in every background.  Per decay of Th232, 911 keV is 0.85 times as intense as 583 keV; any
+    //  shielding attenuates it less; and no detector's efficiency falls faster with energy than photoelectric absorption does, about as
+    //  E^-2.5.  So the excess at 583 keV gives the least there can be at 911 keV, whatever the shielding and detector.
+    if( tl208_583 )
+    {
+      // The fit leaves out lines that are not above background, so the peak is mostly one of the automated search
+      vector<shared_ptr<const PeakDef>> fore_peaks = fit_peaks;
+      const shared_ptr<SpecMeas> fore_meas = interspec->measurment( type );
+      const shared_ptr<const deque<shared_ptr<const PeakDef>>> searched
+                                    = fore_meas ? fore_meas->automatedSearchPeaks( interspec->displayedSamples( type ) ) : nullptr;
+      if( searched )
+        fore_peaks.insert( end(fore_peaks), begin(*searched), end(*searched) );
+
+      const double ac228_energy = 911.2;
+      const auto ac228_911 = std::find_if( begin(fore_peaks), end(fore_peaks), [ac228_energy]( const shared_ptr<const PeakDef> &p ){
+        return p && p->gausPeak() && (fabs( p->mean() - ac228_energy ) < 0.5*p->fwhm());
+      } );
+
+      if( ac228_911 != end(fore_peaks) )
+      {
+        const bool was_fit = ((ac228_911 - begin(fore_peaks)) < static_cast<ptrdiff_t>(fit_peaks.size()));
+        const Excess at_583 = excess_of( *tl208_583, fit_peaks );
+        const Excess at_911 = excess_of( **ac228_911, was_fit ? fit_peaks : vector<shared_ptr<const PeakDef>>( begin(*searched), end(*searched) ) );
+        const double min_ratio = 0.85*pow( 583.2/ac228_energy, 2.5 );
+        const double shortfall = min_ratio*at_583.cps - at_911.cps;
+        if( shortfall > max_sigma_above*sqrt( pow(min_ratio*at_583.uncert, 2.0) + pow(at_911.uncert, 2.0) ) )
+          result["Th228_or_Th232"] = "The 583 keV line is above background, but the 911 keV line is not, or by less than it would be for"
+                                     " Th232 with any shielding: so this is more likely Th228 (or U232) than Th232, or else thorium"
+                                     " purified in the last few years.";
+      }//if( there is a peak at 911 keV )
+    }//if( the 583 keV line of Th232 is above background )
+
+    if( energies.empty() )
+      return;
+
+    // The names put these ahead of the (often long) list of peaks, as fields are in alphabetical order.
+    const string note = "The background has these peaks at about the same rate, so they are not evidence of this source;"
+                        " judge it by its other peaks.";
+
+    result["backgroundLevelPeaks_keV"] = std::move( energies );
+    result["backgroundLevelPeaks_note"] = note;
+  }//void add_background_level_peaks(...)
+
+
+  /** The lines of a nuclide that are more intense than one of its lines, see `find_stronger_lines(...)` */
+  struct StrongerLines
+  {
+    vector<double> energies;    //keV, the hardest to hide by shielding first
+    double areal_density = std::numeric_limits<double>::infinity();  //g/cm2 needed; infinite if no realistic shielding would do
+    string hidden_by;           //The same, as text; empty if no realistic shielding would do
+  };//struct StrongerLines
+
+
+  /** Finds the photons more intense than the line at `energy`, and the least shielding, if any realistic one does, that makes every
+   one of them fainter than that line.
+
+   There is purposely no cut on how weak the line is: shielded sources are often seen by lines of tiny branching ratio (e.g.,
+   Xe133 by 303 and 384 keV), so what matters is if attenuation can explain not seeing the stronger lines.
+
+   @param photons Sorted by decreasing intensity
+   */
+  StrongerLines find_stronger_lines( const vector<SandiaDecay::EnergyRatePair> &photons, const double energy, const double line_rate,
+                                     const pair<double,double> &spectrum_range )
+  {
+    StrongerLines answer;
+    if( line_rate <= 0.0 )
+      return answer;
+
+    const double g_per_cm2 = PhysicalUnits::g / PhysicalUnits::cm2;
+    const auto mu = [g_per_cm2]( const double atomic_number, const double energy ) -> double {
+      return GammaInteractionCalc::transmition_coefficient_generic( atomic_number, g_per_cm2, energy );
+    };
+
+    // Lead, else iron.  Up to 100 g/cm2 (9 cm of lead), and as long as one in 1E5 of the photons of the line itself get
+    //  through: with thicker shielding there is about nothing to see of any but very strong sources.
+    const struct { const char *name; double atomic_number, density; } materials[] = { {"Pb", 82, 11.35}, {"Fe", 26, 7.874} };
+    for( const auto &material : materials )
+    {
+      const double line_mu = mu( material.atomic_number, energy );
+      const double max_areal_density = std::min( 100.0, 11.5/line_mu );
+
+      // The areal density from which each line is fainter than the matched one; infinite if it is attenuated less
+      vector<pair<double,double>> needed_and_energy;
+      for( const SandiaDecay::EnergyRatePair &p : photons )
+      {
+        if( p.numPerSecond <= 1.01*line_rate )
+          break;
+        if( (fabs(p.energy - energy) < 0.05) || (p.energy < spectrum_range.first) || (p.energy > spectrum_range.second) )
+          continue;
+        const double extra_mu = mu( material.atomic_number, p.energy ) - line_mu;
+        const double needed = (extra_mu > 0.0) ? (log( p.numPerSecond/line_rate ) / extra_mu)
+                                               : std::numeric_limits<double>::infinity();
+        needed_and_energy.emplace_back( needed, round_to_decimal_places( p.energy, 1 ) );
+      }//for( loop over photons )
+
+      if( needed_and_energy.empty() )
+        return answer;
+
+      // Stable, so that lines that can not be hidden stay ordered by intensity
+      std::stable_sort( begin(needed_and_energy), end(needed_and_energy),
+                        []( const pair<double,double> &l, const pair<double,double> &r ){ return l.first > r.first; } );
+
+      if( answer.energies.empty() )
+      {
+        for( const pair<double,double> &val : needed_and_energy )
+          answer.energies.push_back( val.second );
+      }
+
+      const double needed = needed_and_energy.front().first;
+      if( needed <= max_areal_density )
+      {
+        char buffer[64] = { '\0' };
+        const double needed_mm = std::max( 0.1, 10.0*needed/material.density );
+        snprintf( buffer, sizeof(buffer), ((needed_mm < 9.95) ? "%.2g mm or more of %s" : "%.0f mm or more of %s"), needed_mm, material.name );
+        answer.hidden_by = buffer;
+        answer.areal_density = needed;
+        return answer;
+      }
+    }//for( const auto &material : materials )
+
+    return answer;
+  }//find_stronger_lines(...)
+
+
+  /** Adds to a search result's `match` up to four of the nuclide's lines that are more intense than the matched line - these
+   should be in the spectrum too - and the shielding that would hide all of them.
+
+   An isomer comes with an amount of its ground state that is not set by the isomer: both are made together, and a ground state that
+   lives longer is what is left with time (e.g., Xe133m, with a 2.2 d half-life, and Xe133, with 5.2 d).  So if the matched line
+   comes by way of the ground state, and hiding only the stronger lines of the ground state takes less shielding, that is given.
+   This is not done for other progeny: a line that takes more U235 than grows in from Pu239 is evidence of U235, not of Pu239.
+
+   @param emitter The nuclide whose decay gives the line; may be nullptr
+   @param spectrum_range Energies (keV) of the spectrum; lines outside of it can not be looked for, so are left out.
+   */
+  void add_stronger_lines( json &match, const SandiaDecay::Nuclide * const nuc, const SandiaDecay::Nuclide * const emitter,
+                           const double age, const double energy, const double relative_br,
+                           const pair<double,double> &spectrum_range )
+  {
+    SandiaDecay::NuclideMixture mix;
+    mix.addNuclideByActivity( nuc, 0.001*SandiaDecay::curie );
+    const vector<SandiaDecay::EnergyRatePair> gammas = mix.gammas( age, SandiaDecay::NuclideMixture::OrderByAbundance, true );
+    const double line_rate = gammas.empty() ? 0.0 : (relative_br * gammas.front().numPerSecond);
+
+    StrongerLines stronger = find_stronger_lines( mix.photons( age, SandiaDecay::NuclideMixture::OrderByAbundance ), energy, line_rate,
+                                                  spectrum_range );
+    if( stronger.energies.empty() )
+      return;
+
+    const SandiaDecay::Nuclide *ground_state = nullptr;
+    for( const SandiaDecay::Nuclide * const candidate : nuc->descendants() )
+    {
+      if( !emitter || (candidate == nuc) || (candidate->atomicNumber != nuc->atomicNumber)
+         || (candidate->massNumber != nuc->massNumber) || (candidate->halfLife <= nuc->halfLife) )
+        continue;
+      const vector<const SandiaDecay::Nuclide *> progeny = candidate->descendants();
+      if( std::find( begin(progeny), end(progeny), emitter ) != end(progeny) )
+        ground_state = candidate;
+    }//for( loop over descendants )
+
+    if( ground_state )
+    {
+      SandiaDecay::NuclideMixture ground_mix;
+      ground_mix.addNuclideByActivity( ground_state, 0.001*SandiaDecay::curie );
+      const vector<SandiaDecay::EnergyRatePair> photons
+             = ground_mix.photons( PeakDef::defaultDecayTime( ground_state ), SandiaDecay::NuclideMixture::OrderByAbundance );
+      const auto line = std::find_if( begin(photons), end(photons), [energy]( const SandiaDecay::EnergyRatePair &p ){
+        return (fabs(p.energy - energy) < 0.05);
+      } );
+
+      const StrongerLines of_ground = (line == end(photons)) ? StrongerLines{}
+                                                             : find_stronger_lines( photons, energy, line->numPerSecond, spectrum_range );
+      if( of_ground.areal_density < 0.9*stronger.areal_density )
+      {
+        const string otherwise = stronger.hidden_by.empty() ? string("no shielding does") : stronger.hidden_by;
+        stronger.hidden_by = of_ground.hidden_by + ", if there is more " + ground_state->symbol + " than grows in from "
+                             + nuc->symbol + "; otherwise " + otherwise;
+      }
+    }//if( ground_state )
+
+    stronger.energies.resize( std::min( stronger.energies.size(), size_t(4) ) );
+    match["stronger_lines_keV"] = stronger.energies;
+    if( !stronger.hidden_by.empty() )
+      match["stronger_lines_hidden_by"] = stronger.hidden_by;
+  }//add_stronger_lines(...)
+
+
+  /** The search for a peak at a single energy can find a neighboring peak instead; says so in the tool-result, as the peak
+   would otherwise read as confirming a line at `energy`. */
+  void warn_if_other_peak( json &result, const AnalystChecks::FitPeakStatus &status, const AnalystChecks::FitPeakOptions &options )
+  {
+    if( !status.significant || status.explicitRoi || !status.fitPeak || !status.fitPeak->gausPeak() )
+      return;
+
+    const double mean = status.fitPeak->mean(), fwhm = status.fitPeak->fwhm();
+    if( fabs( mean - options.energy ) <= fwhm )
+      return;
+
+    char buffer[256] = { '\0' };
+    snprintf( buffer, sizeof(buffer), "The peak found is at %.2f keV, %.1f FWHM from the %.2f keV asked for, so is probably"
+              " another line; currie_mda_calc tests for a peak at an exact energy.",
+              mean, fabs( mean - options.energy ) / fwhm, options.energy );
+    result["warnings"].push_back( buffer );
+    if( options.doNotAddToAnalysisPeaks )
+      result["status"] = "not_at_requested_energy";
+  }//warn_if_other_peak(...)
 
 
   /** The `standInDrf` tool-result field for a spectrum with no valid DRF: the stand-in the qualitative
@@ -2940,42 +3554,170 @@ ToolRegistry::ToolRegistry( const LlmConfig &config )
   
 
 void ToolRegistry::registerTool(const SharedTool& tool) {
-  SharedTool &added = m_tools[tool.name];
-  added = tool;
+  SharedTool &registered = (m_tools[tool.name] = tool);
 
-  // For all the tools, the values from a list may be written a little differently than in the list
-  const auto to_listed = [schema = tool.parameters_schema]( json params ) -> json {
-    use_listed_values( params, schema );
-    return params;
-  };
+  // Whoever calls the tool (the assistant, or a MCP client), its arguments are first matched to its
+  //  schema, and its result says which of them were not used.
+  struct ArgumentFixer
+  {
+    std::string name;
+    json schema;
+
+    /** Throws if there is an argument the tool does not have, as what it is for (e.g., a shield) would otherwise quietly be left out.
+     The ones inside of other arguments are only put in `unknown`; and a tool without arguments has nothing to get wrong, and some
+     clients always give an argument. */
+    json fix( const json &params, vector<string> &unknown, vector<string> &renamed ) const
+    {
+      if( !params.is_object() )
+        return params;
+
+      const bool has_properties = (schema.is_object() && schema.contains("properties") && schema["properties"].is_object()
+                                   && !schema["properties"].empty());
+
+      json args = unwrapped_arguments( params, [this,has_properties]( const string &arg ) -> bool {
+        if( !has_properties )
+          return true;
+        const string wanted = canonical_name( arg );
+        for( const auto &prop : schema["properties"].items() )
+        {
+          if( canonical_name( prop.key() ) == wanted )
+            return true;
+        }
+        return !undocumented_argument( name, arg ).empty();
+      } );
+
+      conform_to_schema( args, schema, "", unknown, renamed );
+      use_listed_values( args, schema );
+
+      // Other arguments the tool uses, with the spelling it expects
+      unknown.erase( std::remove_if( begin(unknown), end(unknown), [this,&args]( const string &arg ) -> bool {
+        if( !args.contains( arg ) )
+          return checks_nested_arguments( name );
+
+        const string proper = undocumented_argument( name, arg );
+        if( proper.empty() || ((proper != arg) && args.contains( proper )) )
+          return false;
+
+        if( proper != arg )
+        {
+          json value = std::move( args[arg] );
+          args.erase( arg );
+          args[proper] = std::move( value );
+        }
+        return true;
+      } ), end(unknown) );
+
+      // LLMs give null for arguments they do not use; but for these two it is a value: it removes the attenuation from an isotopics
+      //  configuration
+      for( json::iterator iter = args.begin(); iter != args.end(); )
+      {
+        const bool is_used = (!iter.value().is_null() || (iter.key() == "self_attenuation") || (iter.key() == "external_attenuation"));
+        if( !is_used )
+          unknown.erase( std::remove( begin(unknown), end(unknown), iter.key() ), end(unknown) );
+        iter = is_used ? std::next(iter) : args.erase( iter );
+      }
+
+      if( has_properties && std::any_of( begin(unknown), end(unknown), [&args]( const string &arg ){ return args.contains( arg ); } ) )
+        throw runtime_error( "The call was not made, as it has arguments that '" + name + "' does not: "
+                             + describeUnknown( unknown ) );
+
+      return args;
+    }//fix(...)
+
+    std::string describeUnknown( const vector<string> &unknown ) const
+    {
+      string msg;
+      for( size_t i = 0; i < unknown.size(); ++i )
+        msg += (i ? ", '" : "'") + unknown[i] + "'";
+      msg += "; '" + name + "' takes only";
+      const bool has_properties = (schema.is_object() && schema.contains("properties") && schema["properties"].is_object());
+      if( !has_properties || schema["properties"].empty() )
+        return msg + " no arguments";
+
+      bool first = true;
+      for( const auto &prop : schema["properties"].items() )
+      {
+        msg += (first ? " '" : ", '") + prop.key() + "'";
+        first = false;
+      }
+      return msg;
+    }//describeUnknown(...)
+
+    void finishResult( json &result, const vector<string> &unknown, const vector<string> &renamed ) const
+    {
+      // A calculation the LLM wrote itself is given back exactly, and isotopics results are already
+      //  rounded, other than the mass fractions, which are given at full precision.
+      if( (name != "run_javascript") && !SpecUtils::contains( name, "isotopics" ) )
+        trim_number_digits( result );
+
+      if( !unknown.empty() && result.is_object() )
+        result["argumentsNotUsed"] = "Not used: " + describeUnknown( unknown );
+      if( !renamed.empty() && result.is_object() )
+        result["argumentsInterpreted"] = renamed;
+    }//finishResult(...)
+  };//struct ArgumentFixer
+
+  const shared_ptr<const ArgumentFixer> fixer
+                 = make_shared<const ArgumentFixer>( ArgumentFixer{ tool.name, tool.parameters_schema } );
 
   if( tool.executor )
   {
-    added.executor = [to_listed, executor = tool.executor]( const json &params, InterSpec *interspec,
-                                      shared_ptr<LlmInteraction> convo, LlmConversationHistory *history ) -> json {
-      return executor( to_listed( params ), interspec, convo, history );
+    registered.executor = [fixer, inner = tool.executor]( const json &params, InterSpec *interspec,
+                              shared_ptr<LlmInteraction> convo, LlmConversationHistory *history ) -> json {
+      vector<string> unknown, renamed;
+      const json args = fixer->fix( params, unknown, renamed );
+
+      json result;
+      try
+      {
+        result = inner( args, interspec, convo, history );
+      }catch( const std::exception &e )
+      {
+        if( unknown.empty() )
+          throw;
+        throw runtime_error( string(e.what()) + "  (Not used: " + fixer->describeUnknown( unknown ) + ")" );
+      }
+
+      fixer->finishResult( result, unknown, renamed );
+      return result;
     };
   }//if( tool.executor )
 
+  const auto wrap_callback = []( const shared_ptr<const ArgumentFixer> &fixer, const vector<string> &unknown,
+                                 const vector<string> &renamed,
+                                 const SharedTool::AsyncCallback &callback ) -> SharedTool::AsyncCallback {
+    return [fixer, unknown, renamed, callback]( std::variant<json, std::string> result ){
+      if( json * const val = std::get_if<json>( &result ) )
+        fixer->finishResult( *val, unknown, renamed );
+      else if( !unknown.empty() )
+        std::get<std::string>( result ) += "  (Not used: " + fixer->describeUnknown( unknown ) + ")";
+      callback( std::move( result ) );
+    };
+  };//wrap_callback
+
   if( tool.asyncExecutor )
   {
-    added.asyncExecutor = [to_listed, executor = tool.asyncExecutor]( const json &params, InterSpec *interspec,
-                                      shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
-                                      SharedTool::AsyncCallback callback, SharedTool::CancelFlag cancel ) {
-      executor( to_listed( params ), interspec, convo, history, std::move(callback), std::move(cancel) );
+    registered.asyncExecutor = [fixer, wrap_callback, inner = tool.asyncExecutor]( const json &params,
+                              InterSpec *interspec, shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
+                              SharedTool::AsyncCallback callback, SharedTool::CancelFlag cancel ){
+      vector<string> unknown, renamed;
+      const json args = fixer->fix( params, unknown, renamed );
+      inner( args, interspec, convo, history, wrap_callback( fixer, unknown, renamed, callback ), cancel );
     };
   }//if( tool.asyncExecutor )
 
   if( tool.asyncStreamingExecutor )
   {
-    added.asyncStreamingExecutor = [to_listed, executor = tool.asyncStreamingExecutor]( const json &params, InterSpec *interspec,
-                                      shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
-                                      SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progress,
-                                      SharedTool::CancelFlag cancel ) {
-      executor( to_listed( params ), interspec, convo, history, std::move(callback), std::move(progress), std::move(cancel) );
+    registered.asyncStreamingExecutor = [fixer, wrap_callback, inner = tool.asyncStreamingExecutor]( const json &params,
+                              InterSpec *interspec, shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
+                              SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progress,
+                              SharedTool::CancelFlag cancel ){
+      vector<string> unknown, renamed;
+      const json args = fixer->fix( params, unknown, renamed );
+      inner( args, interspec, convo, history, wrap_callback( fixer, unknown, renamed, callback ), progress, cancel );
     };
   }//if( tool.asyncStreamingExecutor )
-}//void ToolRegistry::registerTool( const SharedTool &tool )
+}//void ToolRegistry::registerTool(const SharedTool& tool)
 
 SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
 {
@@ -3014,7 +3756,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
         const SpecUtils::SpectrumType specType = options.specType;
 
         AnalystChecks::fit_user_peak_async( options, interspec,
-          [specType, interspec, callback]( std::variant<AnalystChecks::FitPeakStatus, std::string> result_or_error ) {
+          [specType, interspec, callback, options]( std::variant<AnalystChecks::FitPeakStatus, std::string> result_or_error ) {
             if( const std::string *err = std::get_if<std::string>( &result_or_error ) )
             {
               callback( *err );
@@ -3029,6 +3771,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
 
             json result_json;
             to_json( result_json, result, meas );
+            warn_if_other_peak( result_json, result, options );
 
             // Add SVG preview of the fitted peak
             if( meas && result.fitPeak )
@@ -3223,6 +3966,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
 
             json result_json;
             to_json( result_json, result, meas );
+            add_background_level_peaks( result_json, result.fitPeaks, specType, interspec );
 
             // Add D3 spectrum chart visual showing the fitted peaks on the data
             if( meas && !result.fitPeaks.empty() )
@@ -3758,8 +4502,6 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
       tool.parameters_schema = LlmPromptTemplate::renderSchemaDescriptions( tool.parameters_schema,
                                                                             agentCtx( AgentType::MainAgent ) );
 
-      check_argument_names( tool, config );
-
       registerTool(tool);
     }catch( const std::exception &e )
     {
@@ -4269,6 +5011,42 @@ std::string ToolRegistry::getDescriptionForAgent( const std::string &toolName, A
 }//getDescriptionForAgent(...)
 
 
+std::string ToolRegistry::similarToolNames( const std::string &toolName,
+                                            const shared_ptr<LlmInteraction> &conversation ) const
+{
+  const string wanted = canonical_name( toolName );
+  vector<pair<unsigned int,string>> candidates;
+
+  const auto add_candidate = [&candidates, &wanted]( const string &name ){
+    const unsigned int distance = SpecUtils::levenshtein_distance( wanted, canonical_name( name ) );
+    if( (2*distance) <= wanted.size() )
+      candidates.push_back( { distance, name } );
+  };
+
+  if( conversation )
+  {
+    for( const auto &name_tool : getToolsForAgent( conversation->agent_type ) )
+      add_candidate( name_tool.first );
+  }else
+  {
+    for( const auto &name_tool : m_tools )
+      add_candidate( name_tool.first );
+  }
+
+  if( candidates.empty() )
+    return "  Use only the tools you have been given.";
+
+  std::sort( begin(candidates), end(candidates) );
+  if( candidates.size() > 3 )
+    candidates.resize( 3 );
+
+  string msg = "  Did you mean ";
+  for( size_t i = 0; i < candidates.size(); ++i )
+    msg += (i ? ", or '" : "'") + candidates[i].second + "'";
+  return msg + "?";
+}//string similarToolNames(...)
+
+
 nlohmann::json ToolRegistry::executeTool(const std::string& toolName,
                                        const nlohmann::json& parameters,
                                        InterSpec* interspec,
@@ -4277,7 +5055,7 @@ nlohmann::json ToolRegistry::executeTool(const std::string& toolName,
 {
   const SharedTool* tool = getTool(toolName);
   if (!tool) {
-    throw std::runtime_error("Tool not found: " + toolName + ". Perhaps something got garbled somewhere and retrying would help." );
+    throw std::runtime_error( "Tool not found: " + toolName + "." + similarToolNames( toolName, conversation ) );
   }
 
   if( tool->isAsync() )
@@ -4392,6 +5170,61 @@ nlohmann::json ToolRegistry::executeGetPeaks( const nlohmann::json &params, Inte
   const bool has_lower = params.contains(lower_key) && !params[lower_key].is_null();
   const bool has_upper = params.contains(upper_key) && !params[upper_key].is_null();
 
+  const string max_key = find_case_insensitive_key( "maxResults", params );
+  const bool has_max = params.contains(max_key) && !params[max_key].is_null();
+  const size_t requested_max = has_max
+                  ? static_cast<size_t>( std::max( 1, get_count( params, max_key, 1 ) ) )
+                  : sm_default_max_unidentified_peaks;
+
+  // Drops all but the largest `requested_max` peaks from a result with ROIs, if a maximum was given.
+  const auto limit_peaks = [has_max, requested_max]( json result ) -> json {
+    if( !has_max || !result.contains("rois") || !result["rois"].is_array() )
+      return result;
+
+    // Data-defined peaks have no amplitude; the user made these, so they are kept, rather than called small.
+    const auto amplitude = []( const json &peak ) -> double {
+      return peak.value( "amplitude", std::numeric_limits<double>::max() );
+    };
+
+    vector<double> amplitudes;
+    for( const json &roi : result["rois"] )
+    {
+      for( const json &peak : roi["peaks"] )
+        amplitudes.push_back( amplitude( peak ) );
+    }
+
+    if( amplitudes.size() <= requested_max )
+      return result;
+
+    std::sort( begin(amplitudes), end(amplitudes), std::greater<double>() );
+    const double min_amplitude = amplitudes[requested_max - 1];
+
+    size_t num_kept = 0;
+    json rois = json::array();
+    for( json &roi : result["rois"] )
+    {
+      json peaks = json::array();
+      for( json &peak : roi["peaks"] )
+      {
+        if( (num_kept < requested_max) && (amplitude( peak ) >= min_amplitude) )
+        {
+          num_kept += 1;
+          peaks.push_back( std::move(peak) );
+        }
+      }
+
+      if( !peaks.empty() )
+      {
+        roi["peaks"] = std::move( peaks );
+        rois.push_back( std::move(roi) );
+      }
+    }//for( json &roi : result["rois"] )
+
+    result["rois"] = std::move( rois );
+    result["smallerPeaksNotShown"] = amplitudes.size() - num_kept;
+    return result;
+  };//limit_peaks lambda
+
   if( (filter == "all") || (filter == "elevated_above_background") )
   {
     json legacy = json::object();
@@ -4403,7 +5236,7 @@ nlohmann::json ToolRegistry::executeGetPeaks( const nlohmann::json &params, Inte
     if( has_upper )
       legacy["upperEnergy"] = params[upper_key];
 
-    return executePeakDetection( legacy, interspec );
+    return limit_peaks( executePeakDetection( legacy, interspec ) );
   }//if( "all" or "elevated_above_background" )
 
   if( filter == "analysis" )
@@ -4415,7 +5248,7 @@ nlohmann::json ToolRegistry::executeGetPeaks( const nlohmann::json &params, Inte
     if( has_upper )
       legacy["upperEnergy"] = params[upper_key];
 
-    return executeGetUserPeaks( legacy, interspec );
+    return limit_peaks( executeGetUserPeaks( legacy, interspec ) );
   }//if( "analysis" )
 
   if( filter == "unidentified" )
@@ -4425,19 +5258,11 @@ nlohmann::json ToolRegistry::executeGetPeaks( const nlohmann::json &params, Inte
 
     const bool has_bounds = (has_lower || has_upper);
 
-    // Resolve the requested max (default 5, matching executeGetUnidentifiedDetectedPeaks).
-    const string max_key = find_case_insensitive_key( "maxResults", params );
-    const bool has_max = params.contains(max_key) && !params[max_key].is_null();
-    const size_t requested_max = static_cast<size_t>( std::max( 1, get_count( params, max_key, 5 ) ) );
-
     json legacy = json::object();
     // With energy bounds we must fetch a broad, amplitude-sorted set and filter to the
     //  window *before* truncating - otherwise truncating to maxResults across the whole
     //  spectrum can drop in-window peaks.  Without bounds, let the inner executor truncate.
-    if( has_bounds )
-      legacy["max_results"] = std::numeric_limits<int>::max();
-    else if( has_max )
-      legacy["max_results"] = params[max_key];
+    legacy["max_results"] = has_bounds ? static_cast<size_t>( std::numeric_limits<int>::max() ) : requested_max;
 
     json result = executeGetUnidentifiedDetectedPeaks( legacy, interspec );
 
@@ -4448,6 +5273,7 @@ nlohmann::json ToolRegistry::executeGetPeaks( const nlohmann::json &params, Inte
       const double upper = has_upper ? get_number( params, upper_key ) : std::numeric_limits<double>::infinity();
 
       json filtered = json::array();
+      size_t num_not_shown = 0;
       for( const json &peak : result["peaks"] )  // already sorted by amplitude, largest first
       {
         if( !peak.is_object() || !peak.contains("energy") )
@@ -4455,12 +5281,15 @@ nlohmann::json ToolRegistry::executeGetPeaks( const nlohmann::json &params, Inte
         const double energy = peak["energy"].get<double>();
         if( (energy >= lower) && (energy <= upper) )
         {
-          filtered.push_back( peak );
-          if( filtered.size() >= requested_max )
-            break;
+          if( filtered.size() < requested_max )
+            filtered.push_back( peak );
+          else
+            num_not_shown += 1;
         }
       }
       result["peaks"] = std::move(filtered);
+      if( num_not_shown )
+        result["smallerPeaksNotShown"] = num_not_shown;
     }//if( energy bounds requested )
 
     return result;
@@ -4492,7 +5321,8 @@ nlohmann::json ToolRegistry::executePeakFit(const nlohmann::json& params, InterS
   // Convert the result to JSON and return
   json result_json;
   to_json( result_json, result, meas );
-  
+  warn_if_other_peak( result_json, result, options );
+
   return result_json;
 }//nlohmann::json ToolRegistry::executePeakFit(const nlohmann::json& params, InterSpec* interspec)
 
@@ -4545,11 +5375,14 @@ nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann
   if( !interspec )
     throw std::runtime_error("No InterSpec session available.");
 
-  // Parse max_results parameter (default: 5)
-  const int max_val = get_count( params, "max_results", 5 );
-  if( max_val < 1 )
-    throw std::runtime_error("max_results must be at least 1");
-  const size_t max_results = static_cast<size_t>( max_val );
+  size_t max_results = sm_default_max_unidentified_peaks;
+  if( LlmTools::is_given( params, "max_results" ) )
+  {
+    const int max_val = get_count( params, "max_results", static_cast<int>(sm_default_max_unidentified_peaks) );
+    if( max_val < 1 )
+      throw std::runtime_error("max_results must be at least 1");
+    max_results = static_cast<size_t>( max_val );
+  }
 
   // Parse verbose parameter (default: false)
   const bool verbose = get_boolean( params, "verbose", false );
@@ -4583,7 +5416,8 @@ nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann
   );
 
   // Apply max_results limit
-  if( unidentified_peaks.size() > max_results )
+  const size_t num_not_shown = (unidentified_peaks.size() > max_results) ? (unidentified_peaks.size() - max_results) : 0;
+  if( num_not_shown )
     unidentified_peaks.resize( max_results );
 
   result.peaks = unidentified_peaks;
@@ -4747,6 +5581,9 @@ nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann
       }//if( bg_peaks && !bg_peaks->empty() )
     }//if( background_meas )
   }//if( background && options.nonBackgroundPeaksOnly )
+
+  if( num_not_shown )
+    result_json["smallerPeaksNotShown"] = num_not_shown;
 
   return result_json;
 }//nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann::json &params, InterSpec *interspec )
@@ -7369,6 +8206,7 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
   // Determine time span
   double timeSpan = 0.0;
   string timeZoneNote;
+  json datesUsed;
 
   const string durKey = find_case_insensitive_key( "time_duration", params );
   const string startKey = find_case_insensitive_key( "start_date", params );
@@ -7386,13 +8224,21 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
     const string durStr = params[durKey].get<string>();
     timeSpan = PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( durStr ), nuc->halfLife );
   }
-  else if( hasStartDate && hasEndDate )
+  else if( hasStartDate || hasEndDate )
   {
-    const string startStr = params[startKey].get<string>();
-    const string endStr = params[endKey].get<string>();
+    // An omitted date is today
+    const string startStr = hasStartDate ? params[startKey].get<string>() : string("today");
+    const string endStr = hasEndDate ? params[endKey].get<string>() : string("today");
 
-    const SpecUtils::time_point_t startTime = AppUtils::time_from_user_text( startStr );
-    const SpecUtils::time_point_t endTime = AppUtils::time_from_user_text( endStr );
+    const auto parse_date = []( const string &str ) -> SpecUtils::time_point_t {
+      string text = SpecUtils::trim_copy( str );
+      if( SpecUtils::iequals_ascii( text, "today" ) || SpecUtils::iequals_ascii( text, "now" ) )
+        text = Wt::WLocalDateTime::currentServerDateTime().toString( "yyyy-MM-dd" ).toUTF8();
+      return AppUtils::time_from_user_text( text );
+    };
+
+    const SpecUtils::time_point_t startTime = parse_date( startStr );
+    const SpecUtils::time_point_t endTime = parse_date( endStr );
 
     const string expected = "'; it must be like 2024-01-15, or 2024-01-15T10:30:00, with a time from 00:00:00 to 23:59:59.";
     if( SpecUtils::is_special( startTime ) )
@@ -7410,10 +8256,12 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
       duration -= time_zone_offset( endZone ) - time_zone_offset( startZone );
 
     timeSpan = chrono::duration<double>( duration ).count() * PhysicalUnits::second;
+    datesUsed = json{ {"start_date", SpecUtils::to_extended_iso_string( startTime ).substr( 0, 10 )},
+                      {"end_date", SpecUtils::to_extended_iso_string( endTime ).substr( 0, 10 )} };
   }
   else
   {
-    throw runtime_error( "Either 'time_duration', or both 'start_date' and 'end_date' must be provided." );
+    throw runtime_error( "Either 'time_duration', or 'start_date' and/or 'end_date', must be provided." );
   }
 
   if( timeSpan == 0.0 )
@@ -7465,6 +8313,8 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
   result["time_span"] = PhysicalUnits::printToBestTimeUnits( absTimeSpan, 4 );
   if( !timeZoneNote.empty() )
     result["note"] = timeZoneNote;
+  if( !datesUsed.is_null() )
+    result.update( datesUsed );
 
   if( initialAge > DBL_EPSILON )
     result["initial_age"] = PhysicalUnits::printToBestTimeUnits( initialAge, 4 );
@@ -7493,12 +8343,27 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
 
   // Show the activities after the decay period
   {
-    const vector<SandiaDecay::NuclideActivityPair> finalActivities = mixture.activity( absTimeSpan );
+    vector<SandiaDecay::NuclideActivityPair> finalActivities = mixture.activity( absTimeSpan );
+    std::stable_sort( begin(finalActivities), end(finalActivities),
+      []( const SandiaDecay::NuclideActivityPair &lhs, const SandiaDecay::NuclideActivityPair &rhs ){
+        return lhs.activity > rhs.activity;
+    } );
+
+    // Deep in a long decay chain, activities can be some 1E-20 of the parent's; count those, rather than list them
+    const double min_activity = finalActivities.empty() ? 0.0 : (1.0E-12 * finalActivities.front().activity);
+    size_t num_negligible = 0;
+
     nlohmann::json finalArray = nlohmann::json::array();
     for( const SandiaDecay::NuclideActivityPair &nap : finalActivities )
     {
       if( !nap.nuclide || (nap.activity < 1.0E-15) )
         continue;
+
+      if( (nap.activity < min_activity) && (nap.nuclide != nuc) && !IsInf( nap.nuclide->halfLife ) )
+      {
+        num_negligible += (isBackDecay || includeProgeny);
+        continue;
+      }
 
       // For forward decay, skip progeny unless includeProgeny is set
       if( !isBackDecay && !includeProgeny && (nap.nuclide != nuc) )
@@ -7518,6 +8383,8 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
       finalArray.push_back( std::move( entry ) );
     }
     result["final_activities"] = std::move( finalArray );
+    if( num_negligible )
+      result["progeny_below_1E-12_not_listed"] = num_negligible;
   }
 
   return result;
@@ -7627,6 +8494,7 @@ nlohmann::json ToolRegistry::executeFitPeaksForNuclide(const nlohmann::json& par
   // Convert the result to JSON and return
   json result_json;
   to_json( result_json, result, meas );
+  add_background_level_peaks( result_json, result.fitPeaks, options.specType, interspec );
   
   return result_json;
 }//nlohmann::json executeFitPeaksForNuclide(const nlohmann::json& params, InterSpec* interspec)
@@ -7636,6 +8504,52 @@ nlohmann::json ToolRegistry::executeGetCountsInEnergyRange( const nlohmann::json
 {
   if( !interspec )
     throw std::runtime_error( "No InterSpec session available." );
+
+  const string ranges_key = find_case_insensitive_key( "ranges", params );
+  if( params.contains(ranges_key) && params[ranges_key].is_array() && !params[ranges_key].empty() )
+  {
+    // Gross counts of each range, as a table
+    json columns = json::array( { "lowerEnergy", "upperEnergy", "foregroundCounts", "foregroundCps" } );
+    json rows = json::array();
+    for( const json &range : params[ranges_key] )
+    {
+      if( !range.is_array() || (range.size() != 2) )
+        throw runtime_error( "Each of 'ranges' must be a [lower, upper] pair of energies in keV, e.g."
+                             " [[640, 680], [1440, 1480]]." );
+      const double lower = std::min( get_double( range[0] ), get_double( range[1] ) );
+      const double upper = std::max( get_double( range[0] ), get_double( range[1] ) );
+
+      const AnalystChecks::SpectrumCountsInEnergyRange counts
+                              = AnalystChecks::get_counts_in_energy_range( lower, upper, 1, interspec );
+      json row = json::array( { rount_to_hundredth( counts.lower_energy ), rount_to_hundredth( counts.upper_energy ),
+                                format_count_value( counts.foreground_counts ),
+                                LlmTools::compact_rate( counts.foreground_cps ) } );
+
+      const auto add_other = [&row, &columns, &rows]( const auto &info, const string &name ){
+        if( !info )
+          return;
+        if( rows.empty() )
+        {
+          columns.push_back( name + "Counts" );
+          columns.push_back( name + "Cps" );
+          columns.push_back( "sigmaAbove" + string( 1, static_cast<char>( std::toupper( name.front() ) ) ) + name.substr( 1 ) );
+        }
+        row.push_back( format_count_value( info->counts ) );
+        row.push_back( LlmTools::compact_rate( info->cps ) );
+        row.push_back( rount_to_hundredth( info->num_sigma_rel_foreground ) );
+      };//add_other lambda
+
+      add_other( counts.background_info, "background" );
+      add_other( counts.secondary_info, "secondary" );
+      rows.push_back( std::move(row) );
+    }//for( const json &range : params[ranges_key] )
+
+    return json{ {"columns", std::move(columns)}, {"rows", std::move(rows)} };
+  }//if( several ranges )
+
+  if( !params.contains( find_case_insensitive_key( "lowerEnergy", params ) )
+     || !params.contains( find_case_insensitive_key( "upperEnergy", params ) ) )
+    throw runtime_error( "Give either 'lowerEnergy' and 'upperEnergy', or 'ranges'." );
 
   const double lowerEnergy = get_number( params, "lowerEnergy" );
   const double upperEnergy = get_number( params, "upperEnergy" );
@@ -7895,13 +8809,23 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
   float fwhm = -1.0;
   shared_ptr<SpecMeas> meas = interspec->measurment(SpecUtils::SpectrumType::Foreground);
   
-  // If nuclide or distance is provided, require a valid detector
+  // An activity needs the nuclide, the distance (except for a fixed geometry), and the detector's own
+  //  efficiency.  Without them the limits are still good in counts, so give those, and say what is missing.
+  string no_activity_reason;
+  bool give_activity = false;
   if( has_nuclide || has_distance )
   {
-    if( !meas || !meas->detector() || !meas->detector()->isValid() )
-      throw runtime_error( "A valid detector efficiency function is required when nuclide or distance is specified (a"
-                           " stand-in DRF is not used for an MDA)." );
-  }
+    const shared_ptr<const DetectorPeakResponse> det = meas ? meas->detector() : nullptr;
+    if( !has_nuclide )
+      no_activity_reason = "no 'nuclide' was given.";
+    else if( !det || !det->isValid() )
+      no_activity_reason = "no detector efficiency function is loaded (a stand-in one is not used for an MDA); load"
+                           " one with 'load_detector_efficiency_function', then call this again.";
+    else if( !has_distance && !det->isFixedGeometry() )
+      no_activity_reason = "no 'distance' was given.";
+
+    give_activity = no_activity_reason.empty();
+  }//if( has_nuclide || has_distance )
   
   // The FWHM of this spectrum's peaks (a DRF's resolution is used only if it agrees with them)
   string fwhm_source;
@@ -7982,9 +8906,10 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
   }
 
   // Parse shielding if provided
-  for( const json &shielding_json : LlmTools::get_object_array( params, find_case_insensitive_key( "shielding", params ) ) )
+  for( const json &layer : LlmTools::get_object_array( params, find_case_insensitive_key( "shielding", params ) ) )
   {
     has_shielding = true;
+    const json shielding_json = canonical_shielding( layer );
 
     const bool has_ad = shielding_json.contains("AD");
     const bool has_an = shielding_json.contains("AN");
@@ -8029,7 +8954,7 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
     {
       throw runtime_error( "Shielding must have either (AD and AN) or (Material and Thickness), not a mix." );
     }
-  }
+  }//for( const json &layer : shielding_layers )
 
   // Set up CurrieMdaInput
   DetectionLimitCalc::CurrieMdaInput input;
@@ -8057,23 +8982,18 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
   // The detector, when the result is to be given in activity.
   shared_ptr<const DetectorPeakResponse> drf;
   DrfModifyCalc::UncertSummary drf_uncert;
-  if( has_nuclide && has_distance )
+  if( give_activity )
   {
-    drf = meas ? meas->detector() : nullptr;
-    if( drf && !drf->isValid() )
-      drf.reset();
+    drf = meas->detector();
+    assert( drf && drf->isValid() && (has_distance || drf->isFixedGeometry()) );
 
-    if( !drf )
-      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded (a stand-in DRF"
-                           " is not used for an MDA)." );
-
-    if( drf->isFixedGeometry() )
-      throw runtime_error( "Distance cannot be specified when detector efficiency function is for fixed geometry." );
+    if( has_distance && drf->isFixedGeometry() )
+      throw runtime_error( "The detector efficiency function is for a fixed geometry, so leave out 'distance'." );
 
     // What the DRF states (plus any geometry-model part; never an assumed one) - it scales the
     //  expected counts like any other systematic, so it joins `additionalUncertainty` in quadrature.
     drf_uncert = DrfModifyCalc::uncertSummary( *drf, static_cast<float>(energy), distance );
-  }//if( has_nuclide && has_distance )
+  }//if( give_activity )
 
   const double drf_used_uncert = std::min( 0.99, drf_uncert.usedFrac( false ) );  //Currie needs < 1
 
@@ -8102,7 +9022,7 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
   if( !assert_background_spectrum )
     add_currie_continuum_checks( result_json, result, fwhm, interspec );
 
-  // If nuclide and distance are provided, calculate and add activity information
+  // If there is all that is needed for it, calculate and add activity information
   if( drf )
   {
     // So it is plain whether, and what, efficiency uncertainty went into the limits.
@@ -8128,6 +9048,15 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
     
     if( gammas_per_bq > 0.0 )
     {
+      // Activities are given with their units, in both systems, so neither needs assuming or converting
+      //  (a fixed geometry can be for the activity per area, or per mass)
+      const string per = DetectorPeakResponse::det_eff_geom_type_postfix( drf->geometryType() );
+      const auto print_activity = [&per]( const double bq ) -> string {
+        const double activity = bq * PhysicalUnits::becquerel;
+        return PhysicalUnits::printToBestActivityUnits( activity, 4, false ) + per
+               + " (" + PhysicalUnits::printToBestActivityUnits( activity, 4, true ) + per + ")";
+      };
+
       // Add activity-related fields
       result_json["gammasPerBq"] = round_to_sig_figs( gammas_per_bq, 6 );
       result_json["branchRatio"] = round_to_sig_figs( branch_ratio, 6 );
@@ -8161,31 +9090,34 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
         //  primary result, kept so the decision and the number it was made from stay together;
         //  `bestEstimateActivity` is what ISO says to quote and is what the GUI shows.
         const double nominal_act = result.source_counts / gammas_per_bq;
-        result_json["observedActivity"] = round_to_sig_figs( nominal_act, 6 );
+        result_json["observedActivity"] = print_activity( nominal_act );
 
         const double lower_act = result.lower_limit / gammas_per_bq;
         const double upper_act = result.upper_limit / gammas_per_bq;
-        result_json["activityRange"] = json{{"lower", round_to_sig_figs(lower_act, 6)}, {"upper", round_to_sig_figs(upper_act, 6)}};
+        result_json["activityRange"] = json{ {"lower", print_activity( lower_act )}, {"upper", print_activity( upper_act )} };
       }
       else if( result.upper_limit >= 0.0 )
       {
         // No signal detected - provide upper bound
         const double simple_mda = result.upper_limit / gammas_per_bq;
-        result_json["activityUpperBound"] = round_to_sig_figs( simple_mda, 6 );
+        result_json["activityUpperBound"] = print_activity( simple_mda );
       }
 
       // Given whether or not a detection was declared, per ISO 11929-1:2019 clause 10 NOTE 2.
-      result_json["bestEstimateActivity"] = round_to_sig_figs( result.best_estimate / gammas_per_bq, 6 );
-      result_json["bestEstimateActivityUncert"] = round_to_sig_figs( result.best_estimate_uncert / gammas_per_bq, 6 );
+      result_json["bestEstimateActivity"] = print_activity( result.best_estimate / gammas_per_bq );
+      result_json["bestEstimateActivityUncert"] = print_activity( result.best_estimate_uncert / gammas_per_bq );
 
       // Always provide decision threshold and detection limit in activity
       const double decision_threshold_act = result.decision_threshold / gammas_per_bq;
-      result_json["decisionThresholdActivity"] = round_to_sig_figs( decision_threshold_act, 6 );
+      result_json["decisionThresholdActivity"] = print_activity( decision_threshold_act );
 
       const double detection_limit_act = result.detection_limit / gammas_per_bq;
-      result_json["detectionLimitActivity"] = round_to_sig_figs( detection_limit_act, 6 );
+      result_json["detectionLimitActivity"] = print_activity( detection_limit_act );
     }
   }
+
+  if( !no_activity_reason.empty() )
+    result_json["noActivityGiven"] = "The limits are in counts only, as " + no_activity_reason;
 
   return result_json;
 }//nlohmann::json executeCurrieMdaCalc(const nlohmann::json& params, InterSpec* interspec)
@@ -8283,8 +9215,17 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     shield_material_name = mat->name;
     atomic_number = shield.effective_atomic_number();
 
+    // An areal density is sometimes given as the thickness, e.g. "20 g/cm2"
+    const string thickness_text = (params.contains( thickness_key ) && params[thickness_key].is_string())
+                                  ? SpecUtils::to_lower_ascii_copy( params[thickness_key].get<string>() ) : string();
+    const size_t areal_unit_pos = thickness_text.find( "g/cm" );
+
     // Check if arealDensity is specified (alternative to thickness)
-    if( params.contains( areal_density_key ) && !params[areal_density_key].is_null() )
+    if( areal_unit_pos != string::npos )
+    {
+      areal_density = static_cast<float>( get_double( json( SpecUtils::trim_copy( thickness_text.substr( 0, areal_unit_pos ) ) ) ) );
+      areal_density *= static_cast<float>( gram / cm2 );
+    }else if( params.contains( areal_density_key ) && !params[areal_density_key].is_null() )
     {
       areal_density = static_cast<float>( get_number( params, areal_density_key ) );
       areal_density *= static_cast<float>( gram / cm2 );
@@ -8463,7 +9404,8 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
   
   const string max_results_key = find_case_insensitive_key( "maxResults", params );
   
-  const int max_results = get_count( params, max_results_key, 125 );
+  const bool has_max_results = LlmTools::is_given( params, max_results_key );
+  const int max_results = get_count( params, max_results_key, 50 );
   if( max_results < 1 )
     throw runtime_error( "'maxResults' must be 1 or larger." );
 
@@ -8752,11 +9694,46 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
       } ), end(result) );
   }//if( energy range filter )
 
-  if( static_cast<int>(result.size()) > max_results )
+  size_t num_not_shown = 0;
+  if( !has_max_results && (result.size() > 50) )  // all of a shorter list are given
+  {
+    // The most intense lines are not always the ones seen: of Pu239 behind thick lead that is the ones near 650 keV, about 1E-3 of its
+    //  414 keV line.  So give the lines that are among the most intense ones for some shielding: none, or up to 100 g/cm2 (9 cm of lead)
+    //  of lead or iron, behind which there is about nothing to see of any but very strong sources.  Other materials are in between.
+    const double g_per_cm2 = PhysicalUnits::g / PhysicalUnits::cm2;
+    const struct { double atomic_number, areal_density; size_t num_lines; } shieldings[]
+      = { {26, 0, 40}, {82, 2, 20}, {82, 10, 20}, {82, 30, 20}, {82, 100, 20}, {26, 10, 20}, {26, 30, 20}, {26, 100, 20} };
+
+    set<size_t> to_show;
+    for( const auto &shielding : shieldings )
+    {
+      vector<pair<double,size_t>> log_rate_and_index;
+      for( size_t i = 0; i < result.size(); ++i )
+      {
+        if( result[i].intensity <= 0.0 )
+          continue;
+        const double mu = GammaInteractionCalc::transmition_coefficient_generic( shielding.atomic_number, g_per_cm2, result[i].energy );
+        log_rate_and_index.emplace_back( log( result[i].intensity ) - mu*shielding.areal_density, i );
+      }
+
+      const size_t num_lines = std::min( shielding.num_lines, log_rate_and_index.size() );
+      std::partial_sort( begin(log_rate_and_index), begin(log_rate_and_index) + num_lines, end(log_rate_and_index),
+                         std::greater<pair<double,size_t>>() );
+      for( size_t i = 0; i < num_lines; ++i )
+        to_show.insert( log_rate_and_index[i].second );
+    }//for( const auto &shielding : shieldings )
+
+    vector<PhotonEntry> shown;
+    for( const size_t index : to_show )
+      shown.push_back( result[index] );
+    num_not_shown = result.size() - shown.size();
+    result.swap( shown );
+  }else if( static_cast<int>(result.size()) > max_results )
   {
     std::sort( begin(result), end(result), []( const PhotonEntry &lhs, const PhotonEntry &rhs ){
       return lhs.intensity > rhs.intensity;
     } );
+    num_not_shown = result.size() - static_cast<size_t>(max_results);
     result.resize( static_cast<size_t>(max_results) );
   }
 
@@ -8798,6 +9775,9 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
     columns.push_back( "parent" );
 
   nlohmann::json answer = nlohmann::json::object();
+  if( num_not_shown )
+    answer["weakerLinesNotShown"] = num_not_shown;
+
   if( nuc )
   {
     answer["source"] = nuc->symbol;
@@ -8936,7 +9916,7 @@ nlohmann::json ToolRegistry::executeGetAttenuationOfShielding( nlohmann::json pa
   if( !params.contains(shielding_key) || !params[shielding_key].is_object() )
     throw runtime_error( "Shielding parameter must be specified as an object." );
 
-  const json& shielding = params[shielding_key];
+  const json shielding = canonical_shielding( params[shielding_key] );
 
   // Determine which shielding format is being used
   const bool has_ad = shielding.contains("AD");
@@ -9293,8 +10273,10 @@ nlohmann::json ToolRegistry::executePhotopeakDetectionCalc(nlohmann::json params
   vector<ShieldingInfo> parsed_shieldings;
   double total_shielding_thickness = 0.0;
 
-  for( const json &shield_json : shieldings )
+  for( const json &shield_layer : shieldings )
   {
+    const json shield_json = canonical_shielding( shield_layer );
+
     ShieldingInfo info;
     info.is_generic = false;
     info.atomic_number = 0.0;
@@ -9448,6 +10430,11 @@ nlohmann::json ToolRegistry::executePhotopeakDetectionCalc(nlohmann::json params
   response["energies"] = energies;
   response["results"] = results;
 
+  // Else an efficiency of 1.0 at every energy reads as if the detector's efficiency was flat
+  if( !detector || !detector->isValid() )
+    response["note"] = "No detector efficiency function is loaded, so 'finalEfficiency' is only the transmission of the"
+                       " shielding; how the detector's efficiency falls with energy is not included.";
+
   return response;
 }//nlohmann::json executePhotopeakDetectionCalc(const nlohmann::json& params, InterSpec* interspec)
   
@@ -9593,9 +10580,17 @@ nlohmann::json ToolRegistry::executeAvailableDetectors(const nlohmann::json& par
     }
   }
 
-  // Build the final response object with the array and top-level fields
+  // Build the final response object with the array and top-level fields.  There can be a hundred
+  //  detectors, so they are just names, grouped by where they are from; the descriptions of the library's
+  //  mostly repeat the name, but those of the user's own can be what tells them apart.
   json response;
-  response["detectors"] = result;
+  response["detectors"] = json::object();
+  for( const json &detector : result )
+  {
+    response["detectors"][detector["source"].get<string>()].push_back( detector["name"] );
+    if( (detector["source"] != "DefaultAvailable") && detector.contains( "description" ) )
+      response["detectorDescriptions"][detector["name"].get<string>()] = detector["description"];
+  }
 
   // Currently loaded detector
   if( currentDet && currentDet->isValid() && !currentDet->name().empty() )
@@ -10248,28 +11243,49 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
       // Suggest library names containing the identifier, so a near-miss name can be corrected.
       try
       {
-        // Without any " (...)" suffix, so e.g. "Foo (40%)" suggests "Foo (160%)".
+        // Without any " (...)" suffix, so e.g. "Foo (40%)" suggests "Foo (160%)" - but only as that is another detector,
+        //  it is not loaded in place of it.
         const string wanted = drf_library_base_name( identifier, true );
-        string similar;
+        const bool is_other_detector = (wanted != drf_library_base_name( identifier, false ));
+        string similar, only_similar;
         size_t num_similar = 0;
         for( const pair<string,DrfLibrary::Entry> &named : library_detectors_by_name( interspec ) )
         {
           string name = named.first;
           SpecUtils::to_lower_ascii( name );
-          if( !wanted.empty() && (name.find( wanted ) != string::npos) && (num_similar < 10) )
+          const size_t pos = wanted.empty() ? string::npos : name.find( wanted );
+          if( (pos != string::npos) && (num_similar < 10) )
           {
             similar += (num_similar ? ", '" : "'") + named.first + "'";
             num_similar += 1;
+
+            // Whole words only, so "HPGe 4" is not taken to be "HPGe 40%"
+            const size_t end_pos = pos + wanted.size();
+            const bool whole_words = ((pos == 0) || !std::isalnum( static_cast<unsigned char>(name[pos-1]) ))
+                         && ((end_pos >= name.size()) || !std::isalnum( static_cast<unsigned char>(name[end_pos]) ));
+            only_similar = (whole_words && (num_similar == 1)) ? named.first : string();
           }
         }
+
+        // If the name can only mean one detector (e.g., "Detective-X" for "ORTEC Detective-X_LANL_100cm (59%)"),
+        //  use it, and say so.
+        if( !only_similar.empty() && detectorName.empty() && !is_other_detector )
+        {
+          drf = ToolRegistry::findDetectorByIdentifier( only_similar, detectorName, sourceHint, interspec, loadedFrom );
+          if( drf && drf->isValid() )
+            notes.push_back( "There is no detector named '" + identifier + "'; loaded '" + only_similar
+                             + "', the only one with that in its name." );
+        }
+
         if( num_similar )
           errorMsg += ". Similar names in available_detector_efficiency_functions: " + similar;
       }catch( std::exception & )
       {
       }
 
-      throw std::runtime_error( errorMsg );
-    }
+      if( !drf || !drf->isValid() )
+        throw std::runtime_error( errorMsg );
+    }//if( !drf || !drf->isValid() )
   }
   else
   {
@@ -10628,10 +11644,16 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
   {
   }
 
-  for( const auto& energy_obj : energies_array )
+  // A window for all of the energies
+  const string common_window_key = find_case_insensitive_key( "window", params );
+  const bool has_common_window = (params.contains(common_window_key) && !params[common_window_key].is_null());
+
+  for( const json &energy_val : energies_array )
   {
+    // Either a plain energy, or an object with an 'energy' and optionally its own 'window'
+    const json energy_obj = energy_val.is_object() ? energy_val : json{ {"energy", energy_val} };
     if( !energy_obj.contains("energy") )
-      throw std::runtime_error( "Each energy object must contain an 'energy' field." );
+      throw std::runtime_error( "Each of 'energies' must be an energy, in keV." );
 
     const double energy = get_number( energy_obj, "energy" );
     if( energy <= 0.0 )
@@ -10643,6 +11665,9 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
     if( energy_obj.contains("window") && !energy_obj["window"].is_null() )
     {
       window = get_number( energy_obj, "window" );
+    }else if( has_common_window )
+    {
+      window = get_number( params, common_window_key );
     }else
     {
       // Calculate default window as (3.0/2.35482) * FWHM
@@ -10715,17 +11740,35 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
     throw std::runtime_error( std::string("Failed to initialize search categories: ") + e.what() );
   }
 
-  // Find the matching category, by the name in the language of the session, or the English one the LLM is told
-  interspec->useMessageResourceBundle( "IsotopeSearchByEnergy" );
-  const IsotopeSearchByEnergy::NucSearchCategory *selected_category = nullptr;
-  for( const auto& cat : categories )
-  {
-    std::string cat_name = cat.m_name.toUTF8();
-    std::string cat_key = cat.m_name.key();
-    const Wt::LocalizedString english_name = wApp->messageResourceBundle().resolveKey( Wt::WLocale(), cat_key );
+  // Find the matching category: by its (possibly translated) name, its key, the English name the tool
+  //  documents, or the label `source_categories(...)` gives in results (e.g. "Medical", "Common").
+  static const std::map<std::string,std::string> documented_names = {
+    { "nuclides + x-rays",          "nuc-xray" },
+    { "nuclides, x-rays, reactions", "nuc-xray-rctn" },
+    { "fluorescence x-rays",        "xray" },
+    { "nuclear reactions",          "reactions" },
+    { "medical nuclides",           "medical" },
+    { "industrial nuclides",        "industrial" },
+    { "field encountered sources",  "common" },
+    { "field encountered nuclides", "common-nuc" },
+    { "fission products",           "fission" },
+    { "beta endpoint",              "betas" },
+    { "un-aged nuclides",           "no-progeny" }
+  };
+  std::string documented_key = SpecUtils::to_lower_ascii_copy( SpecUtils::trim_copy( category_str ) );
+  const std::map<std::string,std::string>::const_iterator documented_pos = documented_names.find( documented_key );
+  if( documented_pos != std::end(documented_names) )
+    documented_key = documented_pos->second;
+  documented_key = "isbe-category-" + documented_key;
 
-    if( (cat_name == category_str) || (cat_key == category_str)
-       || (english_name.success && (english_name.value == category_str)) )
+  interspec->useMessageResourceBundle( "IsotopeSearchByEnergy" );  //for the translated names
+  const IsotopeSearchByEnergy::NucSearchCategory *selected_category = nullptr;
+  for( const IsotopeSearchByEnergy::NucSearchCategory &cat : categories )
+  {
+    const std::string cat_name = cat.m_name.toUTF8();
+    const std::string cat_key = cat.m_name.key();
+
+    if( (cat_name == category_str) || (cat_key == category_str) || (cat_key == documented_key) )
     {
       selected_category = &cat;
       break;
@@ -10830,6 +11873,11 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
 
   const size_t num_results = std::min( static_cast<size_t>(max_results), workingspace->matches.size() );
 
+  const shared_ptr<const SpecUtils::Measurement> searched = workingspace->displayed_measurement;
+  const bool has_range = (searched && (searched->gamma_energy_max() > searched->gamma_energy_min()));
+  const pair<double,double> spectrum_range( has_range ? searched->gamma_energy_min() : 0.0f,
+                                            has_range ? searched->gamma_energy_max() : std::numeric_limits<float>::max() );
+
   for( size_t i = 0; i < num_results; ++i )
   {
     const std::vector<IsotopeSearchByEnergyModel::IsotopeMatch>& match_set = workingspace->matches[i];
@@ -10846,7 +11894,6 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
     if( first_match.m_nuclide )
     {
       source_obj["source"] = first_match.m_nuclide->symbol;
-      source_obj["source_type"] = "nuclide";
       source_obj["half_life"] = first_match.m_displayData[IsotopeSearchByEnergyModel::ParentHalfLife].toUTF8();
       source_obj["assumed_age"] = first_match.m_displayData[IsotopeSearchByEnergyModel::AssumedAge].toUTF8();
       catagories = source_categories( first_match.m_nuclide, interspec );
@@ -10854,13 +11901,11 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
     else if( first_match.m_element )
     {
       source_obj["source"] = first_match.m_element->symbol + " x-ray";
-      source_obj["source_type"] = "x-ray";
       catagories = source_categories( first_match.m_element, interspec );
     }
     else if( first_match.m_reaction )
     {
       source_obj["source"] = first_match.m_reaction->name();
-      source_obj["source_type"] = "reaction";
       catagories = source_categories( first_match.m_reaction, interspec );
     }
     else
@@ -10868,11 +11913,12 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
       continue; // Unknown source type
     }
     
-    source_obj["sum_energy_difference"] = rount_to_hundredth( first_match.m_distance );
+    if( sort_by != "ProfileScore" )
+      source_obj["sum_energy_difference"] = rount_to_hundredth( first_match.m_distance );
     source_obj["profile_score"] = rount_to_hundredth( first_match.m_profileDistance );
     
     if( catagories.is_array() && !catagories.empty() )
-      source_obj["sourceCatagories"] = catagories;
+      source_obj["categories"] = catagories;
 
     // Build energy matches array
     json energy_matches_array = json::array();
@@ -10882,7 +11928,8 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
       const IsotopeSearchByEnergyModel::IsotopeMatch& match = match_set[j];
 
       json energy_match;
-      energy_match["search_energy"] = round_to_decimal_places( energies[j], 4 );
+      if( energies.size() > 1 )
+        energy_match["search_energy"] = round_to_decimal_places( energies[j], 4 );
 
       const std::string energy_str = match.m_displayData[IsotopeSearchByEnergyModel::Energy].toUTF8();
       energy_match["matched_energy"] = std::stod( energy_str );
@@ -10894,14 +11941,24 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
         energy_match["yield_unknown"] = true;
       }else
       {
+        // The text displayed is rounded to where a line far too weak to be the peak shows as zero
         const std::string br_str = match.m_displayData[IsotopeSearchByEnergyModel::BranchRatio].toUTF8();
-        energy_match["relative_br"] = std::stod( br_str );
+        energy_match["relative_br"] = match.m_nuclide ? round_to_sig_figs( match.m_branchRatio, 2 ) : std::stod( br_str );
+
+        // The peak can still be this line if shielding removes the source's stronger ones, so say where those are.  Not for the
+        //  energies of alphas and betas, or for fluorescence x-rays, which are given relative to other things than the gammas.
+        const bool is_photon = !match.m_xray && (!match.m_particle || (match.m_particle->type == SandiaDecay::GammaParticle)
+                                                 || (match.m_particle->type == SandiaDecay::XrayParticle)
+                                                 || (match.m_sourceGammaType == PeakDef::AnnihilationGamma));
+        if( match.m_nuclide && is_photon )
+          add_stronger_lines( energy_match, match.m_nuclide, (match.m_transition ? match.m_transition->parent : nullptr),
+                              match.m_age, energy_match["matched_energy"].get<double>(), match.m_branchRatio, spectrum_range );
       }
 
       if( match.m_nuclide && match.m_transition )
       {
-        const std::string transition_str =
-          match.m_displayData[IsotopeSearchByEnergyModel::SpecificIsotope].toUTF8();
+        std::string transition_str = match.m_displayData[IsotopeSearchByEnergyModel::SpecificIsotope].toUTF8();
+        SpecUtils::ireplace_all( transition_str, "&rarr;", "->" );
         energy_match["transition"] = transition_str;
       }
 
@@ -10914,23 +11971,11 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
 
   result["sources"] = sources_array;
 
-  // Add search parameters for reference
-  json search_params;
-  search_params["energies"] = json::array();
-  for( size_t i = 0; i < energies.size(); ++i )
-  {
-    json e;
-    e["energy"] = energies[i];
-    e["window"] = windows[i];
-    search_params["energies"].push_back( e );
-  }
-  search_params["category"] = category_str;
-  search_params["min_half_life"] = min_half_life_str;
-  search_params["min_branching_ratio"] = min_br;
-  search_params["max_results"] = max_results;
-  search_params["sort_by"] = sort_by;
-
-  result["search_parameters"] = search_params;
+  // The windows searched, as they default to something that depends on the detector
+  json windows_used = json::array();
+  for( const double window : windows )
+    windows_used.push_back( rount_to_hundredth( window ) );
+  result["windows_keV"] = std::move( windows_used );
   if( checks_drf.isStandIn )
     result["standInDrf"] = checks_drf.standInName;
 
@@ -10964,7 +12009,7 @@ nlohmann::json ToolRegistry::executeSetWorkflowState(
     }
   }
   const string notes_key = find_case_insensitive_key( "notes", params );
-  const string new_state = params.contains(state_key) ? params[state_key].get<string>() : string();
+  string new_state = params.contains(state_key) ? params[state_key].get<string>() : string();
   const string notes = params.contains(notes_key) ? params[notes_key].get<string>() : string();
 
   if( new_state.empty() )
@@ -11010,11 +12055,32 @@ nlohmann::json ToolRegistry::executeSetWorkflowState(
   const string previous_state = sm->getCurrentState();
   result["previous_state"] = previous_state;
 
+  // Smaller models sometimes run the notes, or later states, into the state's name - e.g.
+  //  "IDENTIFY), notes: ..." - so if the name is not known, use the state it starts with.
+  if( !sm->hasState(new_state) )
+  {
+    const auto is_name_char = []( const char c ) -> bool {
+      return std::isalnum( static_cast<unsigned char>(c) ) || (c == '_');
+    };
+    const string::iterator name_start = std::find_if( begin(new_state), end(new_state), is_name_char );
+    const string::iterator name_end = std::find_if_not( name_start, end(new_state), is_name_char );
+    string first_word( name_start, name_end );
+    SpecUtils::to_upper_ascii( first_word );
+    if( sm->hasState(first_word) )
+    {
+      new_state = first_word;
+      result["new_state"] = new_state;
+    }
+  }//if( !sm->hasState(new_state) )
+
   // Check if state exists
   if( !sm->hasState(new_state) )
   {
+    string names;
+    for( const auto &name_state : sm->allStates() )
+      names += (names.empty() ? "" : ", ") + name_state.first;
     result["success"] = false;
-    result["error"] = "Unknown state: " + new_state;
+    result["error"] = "Unknown state: " + new_state + ".  The states are: " + names + ".";
     return result;
   }
 

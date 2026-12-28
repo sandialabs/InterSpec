@@ -356,8 +356,8 @@ BOOST_AUTO_TEST_CASE( detector_geometry )
   BOOST_CHECK_EQUAL( result.at( "derived" ).at( "face_to_crystal_distance" ), "5 mm" );
 
   // A name that is not a field's is said to be, not quietly left unused - at any depth
-  BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "63.5 mm"}, {"set_back", "5 mm"} } )
-                 .find( "'set_back'" ) != string::npos );
+  BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "63.5 mm"}, {"set_behind", "5 mm"} } )
+                 .find( "'set_behind'" ) != string::npos );
   BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"seed_from", { {"source", "workspace"}, {"what", 1} }} } )
                  .find( "'what'" ) != string::npos );
   BOOST_CHECK_EQUAL( session.call( "drf_list" ).at( "detector" ).at( "fields" )[1].at( "value" ), "5 mm" );  //nothing changed

@@ -827,6 +827,44 @@ static bool has_warning( const json &result, const string &text )
 }//has_warning(...)
 
 
+/** The default order leaves a degree of freedom, if it can, for the number of peaks and of sources; and if there is none, that is said. */
+BOOST_AUTO_TEST_CASE( test_default_equation_order )
+{
+  RelActManualTestFixture fixture;
+  BOOST_REQUIRE( fixture.peaksAreSetup() );
+
+  vector<PeakDef> u238_peaks;
+  for( const pair<string,double> &line : { pair<string,double>{ "U238 766.4 keV", 766.4 }, { "U238 1001 keV", 1001.03 } } )
+  {
+    PeakDef peak( line.second, 1.0, 2000.0 );
+    PeakModel::setNuclideXrayReaction( peak, line.first, -1.0 );
+    BOOST_REQUIRE( peak.parentNuclide() );
+    peak.setAmplitudeUncert( sqrt(2000.0) );
+    peak.useForManualRelEff( true );
+    u238_peaks.push_back( peak );
+  }
+  fixture.m_interspec->peakModel()->addPeaks( u238_peaks );
+
+  // Four and five peaks of two nuclides
+  for( const json &peaks : { json{ 143.76, 185.72, 766.4, 1001.03 }, json{ 143.76, 185.72, 205.31, 766.4, 1001.03 } } )
+  {
+    const json result = run_rel_eff( fixture, {{"peak_energies", peaks}} );
+    BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+    BOOST_CHECK_MESSAGE( result["fit_quality"]["dof"].get<int>() >= 1, peaks.dump() << ": " << result["fit_quality"].dump() );
+    BOOST_CHECK( !result.contains( "no_degrees_of_freedom" ) );
+  }
+
+  const json exact = run_rel_eff( fixture, {{"peak_energies", {143.76, 185.72, 766.4, 1001.03}}, {"eqn_order", 2}} );
+  BOOST_REQUIRE_MESSAGE( exact.value( "success", false ), exact.dump() );
+  BOOST_CHECK_EQUAL( exact["fit_quality"]["dof"].get<int>(), 0 );
+  BOOST_CHECK( exact.contains( "no_degrees_of_freedom" ) );
+
+  const json one_peak = run_rel_eff( fixture, {{"peak_energies", {185.72}}} );
+  BOOST_REQUIRE( one_peak.contains( "thrown" ) );
+  BOOST_CHECK( SpecUtils::contains( one_peak["thrown"].get<string>(), "at least two peaks" ) );
+}//test_default_equation_order
+
+
 /** An energy that names a peak already used, or no peak, must not change the answer, or not go unmentioned. */
 BOOST_AUTO_TEST_CASE( test_peak_energies_repeated_or_unmatched )
 {
@@ -899,10 +937,15 @@ BOOST_AUTO_TEST_CASE( test_sources_ages_and_value_types )
           {{"background_subtract", true}}, {{"background_subtract", "true"}},
           {{"nuclide_ages", {{"Zz99", "20 y"}}}}, {{"nuclide_ages", {{"U235", true}}}}, {{"nuclide_ages", {{"U235", "-20 y"}}}}, {{"nuclide_ages", "20 y"}},
           {{"energy_ranges", 5}}, {{"energy_ranges", {5, 10}}}, {{"energy_ranges", {{{"lower_energy", "low"}, {"upper_energy", 200}}}}},
-          {{"exclude_peak_energies", 143.76}}, {{"exclude_peak_energies", {"the first"}}} } )
+          {{"exclude_peak_energies", {"the first"}}} } )
   {
     BOOST_CHECK_MESSAGE( run_rel_eff( fixture, with( fields ) ).contains( "thrown" ), "Not refused: " << fields.dump() );
   }
+
+  // A lone value is taken as a list of one
+  const json without_one = run_rel_eff( fixture, with( {{"exclude_peak_energies", 143.76}} ) );
+  BOOST_REQUIRE_MESSAGE( without_one.value( "success", false ), without_one.dump() );
+  BOOST_CHECK_EQUAL( without_one["peaks"].size() + 1, base["peaks"].size() );
 
   const json in_range = run_rel_eff( fixture, with( {{"energy_ranges", {{{"lower_energy", "150"}, {"upper_energy", 1200}}}}} ) );
   BOOST_REQUIRE( in_range.value( "success", false ) );

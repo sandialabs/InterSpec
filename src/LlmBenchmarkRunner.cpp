@@ -250,7 +250,12 @@ namespace
     " calls for; before comparing numeric values, convert both to the same unit, and state the"
     " conversion in your reason.  Do not reward content beyond what was asked, nor penalize extra correct detail;"
     " penalize statements that are wrong.  Apply each rubric criterion independently and"
-    " consistently; the score is the sum of the points earned.  If there is no rubric, give score 1"
+    " consistently; the score is the sum of the points earned.  A penalty for wrongly listed nuclides is"
+    " for ones the answer concludes are in the measured item, or a list of candidates it does not choose"
+    " between; not for ones it attributes to natural background or the detector, rules out, gives as the"
+    " progeny of a correctly identified source, or names as a less likely alternative to a correct first"
+    " answer.  A parent of the correct source is a wrong nuclide, unless the answer names the two as one"
+    " source because the lines can not tell them apart, and that is so.  If there is no rubric, give score 1"
     " (correct) or 0 (incorrect), with maxScore 1.\n\n"
     "Reply with only the JSON object the request asks for - no markdown code fences and no other text.";
 

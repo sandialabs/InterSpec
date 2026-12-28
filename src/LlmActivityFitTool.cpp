@@ -3321,6 +3321,86 @@ nlohmann::json fit_results_to_comprehensive_json(
 }//fit_results_to_comprehensive_json(...)
 
 
+/** Shortens the result of an activity fit to what is needed to judge and report it, unless the caller
+ asked for `"detail": "full"`.
+
+ For a many-line source, the entry of each peak under each source is nearly all of a full result (some
+ 30 kB); here they become a table with one row per peak, and fields given twice are given once.
+ */
+void apply_result_detail( const nlohmann::json &params, nlohmann::json &result )
+{
+  const string detail = (params.is_object() && params.contains( "detail" ) && params["detail"].is_string())
+                        ? params["detail"].get<string>() : string( "compact" );
+  if( (detail == "full") || !result.contains( "sources" ) || !result["sources"].is_array() )
+    return;
+
+  const bool multiple_sources = (result["sources"].size() > 1);
+
+  json columns = json::array( { "energy_kev", "observed_counts", "observed_cps", "observed_over_predicted",
+                                "observed_over_predicted_uncert", "num_sigma_off", "detector_efficiency",
+                                "air_transmission", "shielding_transmission" } );
+  if( multiple_sources )
+    columns.push_back( "sources" );
+
+  map<double,json> peak_rows;  //by energy
+  for( json &source : result["sources"] )
+  {
+    if( !source.contains( "peaks_this_source_contributes_to" ) )
+      continue;
+
+    for( const json &peak : source["peaks_this_source_contributes_to"] )
+    {
+      const double energy = peak["peak_energy_kev"].get<double>();
+      const map<double,json>::iterator pos = peak_rows.find( energy );
+      if( pos != end(peak_rows) )
+      {
+        if( multiple_sources )
+          pos->second.back() = pos->second.back().get<string>() + "," + source["nuclide"].get<string>();
+        continue;
+      }
+
+      json row = json::array( { round_to_decimal_places( energy, 2 ), round_to_sig_figs( peak["observed_counts"], 5 ),
+                                peak.contains("observed_cps") ? peak["observed_cps"] : json(),
+                                round_to_sig_figs( peak["observed_over_predicted"], 4 ),
+                                round_to_sig_figs( peak["observed_over_predicted_uncert"], 2 ),
+                                round_to_decimal_places( peak["num_sigma_off"], 2 ),
+                                round_to_sig_figs( peak["detector_efficiency"], 4 ),
+                                round_to_sig_figs( peak["attenuation"]["air_factor"], 4 ),
+                                round_to_sig_figs( peak["attenuation"]["shielding_factor"], 4 ) } );
+      if( multiple_sources )
+        row.push_back( source["nuclide"] );
+      peak_rows[energy] = std::move( row );
+    }//for( const json &peak : source["peaks_this_source_contributes_to"] )
+
+    source.erase( "peaks_this_source_contributes_to" );
+
+    // Activities as text in both units, since converting them is where an LLM slips by a factor of 1000
+    if( source.contains( "activity" ) && source["activity"].is_object() )
+    {
+      json &activity = source["activity"];
+      const auto both_units = [&activity]( const char * const bq_key, const char * const str_key ){
+        if( !activity.contains( bq_key ) || !activity[bq_key].is_number() )
+          return;
+        const double value = activity[bq_key].get<double>() * PhysicalUnits::bq;
+        activity[str_key] = PhysicalUnits::printToBestActivityUnits( value, 4, false )
+                            + " (" + PhysicalUnits::printToBestActivityUnits( value, 4, true ) + ")";
+      };
+      both_units( "bq", "str" );
+      both_units( "uncertainty_bq", "uncertainty_str" );
+      for( const char * const key : { "bq", "ci", "uncertainty_bq", "uncertainty_ci", "nuclide_mass_grams" } )
+        activity.erase( key );
+    }//if( source has an activity )
+  }//for( json &source : result["sources"] )
+
+  json rows = json::array();
+  for( auto &energy_row : peak_rows )
+    rows.push_back( std::move( energy_row.second ) );
+
+  result["solution_to_peak_comparison"] = json{ {"columns", std::move(columns)}, {"rows", std::move(rows)} };
+  result.erase( "fit_quality" );  //same values as the top-level fields
+}//void apply_result_detail( const json &params, json &result )
+
+
 nlohmann::json executeActivityFit(
   const nlohmann::json& params,
   InterSpec* interspec
@@ -3448,6 +3528,8 @@ nlohmann::json executeActivityFit(
       cerr << "Error creating visual content for activity_fit: " << e.what() << endl;
     }
   }//if( the fit failed ) / else
+
+  apply_result_detail( params, result );
 
   return result;
 }//executeActivityFit(...)
@@ -4193,6 +4275,8 @@ nlohmann::json executeActivityFitOneOff(
   {
     cerr << "Error creating visual content for activity_fit_one_off: " << e.what() << endl;
   }
+
+  apply_result_detail( params, result );
 
   return result;
 }//executeActivityFitOneOff(...)

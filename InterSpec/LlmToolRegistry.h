@@ -318,6 +318,12 @@ public:
    */
   const SharedTool* getTool(const std::string& name) const;
   
+  /** For an error message, when an LLM calls a tool that does not exist: "  Did you mean 'x', or 'y'?".
+   @param conversation If not null, only the tools of its agent are suggested.
+   */
+  std::string similarToolNames( const std::string &toolName,
+                                const std::shared_ptr<LlmInteraction> &conversation ) const;
+
   /** Execute a tool by name with the given parameters and InterSpec context.
    @param toolName The name of the tool to execute.
    @param parameters JSON parameters for the tool.
