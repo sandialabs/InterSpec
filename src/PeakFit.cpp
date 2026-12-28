@@ -1094,12 +1094,58 @@ recover_background_peaks_under_foreground(
       //  are recovered, 29% of them unexplained - see `PeakFitLMOptions::AllowNegativeAmplitudes`.)
       Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options( PeakFitLM::PeakFitLMOptions::NoSparseDataLikelihood );
       fit_options |= PeakFitLM::PeakFitLMOptions::AllowNegativeAmplitudes;
-      const vector<PeakDef> fit = fitPeaksInRange( span_lo, span_hi, ncausality, stat_threshold,
-                                        hypothesis_threshold, fit_input, background_spectrum,
-                                        fit_options, det_type );
+
+      // At low energies of low-resolution spectra a "peak" can be the curvature of the continuum: much wider than the
+      //  foreground's peak it is for, or with more counts than there are.  It would hide real peaks of the foreground.
+      //  (Not checked for HPGe: there it could only be a real, but broad, line under a narrow one.)
+      const auto is_unphysical = [&]( const PeakDef &p, const PeakDef &seed ) -> bool {
+        if( det_type == PeakFitUtils::CoarseResolutionType::High )
+          return false;
+        const double gross = background_spectrum->gamma_integral( static_cast<float>( p.mean() - p.fwhm() ),
+                                                                  static_cast<float>( p.mean() + p.fwhm() ) );
+        return (p.fwhm() > 1.5*seed.fwhm()) || (p.peakArea() > (1.1*gross + 3.0*sqrt(gross)));
+      };
+
+      // The first `num_existing` of `fit_input` are peaks the background already had
+      const size_t num_existing = existing_in_span.size();
+      vector<PeakDef> fit;
+      for( int attempt = 0; attempt < 2; ++attempt )
+      {
+        fit = fitPeaksInRange( span_lo, span_hi, ncausality, stat_threshold,
+                               hypothesis_threshold, fit_input, background_spectrum,
+                               fit_options, det_type );
+
+        // Which of the peaks fit for have become something else
+        set<size_t> unphysical;
+        for( const PeakDef &p : fit )
+        {
+          size_t nearest = 0;
+          for( size_t i = 1; i < fit_input.size(); ++i )
+          {
+            if( fabs( fit_input[i].mean() - p.mean() ) < fabs( fit_input[nearest].mean() - p.mean() ) )
+              nearest = i;
+          }
+          const bool still_as_was = (nearest < num_existing) && (p.fwhm() < 1.5*fit_input[nearest].fwhm());
+          if( !still_as_was && is_unphysical( p, fit_input[nearest] ) )
+            unphysical.insert( nearest );
+        }//for( const PeakDef &p : fit )
+
+        if( unphysical.empty() )
+          break;
+
+        // Try once more without them, unless there is then nothing new to find, or it is a peak that was there already
+        const bool try_again = (attempt == 0) && (*begin(unphysical) >= num_existing)
+                               && ((fit_input.size() - unphysical.size()) > num_existing);
+        fit.clear();
+        if( !try_again )
+          break;
+
+        for( set<size_t>::const_reverse_iterator iter = unphysical.rbegin(); iter != unphysical.rend(); ++iter )
+          fit_input.erase( begin(fit_input) + *iter );
+      }//for( int attempt = 0; attempt < 2; ++attempt )
 
       // Require netting at least one new peak beyond what was already there.
-      if( fit.size() <= existing_in_span.size() )
+      if( fit.size() <= num_existing )
         continue;
 
       // Remove the superseded existing peaks, then add the refit ROI peaks (which share `cont`).

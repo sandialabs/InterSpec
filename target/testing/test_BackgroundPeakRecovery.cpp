@@ -623,6 +623,50 @@ BOOST_AUTO_TEST_CASE( RecoveryWithRegionPeakInBackground )
 }//BOOST_AUTO_TEST_CASE( RecoveryWithRegionPeakInBackground )
 
 
+// At low energies of low-resolution spectra the curvature of the continuum can fit as a "peak" under a foreground peak.  It must not
+//  become a background peak, as it would hide a source; nor keep a real line next to it from being recovered.
+BOOST_AUTO_TEST_CASE( RecoveryLeavesOutContinuumCurvature )
+{
+  set_data_dir();
+
+  const size_t nchannel = 1024;
+  const double width = 1.6, line = 165.0, curved = 105.0;
+  const auto sigma = []( const double energy ) -> double { return PeakFitUtils::nai_fwhm_fcn( energy ) / 2.35482; };
+
+  // A continuum that is a wide bump around 105 keV, and a line at 165 keV on its shoulder
+  const shared_ptr<vector<float>> counts = make_shared<vector<float>>( nchannel, static_cast<float>(20.0*width) );
+  for( size_t i = 0; i < nchannel; ++i )
+  {
+    const double energy = width*(i + 0.5), x = (energy - line) / sigma( line ), bump = (energy - curved) / (3.0*sigma( curved ));
+    (*counts)[i] += static_cast<float>( width*(600.0*std::exp( -0.5*bump*bump )
+                                               + 9000.0/(sigma( line )*std::sqrt(2.0*3.14159265)) * std::exp( -0.5*x*x )) );
+  }
+
+  const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( nchannel, { 0.0f, static_cast<float>(width) }, {} );
+  const shared_ptr<SpecUtils::Measurement> background = make_shared<SpecUtils::Measurement>();
+  background->set_gamma_counts( counts, 300.0f, 300.0f );
+  background->set_energy_calibration( cal );
+
+  vector<shared_ptr<const PeakDef>> foreground_peaks;
+  for( const double energy : { curved, line } )
+    foreground_peaks.push_back( make_shared<PeakDef>( energy, sigma( energy ), 9000.0 ) );
+
+  typedef deque<shared_ptr<const PeakDef>> PeakDeque;
+  shared_ptr<const PeakDeque> recovered;
+  BOOST_REQUIRE_NO_THROW( recovered = ExperimentalAutomatedPeakSearch::recover_background_peaks_under_foreground(
+                             foreground_peaks, background, make_shared<PeakDeque>(), nullptr, prefs_for(false) ) );
+  BOOST_REQUIRE( recovered );
+  for( const shared_ptr<const PeakDef> &p : *recovered )
+  {
+    BOOST_TEST_MESSAGE( "Recovered " << p->mean() << " keV, FWHM " << p->fwhm() << " keV (expect " << 2.35482*sigma( p->mean() )
+                        << "), area " << p->amplitude() );
+    BOOST_CHECK_LT( p->fwhm(), 1.6*2.35482*sigma( p->mean() ) );
+  }
+  BOOST_CHECK( has_peak_near( *recovered, line, sigma( line ) ) );
+}//BOOST_AUTO_TEST_CASE( RecoveryLeavesOutContinuumCurvature )
+
+
 // -----------------------------------------------------------------------------
 // PART C: the search's <=5-peak width rule (filter_anomolous_width_peaks_highres).
 // -----------------------------------------------------------------------------
