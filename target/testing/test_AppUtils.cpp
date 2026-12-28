@@ -23,7 +23,11 @@
 #include "InterSpec_config.h"
 
 #include <string>
+#include <vector>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <utility>
 
 #include <Wt/Utils.h>
 
@@ -32,6 +36,9 @@
 //#include <boost/test/unit_test.hpp>
 #include <boost/test/included/unit_test.hpp>
 
+
+#include "SpecUtils/DateTime.h"
+#include "SpecUtils/Filesystem.h"
 
 #include "InterSpec/AppUtils.h"
 
@@ -180,3 +187,87 @@ BOOST_AUTO_TEST_CASE( SplitUri )
 */
 }//BOOST_AUTO_TEST_CASE( SimpleSpecEncode )
 
+
+// A time of day that can not be read must not become the start of the day.
+BOOST_AUTO_TEST_CASE( TimeFromUserText )
+{
+  const vector<pair<string,string>> examples{
+    { "2024-01-15", "2024-01-15T00:00:00" },
+    { " 2024/01/15 ", "2024-01-15T00:00:00" },
+    { "20240115", "2024-01-15T00:00:00" },
+    { "1/15/2024", "2024-01-15T00:00:00" },
+    { "15-Jan-2024", "2024-01-15T00:00:00" },
+    { "15-Oct-2024", "2024-10-15T00:00:00" },
+    { "Oct 15, 2024", "2024-10-15T00:00:00" },
+    { "March.22.1999", "1999-03-22T00:00:00" },
+    { "2024-01-15T10:30:00", "2024-01-15T10:30:00" },
+    { "1/15/2024 2:30 PM", "2024-01-15T14:30:00" },
+    { "2024-01-15T00:00:00", "2024-01-15T00:00:00" },
+    { "2024-01-15T00:00:00.000Z", "2024-01-15T00:00:00" },
+    { "2024-01-15T00:00:00-05:00", "2024-01-15T00:00:00" },
+    { "2024-01-15 00:00", "2024-01-15T00:00:00" },
+    { "2024-01-15 0:00", "2024-01-15T00:00:00" },
+    { "20240115T000000", "2024-01-15T00:00:00" },
+    { "2024-01-15 12:00:00 AM", "2024-01-15T00:00:00" },
+    { "15-Jan-2024 00:00:00", "2024-01-15T00:00:00" },
+
+    { "", "" },
+    { "noon", "" },
+    { "2024-01-15T24:00:00", "" },
+    { "2024-01-15 24:00", "" },
+    { "2024-01-15T10:75:00", "" },
+    { "2024-01-15 noon", "" },
+    { "1/15/2024 25:20:30", "" },
+    { "Oct 15, 2024, 25:20", "" }
+  };
+  for( const pair<string,string> &example : examples )
+  {
+    const SpecUtils::time_point_t time = AppUtils::time_from_user_text( example.first );
+    const string text = SpecUtils::is_special( time ) ? string() : SpecUtils::to_extended_iso_string( time );
+    BOOST_CHECK_MESSAGE( text == example.second, "'" << example.first << "' was read as '" << text << "'" );
+  }
+}//BOOST_AUTO_TEST_CASE( TimeFromUserText )
+
+#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
+BOOST_AUTO_TEST_CASE( LocateFileInPath )
+{
+  const string path = SpecUtils::temp_file_name( "locate_file_test", SpecUtils::temp_dir() );
+  ofstream( path.c_str() ) << "a file";
+  BOOST_REQUIRE( SpecUtils::is_file( path ) );
+  const string dir = SpecUtils::parent_path( path ), name = SpecUtils::filename( path );
+
+  const char * const orig = std::getenv( "PATH" );
+  const string orig_path = orig ? orig : "";
+  const auto set_path = []( const string &value ){
+#ifdef _WIN32
+    _putenv_s( "PATH", value.c_str() );
+#else
+    setenv( "PATH", value.c_str(), 1 );
+#endif
+  };
+#ifdef _WIN32
+  const string delim = ";";
+#else
+  const string delim = ":";
+#endif
+
+  const string other = SpecUtils::append_path( dir, "not_a_directory" );
+  for( const string &value : { dir, other + delim + dir, dir + delim + other, other + delim + dir + delim + other } )
+  {
+    set_path( value );
+    string filename = name;
+    BOOST_CHECK_MESSAGE( AppUtils::locate_file( filename, false, 0, true ), "PATH=" << value );
+    BOOST_CHECK_EQUAL( filename, SpecUtils::append_path( dir, name ) );
+
+    filename = name;
+    BOOST_CHECK( !AppUtils::locate_file( filename, false, 0, false ) );
+    BOOST_CHECK_EQUAL( filename, name );
+  }
+
+  string filename = name + "_missing";
+  BOOST_CHECK( !AppUtils::locate_file( filename, false, 0, true ) );
+
+  set_path( orig_path );
+  SpecUtils::remove_file( path );
+}//LocateFileInPath
+#endif

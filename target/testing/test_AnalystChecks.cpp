@@ -24,14 +24,21 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <array>
 #include <tuple>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <fstream>
 #include <variant>
 #include <iostream>
 #include <algorithm>
 
 #include <Wt/Utils.h>
+#include <Wt/WText.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WResource.h>
+#include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/Test/WTestEnvironment.h>
 
@@ -58,7 +65,11 @@
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/MoreNuclideInfo.h"
+#include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/ReferencePhotopeakDisplay.h"
@@ -156,7 +167,7 @@ public:
   std::unique_ptr<Wt::WApplication::UpdateLock> m_update_lock;
   InterSpec *m_interspec;
 
-  InterSpecTestFixture()
+  InterSpecTestFixture( const bool phone = false )
   : m_env( nullptr ),
     m_app( nullptr ),
     m_interspec( nullptr )
@@ -171,6 +182,8 @@ public:
     const std::string configurationFile = "";
     m_env.reset( new Wt::Test::WTestEnvironment( applicationPath, configurationFile, Wt::EntryPointType::Application ) );
     m_env->setAppRoot( wt_app_root );
+    if( phone )
+      m_env->setParameterMap( { {"isphone", {"1"}} } );
 
     // Create the app
     m_app = new InterSpecApp( *m_env );
@@ -1373,6 +1386,363 @@ BOOST_FIXTURE_TEST_CASE( test_escape_check_thresholds_and_xrays, InterSpecTestFi
 }//test_escape_check_thresholds_and_xrays
 
 
+// The detector of the background is that of the foreground, so if the user sets its type for the foreground, the x-ray escape peaks of
+//  the background are those of the same crystal - unless the background has settings of its own.
+BOOST_FIXTURE_TEST_CASE( test_xray_escape_background_det_type, InterSpecTestFixture )
+{
+  using SpecUtils::SpectrumType;
+  using PeakFitUtils::CoarseResolutionType;
+  load_analyst_test_spectrum( m_interspec, sm_q567_file );
+
+  const shared_ptr<SpecMeas> foreground = m_interspec->measurment( SpectrumType::Foreground );
+  const auto background = make_shared<SpecMeas>();
+  static_cast<SpecUtils::SpecFile &>( *background ) = static_cast<const SpecUtils::SpecFile &>( *foreground );
+  m_interspec->setSpectrum( background, m_interspec->displayedSamples( SpectrumType::Foreground ), SpectrumType::Background, {} );
+  BOOST_REQUIRE( !background->peakFitDetPrefs() );
+
+  const auto material = [this]( const SpectrumType type ) -> string {
+    AnalystChecks::EscapePeakCheckOptions options;
+    options.energy = 60.0;
+    options.specType = type;
+    const AnalystChecks::EscapePeakCheckStatus result = AnalystChecks::escape_peak_check( options, m_interspec );
+    BOOST_REQUIRE( !result.xrayEscapes.empty() );
+    return result.detectorMaterialAssumed + ", " + result.xrayEscapes.front().element;
+  };//material
+
+  const auto set_type = [this]( const CoarseResolutionType type ){
+    const shared_ptr<SpecMeas> meas = m_interspec->measurment( SpectrumType::Foreground );
+    auto prefs = meas->peakFitDetPrefs() ? make_shared<PeakFitDetPrefs>( *meas->peakFitDetPrefs() ) : make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = type;
+    meas->setPeakFitDetPrefs( prefs );
+  };//set_type
+
+  for( const CoarseResolutionType type : { CoarseResolutionType::High, CoarseResolutionType::CZT, CoarseResolutionType::LaBr, CoarseResolutionType::Low } )
+  {
+    set_type( type );
+    const string fore = material( SpectrumType::Foreground ), back = material( SpectrumType::Background );
+    BOOST_TEST_MESSAGE( "Foreground: " << fore << "; background: " << back );
+    BOOST_CHECK_EQUAL( fore, back );
+  }//for( loop over types )
+
+  auto own_prefs = make_shared<PeakFitDetPrefs>();
+  own_prefs->m_det_type = CoarseResolutionType::CZT;
+  background->setPeakFitDetPrefs( own_prefs );
+  BOOST_CHECK( SpecUtils::icontains( material( SpectrumType::Background ), "CZT" ) || SpecUtils::icontains( material( SpectrumType::Background ), "CdZnTe" ) );
+
+  // If the files say that they are from different detectors, each has its own type, and not that of the foreground.
+  const auto load = [this]( const string &name, const SpecUtils::DetectorType det_type, const SpectrumType type ){
+    const auto meas = make_shared<SpecMeas>();
+    BOOST_REQUIRE( meas->load_file( SpecUtils::append_path( g_test_file_dir, "AnalystTests/" + name ), SpecUtils::ParserType::Auto, name ) );
+    meas->set_detector_type( det_type );
+    m_interspec->setSpectrum( meas, { *meas->sample_numbers().begin() }, type, {} );
+  };//load
+
+  const string nai_file = "NSDD_2025Jan_Q4_Pb203_NaI.CHN";
+  const auto hpge = SpecUtils::DetectorType::DetectiveEx, nai = SpecUtils::DetectorType::IdentiFinderNG, unknown = SpecUtils::DetectorType::Unknown;
+  for( const auto fore_type : { hpge, unknown } )
+  {
+    load( sm_q567_file, fore_type, SpectrumType::Foreground );
+    if( fore_type == unknown )  //InterSpec then finds the type from the spectrum, once its search for peaks is done
+      set_type( CoarseResolutionType::High );
+    load( nai_file, nai, SpectrumType::SecondForeground );
+    BOOST_CHECK_EQUAL( material( SpectrumType::Foreground ), "Ge (HPGe), Ge" );
+    BOOST_CHECK( SpecUtils::istarts_with( material( SpectrumType::SecondForeground ), "NaI" ) );
+  }
+
+  load( nai_file, nai, SpectrumType::Foreground );
+  load( sm_q567_file, hpge, SpectrumType::SecondForeground );
+  BOOST_CHECK( SpecUtils::istarts_with( material( SpectrumType::Foreground ), "NaI" ) );
+  BOOST_CHECK_EQUAL( material( SpectrumType::SecondForeground ), "Ge (HPGe), Ge" );
+}//test_xray_escape_background_det_type
+
+
+namespace
+{
+  /** Displays a spectrum of the AnalystTests folder, as if it was from this type of detector. */
+  shared_ptr<SpecMeas> display_from_detector( InterSpec * const interspec, const string &name, const SpecUtils::DetectorType det_type,
+                                              const SpecUtils::SpectrumType type )
+  {
+    const auto meas = make_shared<SpecMeas>();
+    BOOST_REQUIRE( meas->load_file( SpecUtils::append_path( g_test_file_dir, "AnalystTests/" + name ), SpecUtils::ParserType::Auto, name ) );
+    meas->set_detector_type( det_type );
+    interspec->setSpectrum( meas, { *meas->sample_numbers().begin() }, type, {} );
+    return meas;
+  }//display_from_detector(...)
+
+  /** The mean and FWHM of the peak that is fit near an energy, or zeros if there is none; the peaks are taken away again. */
+  pair<double,double> fit_one_peak( InterSpec * const interspec, const double energy, const SpecUtils::SpectrumType type, const bool double_click )
+  {
+    const shared_ptr<PeakModel> model = interspec->peakModel();
+    model->setPeaks( deque<shared_ptr<const PeakDef>>{}, type );
+    if( double_click )
+    {
+      const Wt::WFlags<Wt::KeyboardModifier> mods = (type == SpecUtils::SpectrumType::Foreground) ? Wt::KeyboardModifier::None
+                             : ((type == SpecUtils::SpectrumType::Background) ? Wt::KeyboardModifier::Alt : Wt::KeyboardModifier::Shift);
+      interspec->searchForSinglePeak( energy, "", mods );
+    }else
+    {
+      AnalystChecks::FitPeakOptions options;
+      options.energy = energy;
+      options.specType = type;
+      try
+      {
+        AnalystChecks::fit_user_peak( options, interspec );
+      }catch( std::exception & )
+      {
+      }
+    }//if( double_click ) / else
+
+    pair<double,double> answer( 0.0, 0.0 );
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = model->peaks( type );
+    if( peaks && !peaks->empty() )
+      answer = { peaks->front()->mean(), peaks->front()->fwhm() };
+    model->setPeaks( deque<shared_ptr<const PeakDef>>{}, type );
+    return answer;
+  }//fit_one_peak(...)
+}//namespace
+
+
+// A peak of a background, or a secondary, is fit as for its own detector if the files say that this is another kind than that of the
+//  foreground; the same peak is fit as when the foreground is from the same kind of detector.
+BOOST_FIXTURE_TEST_CASE( test_fit_peak_of_other_detector, InterSpecTestFixture )
+{
+  using SpecUtils::SpectrumType;
+  using PeakFitUtils::CoarseResolutionType;
+  const string nai_file = "NSDD_2025Jan_Q4_Pb203_NaI.CHN";
+  const auto hpge = SpecUtils::DetectorType::DetectiveEx, nai = SpecUtils::DetectorType::IdentiFinderNG;
+
+  const auto check = [this]( const string &other_file, const SpecUtils::DetectorType other_type, const string &fore_file,
+                             const SpecUtils::DetectorType fore_type, const vector<double> &energies ){
+    for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+    {
+      for( const bool double_click : { true, false } )
+      {
+        for( const double energy : energies )
+        {
+          display_from_detector( m_interspec, other_file, other_type, SpectrumType::Foreground );
+          display_from_detector( m_interspec, other_file, other_type, type );
+          const pair<double,double> same = fit_one_peak( m_interspec, energy, type, double_click );
+          BOOST_CHECK_SMALL( same.first - energy, 0.03*energy );
+
+          // The detector response of the foreground, with its FWHM, is not that of the other detector either
+          for( const bool with_drf : { false, true } )
+          {
+            const shared_ptr<SpecMeas> foreground = display_from_detector( m_interspec, fore_file, fore_type, SpectrumType::Foreground );
+            if( with_drf )
+            {
+              const shared_ptr<const DetectorPeakResponse> generic = (fore_type == SpecUtils::DetectorType::DetectiveEx)
+                             ? DetectorPeakResponse::getGenericHPGeDetector() : DetectorPeakResponse::getGenericNaIDetector();
+              BOOST_REQUIRE( generic && generic->hasResolutionInfo() );
+              foreground->setDetector( make_shared<DetectorPeakResponse>( *generic ) );
+            }
+            display_from_detector( m_interspec, other_file, other_type, type );
+            const pair<double,double> other = fit_one_peak( m_interspec, energy, type, double_click );
+            BOOST_TEST_MESSAGE( other_file << ", " << SpecUtils::descriptionText( type ) << ", " << (double_click ? "double-click" : "assistant")
+                                << ", at " << energy << " keV: with a foreground of the same kind " << same.first << " keV, FWHM " << same.second
+                                << "; of the other kind" << (with_drf ? " with a response " : " ") << other.first << " keV, FWHM " << other.second );
+            // The ROI also depends on the peaks of the search in the background, if it is done by then, so these are not quite the same
+            BOOST_CHECK_SMALL( other.first - same.first, 0.1*same.second );
+            BOOST_CHECK_CLOSE( other.second, same.second, 20.0 );
+          }//for( const bool with_drf : { false, true } )
+        }//for( const double energy : energies )
+      }//for( loop over ways to fit )
+    }//for( loop over types of spectra )
+  };//check
+
+  check( sm_q567_file, hpge, nai_file, nai, { 279.2, 401.3, 680.5 } );
+  check( nai_file, nai, sm_q567_file, hpge, { 279.2, 401.3 } );
+}//test_fit_peak_of_other_detector
+
+
+// So are all the peaks of a source; and a peak to edit is looked for within the FWHM of its own detector
+BOOST_FIXTURE_TEST_CASE( test_fit_source_of_other_detector, InterSpecTestFixture )
+{
+  using SpecUtils::SpectrumType;
+  const string nai_file = "NSDD_2025Jan_Q4_Pb203_NaI.CHN";
+  const auto hpge = SpecUtils::DetectorType::DetectiveEx, nai = SpecUtils::DetectorType::IdentiFinderNG;
+  const SpectrumType type = SpectrumType::SecondForeground;
+
+  for( const bool nai_second : { true, false } )
+  {
+    enum Foreground{ SameKind, OtherKind, OtherKindWithDrf };
+    vector<shared_ptr<const PeakDef>> fits[3];
+    for( const Foreground fore : { SameKind, OtherKind, OtherKindWithDrf } )
+    {
+      const bool nai_fore = ((fore == SameKind) == nai_second);
+      const shared_ptr<SpecMeas> foreground = display_from_detector( m_interspec, nai_fore ? nai_file : string(sm_q567_file), nai_fore ? nai : hpge,
+                                                                     SpectrumType::Foreground );
+      if( fore == OtherKindWithDrf )
+        foreground->setDetector( make_shared<DetectorPeakResponse>( *(nai_fore ? DetectorPeakResponse::getGenericNaIDetector()
+                                                                                : DetectorPeakResponse::getGenericHPGeDetector()) ) );
+      display_from_detector( m_interspec, nai_second ? nai_file : string(sm_q567_file), nai_second ? nai : hpge, type );
+
+      AnalystChecks::FitPeaksForNuclideOptions options;
+      options.sources = { "Pb203" };
+      options.specType = type;
+      BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_peaks_for_nuclides( options, m_interspec ) );
+      const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = m_interspec->peakModel()->peaks( type );
+      BOOST_REQUIRE( peaks && !peaks->empty() );
+      fits[fore].assign( begin(*peaks), end(*peaks) );
+
+      if( nai_second )
+      {
+        AnalystChecks::EditAnalysisPeakOptions edit_options;
+        edit_options.energy = 286.0;  //the peak is at 279.7 keV, with a FWHM of 20 keV
+        edit_options.specType = type;
+        edit_options.userLabel = "test";
+        const AnalystChecks::EditAnalysisPeakStatus edit = AnalystChecks::edit_analysis_peak( edit_options, m_interspec );
+        BOOST_CHECK_MESSAGE( edit.success, "Could not edit the peak: " << edit.message );
+      }
+    }//for( loop over foregrounds )
+
+    for( const Foreground fore : { OtherKind, OtherKindWithDrf } )
+    {
+      BOOST_TEST_CONTEXT( (nai_second ? "NaI" : "HPGe") << " secondary, foreground of the other kind" << ((fore == OtherKind) ? "" : " with a response") )
+      {
+        BOOST_CHECK_EQUAL( fits[fore].size(), fits[SameKind].size() );
+        for( const shared_ptr<const PeakDef> &same : fits[SameKind] )
+        {
+          shared_ptr<const PeakDef> nearest = fits[fore].front();
+          for( const shared_ptr<const PeakDef> &p : fits[fore] )
+          {
+            if( fabs( p->mean() - same->mean() ) < fabs( nearest->mean() - same->mean() ) )
+              nearest = p;
+          }
+          BOOST_TEST_MESSAGE( "At " << same->mean() << " keV: area " << same->peakArea() << ", and " << nearest->peakArea() << " with a foreground of the other kind" );
+          BOOST_CHECK_CLOSE( nearest->peakArea(), same->peakArea(), 2.0 );
+          BOOST_CHECK_CLOSE( nearest->fwhm(), same->fwhm(), 2.0 );
+        }
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over foregrounds of the other kind )
+  }//for( const bool nai_second : { true, false } )
+}//test_fit_source_of_other_detector
+
+
+// The settings a file has of its own come first; and those of the foreground are used for a spectrum from the same detector, or that does
+//  not say what it is from.
+BOOST_FIXTURE_TEST_CASE( test_fit_peak_keeps_set_det_type, InterSpecTestFixture )
+{
+  using SpecUtils::SpectrumType;
+  using PeakFitUtils::CoarseResolutionType;
+  const auto hpge = SpecUtils::DetectorType::DetectiveEx, nai = SpecUtils::DetectorType::IdentiFinderNG, unknown = SpecUtils::DetectorType::Unknown;
+
+  const auto with_type = []( const CoarseResolutionType type ) -> shared_ptr<PeakFitDetPrefs> {
+    const auto prefs = make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = type;
+    prefs->m_source = PeakFitDetPrefs::LoadingSource::UserInputInGui;
+    return prefs;
+  };
+
+  for( const bool double_click : { true, false } )
+  {
+    BOOST_TEST_CONTEXT( (double_click ? "Double-click" : "Assistant") )
+    {
+      // The HPGe spectrum is not fit well as if it was from NaI, which shows what is used.
+      for( const auto second_type : { hpge, unknown } )
+      {
+        display_from_detector( m_interspec, sm_q567_file, hpge, SpectrumType::Foreground );
+        m_interspec->measurment( SpectrumType::Foreground )->setPeakFitDetPrefs( with_type( CoarseResolutionType::High ) );
+        const shared_ptr<SpecMeas> second = display_from_detector( m_interspec, sm_q567_file, second_type, SpectrumType::SecondForeground );
+        BOOST_REQUIRE( !second->peakFitDetPrefs() );
+        BOOST_CHECK_SMALL( fit_one_peak( m_interspec, 279.2, SpectrumType::SecondForeground, double_click ).first - 279.2, 1.0 );
+
+        m_interspec->measurment( SpectrumType::Foreground )->setPeakFitDetPrefs( with_type( CoarseResolutionType::Low ) );
+        BOOST_CHECK_EQUAL( fit_one_peak( m_interspec, 279.2, SpectrumType::SecondForeground, double_click ).first, 0.0 );
+      }//for( loop over what the file of the secondary says )
+
+      display_from_detector( m_interspec, "NSDD_2025Jan_Q4_Pb203_NaI.CHN", nai, SpectrumType::Foreground );
+      const shared_ptr<SpecMeas> second = display_from_detector( m_interspec, sm_q567_file, hpge, SpectrumType::SecondForeground );
+      second->setPeakFitDetPrefs( with_type( CoarseResolutionType::High ) );
+      BOOST_CHECK_SMALL( fit_one_peak( m_interspec, 279.2, SpectrumType::SecondForeground, double_click ).first - 279.2, 1.0 );
+      second->setPeakFitDetPrefs( with_type( CoarseResolutionType::Low ) );
+      BOOST_CHECK_EQUAL( fit_one_peak( m_interspec, 279.2, SpectrumType::SecondForeground, double_click ).first, 0.0 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over ways to fit )
+
+  // Another model of the same kind of detector also gets the settings of the foreground, like the skew of the peaks
+  display_from_detector( m_interspec, sm_q567_file, hpge, SpectrumType::Foreground );
+  const shared_ptr<PeakFitDetPrefs> skewed = with_type( CoarseResolutionType::High );
+  skewed->m_peak_skew_type = PeakDef::SkewType::Bortel;
+  m_interspec->measurment( SpectrumType::Foreground )->setPeakFitDetPrefs( skewed );
+  display_from_detector( m_interspec, sm_q567_file, SpecUtils::DetectorType::DetectiveX, SpectrumType::SecondForeground );
+  for( const bool double_click : { true, false } )
+  {
+    m_interspec->peakModel()->setPeaks( deque<shared_ptr<const PeakDef>>{}, SpectrumType::SecondForeground );
+    if( double_click )
+    {
+      m_interspec->searchForSinglePeak( 279.2, "", Wt::KeyboardModifier::Shift );
+    }else
+    {
+      AnalystChecks::FitPeakOptions options;
+      options.energy = 279.2;
+      options.specType = SpectrumType::SecondForeground;
+      BOOST_CHECK_NO_THROW( AnalystChecks::fit_user_peak( options, m_interspec ) );
+    }
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = m_interspec->peakModel()->peaks( SpectrumType::SecondForeground );
+    BOOST_REQUIRE( peaks && (peaks->size() == 1) );
+    BOOST_CHECK( peaks->front()->skewType() == PeakDef::SkewType::Bortel );
+  }//for( const bool double_click : { true, false } )
+}//test_fit_peak_keeps_set_det_type
+
+
+// The related peak of an escape, or sum, peak is searched for within a window that goes by the resolution of the spectrum the peak is in,
+//  and not by that of the foreground.
+BOOST_FIXTURE_TEST_CASE( test_escape_sum_window_of_other_detector, InterSpecTestFixture )
+{
+  using SpecUtils::SpectrumType;
+  const string nai_file = "NSDD_2025Jan_Q4_Pb203_NaI.CHN", nai_background = "NSDD_2025Jan_Q4_Pb203_NaI_Background.CHN";
+  const auto hpge = SpecUtils::DetectorType::DetectiveEx, nai = SpecUtils::DetectorType::IdentiFinderNG;
+
+  const auto escape = [this]( const double energy, const SpectrumType type ) -> AnalystChecks::EscapePeakCheckStatus {
+    AnalystChecks::EscapePeakCheckOptions options;
+    options.energy = energy;
+    options.specType = type;
+    return AnalystChecks::escape_peak_check( options, m_interspec );
+  };
+  const auto sum_window = [this]( const double energy, const SpectrumType type ) -> double {
+    AnalystChecks::SumPeakCheckOptions options;
+    options.energy = energy;
+    options.specType = type;
+    return AnalystChecks::sum_peak_check( options, m_interspec ).searchWindow;
+  };
+
+  for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+  {
+    // The 1460 keV peak of K40 is at 1465 keV here; a single escape peak of it would be at about 949.8 keV
+    double escape_windows[2] = { 0.0, 0.0 }, sum_windows[2] = { 0.0, 0.0 };
+    for( const bool same_kind : { true, false } )
+    {
+      display_from_detector( m_interspec, same_kind ? nai_file : string(sm_q567_file), same_kind ? nai : hpge, SpectrumType::Foreground );
+      display_from_detector( m_interspec, nai_background, nai, type );
+      const AnalystChecks::EscapePeakCheckStatus check = escape( 949.8, type );
+      const std::optional<AnalystChecks::EscapeCheckPeak> &parent = check.peakAtPotentialSingleEscapeParent;
+      escape_windows[same_kind] = check.singleEscapeParentSearchWindow;
+      sum_windows[same_kind] = sum_window( 949.8, type );
+      BOOST_TEST_MESSAGE( SpecUtils::descriptionText( type ) << " NaI, foreground " << (same_kind ? "NaI" : "HPGe") << ": escape window "
+                          << escape_windows[same_kind] << " keV, parent "
+                          << (parent ? std::to_string( parent->peak->mean() ) : string( "none" ))
+                          << "; sum window " << sum_windows[same_kind] << " keV" );
+      BOOST_CHECK( parent && (fabs( parent->peak->mean() - 1465.0 ) < 3.0) );
+    }//for( const bool same_kind : { true, false } )
+    BOOST_CHECK_CLOSE( escape_windows[0], escape_windows[1], 10.0 );
+    BOOST_CHECK_CLOSE( sum_windows[0], sum_windows[1], 10.0 );
+
+    // The other way around: the windows for a HPGe spectrum are not those of a NaI foreground
+    for( const bool same_kind : { true, false } )
+    {
+      display_from_detector( m_interspec, same_kind ? string(sm_q567_file) : nai_file, same_kind ? hpge : nai, SpectrumType::Foreground );
+      display_from_detector( m_interspec, sm_q567_file, hpge, type );
+      escape_windows[same_kind] = escape( 949.8, type ).singleEscapeParentSearchWindow;
+      sum_windows[same_kind] = sum_window( 558.34, type );
+      BOOST_TEST_MESSAGE( SpecUtils::descriptionText( type ) << " HPGe, foreground " << (same_kind ? "HPGe" : "NaI") << ": escape window "
+                          << escape_windows[same_kind] << " keV; sum window " << sum_windows[same_kind] << " keV" );
+    }//for( const bool same_kind : { true, false } )
+    BOOST_CHECK_CLOSE( escape_windows[0], escape_windows[1], 10.0 );
+    BOOST_CHECK_CLOSE( sum_windows[0], sum_windows[1], 10.0 );
+  }//for( loop over types of spectra )
+}//test_escape_sum_window_of_other_detector
+
+
 BOOST_FIXTURE_TEST_CASE( test_sum_check_xray_cascade_and_pileup, InterSpecTestFixture )
 {
   load_analyst_test_spectrum( m_interspec, sm_q567_file );
@@ -1448,6 +1818,29 @@ BOOST_FIXTURE_TEST_CASE( test_sum_check_xray_cascade_and_pileup, InterSpecTestFi
     BOOST_CHECK_LT( *result.sumPeakInfo->expectedRandomSumCps, 3.0 );
   }
 }//test_sum_check_xray_cascade_and_pileup
+
+
+// A region peak with a nuclide can be one of the two peaks of a sum
+BOOST_FIXTURE_TEST_CASE( test_sum_check_with_region_peak, InterSpecTestFixture )
+{
+  load_analyst_test_spectrum( m_interspec, sm_q567_file );
+  const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 279.2, 1.0, 1.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->continuum()->calc_linear_continuum_eqn( data, 279.2, 275.0, 283.0, 4, 4 );
+  region->setAreaFromData( data );
+  BOOST_REQUIRE( PeakModel::setNuclideXrayReaction( *region, "Pb203 279.20 keV", -1.0 ) != PeakModel::SetGammaSource::FailedSourceChange );
+  m_interspec->peakModel()->setPeaks( vector<shared_ptr<const PeakDef>>{ region } );
+
+  for( const double energy : { 352.06, 558.34 } )  //with a Tl K x-ray, and with itself
+  {
+    AnalystChecks::SumPeakCheckOptions options;
+    options.energy = energy;
+    AnalystChecks::SumPeakCheckStatus result;
+    BOOST_CHECK_NO_THROW( result = AnalystChecks::sum_peak_check( options, m_interspec ) );
+    BOOST_CHECK_MESSAGE( result.sumPeakInfo.has_value(), "No sum found at " << energy << " keV" );
+  }
+}//test_sum_check_with_region_peak
 
 
 BOOST_FIXTURE_TEST_CASE( test_fit_user_peak_probe_reports_why, InterSpecTestFixture )
@@ -1610,6 +2003,175 @@ BOOST_FIXTURE_TEST_CASE( test_sum_check_real_line_at_twice_energy, InterSpecTest
 }//test_sum_check_real_line_at_twice_energy
 
 
+// Reference lines come back from a saved state as they were: with their shielding (which may be a chemical formula), and
+//  their color; and a set of lines that can not be restored doesnt take the others with it.
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_state_round_trip, InterSpecTestFixture )
+{
+  ReferencePhotopeakDisplay * const ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  ref_lines->clearAllLines();
+  ref_lines->setNuclideAndAge( "Eu152", "" );
+  ref_lines->persistCurentLines();
+  ref_lines->setNuclideAndAge( "Co60", "" );
+  ref_lines->persistCurentLines();
+  ref_lines->setNuclideAndAge( "Cs137", "" );
+  ref_lines->setShieldingMaterialAndThickness( "C0.5H0.2Ni0.6 d=1.2", "1 cm" );
+  Wt::WColor session_color( "#123456" );
+  ref_lines->setCurrentColor( session_color );
+  BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+  const double trans = ref_lines->currentlyShowingNuclide().m_input.m_shielding_att( 661.7f );
+  BOOST_REQUIRE( (trans > 0.0) && (trans < 0.99) );
+
+  string xml;
+  ref_lines->serialize( xml );
+  ref_lines->clearAllLines();
+
+  // As if saved in another session, with a color not seen in this one, and a persisted source this version doesnt know
+  const Wt::WColor saved_color( 1, 200, 30 );
+  BOOST_REQUIRE( SpecUtils::icontains( xml, session_color.cssText(false) ) && SpecUtils::icontains( xml, "Eu152" ) );
+  SpecUtils::ireplace_all( xml, session_color.cssText(false).c_str(), saved_color.cssText(false).c_str() );
+  string removed_material_xml = xml;
+  SpecUtils::ireplace_all( xml, "Eu152", "NotASource" );
+  ref_lines->deSerialize( xml );
+
+  const RefLineInput &restored = ref_lines->currentlyShowingNuclide().m_input;
+  BOOST_CHECK( ref_lines->currentlyShowingNuclide().m_validity == ReferenceLineInfo::InputValidity::Valid );
+  BOOST_CHECK_EQUAL( restored.m_input_txt, "Cs137" );
+  BOOST_CHECK_EQUAL( restored.m_shielding_name, "C0.5H0.2Ni0.6 d=1.2" );
+  BOOST_REQUIRE( restored.m_shielding_att );
+  BOOST_CHECK_CLOSE( restored.m_shielding_att( 661.7f ), trans, 1.0E-3 );
+  BOOST_CHECK_EQUAL( restored.m_color.cssText(false), saved_color.cssText(false) );
+  BOOST_REQUIRE_EQUAL( ref_lines->persistedNuclides().size(), 1u );
+  BOOST_CHECK_EQUAL( ref_lines->persistedNuclides()[0].m_input.m_input_txt, "Co60" );
+
+  // The shielding of the current source is a material that has since been removed.  Released versions only wrote its name
+  //  to the state, so then neither the source, nor the shielding, can be restored, but the other sources are still shown.
+  SpecUtils::ireplace_all( removed_material_xml, "C0.5H0.2Ni0.6 d=1.2", "My removed steel" );
+  const string def_close_tag = "</MaterialDefinition>";
+  const size_t def_start = removed_material_xml.find( "<MaterialDefinition" );
+  const size_t def_end = removed_material_xml.find( def_close_tag );
+  BOOST_REQUIRE( (def_start != string::npos) && (def_end != string::npos) );
+  removed_material_xml.erase( def_start, def_end + def_close_tag.size() - def_start );
+
+  Wt::WPushButton *clear_btn = nullptr;
+  const std::function<void(Wt::WWidget *)> find_clear = [&]( Wt::WWidget *w ){
+    Wt::WPushButton * const button = dynamic_cast<Wt::WPushButton *>( w );
+    if( button && ((button->text().key() == "Clear") || (button->text().key() == "ClearAll")) )
+      clear_btn = button;
+    for( Wt::WWidget * const child : w->children() )
+      find_clear( child );
+  };
+  find_clear( ref_lines );
+  BOOST_REQUIRE( clear_btn );
+
+  const shared_ptr<size_t> num_displayed = make_shared<size_t>( 0 );  //signal is emitted after the lines are drawn
+  ref_lines->displayingNuclide().connect( ref_lines, [num_displayed](){ ++(*num_displayed); } );
+
+  for( const char *prev_material : { "", "Fe (iron)" } )
+  {
+    ref_lines->clearAllLines();
+    ref_lines->setShieldingMaterialAndThickness( prev_material, "1 cm" );
+    *num_displayed = 0;
+    string state = removed_material_xml;
+    ref_lines->deSerialize( state );
+    BOOST_CHECK_EQUAL( *num_displayed, 1u );
+    BOOST_REQUIRE_EQUAL( ref_lines->persistedNuclides().size(), 2u );
+    BOOST_CHECK_EQUAL( ref_lines->persistedNuclides()[0].m_input.m_input_txt, "Eu152" );
+    BOOST_CHECK_EQUAL( ref_lines->persistedNuclides()[1].m_input.m_input_txt, "Co60" );
+    BOOST_CHECK( ref_lines->currentlyShowingNuclide().m_validity != ReferenceLineInfo::InputValidity::Valid );
+    BOOST_CHECK( !ref_lines->shieldingSelect()->currentMaterial() );
+    BOOST_CHECK( clear_btn->isEnabled() );
+  }//for( shielding before loading the state )
+}//test_ref_lines_state_round_trip
+
+
+// The CSV file of fission-product lines: their name has a comma in it.
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_csv_of_fission_source, InterSpecTestFixture )
+{
+  ReferencePhotopeakDisplay * const ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+
+  Wt::WResource *csv = nullptr;
+  const std::function<void(Wt::WWidget *)> find_csv = [&]( Wt::WWidget *w ){
+    const Wt::WPushButton * const button = dynamic_cast<const Wt::WPushButton *>( w );
+    if( button && button->link().resource() )
+      csv = button->link().resource().get();
+    for( Wt::WWidget * const child : w->children() )
+      find_csv( child );
+  };
+  find_csv( ref_lines );
+  BOOST_REQUIRE( csv );
+
+  ref_lines->clearAllLines();
+  ref_lines->setNuclideAndAge( "Fission U235 Thermal, 1d buildup", "" );
+  BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_source_type == ReferenceLineInfo::SourceType::FissionRefLines );
+
+  std::stringstream strm;
+  csv->write( strm );
+  const string contents = strm.str();
+  BOOST_CHECK_MESSAGE( SpecUtils::istarts_with( contents, "FissionProductLines,\"Fission U235 Thermal, 1d buildup\"\r\nTimeAfterFission," ),
+                       "CSV starts with '" << contents.substr( 0, 120 ) << "'" );
+  BOOST_CHECK( SpecUtils::icontains( contents, "\r\nEnergy (keV),Rel. Yield,Parent" ) );
+}//test_ref_lines_csv_of_fission_source
+
+
+// The associated nuclides are read in another thread the first time, and shown once that is done; the lines may have
+//  changed, or the tool been closed, by then (loading a state does this, when the tool tabs are hidden).
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_change_before_nuc_info_loaded, InterSpecTestFixture )
+{
+  // Lets the session run what other threads post to it, until the nuclide information is loaded.
+  const auto let_nuc_info_load = [this](){
+    for( size_t i = 0, nloaded = 0; (i < 600) && (nloaded < 10); ++i )
+    {
+      m_update_lock.reset();
+      m_env->endRequest();
+      std::this_thread::sleep_for( std::chrono::milliseconds(50) );
+      m_env->startRequest();
+      m_update_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+      nloaded += (MoreNuclideInfo::more_nuc_info_db_status() == MoreNuclideInfo::InfoStatus::Inited);
+    }
+    BOOST_REQUIRE( MoreNuclideInfo::more_nuc_info_db_status() == MoreNuclideInfo::InfoStatus::Inited );
+  };//let_nuc_info_load(...)
+
+  const std::function<size_t(Wt::WWidget *)> num_assoc_lists = [&num_assoc_lists]( Wt::WWidget *w ) -> size_t {
+    const Wt::WText * const text = dynamic_cast<const Wt::WText *>( w );
+    size_t answer = (text && (text->text().key() == "rpd-assoc-nucs")) ? 1 : 0;
+    for( Wt::WWidget * const child : w->children() )
+      answer += num_assoc_lists( child );
+    return answer;
+  };//num_assoc_lists(...)
+
+  ReferencePhotopeakDisplay *ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  BOOST_REQUIRE( MoreNuclideInfo::MoreNucInfoDb::instance() );
+  let_nuc_info_load();
+
+  MoreNuclideInfo::MoreNucInfoDb::remove_global_instance();  //as when InterSpec starts
+  ref_lines->setNuclideAndAge( "Co60", "" );
+  ref_lines->setNuclideAndAge( "U235", "" );
+  string xml;
+  ref_lines->serialize( xml );
+  let_nuc_info_load();
+  BOOST_CHECK_EQUAL( num_assoc_lists( ref_lines ), 1u );
+
+  // Without lines, hiding the tool tabs deletes the tool
+  ref_lines->clearAllLines();
+  m_interspec->setToolTabsVisible( false );
+  Wt::WApplication::instance()->processEvents();
+  BOOST_REQUIRE( !m_interspec->referenceLinesWidget() );
+
+  MoreNuclideInfo::MoreNucInfoDb::remove_global_instance();
+  m_interspec->showGammaLinesWindow();
+  ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  ref_lines->deSerialize( xml );
+  BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_input_txt, "U235" );
+  m_interspec->closeGammaLinesWindow();
+  BOOST_REQUIRE( !m_interspec->referenceLinesWidget() );
+  let_nuc_info_load();
+}//test_ref_lines_change_before_nuc_info_loaded
+
+
 // Peaks the LLM tools add get a color per source, the way showing reference lines for each source in
 //  turn would: new sources in one call each get their own color, peaks of a source whose reference
 //  lines are showing take the lines' color, and other sources avoid that color.
@@ -1749,3 +2311,1005 @@ BOOST_FIXTURE_TEST_CASE( test_added_peaks_colored_per_source, InterSpecTestFixtu
   BOOST_REQUIRE( colors.count("Ba133") && colors.count("Cs137") );
   check_one_color_per_source( colors );
 }//test_added_peaks_colored_per_source
+
+
+// Fitting the peaks of a source can take minutes, so it is stopped if the session ends, or closing InterSpec would wait for it.
+BOOST_FIXTURE_TEST_CASE( test_source_peak_fit_can_be_stopped, InterSpecTestFixture )
+{
+  load_analyst_test_spectrum( m_interspec, "Ba133_Cs137_RandomSummingOnly.n42" );
+
+  AnalystChecks::FitPeaksForNuclideOptions fit_options;
+  fit_options.sources = { "Ba133" };
+  fit_options.doNotAddPeaksToUserSession = true;
+  BOOST_REQUIRE( !AnalystChecks::fit_peaks_for_nuclides( fit_options, m_interspec ).fitPeaks.empty() );
+
+  // This is done when the session ends
+  m_interspec->measurment( SpecUtils::SpectrumType::Foreground )->cancel_in_progress_peak_search();
+  BOOST_CHECK_THROW( AnalystChecks::fit_peaks_for_nuclides( fit_options, m_interspec ), std::exception );
+}//test_source_peak_fit_can_be_stopped
+
+
+/** Lets a test enter text as the user does, and see what is shown. */
+struct RefLinesAccess : public ReferencePhotopeakDisplay
+{
+  static void enter_nuclide( ReferencePhotopeakDisplay &display, const string &text )
+  {
+    Wt::WLineEdit * const edit = display.*(&RefLinesAccess::m_nuclideEdit);
+    edit->setText( Wt::WString::fromUTF8(text) );
+    edit->changed().emit();
+  }
+
+  static void enter_age( ReferencePhotopeakDisplay &display, const string &text )
+  {
+    Wt::WLineEdit * const edit = display.*(&RefLinesAccess::m_ageEdit);
+    edit->setText( Wt::WString::fromUTF8(text) );
+    edit->changed().emit();
+  }
+
+  static void enter_shielding_thickness( ReferencePhotopeakDisplay &display, const string &text )
+  {
+    Wt::WLineEdit * const edit = (display.*(&RefLinesAccess::m_shieldingSelect))->thicknessEdit();
+    edit->setText( Wt::WString::fromUTF8(text) );
+    edit->changed().emit();
+  }
+
+  static string age( const ReferencePhotopeakDisplay &display ){ return (display.*(&RefLinesAccess::m_ageEdit))->text().toUTF8(); }
+
+  static string clear_button_key( const ReferencePhotopeakDisplay &display ){ return (display.*(&RefLinesAccess::m_clearLines))->text().key(); }
+};//struct RefLinesAccess
+
+
+// The button to clear the lines has another text on phones than on desktops, whatever was done before.
+BOOST_AUTO_TEST_CASE( test_ref_lines_clear_button_text )
+{
+  for( const bool phone : { false, true } )
+  {
+    BOOST_TEST_CONTEXT( (phone ? "Phone" : "Desktop") )
+    {
+      InterSpecTestFixture fixture( phone );
+      BOOST_REQUIRE_EQUAL( fixture.m_interspec->isPhone(), phone );
+      if( !fixture.m_interspec->referenceLinesWidget() )
+        fixture.m_interspec->showGammaLinesWindow();
+      ReferencePhotopeakDisplay * const ref_lines = fixture.m_interspec->referenceLinesWidget();
+      BOOST_REQUIRE( ref_lines );
+
+      const string one = phone ? "Remove" : "Clear", all = phone ? "RemoveAll" : "ClearAll";
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), one );
+      ref_lines->setNuclideAndAge( "Cs137", "" );
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), one );
+      ref_lines->clearAllLines();
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), one );
+
+      ref_lines->setNuclideAndAge( "Cs137", "" );
+      ref_lines->persistCurentLines();
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), all );
+      ref_lines->clearAllLines();
+      BOOST_CHECK_EQUAL( RefLinesAccess::clear_button_key( *ref_lines ), one );
+    }//BOOST_TEST_CONTEXT
+  }//for( const bool phone : { false, true } )
+}//test_ref_lines_clear_button_text
+
+
+// While the thickness of the shielding is blank, or not finished, the lines are shown without shielding, so it must also be
+//  possible to save them, and to show or hide the tool tabs, which moves the lines to another widget.
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_state_with_incomplete_shielding, InterSpecTestFixture )
+{
+  for( const char *thickness : { "", "1 c" } )
+  {
+    BOOST_TEST_CONTEXT( "Thickness '" << thickness << "'" )
+    {
+      m_interspec->setToolTabsVisible( true );
+      ReferencePhotopeakDisplay *ref_lines = m_interspec->referenceLinesWidget();
+      BOOST_REQUIRE( ref_lines );
+      ref_lines->clearAllLines();
+      ref_lines->setNuclideAndAge( "Co60", "" );
+      ref_lines->persistCurentLines();
+      ref_lines->setNuclideAndAge( "Cs137", "" );
+      ref_lines->setShieldingMaterialAndThickness( "Fe (iron)", "1 cm" );
+      BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+
+      BOOST_REQUIRE_NO_THROW( RefLinesAccess::enter_shielding_thickness( *ref_lines, thickness ) );
+      BOOST_CHECK( ref_lines->currentlyShowingNuclide().m_validity == ReferenceLineInfo::InputValidity::Valid );
+      BOOST_CHECK( !ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+
+      string xml;
+      BOOST_CHECK_NO_THROW( ref_lines->serialize( xml ) );
+      if( !xml.empty() )
+      {
+        BOOST_CHECK_NO_THROW( ref_lines->deSerialize( xml ) );
+        BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_input_txt, "Cs137" );
+        BOOST_CHECK_EQUAL( ref_lines->persistedNuclides().size(), 1u );
+      }
+
+      BOOST_CHECK_NO_THROW( m_interspec->setToolTabsVisible( false ) );
+      Wt::WApplication::instance()->processEvents();
+      BOOST_CHECK( !m_interspec->toolTabsVisible() );
+      ref_lines = m_interspec->referenceLinesWidget();
+      BOOST_REQUIRE( ref_lines );
+      BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_input_txt, "Cs137" );
+      BOOST_CHECK_EQUAL( ref_lines->persistedNuclides().size(), 1u );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over thicknesses )
+
+  // Undo back to when the thickness was not finished
+  vector<string> messages;
+  m_interspec->messageLogged().connect( [&messages]( const Wt::WString &msg, int ){ messages.push_back( msg.toUTF8() ); } );
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  ReferencePhotopeakDisplay * const ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( undo && ref_lines );
+  ref_lines->setShieldingMaterialAndThickness( "Fe (iron)", "1 cm" );
+  RefLinesAccess::enter_shielding_thickness( *ref_lines, "1 c" );
+  RefLinesAccess::enter_shielding_thickness( *ref_lines, "2 cm" );
+  BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+  undo->executeUndo();
+  BOOST_CHECK( !ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+  const Wt::WLineEdit * const thickness = ref_lines->shieldingSelect()->thicknessEdit();
+  BOOST_CHECK_EQUAL( thickness->text().toUTF8(), "" );
+  for( size_t i = 0; (i < 3) && (thickness->text() != "1 cm"); ++i )
+    undo->executeUndo();
+  BOOST_CHECK_EQUAL( thickness->text().toUTF8(), "1 cm" );
+  BOOST_CHECK( ref_lines->currentlyShowingNuclide().m_input.m_shielding_att );
+  BOOST_CHECK_MESSAGE( messages.empty(), messages[0] );
+}//test_ref_lines_state_with_incomplete_shielding
+
+
+// A source starts with its own default age, not with the one of the source before it; but an age the user entered for it stays.
+BOOST_FIXTURE_TEST_CASE( test_ref_lines_age_of_nuclide_mixture, InterSpecTestFixture )
+{
+  ReferencePhotopeakDisplay * const ref_lines = m_interspec->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  ref_lines->clearAllLines();
+
+  const auto age_in_years = [ref_lines]() -> double {
+    if( ref_lines->currentlyShowingNuclide().m_validity != ReferenceLineInfo::InputValidity::Valid )
+      return -1.0;  //no lines are shown
+    return PhysicalUnits::stringToTimeDuration( ref_lines->currentlyShowingNuclide().m_input.m_age ) / PhysicalUnits::year;
+  };
+
+  RefLinesAccess::enter_nuclide( *ref_lines, "Pu low burnup" );
+  BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_source_type == ReferenceLineInfo::SourceType::NuclideMixture );
+  BOOST_CHECK_CLOSE( age_in_years(), 20.0, 0.1 );  //its "default-age"
+
+  for( const char *previous : { "Mo99", "Fission U235 Thermal, 1d buildup", "U238", "Cs137", "Pb", "background", "Pu high burnup" } )
+  {
+    BOOST_TEST_CONTEXT( "Previous source " << previous )
+    {
+      RefLinesAccess::enter_nuclide( *ref_lines, previous );
+      BOOST_REQUIRE( ref_lines->currentlyShowingNuclide().m_validity == ReferenceLineInfo::InputValidity::Valid );
+      if( string(previous) == "Pu high burnup" )
+      {
+        RefLinesAccess::enter_age( *ref_lines, "3 y" );
+        BOOST_CHECK_CLOSE( age_in_years(), 3.0, 0.1 );
+      }
+
+      RefLinesAccess::enter_nuclide( *ref_lines, "Pu low burnup" );
+      BOOST_CHECK_CLOSE( age_in_years(), 20.0, 0.1 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over previous sources )
+
+  // The age of the user stays, also if the same name is entered again, as for nuclides
+  RefLinesAccess::enter_age( *ref_lines, "5 y" );
+  BOOST_CHECK_CLOSE( age_in_years(), 5.0, 0.1 );
+  RefLinesAccess::enter_nuclide( *ref_lines, "Pu low burnup" );
+  BOOST_CHECK_CLOSE( age_in_years(), 5.0, 0.1 );
+
+  // And the other tools can say what age to use
+  ref_lines->setNuclideAndAge( "Mo99", "" );
+  ref_lines->setNuclideAndAge( "Pu low burnup", "7 y" );
+  BOOST_CHECK_CLOSE( age_in_years(), 7.0, 0.1 );
+}//test_ref_lines_age_of_nuclide_mixture
+
+
+BOOST_AUTO_TEST_CASE( test_characteristic_gammas_of_unknown_element )
+{
+  set_data_dir();
+
+  BOOST_CHECK( !AnalystChecks::get_characteristic_gammas( "Pb xray" ).empty() );
+
+  // These used to dereference a null element
+  for( const char * const name : { "iron xrays", "Foo x-ray", "Foo" } )
+    BOOST_CHECK_THROW( AnalystChecks::get_characteristic_gammas( name ), std::exception );
+}//test_characteristic_gammas_of_unknown_element
+
+
+namespace
+{
+  /** Loads one of the "Common_Field_Nuclides" reference spectra, given as "<detector>/<file name>". */
+  void load_reference_spectrum( InterSpec * const interspec, const string &name, const SpecUtils::SpectrumType type )
+  {
+    const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                                "reference_spectra/Common_Field_Nuclides/" + name );
+    const shared_ptr<SpecMeas> meas = make_shared<SpecMeas>();
+    BOOST_REQUIRE_MESSAGE( meas->load_file( path, SpecUtils::ParserType::Auto, path ), "Could not load " << path );
+    BOOST_REQUIRE( !meas->sample_numbers().empty() );
+    interspec->setSpectrum( meas, { *meas->sample_numbers().begin() }, type, {} );
+    Wt::WApplication::instance()->processEvents();
+  }//load_reference_spectrum(...)
+
+
+  AnalystChecks::EditAnalysisPeakStatus edit_peak( InterSpec * const interspec, const double energy,
+                                      const std::function<void(AnalystChecks::EditAnalysisPeakOptions &)> &set_options,
+                                      const SpecUtils::SpectrumType type = SpecUtils::SpectrumType::Foreground )
+  {
+    AnalystChecks::EditAnalysisPeakOptions options;
+    options.energy = energy;
+    options.specType = type;
+    set_options( options );
+    return AnalystChecks::edit_analysis_peak( options, interspec );
+  }//edit_peak(...)
+}//namespace
+
+
+// Editing a peak of the background, or secondary, spectrum used to change the foreground's peak instead.
+BOOST_FIXTURE_TEST_CASE( test_edit_peak_of_background_and_secondary, InterSpecTestFixture )
+{
+  using SpecUtils::SpectrumType;
+  typedef AnalystChecks::EditAnalysisPeakOptions Options;
+  typedef deque<shared_ptr<const PeakDef>> PeakDeque;
+
+  load_reference_spectrum( m_interspec, "Detective X/Cs137_Unshielded.txt", SpectrumType::Foreground );
+  load_reference_spectrum( m_interspec, "Detective X/background.txt", SpectrumType::Background );
+  load_reference_spectrum( m_interspec, "Detective X/background.txt", SpectrumType::SecondForeground );
+
+  const auto peaks_of = [this]( const SpectrumType type ) -> PeakDeque {
+    const shared_ptr<const PeakDeque> peaks = m_interspec->peakModel()->peaks( type );
+    return peaks ? *peaks : PeakDeque{};
+  };
+
+  const auto fit_peak = [this]( const double energy, const SpectrumType type ){
+    AnalystChecks::FitPeakOptions options;
+    options.energy = energy;
+    options.specType = type;
+    options.explicitRoi = AnalystChecks::FitPeakOptions::ExplicitRoi{};
+    options.explicitRoi->energies = { energy };
+    BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_user_peak( options, m_interspec ) );
+  };
+
+  for( const SpectrumType type : { SpectrumType::Foreground, SpectrumType::Background, SpectrumType::SecondForeground } )
+  {
+    fit_peak( 1460.82, type );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 1 );
+  }
+
+  for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+  {
+    const SpectrumType other_type = (type == SpectrumType::Background) ? SpectrumType::SecondForeground : SpectrumType::Background;
+    const PeakDeque foreground_peaks = peaks_of( SpectrumType::Foreground ), other_peaks = peaks_of( other_type );
+    const auto check_others_unchanged = [&](){
+      BOOST_CHECK( peaks_of( SpectrumType::Foreground ) == foreground_peaks );
+      BOOST_CHECK( peaks_of( other_type ) == other_peaks );
+    };
+    const double area = peaks_of( type ).front()->amplitude();
+
+    AnalystChecks::EditAnalysisPeakStatus edit
+                        = edit_peak( m_interspec, 1460.82, []( Options &opt ){ opt.userLabel = "potassium"; }, type );
+    BOOST_CHECK_MESSAGE( edit.success, edit.message );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 1 );
+    BOOST_CHECK_EQUAL( peaks_of( type ).front()->userLabel(), "potassium" );
+    check_others_unchanged();
+
+    // The refit is to the peak's own spectrum
+    edit = edit_peak( m_interspec, 1460.82, [area]( Options &opt ){ opt.amplitude = 3.0*area; opt.refit = false; }, type );
+    BOOST_CHECK( edit.success );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 1 );
+    BOOST_CHECK_CLOSE( peaks_of( type ).front()->amplitude(), 3.0*area, 1.0E-6 );
+    edit = edit_peak( m_interspec, 1460.82, []( Options &opt ){ opt.refit = true; }, type );
+    BOOST_CHECK( edit.success && edit.refitPerformed );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 1 );
+    BOOST_CHECK_CLOSE( peaks_of( type ).front()->amplitude(), area, 5.0 );
+    BOOST_CHECK_EQUAL( peaks_of( type ).front()->userLabel(), "potassium" );
+    check_others_unchanged();
+
+    // Merging, splitting, and deleting
+    for( const double energy : { 609.31, 583.19 } )
+      fit_peak( energy, type );
+    BOOST_REQUIRE_EQUAL( peaks_of( type ).size(), 3 );
+
+    const auto action = [&]( const double energy, const AnalystChecks::EditPeakStructuralAction act ){
+      edit = edit_peak( m_interspec, energy, [act]( Options &opt ){ opt.structuralAction = act; }, type );
+      BOOST_CHECK_MESSAGE( edit.success, edit.message );
+      check_others_unchanged();
+    };
+
+    action( 609.31, AnalystChecks::EditPeakStructuralAction::MergeWithLeft );
+    BOOST_REQUIRE( edit.modifiedPeak.has_value() );
+    BOOST_CHECK_SMALL( (*edit.modifiedPeak)->mean() - 609.31, 1.0 );
+    BOOST_CHECK_EQUAL( edit.peaksInRoi.size(), 2 );
+    PeakDeque peaks = peaks_of( type );
+    BOOST_REQUIRE_EQUAL( peaks.size(), 3 );
+    BOOST_CHECK( std::is_sorted( begin(peaks), end(peaks), &PeakDef::lessThanByMeanShrdPtr ) );
+    BOOST_CHECK( peaks[0]->continuum() == peaks[1]->continuum() );
+
+    action( 583.19, AnalystChecks::EditPeakStructuralAction::SplitFromRoi );
+    peaks = peaks_of( type );
+    BOOST_REQUIRE_EQUAL( peaks.size(), 3 );
+    BOOST_CHECK( peaks[0]->continuum() != peaks[1]->continuum() );
+
+    action( 583.19, AnalystChecks::EditPeakStructuralAction::DeletePeak );
+    peaks = peaks_of( type );
+    BOOST_REQUIRE_EQUAL( peaks.size(), 2 );
+    BOOST_CHECK_SMALL( peaks[0]->mean() - 609.31, 1.0 );
+  }//for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+
+  // A spectrum that is also displayed as the foreground shares its list of peaks with it, so the rows of
+  //  the "Peak Manager" have to follow.
+  const shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
+  int num_rows = pmodel->rowCount(), num_other_changes = 0;
+  Wt::Signals::connection connections[] = {
+    pmodel->rowsInserted().connect( [&num_rows]( const Wt::WModelIndex &, int first, int last ){ num_rows += 1 + last - first; } ),
+    pmodel->rowsRemoved().connect( [&num_rows]( const Wt::WModelIndex &, int first, int last ){ num_rows -= 1 + last - first; } ),
+    pmodel->backgroundPeaksChanged().connect( [&num_other_changes](){ num_other_changes += 1; } ),
+    pmodel->secondaryPeaksChanged().connect( [&num_other_changes](){ num_other_changes += 1; } )
+  };
+
+  int num_sharing = 0;
+  for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+  {
+    m_interspec->setSpectrum( m_interspec->measurment( SpectrumType::Foreground ),
+                              m_interspec->displayedSamples( SpectrumType::Foreground ), type, {} );
+    num_sharing += 1;
+    BOOST_REQUIRE( pmodel->peaks( type ) == pmodel->peaks() );
+    BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 1 );
+    num_other_changes = 0;
+
+    const auto check_rows = [&]( const size_t num_expected ){
+      BOOST_CHECK_EQUAL( peaks_of( type ).size(), num_expected );
+      BOOST_CHECK_EQUAL( pmodel->rowCount(), static_cast<int>(num_expected) );
+      BOOST_CHECK_EQUAL( num_rows, static_cast<int>(num_expected) );
+      BOOST_CHECK( pmodel->sortedPeaks() == peaks_of( type ) );
+      BOOST_CHECK_EQUAL( num_other_changes, num_sharing );  // the chart draws the peaks of each spectrum
+      num_other_changes = 0;
+    };
+
+    AnalystChecks::EditAnalysisPeakStatus edit
+                        = edit_peak( m_interspec, 1460.82, []( Options &opt ){ opt.userLabel = "shared"; }, type );
+    BOOST_CHECK_MESSAGE( edit.success, edit.message );
+    check_rows( 1 );
+    BOOST_REQUIRE( !pmodel->sortedPeaks().empty() );
+    BOOST_CHECK_EQUAL( pmodel->sortedPeaks().front()->userLabel(), "shared" );
+
+    fit_peak( 661.66, type );
+    check_rows( 2 );
+
+    edit = edit_peak( m_interspec, 661.66, []( Options &opt ){
+      opt.structuralAction = AnalystChecks::EditPeakStructuralAction::DeletePeak;
+    }, type );
+    BOOST_CHECK_MESSAGE( edit.success, edit.message );
+    check_rows( 1 );
+
+    PeakDef peak = *peaks_of( type ).front();
+    peak.makeUniqueNewContinuum();
+    peak.setMean( 1300.0 );
+    peak.continuum()->setRange( 1290.0, 1310.0 );
+    m_interspec->addPeak( peak, false, type );
+    check_rows( 2 );
+
+    // The peak can still be removed through its row
+    BOOST_CHECK_NO_THROW( pmodel->removePeak( pmodel->index( 0, 0 ) ) );
+    BOOST_CHECK_EQUAL( pmodel->npeaks(), 1 );
+    BOOST_CHECK( pmodel->sortedPeaks() == peaks_of( type ) );
+  }//for( const SpectrumType type : { SpectrumType::Background, SpectrumType::SecondForeground } )
+
+  for( Wt::Signals::connection &connection : connections )
+    connection.disconnect();
+}//test_edit_peak_of_background_and_secondary
+
+
+// Values that make no sense used to be stored in the peak when it wasnt refit.
+BOOST_FIXTURE_TEST_CASE( test_edit_peak_refuses_bad_values, InterSpecTestFixture )
+{
+  typedef AnalystChecks::EditAnalysisPeakOptions Options;
+  const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+
+  load_reference_spectrum( m_interspec, "Detective X/Ba133_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  AnalystChecks::FitPeakOptions fit_options;
+  fit_options.explicitRoi = AnalystChecks::FitPeakOptions::ExplicitRoi{};
+  fit_options.explicitRoi->energies = { 276.40, 302.85 };
+  fit_options.explicitRoi->lowerEnergy = 270.0;
+  fit_options.explicitRoi->upperEnergy = 310.0;
+  fit_options.energy = 276.40;
+  BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_user_peak( fit_options, m_interspec ) );
+
+  const deque<shared_ptr<const PeakDef>> orig_peaks = *m_interspec->peakModel()->peaks();
+  BOOST_REQUIRE_EQUAL( orig_peaks.size(), 2 );
+
+  const vector<pair<string,std::function<void(Options &)>>> bad_edits = {
+    { "zero FWHM", []( Options &opt ){ opt.fwhm = 0.0; } },
+    { "negative FWHM", []( Options &opt ){ opt.fwhm = -2.0; } },
+    { "NaN FWHM", [nan]( Options &opt ){ opt.fwhm = nan; } },
+    { "infinite FWHM", [inf]( Options &opt ){ opt.fwhm = inf; } },
+    { "negative area", []( Options &opt ){ opt.amplitude = -500.0; } },
+    { "infinite area", [inf]( Options &opt ){ opt.amplitude = inf; } },
+    { "negative area uncertainty", []( Options &opt ){ opt.amplitudeUncertainty = -5.0; } },
+    { "mean below spectrum", []( Options &opt ){ opt.meanEnergy = -100.0; } },
+    { "mean above spectrum", []( Options &opt ){ opt.meanEnergy = 1.0E6; } },
+    { "mean outside of the ROI", []( Options &opt ){ opt.meanEnergy = 700.0; } },
+    { "huge ROI", []( Options &opt ){ opt.roiLowerEnergy = -1.0E9; opt.roiUpperEnergy = 1.0E9; } },
+    { "ROI without the peak", []( Options &opt ){ opt.roiLowerEnergy = 800.0; opt.roiUpperEnergy = 810.0; } },
+    { "ROI without the other peak", []( Options &opt ){ opt.roiLowerEnergy = 290.0; } },
+    { "reversed ROI", []( Options &opt ){ opt.roiLowerEnergy = 310.0; opt.roiUpperEnergy = 290.0; } }
+  };
+  for( const pair<string,std::function<void(Options &)>> &bad : bad_edits )
+  {
+    for( const bool refit : { false, true } )
+    {
+      const AnalystChecks::EditAnalysisPeakStatus edit = edit_peak( m_interspec, 302.85, [&]( Options &opt ){
+        bad.second( opt );
+        opt.refit = refit;
+      } );
+      BOOST_CHECK_MESSAGE( !edit.success, "Accepted " << bad.first );
+      BOOST_CHECK_MESSAGE( *m_interspec->peakModel()->peaks() == orig_peaks, "Peaks were changed by " << bad.first );
+      BOOST_TEST_MESSAGE( bad.first << ": " << edit.message );
+    }
+  }//for( loop over bad edits )
+
+  // Good values still work, including moving a peak together with its ROI
+  BOOST_CHECK( edit_peak( m_interspec, 302.85, []( Options &opt ){ opt.roiLowerEnergy = 268.0; opt.roiUpperEnergy = 312.0; } ).success );
+  BOOST_CHECK( edit_peak( m_interspec, 302.85, []( Options &opt ){
+    opt.structuralAction = AnalystChecks::EditPeakStructuralAction::SplitFromRoi;
+  } ).success );
+  BOOST_CHECK( edit_peak( m_interspec, 302.85, []( Options &opt ){
+    opt.meanEnergy = 356.01;
+    opt.roiLowerEnergy = 350.0;
+    opt.roiUpperEnergy = 362.0;
+  } ).success );
+  BOOST_REQUIRE_EQUAL( m_interspec->peakModel()->npeaks(), 2 );
+  BOOST_CHECK_SMALL( m_interspec->peakModel()->peakPtr( 1 )->mean() - 356.01, 0.5 );
+}//test_edit_peak_refuses_bad_values
+
+
+// A refit that moves a peak by more than 0.5 keV was thrown away, while the result said that the peak was refit.
+BOOST_FIXTURE_TEST_CASE( test_edit_peak_refit_moves_mean, InterSpecTestFixture )
+{
+  typedef AnalystChecks::EditAnalysisPeakOptions Options;
+  const shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
+
+  load_reference_spectrum( m_interspec, "IdentiFINDER-R500-NaI/Cs137_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  AnalystChecks::FitPeakOptions fit_options;
+  fit_options.energy = 661.66;
+  BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_user_peak( fit_options, m_interspec ) );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 1 );
+  const PeakDef cs137 = pmodel->peak( 0 );
+
+  BOOST_REQUIRE( edit_peak( m_interspec, cs137.mean(), [&]( Options &opt ){ opt.meanEnergy = cs137.mean() - 15.0; opt.refit = false; } ).success );
+  AnalystChecks::EditAnalysisPeakStatus edit = edit_peak( m_interspec, cs137.mean() - 15.0, []( Options &opt ){ opt.refit = true; } );
+  BOOST_CHECK( edit.success && edit.refitPerformed );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 1 );
+  BOOST_CHECK_SMALL( pmodel->peak( 0 ).mean() - cs137.mean(), 0.5 );
+  BOOST_CHECK_CLOSE( pmodel->peak( 0 ).amplitude(), cs137.amplitude(), 2.0 );
+  BOOST_REQUIRE( edit.modifiedPeak.has_value() );
+  BOOST_CHECK_EQUAL( (*edit.modifiedPeak)->mean(), pmodel->peak( 0 ).mean() );
+
+  // Two peaks that share a ROI, both moved
+  load_reference_spectrum( m_interspec, "IdentiFINDER-R500-NaI/Ba133_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 0 );
+  fit_options.explicitRoi = AnalystChecks::FitPeakOptions::ExplicitRoi{};
+  fit_options.explicitRoi->energies = { 300.0, 360.0 };
+  fit_options.explicitRoi->sources = { "Ba133 302.85 keV", "Ba133 356.01 keV" };
+  fit_options.explicitRoi->lowerEnergy = 250.0;
+  fit_options.explicitRoi->upperEnergy = 420.0;
+  fit_options.energy = 300.0;
+  BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_user_peak( fit_options, m_interspec ) );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 2 );
+  const PeakDef first = pmodel->peak( 0 ), second = pmodel->peak( 1 );
+
+  for( const double mean : { first.mean(), second.mean() } )
+    BOOST_REQUIRE( edit_peak( m_interspec, mean, [&]( Options &opt ){ opt.meanEnergy = mean - 6.0; opt.refit = false; } ).success );
+  edit = edit_peak( m_interspec, second.mean() - 6.0, []( Options &opt ){ opt.refit = true; } );
+  BOOST_CHECK( edit.success && edit.refitPerformed );
+  BOOST_CHECK_EQUAL( edit.peaksInRoi.size(), 2 );
+  BOOST_REQUIRE_EQUAL( pmodel->npeaks(), 2 );
+  BOOST_CHECK( pmodel->peak( 0 ).continuum() == pmodel->peak( 1 ).continuum() );
+  BOOST_CHECK_SMALL( pmodel->peak( 0 ).mean() - first.mean(), 1.0 );
+  BOOST_CHECK_SMALL( pmodel->peak( 1 ).mean() - second.mean(), 1.0 );
+  BOOST_CHECK_CLOSE( pmodel->peak( 1 ).amplitude(), second.amplitude(), 5.0 );
+  BOOST_CHECK_SMALL( pmodel->peak( 0 ).gammaParticleEnergy() - 302.85f, 0.1f );
+  BOOST_CHECK_SMALL( pmodel->peak( 1 ).gammaParticleEnergy() - 356.01f, 0.1f );
+  BOOST_REQUIRE( edit.modifiedPeak.has_value() );
+  BOOST_CHECK_EQUAL( (*edit.modifiedPeak)->mean(), pmodel->peak( 1 ).mean() );
+}//test_edit_peak_refit_moves_mean
+
+
+namespace
+{
+  // A Gaussian peak with its own region, as if it was fit before
+  shared_ptr<PeakDef> earlier_peak( const shared_ptr<const SpecUtils::Measurement> &data, const double mean, const double fwhm, const double area,
+                                    const double lower, const double upper, const string &source )
+  {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( mean, fwhm/PhysicalUnits::fwhm_nsigma, area );
+    peak->setAmplitudeUncert( sqrt(area) );
+    peak->continuum()->calc_linear_continuum_eqn( data, mean, lower, upper, 4, 4 );
+    if( !source.empty() )
+      BOOST_REQUIRE( PeakModel::setNuclideXrayReaction( *peak, source, -1.0 ) != PeakModel::SetGammaSource::FailedSourceChange );
+    return peak;
+  }//earlier_peak(...)
+
+
+  // Fits the peaks of a source (or only of the background, if empty), with these peaks there from before; gives all peaks there are then
+  deque<shared_ptr<const PeakDef>> fit_with_earlier_peaks( InterSpec * const interspec, const string &source,
+                                    const Wt::WFlags<FitPeaksForNuclides::FitSrcPeaksOptions> flags, const vector<shared_ptr<const PeakDef>> &earlier )
+  {
+    interspec->peakModel()->setPeaks( earlier );
+    AnalystChecks::FitPeaksForNuclideOptions options;
+    if( !source.empty() )
+      options.sources = { source };
+    options.fitSrcPeaksOptions = flags;
+    BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_peaks_for_nuclides( options, interspec ) );
+    return *interspec->peakModel()->peaks();
+  }//fit_with_earlier_peaks(...)
+}//namespace
+
+
+// Fitting the peaks of a source also works if the spectrum has a region peak.  A region peak, and the peaks that share its region, stay
+//  as they are, whatever is asked for the existing peaks; and no peaks are fit in its region.
+BOOST_FIXTURE_TEST_CASE( test_fit_source_peaks_with_region_peak, InterSpecTestFixture )
+{
+  using FitPeaksForNuclides::FitSrcPeaksOptions;
+  const shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
+  load_reference_spectrum( m_interspec, "Detective X/Br82_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( data );
+
+  // Fits the peaks of Br82, with these peaks there from before; gives no peaks if the fit fails
+  const auto fit = [&]( const vector<shared_ptr<const PeakDef>> &existing, const Wt::WFlags<FitSrcPeaksOptions> flags ) -> deque<shared_ptr<const PeakDef>> {
+    pmodel->setPeaks( existing );
+    AnalystChecks::FitPeaksForNuclideOptions options;
+    options.sources = { "Br82" };
+    options.fitSrcPeaksOptions = flags;
+    try
+    {
+      AnalystChecks::fit_peaks_for_nuclides( options, m_interspec );
+    }catch( std::exception &e )
+    {
+      BOOST_ERROR( "Failed with: " << e.what() );
+      return {};
+    }
+    return *pmodel->peaks();
+  };//fit
+
+  const auto region_peak = [&data]( const double lower, const double upper ) -> shared_ptr<PeakDef> {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( 0.5*(lower + upper), 1.0, 1.0 );
+    peak->m_type = PeakDef::DataDefined;
+    peak->continuum()->calc_linear_continuum_eqn( data, 0.5*(lower + upper), lower, upper, 4, 4 );
+    peak->setAreaFromData( data );
+    return peak;
+  };//region_peak
+
+  const vector<double> lines = { 554.35, 619.11, 698.37, 776.52, 827.83, 1044.0, 1317.47, 1474.88 };
+  const auto near_line = []( const deque<shared_ptr<const PeakDef>> &peaks, const double energy ) -> shared_ptr<const PeakDef> {
+    for( const shared_ptr<const PeakDef> &p : peaks )
+    {
+      if( p->gausPeak() && (fabs( p->mean() - energy ) < 1.5) )
+        return p;
+    }
+    return nullptr;
+  };//near_line
+
+  struct RegionCase{ const char *name; double lower, upper; bool with_source; bool with_gaussian; };
+  const RegionCase cases[] = {
+    { "around a line", 690.0, 706.0, false, false },
+    { "around a line, with the source", 690.0, 706.0, true, false },
+    { "around a line, with a Gaussian peak of the source", 690.0, 706.0, false, true },
+    { "away from the lines", 880.0, 900.0, false, false },
+    { "at a high energy", 1755.0, 1775.0, false, false }
+  };
+  const pair<const char *,Wt::WFlags<FitSrcPeaksOptions>> modes[] = {
+    { "default", {} },
+    { "refit existing peaks", FitSrcPeaksOptions::ExistingPeaksAsFreePeak },
+    { "leave existing regions", FitSrcPeaksOptions::DoNotUseExistingRois },
+    { "with background peaks", FitSrcPeaksOptions::FitNormBkgrndPeaks }
+  };
+
+  for( const pair<const char *,Wt::WFlags<FitSrcPeaksOptions>> &mode : modes )
+  {
+    const deque<shared_ptr<const PeakDef>> alone = fit( {}, mode.second );
+    for( const double energy : lines )
+      BOOST_REQUIRE_MESSAGE( near_line( alone, energy ), "No peak was fit at " << energy << " keV without a region peak; " << mode.first );
+
+    for( const RegionCase &c : cases )
+    {
+      BOOST_TEST_CONTEXT( "Region peak " << c.name << "; " << mode.first )
+      {
+        const shared_ptr<PeakDef> region = region_peak( c.lower, c.upper );
+        if( c.with_source )
+          BOOST_REQUIRE( PeakModel::setNuclideXrayReaction( *region, "Br82 698.37 keV", -1.0 ) != PeakModel::SetGammaSource::FailedSourceChange );
+        vector<shared_ptr<const PeakDef>> existing{ region };
+        if( c.with_gaussian )
+        {
+          const shared_ptr<PeakDef> gaus = make_shared<PeakDef>( *near_line( alone, 698.37 ) );
+          gaus->setContinuum( region->continuum() );
+          existing.push_back( gaus );
+        }
+        const double area = region->peakArea();
+        const vector<double> continuum_pars = region->continuum()->parameters();
+
+        const deque<shared_ptr<const PeakDef>> peaks = fit( existing, mode.second );
+        BOOST_TEST_MESSAGE( "Region peak " << c.name << "; " << mode.first << ": " << peaks.size() << " peaks, and " << alone.size()
+                            << " without a region peak" );
+        if( peaks.empty() )
+          continue;
+
+        for( const shared_ptr<const PeakDef> &orig : existing )
+          BOOST_CHECK_MESSAGE( std::find( begin(peaks), end(peaks), orig ) != end(peaks),
+                               "The " << (orig->gausPeak() ? "Gaussian" : "region") << " peak that was there is gone" );
+        BOOST_CHECK_CLOSE( region->peakArea(), area, 1.0E-6 );
+        BOOST_CHECK( region->continuum()->parameters() == continuum_pars );
+        BOOST_CHECK( (region->lowerX() == c.lower) && (region->upperX() == c.upper) );
+
+        for( const shared_ptr<const PeakDef> &p : peaks )
+        {
+          if( std::find( begin(existing), end(existing), p ) == end(existing) )
+            BOOST_CHECK_MESSAGE( p->gausPeak() && ((p->mean() < c.lower) || (p->mean() > c.upper)),
+                                 "A peak was fit at " << p->mean() << " keV, in the region" );
+        }
+
+        for( const double energy : lines )
+        {
+          if( (energy > c.lower) && (energy < c.upper) )
+            continue;
+          const shared_ptr<const PeakDef> peak = near_line( peaks, energy );
+          BOOST_CHECK_MESSAGE( peak, "No peak was fit at " << energy << " keV" );
+          if( peak )
+            BOOST_CHECK_CLOSE( peak->peakArea(), near_line( alone, energy )->peakArea(), 5.0 );
+        }
+      }//BOOST_TEST_CONTEXT
+    }//for( const RegionCase &c : cases )
+  }//for( loop over what to do with existing peaks )
+}//test_fit_source_peaks_with_region_peak
+
+
+// The same for scintillators, which are fit in another way (the whole spectrum at once): with a region peak, or a peak of another source,
+//  there from before.
+BOOST_FIXTURE_TEST_CASE( test_fit_source_peaks_scintillator_with_existing_peaks, InterSpecTestFixture )
+{
+  using FitPeaksForNuclides::FitSrcPeaksOptions;
+  const shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
+
+  const pair<const char *,Wt::WFlags<FitSrcPeaksOptions>> modes[] = {
+    { "default", {} },
+    { "refit existing peaks", FitSrcPeaksOptions::ExistingPeaksAsFreePeak },
+    { "leave existing regions", FitSrcPeaksOptions::DoNotUseExistingRois },
+    { "with background peaks", FitSrcPeaksOptions::FitNormBkgrndPeaks }
+  };
+
+  for( const string detector : { "RadSeeker-CL-LaBr", "IdentiFINDER-NG" } )
+  {
+    load_reference_spectrum( m_interspec, detector + "/Co60_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+    const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    BOOST_REQUIRE( data );
+
+    for( const pair<const char *,Wt::WFlags<FitSrcPeaksOptions>> &mode : modes )
+    {
+      const auto near_line = []( const deque<shared_ptr<const PeakDef>> &peaks, const double energy ) -> shared_ptr<const PeakDef> {
+        for( const shared_ptr<const PeakDef> &p : peaks )
+        {
+          if( p->gausPeak() && (fabs( p->mean() - energy ) < 15.0) )
+            return p;
+        }
+        return nullptr;
+      };//near_line
+
+      const deque<shared_ptr<const PeakDef>> alone = fit_with_earlier_peaks( m_interspec, "Co60", mode.second, {} );
+      for( const double energy : { 1173.23, 1332.49 } )
+        BOOST_REQUIRE_MESSAGE( near_line( alone, energy ), detector << ", " << mode.first << ": no peak at " << energy << " keV without an earlier peak" );
+
+      struct Case{ const char *name; double lower, upper; bool with_source; };
+      for( const Case &c : { Case{ "around a line", 1115.0, 1235.0, false }, Case{ "around a line, with the source", 1115.0, 1235.0, true },
+                             Case{ "away from the lines", 700.0, 760.0, false }, Case{ "away from the lines, with the source", 700.0, 760.0, true } } )
+      {
+        BOOST_TEST_CONTEXT( detector << ", region peak " << c.name << "; " << mode.first )
+        {
+          const shared_ptr<PeakDef> region = make_shared<PeakDef>( 0.5*(c.lower + c.upper), 1.0, 1.0 );
+          region->m_type = PeakDef::DataDefined;
+          region->continuum()->calc_linear_continuum_eqn( data, region->mean(), c.lower, c.upper, 4, 4 );
+          region->setAreaFromData( data );
+          if( c.with_source )
+            BOOST_REQUIRE( PeakModel::setNuclideXrayReaction( *region, "Co60 1173.23 keV", -1.0 ) != PeakModel::SetGammaSource::FailedSourceChange );
+
+          const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co60", mode.second, { region } );
+          BOOST_CHECK_MESSAGE( std::find( begin(peaks), end(peaks), region ) != end(peaks), "The region peak that was there is gone" );
+          for( const shared_ptr<const PeakDef> &p : peaks )
+          {
+            if( p == region )
+              continue;
+            BOOST_CHECK_MESSAGE( p->gausPeak() && ((p->mean() < c.lower) || (p->mean() > c.upper)), "A peak was fit at " << p->mean() << " keV, in the region" );
+            BOOST_CHECK_MESSAGE( (p->upperX() <= (c.lower + 0.01)) || (p->lowerX() >= (c.upper - 0.01)), "The region of the peak at " << p->mean()
+                                   << " keV, " << p->lowerX() << " to " << p->upperX() << " keV, overlaps the one of the region peak" );
+          }
+          for( const double energy : { 1173.23, 1332.49 } )
+          {
+            if( (energy < c.lower) || (energy > c.upper) )
+            {
+              BOOST_CHECK_MESSAGE( near_line( peaks, energy ), "No peak was fit at " << energy << " keV" );
+              if( near_line( peaks, energy ) )
+                BOOST_CHECK_CLOSE( near_line( peaks, energy )->peakArea(), near_line( alone, energy )->peakArea(), 10.0 );
+            }
+          }//for( loop over lines )
+        }//BOOST_TEST_CONTEXT
+      }//for( loop over region peaks )
+
+      BOOST_TEST_CONTEXT( detector << ", the same source fit again; " << mode.first )
+      {
+        const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co60", mode.second, { begin(alone), end(alone) } );
+        BOOST_CHECK_EQUAL( peaks.size(), alone.size() );
+      }
+
+      BOOST_TEST_CONTEXT( detector << ", a peak of another source; " << mode.first )
+      {
+        const shared_ptr<const PeakDef> earlier = earlier_peak( data, 661.66, 30.0, 2000.0, 610.0, 710.0, "Cs137 661.66 keV" );
+        const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co60", mode.second, { earlier } );
+        for( const shared_ptr<const PeakDef> &p : alone )
+        {
+          const bool has_room = (((p->mean() + p->fwhm()) < earlier->lowerX()) || ((p->mean() - p->fwhm()) > earlier->upperX()));
+          const bool is_significant = (p->amplitude() > 4.0*p->amplitudeUncert());
+          BOOST_CHECK_MESSAGE( !has_room || !is_significant || near_line( peaks, p->mean() ), "No peak was fit at " << p->mean() << " keV" );
+        }
+      }
+    }//for( loop over what to do with existing peaks )
+  }//for( const string detector : ... )
+}//test_fit_source_peaks_scintillator_with_existing_peaks
+
+
+// The same, if the region peak is where the fit would add an escape peak: only the one at 2598.5 - 511 keV is left out
+BOOST_FIXTURE_TEST_CASE( test_fit_source_escape_peak_with_region_peak, InterSpecTestFixture )
+{
+  const shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
+  load_reference_spectrum( m_interspec, "Detective X/Co56_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 2087.5, 1.0, 1.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->continuum()->calc_linear_continuum_eqn( m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ), 2087.5, 2077.5, 2097.5, 4, 4 );
+  region->setAreaFromData( m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ) );
+
+  size_t num_peaks[2] = { 0, 0 };
+  for( const bool with_region : { false, true } )
+  {
+    pmodel->setPeaks( with_region ? vector<shared_ptr<const PeakDef>>{ region } : vector<shared_ptr<const PeakDef>>{} );
+    AnalystChecks::FitPeaksForNuclideOptions options;
+    options.sources = { "Co56" };
+    BOOST_REQUIRE_NO_THROW( AnalystChecks::fit_peaks_for_nuclides( options, m_interspec ) );
+
+    const deque<shared_ptr<const PeakDef>> peaks = *pmodel->peaks();
+    num_peaks[with_region] = peaks.size();
+    const auto num_fit_near = [&peaks]( const double energy, const double tolerance ) -> size_t {
+      return std::count_if( begin(peaks), end(peaks), [=]( const shared_ptr<const PeakDef> &p ){
+        return p->gausPeak() && (fabs(p->mean() - energy) < tolerance);
+      } );
+    };
+    BOOST_CHECK_EQUAL( num_fit_near( 2087.5, 10.0 ), size_t(with_region ? 0 : 1) );
+    BOOST_CHECK_EQUAL( num_fit_near( 1576.5, 1.5 ), size_t(1) );  //the double escape peak
+    BOOST_CHECK_EQUAL( std::count( begin(peaks), end(peaks), region ), (with_region ? 1 : 0) );
+  }//for( const bool with_region : { false, true } )
+  BOOST_CHECK_EQUAL( num_peaks[0], num_peaks[1] );
+}//test_fit_source_escape_peak_with_region_peak
+
+
+// The background peaks are also fit if there is a peak of another source.  They used to be left out where only the progeny of the
+//  background nuclides have lines (e.g., at 609, 911, 1764, and 2614 keV), as these lines were looked up for an age of zero.
+BOOST_FIXTURE_TEST_CASE( test_fit_background_peaks_with_peak_of_other_source, InterSpecTestFixture )
+{
+  using FitPeaksForNuclides::FitSrcPeaksOptions;
+  load_reference_spectrum( m_interspec, "Detective X/Cs137_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+
+  const auto near_line = []( const deque<shared_ptr<const PeakDef>> &peaks, const double energy ) -> shared_ptr<const PeakDef> {
+    for( const shared_ptr<const PeakDef> &p : peaks )
+    {
+      if( fabs( p->mean() - energy ) < 1.0 )
+        return p;
+    }
+    return nullptr;
+  };//near_line
+
+  const vector<double> lines = { 238.63, 351.93, 583.19, 609.31, 911.20, 968.97, 1120.29, 1460.82, 1764.49, 2614.51 };
+  const deque<shared_ptr<const PeakDef>> alone = fit_with_earlier_peaks( m_interspec, "", FitSrcPeaksOptions::FitNormBkgrndPeaks, {} );
+  for( const double energy : lines )
+    BOOST_REQUIRE_MESSAGE( near_line( alone, energy ), "No peak was fit at " << energy << " keV without an earlier peak" );
+
+  // For the second one, the earlier peak must not be in a region of the background peaks, or it is fit again together with them
+  const tuple<const char *,Wt::WFlags<FitSrcPeaksOptions>,shared_ptr<const PeakDef>> cases[] = {
+    { "default", {}, earlier_peak( data, 661.66, 1.9, 20000.0, 655.0, 668.0, "Cs137 661.66 keV" ) },
+    { "refit existing peaks", FitSrcPeaksOptions::ExistingPeaksAsFreePeak, earlier_peak( data, 1350.0, 2.3, 50.0, 1344.0, 1356.0, "" ) }
+  };
+
+  for( const tuple<const char *,Wt::WFlags<FitSrcPeaksOptions>,shared_ptr<const PeakDef>> &c : cases )
+  {
+    BOOST_TEST_CONTEXT( get<0>(c) )
+    {
+      const shared_ptr<const PeakDef> &earlier = get<2>(c);
+      const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "", get<1>(c) | FitSrcPeaksOptions::FitNormBkgrndPeaks, { earlier } );
+      BOOST_TEST_MESSAGE( get<0>(c) << ": " << peaks.size() << " peaks with an earlier one, and " << alone.size() << " without" );
+      BOOST_CHECK( std::find( begin(peaks), end(peaks), earlier ) != end(peaks) );
+      for( const double energy : lines )
+      {
+        const shared_ptr<const PeakDef> peak = near_line( peaks, energy );
+        BOOST_CHECK_MESSAGE( peak, "No peak was fit at " << energy << " keV" );
+        if( peak )
+          BOOST_CHECK_CLOSE( peak->peakArea(), near_line( alone, energy )->peakArea(), 10.0 );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over cases )
+}//test_fit_background_peaks_with_peak_of_other_source
+
+
+// An escape peak follows the rules for the lines of the source: none is added where there already is a peak, its region does not overlap the
+//  one of a peak next to it, and it is replaced if the same source is fit again.
+BOOST_FIXTURE_TEST_CASE( test_fit_source_escape_peak_with_existing_peak, InterSpecTestFixture )
+{
+  using FitPeaksForNuclides::FitSrcPeaksOptions;
+  load_reference_spectrum( m_interspec, "Detective X/Co56_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+
+  const auto num_near = []( const deque<shared_ptr<const PeakDef>> &peaks, const double energy ) -> size_t {
+    return std::count_if( begin(peaks), end(peaks), [energy]( const shared_ptr<const PeakDef> &p ){ return fabs(p->mean() - energy) < 1.5; } );
+  };
+
+  const auto check_no_overlaps = []( const deque<shared_ptr<const PeakDef>> &peaks ){
+    for( const shared_ptr<const PeakDef> &a : peaks )
+    {
+      BOOST_CHECK_MESSAGE( (a->mean() >= a->lowerX()) && (a->mean() <= a->upperX()), "The peak at " << a->mean()
+                           << " keV is not in its region: " << a->lowerX() << " to " << a->upperX() << " keV" );
+      for( const shared_ptr<const PeakDef> &b : peaks )
+      {
+        if( (a->continuum() != b->continuum()) && (a->lowerX() <= b->lowerX()) && (a->mean() <= b->mean()) )
+          BOOST_CHECK_MESSAGE( a->upperX() <= (b->lowerX() + 0.01), "The regions of the peaks at " << a->mean() << " and " << b->mean()
+                               << " keV overlap: " << a->lowerX() << " to " << a->upperX() << ", and " << b->lowerX() << " to " << b->upperX() << " keV" );
+      }
+    }
+  };//check_no_overlaps
+
+  const deque<shared_ptr<const PeakDef>> alone = fit_with_earlier_peaks( m_interspec, "Co56", {}, {} );
+  const double single_escape = 2598.5 - 511.0, double_escape = 2598.5 - 2*511.0;
+  BOOST_REQUIRE_EQUAL( num_near( alone, single_escape ), size_t(1) );
+  BOOST_REQUIRE_EQUAL( num_near( alone, double_escape ), size_t(1) );
+  check_no_overlaps( alone );
+
+  const pair<const char *,Wt::WFlags<FitSrcPeaksOptions>> modes[] = {
+    { "default", {} },
+    { "refit existing peaks", FitSrcPeaksOptions::ExistingPeaksAsFreePeak },
+    { "leave existing regions", FitSrcPeaksOptions::DoNotUseExistingRois }
+  };
+
+  for( const pair<const char *,Wt::WFlags<FitSrcPeaksOptions>> &mode : modes )
+  {
+    for( const double energy : { single_escape, double_escape } )
+    {
+      BOOST_TEST_CONTEXT( "A peak without a source at " << energy << " keV; " << mode.first )
+      {
+        const shared_ptr<const PeakDef> earlier = earlier_peak( data, energy, 2.8, 200.0, energy - 10.0, energy + 10.0, "" );
+        const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co56", mode.second, { earlier } );
+        BOOST_CHECK_EQUAL( num_near( peaks, energy ), size_t(1) );
+        BOOST_CHECK_EQUAL( num_near( peaks, (energy == single_escape) ? double_escape : single_escape ), size_t(1) );
+        if( !mode.second.test( FitSrcPeaksOptions::ExistingPeaksAsFreePeak ) )
+          BOOST_CHECK( std::find( begin(peaks), end(peaks), earlier ) != end(peaks) );
+        check_no_overlaps( peaks );
+      }//BOOST_TEST_CONTEXT
+    }//for( const double energy : { single_escape, double_escape } )
+
+    BOOST_TEST_CONTEXT( "A peak next to the escape peak; " << mode.first )
+    {
+      const shared_ptr<const PeakDef> earlier = earlier_peak( data, 2101.0, 2.8, 50.0, 2092.0, 2110.0, "" );
+      const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co56", mode.second, { earlier } );
+      BOOST_CHECK_EQUAL( num_near( peaks, single_escape ), size_t(1) );
+      BOOST_CHECK_EQUAL( num_near( peaks, 2101.0 ), size_t(1) );
+      check_no_overlaps( peaks );
+    }//BOOST_TEST_CONTEXT
+
+    BOOST_TEST_CONTEXT( "The same source fit again; " << mode.first )
+    {
+      const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co56", mode.second, { begin(alone), end(alone) } );
+      BOOST_CHECK_EQUAL( peaks.size(), alone.size() );
+      check_no_overlaps( peaks );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over what to do with existing peaks )
+
+  // A peak near the escape peak shares its region if the existing peaks are fit again, also if there is no signal at its energy, or if its
+  //  region reaches into the one of the line at 2113 keV, or if it is in that one itself.  The peak at 890 keV is not near anything.
+  const shared_ptr<const PeakDef> elsewhere = earlier_peak( data, 890.0, 1.8, 100.0, 884.0, 896.0, "" );
+  for( const double energy : { 2077.5, 2094.0, 2096.0, 2108.5 } )
+  {
+    BOOST_TEST_CONTEXT( "A peak without a source at " << energy << " keV that shares the region of the escape peak" )
+    {
+      const double half_width = (energy > 2100.0) ? 14.0 : 10.0;
+      const shared_ptr<const PeakDef> earlier = earlier_peak( data, energy, 2.8, 50.0, energy - half_width, energy + half_width, "" );
+      const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co56", FitSrcPeaksOptions::ExistingPeaksAsFreePeak,
+                                                                             { elsewhere, earlier } );
+      BOOST_CHECK_EQUAL( peaks.size(), alone.size() + 2 );
+      BOOST_CHECK_EQUAL( num_near( peaks, single_escape ), size_t(1) );
+      BOOST_CHECK_EQUAL( num_near( peaks, energy ), size_t(1) );
+      BOOST_CHECK_EQUAL( num_near( peaks, 2113.0 ), size_t(1) );
+      BOOST_CHECK( std::find( begin(peaks), end(peaks), elsewhere ) != end(peaks) );
+      check_no_overlaps( peaks );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over energies near the escape peak )
+
+  // The region of an existing peak that is further away reaches over the escape peak, or ends close to it, on one side or on both
+  const auto escape_area = []( const deque<shared_ptr<const PeakDef>> &peaks, const double energy ) -> double {
+    for( const shared_ptr<const PeakDef> &p : peaks )
+    {
+      if( fabs(p->mean() - energy) < 1.5 )
+        return p->amplitude();
+    }
+    return 0.0;
+  };//escape_area
+  const vector<vector<array<double,3>>> wide_regions{  // Mean, lower, and upper energy
+    { {2098.5, 2084.5, 2112.5} }, { {2076.5, 2064.5, 2088.5} }, { {1565.0, 1552.0, 1578.0} }, { {2060.0, 2050.0, 2090.0} },
+    { {1565.7, 1559.3, 1575.2} }, { {2075.5, 2067.5, 2083.5}, {2099.0, 2091.0, 2107.0} },
+    { {2098.5, 2084.5, 2107.0}, {2074.0, 2064.0, 2084.0} }
+  };
+  for( const vector<array<double,3>> &regions : wide_regions )
+  {
+    BOOST_TEST_CONTEXT( "Region from " << regions.front()[1] << " to " << regions.front()[2] << " keV" )
+    {
+      vector<shared_ptr<const PeakDef>> earlier{ elsewhere };
+      for( const array<double,3> &region : regions )
+        earlier.push_back( earlier_peak( data, region[0], 2.8, 50.0, region[1], region[2], "" ) );
+      const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co56", FitSrcPeaksOptions::ExistingPeaksAsFreePeak, earlier );
+      BOOST_CHECK_EQUAL( peaks.size(), alone.size() + earlier.size() );
+      for( const double energy : { single_escape, double_escape } )
+      {
+        BOOST_CHECK_EQUAL( num_near( peaks, energy ), size_t(1) );
+        BOOST_CHECK_CLOSE( escape_area( peaks, energy ), escape_area( alone, energy ), 10.0 );
+      }
+      for( const shared_ptr<const PeakDef> &peak : earlier )
+        BOOST_CHECK_EQUAL( num_near( peaks, peak->mean() ), size_t(1) );
+      BOOST_CHECK( std::find( begin(peaks), end(peaks), elsewhere ) != end(peaks) );
+      check_no_overlaps( peaks );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over regions of existing peaks that are further away )
+
+  // A region with an earlier escape peak of the source, and a peak without a source: both are still there afterwards
+  for( const double energy : { 2094.0, 2101.0 } )
+  {
+    const shared_ptr<PeakDef> escape = earlier_peak( data, single_escape, 2.8, 235.0, 2080.0, energy + 6.0, "Co56 2598.5 keV S.E." );
+    const shared_ptr<PeakDef> other = earlier_peak( data, energy, 2.8, 50.0, 2080.0, energy + 6.0, "" );
+    other->setContinuum( escape->continuum() );
+    for( const pair<const char *,Wt::WFlags<FitSrcPeaksOptions>> &mode : { modes[0], modes[1] } )
+    {
+      BOOST_TEST_CONTEXT( "A region with the escape peak and a peak at " << energy << " keV; " << mode.first )
+      {
+        const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co56", mode.second, { elsewhere, escape, other } );
+        BOOST_CHECK_EQUAL( peaks.size(), alone.size() + 2 );
+        BOOST_CHECK_EQUAL( num_near( peaks, single_escape ), size_t(1) );
+        BOOST_CHECK_EQUAL( num_near( peaks, energy ), size_t(1) );
+        check_no_overlaps( peaks );
+      }//BOOST_TEST_CONTEXT
+    }
+  }//for( const double energy : { 2094.0, 2101.0 } )
+
+  // An earlier escape peak of the source that the fit does not find is not lost.  The region of the last one reaches into the one of the
+  //  line at 977 keV.
+  const tuple<double,double,const char *> weak_escapes[] = {
+    { 1523.8, 10.0, "Co56 2034.8 keV S.E." }, { 1012.8, 9.0, "Co56 2034.8 keV D.E." }, { 749.3, 8.0, "Co56 1771.4 keV D.E." },
+    { 1504.2, 8.0, "Co56 2015.2 keV S.E." }, { 993.2, 16.0, "Co56 2015.2 keV D.E." }
+  };
+  for( const tuple<double,double,const char *> &weak : weak_escapes )
+  {
+    BOOST_TEST_CONTEXT( "Earlier peak " << get<2>(weak) )
+    {
+      const double energy = get<0>(weak), half_width = get<1>(weak);
+      BOOST_REQUIRE_EQUAL( num_near( alone, energy ), size_t(0) );
+      const shared_ptr<const PeakDef> earlier = earlier_peak( data, energy, 2.5, 40.0, energy - half_width, energy + half_width, get<2>(weak) );
+      const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Co56", FitSrcPeaksOptions::ExistingPeaksAsFreePeak, { earlier } );
+      BOOST_CHECK_EQUAL( peaks.size(), alone.size() + 1 );
+      BOOST_CHECK_EQUAL( num_near( peaks, energy ), size_t(1) );
+      check_no_overlaps( peaks );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over escape peaks the fit does not find )
+
+  // Detectors other than HPGe are fit in another way, which does not give the weak double escape peak at 813.9 keV; but an earlier peak next
+  //  to it must not change the other peaks, nor get lost
+  load_reference_spectrum( m_interspec, "CZT_H3D_M400/Y88_Unshielded.txt", SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> czt_data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  for( const double energy : { 826.0, 829.75 } )
+  {
+    BOOST_TEST_CONTEXT( "A peak without a source at " << energy << " keV for Y88" )
+    {
+      const shared_ptr<const PeakDef> earlier = earlier_peak( czt_data, energy, 6.3, 820.0, energy - 10.0, energy + 10.0, "" );
+      const deque<shared_ptr<const PeakDef>> peaks = fit_with_earlier_peaks( m_interspec, "Y88", FitSrcPeaksOptions::ExistingPeaksAsFreePeak, { earlier } );
+      for( const double line : { 898.04, 1836.06 } )
+        BOOST_CHECK_EQUAL( num_near( peaks, line ), size_t(1) );
+      BOOST_CHECK_EQUAL( num_near( peaks, energy ), size_t(1) );
+      check_no_overlaps( peaks );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over energies of the earlier peak )
+}//test_fit_source_escape_peak_with_existing_peak

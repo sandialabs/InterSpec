@@ -32,7 +32,6 @@
 #include <Wt/WMenu.h>
 #include <Wt/WServer.h>
 #include <Wt/WText.h>
-#include <Wt/WGridLayout.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WSelectionBox.h>
 #include <Wt/WApplication.h>
@@ -69,13 +68,8 @@ BatchGuiDialog::BatchGuiDialog( FileDragUploadResource *uploadResource,
   addStyleClass( "BatchGuiDialog" );
   setMaxWidth( WLength(99, WLength::Unit::ViewportWidth) );
 
-  WGridLayout *layout = contents()->setLayout( std::make_unique<WGridLayout>() );
-  layout->setVerticalSpacing( 0 );
-  layout->setHorizontalSpacing( 0 );
-  layout->setContentsMargins( 0, 0, 0, 0 );
-
-  m_widget = layout->addWidget( std::make_unique<BatchGuiWidget>( uploadResource,
-                                                                 allow_adding_open_files ), 0, 0 );
+  // Not in a WGridLayout, as the dialog then may keep its size when the size of the widget changes
+  m_widget = contents()->addNew<BatchGuiWidget>( uploadResource, allow_adding_open_files );
 
   m_processBtn = footer()->addNew<WPushButton>( WString::tr( "bgw-analyze-button" ) );
   WidgetUtils::applyButtonRole( m_processBtn, WidgetUtils::ButtonRole::Affirm );
@@ -100,13 +94,31 @@ BatchGuiDialog::BatchGuiDialog( FileDragUploadResource *uploadResource,
 #endif
   }
 
+  updateBodySizeForWindow();
+
+  rejectWhenEscapePressed();
+}
+
+BatchGuiDialog::~BatchGuiDialog()
+{
+  // The widget will be automatically deleted by Wt
+}
+
+void BatchGuiDialog::updateBodySizeForWindow()
+{
+  SimpleDialog::updateBodySizeForWindow();
+
+  InterSpec * const interspec = InterSpec::instance();
+  if( !m_widget || !interspec )
+    return;
+
   // We want to target 750px x 500px for normal - portrait phones, we'll take what we can get.
   //  (note: typical, old 7" tablets are at least 600x1024)
   const bool portrait = ( ( interspec->renderedWidth() > 100 ) && ( interspec->renderedHeight() > 100 ) &&
                           ( interspec->renderedWidth() < 480 ) );
+  toggleStyleClass( "BatchGuiDialog-portrait", portrait );
   if( portrait )
   {
-    addStyleClass( "BatchGuiDialog-portrait" );
     m_widget->setWidth( 0.95 * interspec->renderedWidth() - 30 );
     m_widget->setHeight( 0.95 * interspec->renderedHeight() - 90 );
     m_widget->setMinimumSize( 0.95 * interspec->renderedWidth() - 30, 0.95 * interspec->renderedHeight() - 90 );
@@ -122,20 +134,13 @@ BatchGuiDialog::BatchGuiDialog( FileDragUploadResource *uploadResource,
     m_widget->setMaximumSize( dialogWidth - 30, dialogHeight - 90 );
   } else
   {
-    // Default size for when screen dimensions aren't available
+    // Default size for when screen dimensions aren't available yet
     m_widget->setWidth( 750 - 30 );
     m_widget->setHeight( 500 - 90 );
     m_widget->setMinimumSize( 750 - 30, 500 - 90 );
     m_widget->setMaximumSize( 750 - 30, 500 - 90 );
   }
-
-  rejectWhenEscapePressed();
-}
-
-BatchGuiDialog::~BatchGuiDialog()
-{
-  // The widget will be automatically deleted by Wt
-}
+}//void updateBodySizeForWindow()
 
 BatchGuiDialog *BatchGuiDialog::createDialog( FileDragUploadResource *uploadResource,
                                               const bool allow_adding_open_files )

@@ -110,7 +110,7 @@
   <message id="lcw-tier-small">小</message>
   <message id="lcw-tier-medium">中</message>
   <message id="lcw-tier-frontier">最先端</message>
-  <message id="lcw-tier-tip">アシスタントへの指示文を合わせるモデルの能力階層です。小さいモデルほど、より具体的で段階的な指示が与えられます。「自動」では、InterSpec がこのモデルについて把握している階層（括弧内に表示）を使い、把握していないモデルには「中」を使います。</message>
+  <message id="lcw-tier-tip">アシスタントへの指示文を合わせるモデルの能力階層です。小さいモデルほど、より具体的で段階的な指示が与えられます。「自動」では、InterSpec がこのモデルについて把握している階層（括弧内に表示）を使い、把握していないモデルについては、名前に含まれるサイズ（例：「31b」）やローカルで実行されているかどうかから推定します。</message>
   <message id="lcw-anthropic-needs-max"><![CDATA[Anthropicでは<strong>最大トークン数</strong>の指定が必須です。上で値を設定してください。]]></message>
 
   <!-- MCP -->

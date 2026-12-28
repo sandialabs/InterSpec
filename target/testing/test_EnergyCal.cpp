@@ -1302,6 +1302,122 @@ BOOST_AUTO_TEST_CASE( test_propogate_energy_cal_change_type_change )
   }//for( const bool orig_is_frf : { true, false } )
 }//test_propogate_energy_cal_change_type_change
 
+
+// A change to, or from, lower channel energies can have any shape (e.g., a CALp file with exact energies), so the other
+//  calibration must follow it over the whole spectrum, and not only at the two ends of it.
+BOOST_AUTO_TEST_CASE( test_propogate_energy_cal_change_exact_energies )
+{
+  using SpecUtils::EnergyCalibration;
+  using SpecUtils::EnergyCalType;
+  
+  const size_t nchannel = 1024;
+  const auto exact_cal = [nchannel]( const double offset, const double gain, const double quad ){
+    std::vector<float> energies( nchannel + 1 );
+    for( size_t i = 0; i <= nchannel; ++i )
+      energies[i] = static_cast<float>( offset + gain*i + quad*i*i );
+    auto cal = std::make_shared<EnergyCalibration>();
+    cal->set_lower_channel_energy( nchannel, std::move(energies) );
+    return cal;
+  };//exact_cal
+  
+  auto disp = std::make_shared<EnergyCalibration>();
+  disp->set_polynomial( nchannel, {0.0f, 3.1f}, {} );
+  const auto curved = exact_cal( 1.0, 3.0, 1.0E-4 );
+  const auto evenly = exact_cal( 0.0, 3.1, 0.0 );
+  
+  // The other detectors; some cover a larger range than the displayed one
+  std::vector<std::shared_ptr<EnergyCalibration>> others( 5 );
+  for( auto &cal : others )
+    cal = std::make_shared<EnergyCalibration>();
+  others[0]->set_polynomial( nchannel, {0.0f, 3.05f}, {} );
+  others[1]->set_polynomial( nchannel, {-5.0f, 3.2f}, {} );
+  others[2]->set_full_range_fraction( nchannel, {0.0f, 3100.0f}, {} );
+  others[3]->set_polynomial( nchannel, {0.0f, 3.05f}, {{0.0f,0.0f}, {661.0f,-10.0f}, {2614.0f,0.0f}} );
+  others[4] = exact_cal( -5.0, 3.2, 1.0E-5 );
+  
+  typedef std::pair<std::shared_ptr<const EnergyCalibration>,std::shared_ptr<const EnergyCalibration>> CalChange;
+  const std::vector<CalChange> curved_changes = { {disp, curved}, {curved, disp}, {evenly, curved} };
+  for( size_t change = 0; change < curved_changes.size(); ++change )
+  {
+    const std::shared_ptr<const EnergyCalibration> &orig = curved_changes[change].first;
+    const std::shared_ptr<const EnergyCalibration> &updated = curved_changes[change].second;
+    
+    for( size_t i = 0; i < others.size(); ++i )
+    {
+      std::shared_ptr<const EnergyCalibration> new_other;
+      BOOST_REQUIRE_NO_THROW( new_other = EnergyCal::propogate_energy_cal_change( orig, updated, others[i] ) );
+      BOOST_REQUIRE( new_other && new_other->valid() );
+      BOOST_CHECK_EQUAL( new_other->num_channels(), nchannel );
+      BOOST_CHECK( new_other->type() == EnergyCalType::LowerChannelEdge );
+      
+      for( const double other_channel : { 50.0, 300.0, 500.0, 900.0 } )
+      {
+        const double orig_channel = orig->channel_for_energy( others[i]->energy_for_channel( other_channel ) );
+        const double expected_energy = updated->energy_for_channel( orig_channel );
+        const double energy_after = new_other->energy_for_channel( other_channel );
+        BOOST_CHECK_MESSAGE( fabs( energy_after - expected_energy ) < 0.05,
+                             "Curved change " << change << ", other " << i << ", channel " << other_channel
+                             << ": got " << energy_after << " keV, expected " << expected_energy );
+      }
+    }//for( loop over others )
+  }//for( loop over curved_changes )
+  
+  // If the exact energies are on a straight line, the other calibration keeps its type
+  const auto straight = EnergyCal::propogate_energy_cal_change( disp, exact_cal( 1.0, 3.05, 0.0 ), others[1] );
+  BOOST_REQUIRE( straight && (straight->type() == EnergyCalType::Polynomial) );
+  BOOST_REQUIRE_EQUAL( straight->coefficients().size(), size_t(2) );
+  BOOST_CHECK_CLOSE( straight->coefficients()[1], 3.2*3.05/3.1, 1.0E-3 );
+  
+  // As it does, with its deviation pairs, if exact energies are only shifted and stretched; also if its equation has many
+  //  terms, and it covers a smaller or larger range
+  others.pop_back();
+  for( const std::vector<float> &coefs : { std::vector<float>{-3.0f, 3000.0f, 60.0f, -10.0f},
+                                           std::vector<float>{-3.0f, 3000.0f, 50.0f, -10.0f, -6.0f},
+                                           std::vector<float>{0.0f, 2990.0f, -60.0f, 20.0f, 5.0f},
+                                           std::vector<float>{-3.0f, 3300.0f, 60.0f, -10.0f} } )
+  {
+    others.push_back( std::make_shared<EnergyCalibration>() );
+    others.back()->set_full_range_fraction( nchannel, coefs, {} );
+  }
+  
+  std::vector<CalChange> changes;
+  for( const auto &orig : { evenly, curved } )
+  {
+    changes.push_back( {orig, EnergyCal::adjust_lower_channel_energy_cal( orig, 5.0, 1.0 )} );
+    changes.push_back( {orig, EnergyCal::adjust_lower_channel_energy_cal( orig, -2.0, 1.0 )} );
+    changes.push_back( {orig, EnergyCal::adjust_lower_channel_energy_cal( orig, 4.0, 1.2 )} );
+  }
+  changes.push_back( {disp, exact_cal( 5.0, 3.1, 0.0 )} );  //only the type of equation differs
+  changes.push_back( {evenly, disp} );
+  
+  for( size_t change = 0; change < changes.size(); ++change )
+  {
+    const std::shared_ptr<const EnergyCalibration> &orig = changes[change].first, &updated = changes[change].second;
+    const double gain = (updated->upper_energy() - updated->lower_energy()) / (orig->upper_energy() - orig->lower_energy());
+    const double offset = updated->lower_energy() - gain*orig->lower_energy();
+    
+    for( size_t i = 0; i < others.size(); ++i )
+    {
+      const auto new_other = EnergyCal::propogate_energy_cal_change( orig, updated, others[i] );
+      BOOST_REQUIRE( new_other );
+      BOOST_CHECK_MESSAGE( new_other->type() == others[i]->type(), "Change " << change << ", other " << i << ": new type" );
+      BOOST_CHECK( new_other->deviation_pairs() == others[i]->deviation_pairs() );
+      
+      for( const double channel : { 0.0, 50.0, 300.0, 900.0, 1024.0 } )
+      {
+        // Deviation pairs are not stretched, so leave them out here
+        const double before = others[i]->energy_for_channel( channel )
+                  - SpecUtils::correction_due_to_dev_pairs( others[i]->energy_for_channel( channel ), others[i]->deviation_pairs() );
+        const double after = new_other->energy_for_channel( channel )
+                  - SpecUtils::correction_due_to_dev_pairs( new_other->energy_for_channel( channel ), others[i]->deviation_pairs() );
+        BOOST_CHECK_MESSAGE( fabs( after - (offset + gain*before) ) < 0.02,
+                             "Change " << change << ", other " << i << ", channel " << channel << ": got " << after
+                             << " keV, expected " << (offset + gain*before) );
+      }
+    }//for( loop over others )
+  }//for( loop over changes )
+}//test_propogate_energy_cal_change_exact_energies
+
 // ---- fit_energy_cal_ceres tests ----
 
 namespace

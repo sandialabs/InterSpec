@@ -43,14 +43,21 @@
 
 #include "SandiaDecay/SandiaDecay.h"
 
+#include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/PeakModel.h"
 #include "InterSpec/LlmToolGui.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmInterface.h"
+#include "InterSpec/MaterialDB.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/LlmToolRegistry.h"
+#include "InterSpec/UserPreferences.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/ShieldingSourceFitCalc.h"
+#include "InterSpec/ShieldingSourceDisplay.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
 #include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
@@ -298,7 +305,6 @@ BOOST_AUTO_TEST_CASE( test_executeMarkPeaksForActivityFit )
     json add_peak_params;
     add_peak_params["energy"] = energy;
     add_peak_params["specType"] = "Foreground";
-    add_peak_params["addToUsersPeaks"] = true;
 
     json add_result;
     BOOST_REQUIRE_NO_THROW( add_result = registry->executeTool( "add_analysis_peak", add_peak_params, interspec ) );
@@ -905,7 +911,7 @@ BOOST_AUTO_TEST_CASE( test_executeGetShieldingSourceConfig )
   setup_params = json{}; // Clear previous
   setup_params["operation"] = "add_shielding";
   setup_params["material"] = "Pb";
-  setup_params["dimension"] = "2 mm";
+  setup_params["radial_thickness"] = "2 mm";
   setup_params["fit_thickness"] = false;
   BOOST_REQUIRE_NO_THROW( registry->executeTool( "modify_shielding_source_config", setup_params, interspec ) );
 
@@ -978,7 +984,7 @@ BOOST_AUTO_TEST_CASE( test_executeGetShieldingSourceConfig )
       BOOST_CHECK( shield.contains("fit_thickness") && !shield["fit_thickness"].get<bool>() );
       if( shield.contains("radial_thickness_cm") )
       {
-        BOOST_CHECK_CLOSE( shield["radial_thickness_cm"].get<double>(), 0.5, 0.1 );
+        BOOST_CHECK_CLOSE( shield["radial_thickness_cm"].get<double>(), 0.2, 0.1 );
       }
       break;
     }
@@ -989,6 +995,1620 @@ BOOST_AUTO_TEST_CASE( test_executeGetShieldingSourceConfig )
        << config["sources"].size() << " sources and "
        << config["shielding"].size() << " shielding layers" << endl;
 }
+
+
+/** Turning off the option for isotopes of an element to have the same age, must make their ages independent, and turning it
+ on again must tie them to the youngest, like the check box in the tool does. */
+BOOST_AUTO_TEST_CASE( test_sameAgeIsotopesOption )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  BOOST_REQUIRE( interspec );
+  BOOST_REQUIRE( interspec->currentLlmTool() && interspec->currentLlmTool()->llmInterface() );
+  const shared_ptr<const LlmTools::ToolRegistry> registry = interspec->currentLlmTool()->llmInterface()->toolRegistry();
+  BOOST_REQUIRE( registry );
+
+  vector<PeakDef> peaks{ PeakDef(185.7,1.0,1.0E4), PeakDef(1001.0,1.0,1.0E4) };
+  PeakModel::setNuclideXrayReaction( peaks[0], "U235 185.7 keV", -1.0 );
+  PeakModel::setNuclideXrayReaction( peaks[1], "U238 1001 keV", -1.0 );
+  for( PeakDef &peak : peaks )
+  {
+    peak.setPeakAreaUncert( 100.0 );
+    peak.useForShieldingSourceFit( true );
+    BOOST_REQUIRE( peak.parentNuclide() );
+  }
+  interspec->peakModel()->addPeaks( peaks );
+
+  const auto set_option = [&]( const bool same_age ){
+    const json params = { {"operation", "set_fit_options"}, {"same_age_isotopes", same_age} };
+    BOOST_REQUIRE_NO_THROW( registry->executeTool( "modify_shielding_source_config", params, interspec ) );
+  };
+
+  json result;
+  const auto num_sharing_age = [&]( const bool expected_option ) -> int {
+    BOOST_REQUIRE_NO_THROW( result = registry->executeTool( "get_shielding_source_config", json::object(), interspec ) );
+    BOOST_CHECK_EQUAL( result["config"]["options"]["same_age_isotopes"].get<bool>(), expected_option );
+    int num = 0;
+    for( const json &src : result["config"]["sources"] )
+      num += (src.value( "age_fit_status", string() ) == "age_defined_by_other_nuclide");
+    return num;
+  };
+
+  BOOST_CHECK_EQUAL( num_sharing_age( true ), 1 );
+  set_option( false );
+  BOOST_CHECK_EQUAL( num_sharing_age( false ), 0 );
+
+  // U238 is made the youngest, so it must define the age, no matter the order of the sources
+  for( const auto &[nuc, age] : { make_pair("U235", 30.0*PhysicalUnits::year), make_pair("U238", 5.0*PhysicalUnits::year) } )
+  {
+    const json params = { {"operation", "modify_source"}, {"nuclide", nuc}, {"age", to_string(age/PhysicalUnits::second)} };
+    BOOST_REQUIRE_NO_THROW( registry->executeTool( "modify_shielding_source_config", params, interspec ) );
+  }
+  BOOST_CHECK_EQUAL( num_sharing_age( false ), 0 );
+
+  // Setting it to on a second time must not change anything
+  for( size_t i = 0; i < 2; ++i )
+  {
+    set_option( true );
+    BOOST_CHECK_EQUAL( num_sharing_age( true ), 1 );
+    BOOST_REQUIRE_EQUAL( result["config"]["sources"].size(), 2 );
+    for( const json &src : result["config"]["sources"] )
+    {
+      const bool is_u235 = (src["nuclide"].get<string>() == "U235");
+      BOOST_CHECK_EQUAL( src.value( "age_fit_status", string() ) == "age_defined_by_other_nuclide", is_u235 );
+      if( is_u235 )
+        BOOST_CHECK( src.value( "age_fit_status_note", string() ).find( "U238" ) != string::npos );
+      else
+        BOOST_CHECK_CLOSE( src["age_years"].get<double>(), 5.0, 0.1 );
+    }
+  }//for( size_t i = 0; i < 2; ++i )
+}//BOOST_AUTO_TEST_CASE( test_sameAgeIsotopesOption )
+
+
+/** Adds Gaussian peaks, that are used for the activity fit, to the foreground. */
+struct SourcePeak{ double mean; double fwhm; double area; const char *source; };
+static void add_source_peaks( InterSpec *interspec, const vector<SourcePeak> &infos )
+{
+  vector<PeakDef> peaks;
+  for( const SourcePeak &info : infos )
+  {
+    PeakDef peak( info.mean, info.fwhm/2.35482, info.area );
+    PeakModel::setNuclideXrayReaction( peak, info.source, -1.0 );
+    BOOST_REQUIRE_MESSAGE( peak.parentNuclide(), "No nuclide for " << info.source );
+    peak.setPeakAreaUncert( sqrt(info.area) );
+    peak.useForShieldingSourceFit( true );
+    peaks.push_back( peak );
+  }
+  interspec->peakModel()->addPeaks( peaks );
+}//add_source_peaks(...)
+
+
+/** The message of the exception a tool call throws; empty if it does not throw. */
+static string tool_error( const LlmTools::ToolRegistry &registry, const string &tool, const json &params, InterSpec *interspec )
+{
+  try
+  {
+    registry.executeTool( tool, params, interspec );
+  }catch( const std::exception &e )
+  {
+    BOOST_TEST_MESSAGE( tool << " refused " << params.dump() << ": " << e.what() );
+    return e.what();
+  }
+  return "";
+}//tool_error(...)
+
+
+BOOST_AUTO_TEST_CASE( test_modifySourceAge )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {185.7, 1.2, 1.0E4, "U235 185.7 keV"} } );
+
+  const SandiaDecay::Nuclide * const u235 = DecayDataBaseServer::database()->nuclide( "U235" );
+  BOOST_REQUIRE( u235 );
+
+  using namespace PhysicalUnits;
+  const vector<pair<string,double>> valid{ {"20 years", 20.0*year}, {"6 months", 0.5*year}, {"100 days", 100.0*day},
+    {"1 y 2 months", (1.0 + 2.0/12.0)*year}, {"P2Y", 2.0*year}, {"0.001 half-lives", 0.001*u235->halfLife},
+    {"3600", 3600.0*second}, {" 1.5E3 ", 1500.0*second}, {"0", 0.0} };
+  for( const auto &[age, expected] : valid )
+  {
+    json result;
+    const json params = { {"operation", "modify_source"}, {"nuclide", "U235"}, {"age", age} };
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+    BOOST_CHECK_MESSAGE( fabs( result["age_s"].get<double>()*second - expected ) <= 1.0E-6*expected,
+                         "'" << age << "' was read as " << result["age_s"] << " s" );
+  }
+
+  json params = { {"operation", "modify_source"}, {"nuclide", "U235"}, {"age", "20 years"} };
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  for( const string age : { "-5 years", "-5", "5 5", "5 widgets", "20 yearz", "nan", "inf" } )
+  {
+    params["age"] = age;
+    BOOST_CHECK_MESSAGE( !tool_error( registry, "modify_shielding_source_config", params, interspec ).empty(),
+                         "The age '" << age << "' was not refused" );
+  }
+
+  json config;
+  BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_shielding_source_config", json::object(), interspec ) );
+  BOOST_REQUIRE_EQUAL( config["config"]["sources"].size(), 1 );
+  BOOST_CHECK_CLOSE( config["config"]["sources"][0]["age_years"].get<double>(), 20.0, 0.1 );
+}//BOOST_AUTO_TEST_CASE( test_modifySourceAge )
+
+
+BOOST_AUTO_TEST_CASE( test_modifyTraceSource )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const json add_shield = { {"operation", "add_shielding"}, {"material", "concrete"}, {"radial_thickness", "10 cm"} };
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", add_shield, interspec ) );
+
+  // Makes the call, and checks the activity and its type both in the reply and in the saved configuration
+  const auto check = [&]( const json &fields, const string &reply_type, const string &config_type,
+                          const double expected, const double relaxation_cm ){
+    json params = { {"operation", "modify_source"}, {"nuclide", "Cs137"} };
+    params.update( fields );
+    BOOST_TEST_CONTEXT( params.dump() )
+    {
+      json result, config;
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+      BOOST_CHECK_EQUAL( result["activity_type"].get<string>(), reply_type );
+      BOOST_CHECK_CLOSE( result["activity_bq"].get<double>(), expected, 0.01 );
+
+      BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_shielding_source_config", json::object(), interspec ) );
+      const json &trace = config["config"]["shielding"].at(0)["trace_sources"].at(0);
+      BOOST_CHECK_EQUAL( trace["activity_type"].get<string>(), config_type );
+      BOOST_CHECK_CLOSE( trace["activity"].get<double>(), expected, 0.1 );
+      if( relaxation_cm > 0.0 )
+      {
+        BOOST_CHECK_CLOSE( result["relaxation_distance_cm"].get<double>(), relaxation_cm, 0.01 );
+        BOOST_CHECK_CLOSE( trace["relaxation_distance_cm"].get<double>(), relaxation_cm, 0.1 );
+      }
+    }
+  };//check lambda
+
+  const json as_trace = { {"source_type", "Trace"}, {"index", 0} };
+  const auto trace_with = [&as_trace]( const json &fields ) -> json {
+    json answer = as_trace;
+    answer.update( fields );
+    return answer;
+  };
+
+  // An activity without a "per" unit is in the units of the given 'activity_type'
+  check( trace_with( {{"activity_type", "per_cm3"}, {"activity", "2.5 kBq"}} ), "per_cm3", "ActivityPerCm3", 2500.0, -1.0 );
+  check( trace_with( {{"activity_type", "per_gram"}, {"activity", "50 Bq"}} ), "per_gram", "ActivityPerGram", 50.0, -1.0 );
+  check( trace_with( {{"activity_type", "exponential"}, {"relaxation_distance", "3 cm"}, {"activity", "500 Bq"}} ),
+        "exponential", "ExponentialDistribution", 500.0, 3.0 );
+  check( trace_with( {{"activity_type", "total_activity"}, {"activity", "1 MBq"}} ), "total_activity", "TotalActivity", 1.0E6, -1.0 );
+  check( trace_with( {{"activity", "2 MBq"}} ), "total_activity", "TotalActivity", 2.0E6, -1.0 );
+
+  // Without an activity, a small one of the wanted units is the starting point
+  check( trace_with( {{"activity_type", "per_cm3"}} ), "per_cm3", "ActivityPerCm3", 1.0, -1.0 );
+  check( trace_with( {{"activity_type", "per_gram"}} ), "per_gram", "ActivityPerGram", 1.0, -1.0 );
+  check( trace_with( {{"activity_type", "exponential"}} ), "exponential", "ExponentialDistribution", 1.0, 1.0 );
+
+  // Changing only the activity keeps how it is distributed
+  check( { {"activity", "7 Bq"} }, "exponential", "ExponentialDistribution", 7.0, 1.0 );
+  check( { {"activity", "8 Bq/m2"} }, "exponential", "ExponentialDistribution", 8.0, 1.0 );
+  check( { {"activity_type", "exponential"}, {"activity", "5 Bq/cm2"} }, "exponential", "ExponentialDistribution", 5.0E4, 1.0 );
+  check( { {"activity", "9 Bq per square meters"} }, "exponential", "ExponentialDistribution", 9.0, 1.0 );
+
+  // The unit after the "per"
+  const vector<tuple<string,string,string,double>> units{
+    {"2.5 kBq/cm3", "per_cm3", "ActivityPerCm3", 2500.0}, {"2.5 kBq/cm^3", "per_cm3", "ActivityPerCm3", 2500.0},
+    {"2.5 kBq/cm\xC2\xB3", "per_cm3", "ActivityPerCm3", 2500.0}, {"3 Bq per cubic centimeter", "per_cm3", "ActivityPerCm3", 3.0},
+    {"4000 kBq/m3", "per_cm3", "ActivityPerCm3", 4.0}, {"30 kBq/L", "per_cm3", "ActivityPerCm3", 30.0},
+    {"50 Bq/g", "per_gram", "ActivityPerGram", 50.0}, {"25 Bq per gram", "per_gram", "ActivityPerGram", 25.0},
+    {"5 kBq/kg", "per_gram", "ActivityPerGram", 5.0}, {"6 kBq per kilogram", "per_gram", "ActivityPerGram", 6.0},
+    {"7 kBq/kg dry weight", "per_gram", "ActivityPerGram", 7.0}, {"1 Bq/g of soil", "per_gram", "ActivityPerGram", 1.0},
+    {"50 Bq-per-gram", "per_gram", "ActivityPerGram", 50.0}, {"51 BqPerGram", "per_gram", "ActivityPerGram", 51.0},
+    {"2 kBq per-kg", "per_gram", "ActivityPerGram", 2.0}, {"52 Bq/grams", "per_gram", "ActivityPerGram", 52.0},
+    {"53 Bq per grams", "per_gram", "ActivityPerGram", 53.0}, {"3 kBq per kilograms of soil", "per_gram", "ActivityPerGram", 3.0},
+    {"4 kBq/liters", "per_cm3", "ActivityPerCm3", 4.0}, {"5 Bq per cubic centimeters", "per_cm3", "ActivityPerCm3", 5.0},
+    {"6 MBq per cubic meters", "per_cm3", "ActivityPerCm3", 6.0} };
+  for( const auto &[activity, reply_type, config_type, expected] : units )
+    check( trace_with( {{"activity", activity}} ), reply_type, config_type, expected, -1.0 );
+
+  // An unknown unit, or one that does not agree with the 'activity_type', is refused, and changes nothing
+  check( trace_with( {{"activity", "9 Bq/g"}} ), "per_gram", "ActivityPerGram", 9.0, -1.0 );
+  const vector<json> refused{ {{"activity", "100 Bq/ft3"}}, {{"activity", "100 Bq/100 cm2"}}, {{"activity", "5 Bq/gallon"}},
+    {{"activity", "5 Bq/g/cm3"}}, {{"activity", "5 Bq/"}}, {{"activity", "20 Bq/m2"}}, {{"activity", "5 Bq per g/cm3"}},
+    {{"activity", "5 Bq per"}}, {{"activity", "5 BqPerGallon"}}, {{"activity", "5 Bq/gs"}},
+    {{"activity_type", "per_gram"}, {"activity", "5 Bq/cm3"}}, {{"activity_type", "exponential"}, {"activity", "5 Bq/cm3"}},
+    {{"activity_type", "total_activity"}, {"activity", "5 Bq/g"}} };
+  for( const json &fields : refused )
+  {
+    json params = { {"operation", "modify_source"}, {"nuclide", "Cs137"} };
+    params.update( trace_with(fields) );
+    BOOST_CHECK_MESSAGE( !tool_error( registry, "modify_shielding_source_config", params, interspec ).empty(),
+                         "Not refused: " << params.dump() );
+  }
+  json config;
+  BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_shielding_source_config", json::object(), interspec ) );
+  const json &trace = config["config"]["shielding"].at(0)["trace_sources"].at(0);
+  BOOST_CHECK_EQUAL( trace["activity_type"].get<string>(), "ActivityPerGram" );
+  BOOST_CHECK_CLOSE( trace["activity"].get<double>(), 9.0, 0.1 );
+}//BOOST_AUTO_TEST_CASE( test_modifyTraceSource )
+
+
+BOOST_AUTO_TEST_CASE( test_markPeaksNearest )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  // Peaks of a NaI detector: both requests below are within the FWHM of both peaks
+  add_source_peaks( interspec, { {356.16, 30.0, 1.0E4, "Ba133 356.01 keV"}, {379.42, 36.0, 2.0E3, "Ba133 383.85 keV"} } );
+
+  const auto is_used = [interspec]( const double mean ) -> bool {
+    for( const shared_ptr<const PeakDef> &peak : *interspec->peakModel()->peaks() )
+    {
+      if( fabs(peak->mean() - mean) < 0.1 )
+        return peak->useForShieldingSourceFit();
+    }
+    BOOST_REQUIRE( false );
+    return false;
+  };
+
+  const auto mark = [&]( const json &energies, const bool use ) -> json {
+    json result;
+    const json params = { {"peak_energies", energies}, {"use_for_fit", use} };
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "mark_peaks_for_activity_fit", params, interspec ) );
+    return result;
+  };
+
+  json result = mark( {383.85}, false );
+  BOOST_CHECK( is_used( 356.16 ) );
+  BOOST_CHECK( !is_used( 379.42 ) );
+  BOOST_CHECK( result["success"].get<bool>() );
+  BOOST_CHECK_EQUAL( result["num_marked"].get<int>(), 1 );
+  BOOST_REQUIRE_EQUAL( result["marked_peaks"].size(), 1 );
+  BOOST_CHECK_CLOSE( result["marked_peaks"][0]["energy"].get<double>(), 379.42, 0.01 );
+
+  // Asking for what already is, is not a failure, and says so
+  result = mark( {383.85}, false );
+  BOOST_CHECK( result["success"].get<bool>() );
+  BOOST_CHECK_EQUAL( result["num_marked"].get<int>(), 0 );
+  BOOST_CHECK( result["errors"].empty() );
+  BOOST_REQUIRE_EQUAL( result["already_set_peaks"].size(), 1 );
+  BOOST_CHECK_CLOSE( result["already_set_peaks"][0]["energy"].get<double>(), 379.42, 0.01 );
+
+  // Two energies for the same peak
+  result = mark( {379.0, 383.85}, true );
+  BOOST_CHECK( result["success"].get<bool>() );
+  BOOST_CHECK_EQUAL( result["num_marked"].get<int>(), 1 );
+  BOOST_CHECK( is_used( 356.16 ) && is_used( 379.42 ) );
+
+  // An energy without a peak is an error, but the others are still done
+  result = mark( {356.0, 2000.0}, false );
+  BOOST_CHECK( !result["success"].get<bool>() );
+  BOOST_CHECK_EQUAL( result["num_marked"].get<int>(), 1 );
+  BOOST_CHECK_EQUAL( result["errors"].size(), 1 );
+  BOOST_CHECK( !is_used( 356.16 ) && is_used( 379.42 ) );
+
+  // Only peaks of the foreground are marked for the fit
+  for( const string spec_type : { "Background", "Secondary", "Bogus" } )
+  {
+    const json params = { {"peak_energies", {356.0}}, {"use_for_fit", true}, {"specType", spec_type} };
+    BOOST_CHECK( !tool_error( registry, "mark_peaks_for_activity_fit", params, interspec ).empty() );
+    BOOST_CHECK( !is_used( 356.16 ) );
+  }
+}//BOOST_AUTO_TEST_CASE( test_markPeaksNearest )
+
+
+BOOST_AUTO_TEST_CASE( test_modifyDistanceAndGeometry )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const auto modify = [&]( const json &params ) -> json {
+    json result;
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+    return result;
+  };
+  const auto get_config = [&]() -> json {
+    return registry.executeTool( "get_shielding_source_config", json::object(), interspec )["config"];
+  };
+
+  for( const auto &[distance, expected] : { make_pair("120 cm", 120.0), make_pair("1.5 m", 150.0), make_pair(" 1.2E2 cm ", 120.0), make_pair("800 mm", 80.0) } )
+    BOOST_CHECK_CLOSE( modify( { {"operation", "set_distance"}, {"distance", distance} } )["new_distance_cm"].get<double>(), expected, 0.001 );
+  for( const string distance : { "-7", "-7 cm", "5 5", "7e", "1e999", "nan", "\xC2\xA0" "7", "far" } )
+  {
+    const json params = { {"operation", "set_distance"}, {"distance", distance} };
+    BOOST_CHECK_MESSAGE( !tool_error( registry, "modify_shielding_source_config", params, interspec ).empty(),
+                         "The distance '" << distance << "' was not refused" );
+  }
+  BOOST_CHECK_CLOSE( get_config()["distance_cm"].get<double>(), 80.0, 0.001 );
+
+  // The thickness of a spherical shell does not say what size of cylinder is wanted, so the geometry is not changed
+  modify( { {"operation", "set_distance"}, {"distance", "100 cm"} } );
+  modify( { {"operation", "add_shielding"}, {"material", "Pb"}, {"radial_thickness", "2 cm"} } );
+  json params = { {"operation", "set_geometry"}, {"geometry", "CylinderEndOn"} };
+  BOOST_CHECK( tool_error( registry, "modify_shielding_source_config", params, interspec ).find( "remove_shielding" ) != string::npos );
+  json config = get_config();
+  BOOST_CHECK_EQUAL( config["geometry"].get<string>(), "Spherical" );
+  BOOST_CHECK_CLOSE( config["shielding"].at(0)["radial_thickness_cm"].get<double>(), 2.0, 0.01 );
+  modify( { {"operation", "set_geometry"}, {"geometry", "Spherical"} } );
+
+  modify( { {"operation", "remove_shielding"}, {"index", 0} } );
+  modify( params );
+
+  // The length is that of the whole cylinder for the innermost layer, and the thickness at each end for the others
+  json result = modify( { {"operation", "add_shielding"}, {"material", "concrete"}, {"radius", "10 cm"}, {"length", "5 cm"} } );
+  BOOST_CHECK_CLOSE( result["length_cm"].get<double>(), 5.0, 0.01 );
+  result = modify( { {"operation", "add_shielding"}, {"material", "Fe"}, {"radius", "1 cm"}, {"length", "2 cm"} } );
+  BOOST_CHECK_CLOSE( result["length_cm"].get<double>(), 2.0, 0.01 );
+
+  // The two ways of looking at a cylinder have the same dimensions
+  for( const string geometry : { "CylinderSideOn", "CylinderEndOn" } )
+  {
+    modify( { {"operation", "set_geometry"}, {"geometry", geometry} } );
+    config = get_config();
+    BOOST_CHECK_EQUAL( config["geometry"].get<string>(), geometry );
+    BOOST_REQUIRE_EQUAL( config["shielding"].size(), 2 );
+    BOOST_CHECK_CLOSE( config["shielding"][0]["radius_cm"].get<double>(), 10.0, 0.01 );
+    BOOST_CHECK_CLOSE( config["shielding"][0]["length_cm"].get<double>(), 5.0, 0.01 );
+    BOOST_CHECK_CLOSE( config["shielding"][1]["radius_cm"].get<double>(), 1.0, 0.01 );
+    BOOST_CHECK_CLOSE( config["shielding"][1]["length_cm"].get<double>(), 2.0, 0.01 );
+  }
+
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit", json::object(), interspec ) );
+  const double pi = 3.14159265358979;
+  const json &shields = result["shielding"]["shields"];
+  BOOST_REQUIRE_EQUAL( shields.size(), 2 );
+  BOOST_CHECK_CLOSE( shields[0]["volume_cm3"].get<double>(), pi*10.0*10.0*5.0, 0.1 );
+  BOOST_CHECK_CLOSE( shields[1]["volume_cm3"].get<double>(), pi*(11.0*11.0*9.0 - 10.0*10.0*5.0), 0.1 );
+  BOOST_CHECK_CLOSE( shields[0]["length_cm"].get<double>(), 5.0, 0.01 );
+  BOOST_CHECK_CLOSE( shields[1]["length_cm"].get<double>(), 2.0, 0.01 );
+}//BOOST_AUTO_TEST_CASE( test_modifyDistanceAndGeometry )
+
+
+/** Changing the geometry takes removing the layers; the sources in them must not be left without a layer. */
+BOOST_AUTO_TEST_CASE( test_removeShieldingWithSource )
+{
+  struct Case { SourcePeak peak; const char *nuclide, *material, *type; json remove; };
+  const vector<Case> cases{
+    { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"}, "Cs137", "concrete", "Trace", { {"index", 0} } },
+    { {1001.0, 1.7, 1.0E4, "U238 1001 keV"}, "U238", "uranium", "Intrinsic", { {"material", "uranium"} } } };
+
+  for( const Case &c : cases )
+  {
+    BOOST_TEST_CONTEXT( c.type )
+    {
+      InterSpecTestFixture fixture;
+      InterSpec * const interspec = fixture.m_interspec;
+      const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+      add_source_peaks( interspec, { c.peak } );
+
+      const auto call = [&]( const string &tool, const json &params ) -> json {
+        json result;
+        BOOST_TEST_CONTEXT( tool << " " << params.dump() )
+          BOOST_REQUIRE_NO_THROW( result = registry.executeTool( tool, params, interspec ) );
+        return result;
+      };
+      const auto modify = [&]( const string &operation, json params ) -> json {
+        params["operation"] = operation;
+        return call( "modify_shielding_source_config", params );
+      };
+      const auto check_source = [&]( const string &type, const bool fit_activity ){
+        const json src = call( "get_shielding_source_config", json::object() )["config"]["sources"].at(0);
+        BOOST_CHECK_EQUAL( src["source_type"].get<string>(), type );
+        BOOST_CHECK_EQUAL( src["fit_activity"].get<bool>(), fit_activity );
+      };
+      const bool is_trace = (string(c.type) == "Trace");
+      json as_volumetric = { {"nuclide", c.nuclide}, {"source_type", c.type}, {"index", 0} };
+      if( is_trace )
+        as_volumetric["activity"] = "50 Bq/kg";
+
+      modify( "set_distance", { {"distance", "100 cm"} } );
+      modify( "add_shielding", { {"material", c.material}, {"radial_thickness", "10 cm"} } );
+      modify( "add_shielding", { {"material", "Fe"}, {"radial_thickness", "1 cm"} } );
+      modify( "modify_source", as_volumetric );
+      check_source( c.type, is_trace );
+
+      // Removing a layer without the source does not change the source
+      BOOST_CHECK( !modify( "remove_shielding", { {"index", 1} } ).contains( "warnings" ) );
+      check_source( c.type, is_trace );
+
+      const json set_geometry = { {"operation", "set_geometry"}, {"geometry", "CylinderEndOn"} };
+      const string msg = tool_error( registry, "modify_shielding_source_config", set_geometry, interspec );
+      BOOST_CHECK( msg.find( "remove_shielding" ) != string::npos );
+      BOOST_CHECK( msg.find( "modify_source" ) != string::npos );
+
+      const json removed = modify( "remove_shielding", c.remove );
+      BOOST_REQUIRE_EQUAL( removed.value( "warnings", json::array() ).size(), 1 );
+      BOOST_CHECK( removed["warnings"][0].get<string>().find( c.nuclide ) != string::npos );
+      check_source( "Point", true );
+
+      modify( "set_geometry", set_geometry );
+      modify( "add_shielding", { {"material", c.material}, {"radius", "10 cm"}, {"length", "5 cm"} } );
+      json fit = call( "activity_fit", {{"detail", "full"}} );
+      BOOST_CHECK_EQUAL( fit["status"].get<string>(), "success" );
+      BOOST_REQUIRE_EQUAL( fit["sources"].size(), 1 );
+      BOOST_CHECK( fit["sources"][0]["activity"]["was_fit"].get<bool>() );
+      BOOST_CHECK_GT( fit["sources"][0]["activity"]["bq"].get<double>(), 0.0 );
+
+      // And the source can be assigned to the new layer
+      modify( "modify_source", as_volumetric );
+      check_source( c.type, is_trace );
+      if( !is_trace )
+        continue; //the dimensions, and so the activity, are given, so there is nothing to fit
+      fit = call( "activity_fit", json::object() );
+      BOOST_CHECK_EQUAL( fit["status"].get<string>(), "success" );
+      BOOST_REQUIRE_EQUAL( fit["sources"].size(), 1 );
+      BOOST_CHECK_EQUAL( fit["sources"][0]["source_type"].get<string>(), "Trace" );
+      BOOST_CHECK_EQUAL( fit["sources"][0]["activity"]["type"].get<string>(), "ActivityPerGram" );
+      BOOST_CHECK( fit["sources"][0]["activity"]["was_fit"].get<bool>() );
+    }
+  }//for( const Case &c : cases )
+}//BOOST_AUTO_TEST_CASE( test_removeShieldingWithSource )
+
+
+BOOST_AUTO_TEST_CASE( test_activityFitOneOffInputs )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"}, {185.7, 1.2, 1.0E4, "U235 185.7 keV"},
+                                 {1001.0, 1.7, 1.0E4, "U238 1001 keV"} } );
+
+  const json base = { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "Spherical"}, {"detail", "full"} };
+  const auto with = [&base]( const json &fields ) -> json {
+    json params = base;
+    params.update( fields );
+    return params;
+  };
+  const auto fit = [&]( const json &params ) -> json {
+    json result;
+    BOOST_TEST_CONTEXT( params.dump() )
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+    return result;
+  };
+  const auto subtracts_background = [&]( const json &result ) -> bool {
+    return result["fit_configuration"]["fit_options"]["background_peak_subtract"].get<bool>();
+  };
+  const auto activity = [&]( const json &params ) -> double {
+    return fit( params )["sources"].at(0)["activity"]["bq"].get<double>();
+  };
+  const auto check_refused = [&]( const json &params ){
+    BOOST_CHECK_MESSAGE( !tool_error( registry, "activity_fit_one_off", params, interspec ).empty(), "Not refused: " << params.dump() );
+  };
+
+  // The background has no peaks: that is only an error if the subtraction of them was asked for
+  json background_fit = fit( base );
+  BOOST_CHECK_MESSAGE( !background_fit.contains( "errors" ), "Errors: " << background_fit["errors"] );
+  BOOST_CHECK( !subtracts_background( background_fit ) );
+  background_fit = fit( with( {{"options", {{"attenuate_for_air", true}}}} ) );
+  BOOST_CHECK( !background_fit.contains( "errors" ) );
+  background_fit = fit( with( {{"options", {{"background_peak_subtract", true}}}} ) );
+  BOOST_CHECK( background_fit.contains( "errors" ) && (background_fit["errors"].size() == 1) );
+  BOOST_CHECK( subtracts_background( background_fit ) );
+
+  // The ways a layer may be given
+  const double bare = activity( base );
+  const double shielded = activity( with( {{"shielding", json::array( {{{"material", "Pb"}, {"radial_thickness", "2 cm"}}} )}} ) );
+  BOOST_CHECK_GT( shielded, 5.0*bare );
+
+  const json layer = { {"material", "Pb"}, {"radial_thickness", "2 cm"} };
+  const json other_layer = { {"material", "Pb"}, {"radial_thickness", "20 mm"}, {"radius", ""}, {"length", nullptr}, {"fit_radius", false} };
+  for( const json &shielding : vector<json>{ layer, layer.dump(), json::array( {layer} ).dump(), other_layer, json::array( {other_layer} ) } )
+    BOOST_CHECK_CLOSE( activity( with( {{"shielding", shielding}} ) ), shielded, 0.01 );
+  for( const json &shielding : vector<json>{ nullptr, json::array(), "", "[]" } )
+    BOOST_CHECK_CLOSE( activity( with( {{"shielding", shielding}} ) ), bare, 0.01 );
+
+  for( const json &shielding : vector<json>{ "Pb", 5, json::array( {"Pb"} ), {{"material", "Pb"}, {"thickness_cm", 2}, {"fit_thickness", false}},
+          {{"material", "Pb"}, {"radius", "2 cm"}}, {{"material", "Pb"}, {"radial_thickness", true}}, {{"material", "Pb"}, {"radial_thickness", -2}},
+          {{"material", "Pb"}, {"radial_thickness", "2 cm"}, {"fit_length", true}} } )
+    check_refused( with( {{"shielding", shielding}} ) );
+
+  // The other arrays and objects
+  for( const json &energies : vector<json>{ 661.66, "661.66", "[661.66]" } )
+    BOOST_CHECK_CLOSE( activity( with( {{"peak_energies", energies}} ) ), bare, 0.01 );
+  check_refused( with( {{"peak_energies", "Cs137"}} ) );
+  const json source = { {"nuclide", "Cs137"}, {"source_type", "Point"} };
+  for( const json &sources : vector<json>{ source, source.dump(), json::array( {source} ) } )
+    BOOST_CHECK_CLOSE( activity( with( {{"sources", sources}} ) ), bare, 0.01 );
+  check_refused( with( {{"sources", "Cs137"}} ) );
+  check_refused( with( {{"sources", {{"nuclide", "Cs137"}, {"actvity", "5 uCi"}}}} ) );
+  const json no_air = { {"attenuate_for_air", false} };
+  BOOST_CHECK( !fit( with( {{"options", no_air.dump()}} ) )["fit_configuration"]["fit_options"]["attenuate_for_air"].get<bool>() );
+  check_refused( with( {{"options", {{"attenuate_air", false}}}} ) );
+  check_refused( with( {{"options", "no air"}} ) );
+  check_refused( with( {{"distance", "-100"}} ) );
+
+  // The type of source must be one the layers have
+  check_refused( with( {{"sources", {{"nuclide", "Cs137"}, {"source_type", "Intrinsic"}}}} ) );
+  check_refused( with( {{"sources", {{"nuclide", "Cs137"}, {"source_type", "Bogus"}}}} ) );
+  check_refused( with( {{"sources", {{"nuclide", "Cs137"}, {"source_type", "Trace"}}}, {"shielding", layer}} ) );
+
+  json trace_layer = { {"material", "concrete"}, {"radial_thickness", "5 cm"}, {"trace_sources", {{"nuclide", "Cs137"}, {"activity", "50 Bq/kg"}}} };
+  for( const json &sources : vector<json>{ nullptr, {{"nuclide", "Cs137"}}, {{"nuclide", "Cs137"}, {"source_type", "Trace"}} } )
+  {
+    const json src = fit( with( {{"sources", sources}, {"shielding", trace_layer}} ) )["sources"].at(0);
+    BOOST_CHECK_EQUAL( src["source_type"].get<string>(), "Trace" );
+    BOOST_CHECK_EQUAL( src["activity"]["type"].get<string>(), "ActivityPerGram" );
+    BOOST_CHECK( src["activity"]["was_fit"].get<bool>() );
+  }
+  check_refused( with( {{"sources", source}, {"shielding", trace_layer}} ) );
+  check_refused( with( {{"sources", {{"nuclide", "Cs137"}, {"activity", "5 uCi"}}}, {"shielding", trace_layer}} ) );
+  check_refused( with( {{"shielding", {trace_layer, trace_layer}}} ) );
+
+  // A trace activity that is not to be fit stays as given (here the size of the layer is fit)
+  trace_layer["fit_thickness"] = true;
+  trace_layer["trace_sources"] = { {"nuclide", "Cs137"}, {"activity", "5 kBq/kg"}, {"fit_activity", false} };
+  json result = fit( with( {{"shielding", trace_layer}} ) );
+  BOOST_CHECK( !result["sources"].at(0)["activity"]["was_fit"].get<bool>() );
+  BOOST_CHECK_CLOSE( result["sources"].at(0)["activity"]["display_bq"].get<double>(), 5.0, 0.01 );
+
+  // An age shared with another nuclide
+  const json u_params = with( {{"peak_energies", {185.7, 1001.0}},
+    {"sources", {{{"nuclide", "U238"}, {"age_defining_nuclide", "U235"}}, {{"nuclide", "U235"}, {"age", "30 years"}}}}} );
+  result = fit( u_params );
+  BOOST_REQUIRE_EQUAL( result["sources"].size(), 2 );
+  for( const json &src : result["sources"] )
+  {
+    BOOST_CHECK_CLOSE( src["age"]["seconds"].get<double>(), 30.0*PhysicalUnits::year/PhysicalUnits::second, 0.01 );
+    if( src["nuclide"].get<string>() == "U238" )
+      BOOST_CHECK_EQUAL( src["age"].value( "defining_nuclide", string() ), "U235" );
+  }
+  for( const json &u238 : vector<json>{ {{"age_defining_nuclide", "Cs137"}}, {{"age_defining_nuclide", "Bogus"}}, {{"age_defining_nuclide", 5}},
+                                        {{"age_defining_nuclide", "U235"}, {"age", "10 years"}}, {{"age_defining_nuclide", "U235"}, {"fit_age", true}} } )
+  {
+    json params = u_params;
+    params["sources"][0] = { {"nuclide", "U238"} };
+    params["sources"][0].update( u238 );
+    check_refused( params );
+  }
+
+  // The length of a cylinder
+  result = fit( with( {{"geometry", "CylinderEndOn"}, {"shielding", {{{"material", "concrete"}, {"radius", "10 cm"}, {"length", "5 cm"}},
+                                                                    {{"material", "Fe"}, {"radius", "1 cm"}, {"length", "2 cm"}}}}} ) );
+  const double pi = 3.14159265358979;
+  const json &shields = result["shielding"]["shields"];
+  BOOST_REQUIRE_EQUAL( shields.size(), 2 );
+  BOOST_CHECK_CLOSE( shields[0]["volume_cm3"].get<double>(), pi*10.0*10.0*5.0, 0.1 );
+  BOOST_CHECK_CLOSE( shields[1]["volume_cm3"].get<double>(), pi*(11.0*11.0*9.0 - 10.0*10.0*5.0), 0.1 );
+  BOOST_CHECK_CLOSE( shields[0]["length_cm"].get<double>(), 5.0, 0.01 );
+  BOOST_CHECK_CLOSE( shields[1]["radius_cm"].get<double>(), 1.0, 0.01 );
+  BOOST_CHECK_CLOSE( shields[1]["length_cm"].get<double>(), 2.0, 0.01 );
+
+  // A background peak that is not at a fitted peak only matters if the subtraction was asked for
+  const shared_ptr<SpecMeas> background = interspec->measurment( SpecUtils::SpectrumType::Background );
+  BOOST_REQUIRE( background );
+  const auto make_background_peak = []( const double energy ) -> shared_ptr<PeakDef> {
+    auto peak = make_shared<PeakDef>( energy, 1.5/2.35482, 1.0E3 );
+    peak->setPeakAreaUncert( sqrt(1.0E3) );
+    return peak;
+  };
+  const set<int> &background_samples = interspec->displayedSamples( SpecUtils::SpectrumType::Background );
+  background->setPeaks( { make_background_peak( 1460.8 ) }, background_samples );
+  background_fit = fit( base );
+  BOOST_CHECK_MESSAGE( !background_fit.contains( "errors" ), "Errors: " << background_fit["errors"] );
+  BOOST_CHECK( !subtracts_background( background_fit ) );
+  BOOST_CHECK_CLOSE( background_fit["sources"].at(0)["activity"]["bq"].get<double>(), bare, 0.01 );
+  background_fit = fit( with( {{"options", {{"background_peak_subtract", true}}}} ) );
+  BOOST_CHECK( background_fit.contains( "errors" ) && (background_fit["errors"].size() == 1) );
+  BOOST_CHECK( subtracts_background( background_fit ) );
+
+  // If one is at a fitted peak, it is subtracted without this being asked for
+  background->setPeaks( { make_background_peak( 661.66 ), make_background_peak( 1460.8 ) }, background_samples );
+  background_fit = fit( base );
+  BOOST_CHECK( !background_fit.contains( "errors" ) );
+  BOOST_CHECK( subtracts_background( background_fit ) );
+  BOOST_CHECK_LT( background_fit["sources"].at(0)["activity"]["bq"].get<double>(), 0.999*bare );
+}//BOOST_AUTO_TEST_CASE( test_activityFitOneOffInputs )
+
+
+/** The warnings about a fit must be in the reply, and activities must be in the units the user prefers. */
+BOOST_AUTO_TEST_CASE( test_activityFitWarningsAndUnits )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  // These areas are nothing like those of Ba133, so the fit is bad
+  add_source_peaks( interspec, { {302.85, 1.3, 1.0E5, "Ba133 302.85 keV"}, {356.01, 1.3, 1.0E3, "Ba133 356.01 keV"} } );
+  const json distance = { {"operation", "set_distance"}, {"distance", "100 cm"} };
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", distance, interspec ) );
+
+  const json one_off = { {"peak_energies", {302.85, 356.01}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+  for( const bool use_bq : { true, false } )
+  {
+    UserPreferences::setPreferenceValue<bool>( "DisplayBecquerel", use_bq, interspec );
+    for( const auto &[tool, params] : { make_pair( string("activity_fit"), json::object() ), make_pair( string("activity_fit_one_off"), one_off ) } )
+    {
+      json result;
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( tool, params, interspec ) );
+      BOOST_CHECK_MESSAGE( result.contains("warnings") && !result["warnings"].empty(), "No warnings from " << tool );
+      const string activity = result["sources"].at(0)["activity"]["str"].get<string>();
+      BOOST_CHECK_MESSAGE( SpecUtils::icontains( activity, use_bq ? "bq" : "ci" ), tool << " gave " << activity );
+    }
+  }
+}//BOOST_AUTO_TEST_CASE( test_activityFitWarningsAndUnits )
+
+
+/** A fit that did not work must be reported as such, with the reason. */
+BOOST_AUTO_TEST_CASE( test_failedActivityFit )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  const auto check_failed = [&]( const string &tool, const json &params ){
+    json result;
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( tool, params, interspec ) );
+    BOOST_CHECK_EQUAL( result.value( "status", string() ), "failed" );
+    BOOST_CHECK( !result.value( "success", true ) );
+    BOOST_CHECK_MESSAGE( !result.value( "error", string() ).empty(), tool << " gave " << result.dump() );
+    BOOST_CHECK( !result.contains( "sources" ) );
+    BOOST_TEST_MESSAGE( tool << " failed with: " << result.dump() );
+  };
+
+  // The fit in the app can not start without peaks
+  const json distance = { {"operation", "set_distance"}, {"distance", "100 cm"} };
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", distance, interspec ) );
+  check_failed( "activity_fit", json::object() );
+
+  // One peak can not give both the activity and the thickness, which is fit when it is not given
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+  check_failed( "activity_fit_one_off", { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "Spherical"},
+                                          {"shielding", {{"material", "Pb"}}} } );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config",
+                                          { {"operation", "add_shielding"}, {"material", "Pb"} }, interspec ) );
+  check_failed( "activity_fit", json::object() );
+}//BOOST_AUTO_TEST_CASE( test_failedActivityFit )
+
+
+/** The one-off fit takes the type of trace source as its schema names it, and as results name it. */
+BOOST_AUTO_TEST_CASE( test_activityFitOneOffTraceTypes )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const auto with_trace = []( const json &fields ) -> json {
+    json trace = { {"nuclide", "Cs137"}, {"activity", "10 kBq"} };
+    trace.update( fields );
+    return { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "CylinderEndOn"},
+             {"shielding", {{"material", "concrete"}, {"radius", "20 cm"}, {"length", "20 cm"}, {"trace_sources", trace}}} };
+  };
+  const auto trace_details = [&]( const json &fields ) -> json {
+    json result;
+    BOOST_TEST_CONTEXT( fields.dump() )
+    {
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", with_trace( fields ), interspec ) );
+      BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+    }
+    return result["sources"].at(0)["trace_details"];
+  };
+
+  const vector<vector<string>> types = { {"TotalActivity", "total_activity"}, {"ActivityPerCm3", "per_cm3", "ActivityPerVolume"},
+                                         {"ActivityPerGram", "per_gram", "ActivityPerMass"}, {"ExponentialDistribution", "exponential"} };
+  for( const vector<string> &names : types )
+  {
+    for( const string &name : names )
+      BOOST_CHECK_EQUAL( trace_details( {{"activity_type", name}} )["trace_activity_type"].get<string>(), names[0] );
+  }
+
+  // The depth of an exponential distribution
+  BOOST_CHECK_CLOSE( trace_details( {{"activity_type", "exponential"}} )["relaxation_length_cm"].get<double>(), 1.0, 0.01 );
+  for( const json &depth : vector<json>{ {{"relaxation_distance", "5 cm"}}, {{"relaxation_distance", "0.05 m"}}, {{"relaxation_length", "50 mm"}} } )
+  {
+    json fields = { {"activity_type", "exponential"} };
+    fields.update( depth );
+    BOOST_CHECK_CLOSE( trace_details( fields )["relaxation_length_cm"].get<double>(), 5.0, 0.01 );
+  }
+
+  for( const json &bad : vector<json>{ {{"activity_type", "per_cm"}}, {{"activity_type", "exponential"}, {"relaxation_distance", "deep"}},
+                                       {{"activity_type", "per_cm3"}, {"relaxation_distance", "5 cm"}}, {{"relaxation_distance", "5 cm"}} } )
+    BOOST_CHECK_MESSAGE( !tool_error( registry, "activity_fit_one_off", with_trace( bad ), interspec ).empty(), "Not refused: " << bad.dump() );
+}//BOOST_AUTO_TEST_CASE( test_activityFitOneOffTraceTypes )
+
+
+/** A nuclide made self-attenuating has the mass fraction it has in the material, as when it is checked in the
+ Activity/Shielding Fit window; the fractions the fit may vary keep their sum, so they can not start at next to nothing. */
+BOOST_AUTO_TEST_CASE( test_selfAttenuatingMassFractions )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {185.7, 1.2, 3.0E3, "U235 185.7 keV"}, {1001.0, 1.7, 1.0E4, "U238 1001 keV"},
+                                 {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  // The Cs137 is a point source, so there is something to fit, whether or not the mass fractions are
+  const auto modify = [&]( const json &params ){
+    BOOST_TEST_CONTEXT( params.dump() )
+      BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  };
+  modify( { {"operation", "set_distance"}, {"distance", "100 cm"} } );
+  modify( { {"operation", "add_shielding"}, {"material", "uranium"}, {"radial_thickness", "1 cm"} } );
+  for( const string nuc : { "U238", "U235" } )
+    modify( { {"operation", "modify_source"}, {"nuclide", nuc}, {"source_type", "Intrinsic"}, {"index", 0} } );
+
+  json config;
+  BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_shielding_source_config", json::object(), interspec ) );
+  const json self_atten = config["config"]["shielding"].at(0)["self_atten_sources"];
+  double sum_frac = 0.0;
+  for( const json &src : self_atten )
+    sum_frac += (src["nuclide"].get<string>() == "Other") ? 0.0 : src["mass_fraction"].get<double>();
+  BOOST_CHECK_MESSAGE( fabs(sum_frac - 1.0) < 0.01, "U235 and U238 are " << sum_frac << " of the uranium: " << self_atten.dump() );
+
+  json fit;
+  BOOST_REQUIRE_NO_THROW( fit = registry.executeTool( "activity_fit", {{"detail", "full"}}, interspec ) );
+  BOOST_REQUIRE_MESSAGE( fit["status"].get<string>() == "success", fit.dump() );
+  const SandiaDecay::Nuclide * const u238 = DecayDataBaseServer::database()->nuclide( "U238" );
+  const double mass_gram = fit["shielding"]["shields"].at(0)["density_g_per_cm3"].get<double>() * 4.0*3.14159265/3.0;
+  const double u238_bq = mass_gram * u238->activityPerGram() / PhysicalUnits::bq;
+  for( const json &src : fit["sources"] )
+  {
+    BOOST_TEST_MESSAGE( src["nuclide"] << ": " << src["activity"].dump() );
+    if( src["nuclide"].get<string>() == "U238" )
+      BOOST_CHECK_MESSAGE( src["activity"]["bq"].get<double>() > 0.5*u238_bq,
+                           "U238 was given as " << src["activity"]["bq"] << " Bq, but " << mass_gram << " g of uranium has "
+                           << u238_bq << " Bq" );
+  }
+}//BOOST_AUTO_TEST_CASE( test_selfAttenuatingMassFractions )
+
+
+/** The mass fractions of self-attenuating nuclides, and if they are fit, as nuclides are added, given again, and removed. */
+BOOST_AUTO_TEST_CASE( test_selfAttenuatingFractionChanges )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {185.7, 1.2, 1.0E4, "U235 185.7 keV"}, {1001.0, 1.7, 1.0E4, "U238 1001 keV"},
+                                 {413.7, 1.3, 1.0E4, "Pu239 413.71 keV"}, {160.3, 1.2, 1.0E4, "Pu240 160.31 keV"} } );
+  ShieldingSourceDisplay * const display = interspec->shieldingSourceFit( true );
+  BOOST_REQUIRE( display );
+
+  const auto modify = [&]( json params ) -> json {
+    json result;
+    BOOST_TEST_CONTEXT( params.dump() )
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+    return result;
+  };
+  const auto set_type = [&]( const string &nuc, const string &type, const int index ) -> json {
+    json params = { {"operation", "modify_source"}, {"nuclide", nuc}, {"source_type", type} };
+    if( type != "Point" )
+      params["index"] = index;
+    return modify( params );
+  };
+  const auto check_fraction = [&]( const string &nuc, const double fraction, const bool fit ){
+    json config;
+    BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_shielding_source_config", json::object(), interspec ) );
+    size_t num_found = 0;
+    for( const json &shield : config["config"]["shielding"] )
+    {
+      for( const json &src : shield.value( "self_atten_sources", json::array() ) )
+      {
+        if( src["nuclide"].get<string>() != nuc )
+          continue;
+        ++num_found;
+        BOOST_CHECK_CLOSE( src["mass_fraction"].get<double>(), fraction, 0.1 );
+        BOOST_CHECK_EQUAL( src["fit_mass_fraction"].get<bool>(), fit );
+      }
+    }
+    BOOST_CHECK_EQUAL( num_found, 1 );
+  };
+
+  modify( { {"operation", "set_distance"}, {"distance", "100 cm"} } );
+  modify( { {"operation", "add_shielding"}, {"material", "uranium"}, {"radial_thickness", "1 cm"} } );
+  modify( { {"operation", "add_shielding"}, {"material", "plutonium"}, {"radial_thickness", "1 cm"} } );
+
+  // One nuclide can not be fit; with a second one, both are, and the reply says so
+  json result = set_type( "U235", "Intrinsic", 0 );
+  BOOST_CHECK_CLOSE( result["mass_fraction"].get<double>(), 0.0072, 0.1 );
+  BOOST_CHECK( !result["fit_mass_fraction"].get<bool>() );
+  BOOST_CHECK( !result.contains( "warnings" ) );
+  result = set_type( "U238", "Intrinsic", 0 );
+  BOOST_CHECK_CLOSE( result["mass_fraction"].get<double>(), 0.99274, 0.1 );
+  BOOST_CHECK( result["fit_mass_fraction"].get<bool>() );
+  BOOST_CHECK_EQUAL( result.value( "warnings", json::array() ).size(), 1 );
+  check_fraction( "U235", 0.0072, true );
+  check_fraction( "U238", 0.99274, true );
+
+  // Without the other one it is not fit any more
+  result = set_type( "U235", "Point", -1 );
+  BOOST_CHECK_EQUAL( result.value( "warnings", json::array() ).size(), 1 );
+  check_fraction( "U238", 0.99274, false );
+
+  // What the user has set is kept, both when the nuclide is given again, and when another one is added
+  {
+    ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize( false );
+    auto config = make_shared<GammaInteractionCalc::ShieldSourceConfig>( *state.config );
+    BOOST_REQUIRE( !config->shieldings.empty() && (config->shieldings[0].m_nuclideFractions_.size() == 1) );
+    get<1>( config->shieldings[0].m_nuclideFractions_.begin()->second.at(0) ) = 0.3;
+    state.config = config;
+    display->deSerialize( state, Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+  }
+  set_type( "U238", "Intrinsic", 0 );
+  check_fraction( "U238", 0.3, false );
+  set_type( "U235", "Intrinsic", 0 );
+  check_fraction( "U238", 0.3, false );
+  check_fraction( "U235", 0.0072, false );
+
+  // Plutonium has no natural composition, so the fractions are an assumption the reply tells of, but still add up to one
+  result = set_type( "Pu239", "Intrinsic", 1 );
+  BOOST_CHECK_EQUAL( result.value( "warnings", json::array() ).size(), 1 );
+  check_fraction( "Pu239", 1.0, false );
+  result = set_type( "Pu240", "Intrinsic", 1 );
+  BOOST_CHECK_EQUAL( result.value( "warnings", json::array() ).size(), 2 );
+  check_fraction( "Pu239", 0.5, true );
+  check_fraction( "Pu240", 0.5, true );
+  check_fraction( "U238", 0.3, false );
+}//BOOST_AUTO_TEST_CASE( test_selfAttenuatingFractionChanges )
+
+
+/** One self-attenuating nuclide of an element is enough: its mass fraction is then not fit. */
+BOOST_AUTO_TEST_CASE( test_selfAttenuatingSingleNuclide )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {1001.0, 1.7, 1.0E3, "U238 1001 keV"} } );
+
+  // The thickness is not given, so it is fit, to give the area of the peak
+  for( const json &params : vector<json>{ { {"operation", "set_distance"}, {"distance", "100 cm"} },
+          { {"operation", "add_shielding"}, {"material", "uranium"} },
+          { {"operation", "modify_source"}, {"nuclide", "U238"}, {"source_type", "Intrinsic"}, {"index", 0} } } )
+    BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+
+  json fit;
+  BOOST_REQUIRE_NO_THROW( fit = registry.executeTool( "activity_fit", json::object(), interspec ) );
+  BOOST_CHECK_MESSAGE( fit["status"].get<string>() == "success", "Reply: " << fit.dump() );
+}//BOOST_AUTO_TEST_CASE( test_selfAttenuatingSingleNuclide )
+
+
+/** Dimensions that are not those of the current geometry must not be silently ignored, as in the one-off fit. */
+BOOST_AUTO_TEST_CASE( test_addShieldingWrongDimensions )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const auto check_refused = [&]( json params ){
+    params["operation"] = "add_shielding";
+    params["material"] = "Pb";
+    BOOST_CHECK_MESSAGE( !tool_error( registry, "modify_shielding_source_config", params, interspec ).empty(),
+                         "Not refused: " << params.dump() );
+    json config;
+    BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_shielding_source_config", json::object(), interspec ) );
+    BOOST_CHECK_MESSAGE( config["config"]["shielding"].empty(), "Added: " << config["config"]["shielding"].dump() );
+    if( !config["config"]["shielding"].empty() )
+      BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config",
+                                                    { {"operation", "remove_shielding"}, {"index", 0} }, interspec ) );
+  };
+
+  check_refused( { {"radius", "5 cm"}, {"length", "3 cm"} } );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config",
+                                                { {"operation", "set_geometry"}, {"geometry", "CylinderEndOn"} }, interspec ) );
+  check_refused( { {"radial_thickness", "2 cm"} } );
+  check_refused( { {"radius", "2 cm"}, {"length", "2 cm"}, {"fit_thickness", true} } );
+
+  // But fields that are there without a value are okay
+  json result;
+  const json params = { {"operation", "add_shielding"}, {"material", "Pb"}, {"radius", "2 cm"}, {"length", "3 cm"},
+                        {"radial_thickness", ""}, {"fit_thickness", false} };
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  BOOST_CHECK_CLOSE( result["radius_cm"].get<double>(), 2.0, 0.01 );
+}//BOOST_AUTO_TEST_CASE( test_addShieldingWrongDimensions )
+
+
+/** Changing only how a trace activity is given keeps the total activity, as in the window. */
+BOOST_AUTO_TEST_CASE( test_changeTraceActivityType )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const auto modify = [&]( const json &params ) -> json {
+    json result;
+    BOOST_TEST_CONTEXT( params.dump() )
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+    return result;
+  };
+  modify( { {"operation", "add_shielding"}, {"material", "water"}, {"radial_thickness", "10 cm"} } );
+  modify( { {"operation", "modify_source"}, {"nuclide", "Cs137"}, {"source_type", "Trace"}, {"index", 0}, {"activity", "37 kBq"} } );
+
+  const double volume_cm3 = 4.0*3.14159265358979/3.0 * 1000.0;
+  const double density = MaterialDB::instance()->material( "water" )->density * PhysicalUnits::cm3 / PhysicalUnits::gram;
+  const vector<pair<string,double>> steps{ {"per_cm3", 37000.0/volume_cm3}, {"per_gram", 37000.0/(volume_cm3*density)},
+                                           {"total_activity", 37000.0} };
+  for( const auto &[type, expected] : steps )
+  {
+    const json result = modify( { {"operation", "modify_source"}, {"nuclide", "Cs137"}, {"activity_type", type} } );
+    BOOST_CHECK_EQUAL( result["activity_type"].get<string>(), type );
+    BOOST_CHECK_CLOSE( result["activity_bq"].get<double>(), expected, 0.1 );
+  }
+}//BOOST_AUTO_TEST_CASE( test_changeTraceActivityType )
+
+
+/** The total activity the window works out must stay the same when the assistant changes the type, for each geometry, and for a layer
+ that has others, also a generic one, inside of it. */
+BOOST_AUTO_TEST_CASE( test_changeTraceActivityTypeTotal )
+{
+  for( const string geometry : { "Spherical", "CylinderEndOn", "CylinderSideOn", "Rectangular" } )
+  {
+    InterSpecTestFixture fixture;
+    InterSpec * const interspec = fixture.m_interspec;
+    const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+    add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+    ShieldingSourceDisplay * const display = interspec->shieldingSourceFit( true );
+    BOOST_REQUIRE( display );
+
+    const auto modify = [&]( const json &params ) -> json {
+      json result;
+      BOOST_TEST_CONTEXT( params.dump() )
+        BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+      return result;
+    };
+    modify( { {"operation", "set_geometry"}, {"geometry", geometry} } );
+
+    ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize( false );
+    auto config = make_shared<GammaInteractionCalc::ShieldSourceConfig>( *state.config );
+    for( const string material : { "Fe", "concrete" } )
+    {
+      ShieldingSourceFitCalc::ShieldingInfo layer;
+      layer.m_isGenericMaterial = false;
+      layer.m_forFitting = true;
+      layer.m_geometry = config->geometry;
+      layer.m_material = MaterialDB::materialFromNameOrFormula( material, DecayDataBaseServer::database() );
+      BOOST_REQUIRE( layer.m_material );
+      const double dims[3] = { 7.0*PhysicalUnits::cm, 4.0*PhysicalUnits::cm, 2.5*PhysicalUnits::cm };
+      const size_t num_dim = (geometry == "Spherical") ? 1 : ((geometry == "Rectangular") ? 3 : 2);
+      std::copy( dims, dims + num_dim, layer.m_dimensions );
+      config->shieldings.push_back( layer );
+    }
+    ShieldingSourceFitCalc::ShieldingInfo generic;
+    generic.m_isGenericMaterial = generic.m_forFitting = true;
+    generic.m_geometry = GammaInteractionCalc::GeometryType::NumGeometryType;
+    generic.m_dimensions[0] = 26.0;
+    generic.m_dimensions[1] = 5.0*PhysicalUnits::gram/PhysicalUnits::cm2;
+    config->shieldings.insert( begin(config->shieldings) + 1, generic );
+    state.config = config;
+    display->deSerialize( state, Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+
+    modify( { {"operation", "modify_source"}, {"nuclide", "Cs137"}, {"source_type", "Trace"}, {"index", 2}, {"activity", "37 kBq"} } );
+    for( const string type : { "per_cm3", "exponential", "per_gram", "exponential", "total_activity", "exponential", "per_cm3" } )
+    {
+      const json result = modify( { {"operation", "modify_source"}, {"nuclide", "Cs137"}, {"activity_type", type} } );
+      BOOST_CHECK_EQUAL( result["activity_type"].get<string>(), type );
+      BOOST_CHECK_EQUAL( result.contains( "relaxation_distance_cm" ), (type == "exponential") );
+      BOOST_REQUIRE_EQUAL( display->sourceFitModel()->numNuclides(), 1 );
+      const double total = display->sourceFitModel()->activity( 0 ) / PhysicalUnits::bq;
+      BOOST_CHECK_MESSAGE( fabs( total - 37000.0 ) < 40.0, geometry << ", " << type << ": the total is now " << total );
+    }
+  }//for( loop over geometries )
+}//BOOST_AUTO_TEST_CASE( test_changeTraceActivityTypeTotal )
+
+
+/** The depth of an exponential distribution can be changed without repeating its type. */
+BOOST_AUTO_TEST_CASE( test_changeRelaxationDistance )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  json result;
+  for( const json &params : vector<json>{ { {"operation", "add_shielding"}, {"material", "soil"}, {"radial_thickness", "50 cm"} },
+          { {"operation", "modify_source"}, {"nuclide", "Cs137"}, {"source_type", "Trace"}, {"index", 0}, {"activity_type", "exponential"},
+            {"relaxation_distance", "3 cm"}, {"activity", "500 Bq"} },
+          { {"operation", "modify_source"}, {"nuclide", "Cs137"}, {"relaxation_distance", "5 cm"} } } )
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  BOOST_CHECK_CLOSE( result["relaxation_distance_cm"].get<double>(), 5.0, 0.01 );
+  BOOST_CHECK_CLOSE( result["activity_bq"].get<double>(), 500.0, 0.01 );
+
+  // The other types have no depth
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", { {"operation", "modify_source"}, {"nuclide", "Cs137"},
+                                                    {"activity_type", "total_activity"}, {"activity", "1 MBq"} }, interspec ) );
+  const auto check_refused = [&]( json params ){
+    params.update( { {"operation", "modify_source"}, {"nuclide", "Cs137"} } );
+    BOOST_CHECK_MESSAGE( !tool_error( registry, "modify_shielding_source_config", params, interspec ).empty(),
+                         "Not refused: " << params.dump() );
+  };
+  check_refused( { {"relaxation_distance", "5 cm"} } );
+  check_refused( { {"activity_type", "per_cm3"}, {"relaxation_distance", "5 cm"} } );
+  check_refused( { {"source_type", "Trace"}, {"index", 0}, {"relaxation_distance", "5 cm"} } );
+  check_refused( { {"activity_type", "exponential"}, {"relaxation_distance", "0 cm"} } );
+
+  json one_off = { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+  one_off["shielding"] = { {"material", "soil"}, {"radial_thickness", "20 cm"} };
+  one_off["shielding"]["trace_sources"] = { {"nuclide", "Cs137"}, {"activity", "1 Bq"}, {"activity_type", "exponential"}, {"relaxation_distance", "0 cm"} };
+  BOOST_CHECK( !tool_error( registry, "activity_fit_one_off", one_off, interspec ).empty() );
+
+  // A distance that is not repeated is kept, until the distribution is another one
+  const auto modify = [&]( json params ){
+    params.update( { {"operation", "modify_source"}, {"nuclide", "Cs137"} } );
+    BOOST_TEST_CONTEXT( params.dump() )
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  };
+  modify( { {"activity_type", "exponential"}, {"relaxation_distance", "4 cm"} } );
+  modify( { {"activity_type", "exponential"}, {"activity", "20 Bq"} } );
+  BOOST_CHECK_CLOSE( result["relaxation_distance_cm"].get<double>(), 4.0, 0.01 );
+
+  // A layer is only chosen together with the type of source
+  modify( { {"index", 0} } );
+  BOOST_CHECK_EQUAL( result.value( "warnings", json::array() ).size(), 1 );
+
+  // And a point source has neither a distribution nor a depth
+  modify( { {"source_type", "Point"} } );
+  check_refused( { {"relaxation_distance", "5 cm"} } );
+  check_refused( { {"activity_type", "per_cm3"}, {"activity", "5 Bq"} } );
+}//BOOST_AUTO_TEST_CASE( test_changeRelaxationDistance )
+
+
+/** An age given for a nuclide that has the age of another one is either used (then for both), or refused. */
+BOOST_AUTO_TEST_CASE( test_modifySharedAge )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {185.7, 1.2, 1.0E4, "U235 185.7 keV"}, {1001.0, 1.7, 1.0E4, "U238 1001 keV"} } );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config",
+                                                { {"operation", "set_distance"}, {"distance", "100 cm"} }, interspec ) );
+
+  json config;
+  BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_shielding_source_config", json::object(), interspec ) );
+  string sharing;
+  for( const json &src : config["config"]["sources"] )
+  {
+    if( src.value( "age_fit_status", string() ) == "age_defined_by_other_nuclide" )
+      sharing = src["nuclide"].get<string>();
+  }
+  BOOST_REQUIRE( !sharing.empty() );
+
+  json result;
+  json params = { {"operation", "modify_source"}, {"nuclide", sharing}, {"age", "30 days"} };
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  BOOST_CHECK_EQUAL( result.value( "warnings", json::array() ).size(), 1 );
+
+  json fit;
+  BOOST_REQUIRE_NO_THROW( fit = registry.executeTool( "activity_fit", json::object(), interspec ) );
+  BOOST_REQUIRE_EQUAL( fit["sources"].size(), 2 );
+  for( const json &src : fit["sources"] )
+    BOOST_CHECK_MESSAGE( fabs( src["age"]["seconds"].get<double>() - 30.0*24*3600 ) < 3600.0,
+                         "The age of " << sharing << " was set to 30 days, but the fit used, for " << src["nuclide"] << ", " << src["age"].dump() );
+
+  // The spectrum of Cs137 does not depend on its age, so a fixed one is used, and the replies say so
+  interspec->peakModel()->setPeaks( vector<shared_ptr<const PeakDef>>{} );
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+  params = { {"operation", "modify_source"}, {"nuclide", "Cs137"}, {"age", "30 seconds"} };
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  BOOST_CHECK_EQUAL( result.value( "warnings", json::array() ).size(), 1 );
+  BOOST_CHECK_GT( result["age_s"].get<double>(), 31.0 );
+
+  params = { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+  for( const bool give_age : { false, true } )
+  {
+    if( give_age )
+      params["sources"] = json::array( { { {"nuclide", "Cs137"}, {"age", "30 seconds"} } } );
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+    BOOST_CHECK_EQUAL( SpecUtils::icontains( result.value( "warnings", json::array() ).dump(), "age given for Cs137" ), give_age );
+  }
+}//BOOST_AUTO_TEST_CASE( test_modifySharedAge )
+
+
+/** The window that is opened to make a change is closed again if the change is refused. */
+BOOST_AUTO_TEST_CASE( test_refusedChangeClosesWindow )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config",
+                                                { {"operation", "set_distance"}, {"distance", "50 cm"} }, interspec ) );
+  BOOST_CHECK( !interspec->shieldingSourceFit( false ) );
+
+  const json refused = { {"operation", "set_distance"}, {"distance", "far"} };
+  BOOST_CHECK( !tool_error( registry, "modify_shielding_source_config", refused, interspec ).empty() );
+  BOOST_CHECK( !interspec->shieldingSourceFit( false ) );
+
+  // But a window that was open before stays open
+  BOOST_REQUIRE( interspec->shieldingSourceFit( true ) );
+  BOOST_CHECK( !tool_error( registry, "modify_shielding_source_config", refused, interspec ).empty() );
+  BOOST_CHECK( interspec->shieldingSourceFit( false ) );
+
+  // A fit that is refused because of its arguments does not open the window
+  interspec->closeShieldingSourceFit();
+  BOOST_REQUIRE( !interspec->shieldingSourceFit( false ) );
+  BOOST_CHECK( !tool_error( registry, "activity_fit", { {"distance", "1 m"} }, interspec ).empty() );
+  BOOST_CHECK( !interspec->shieldingSourceFit( false ) );
+
+  // And the refused changes left the setup as it was
+  json config;
+  BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_shielding_source_config", json::object(), interspec ) );
+  BOOST_CHECK_CLOSE( config["config"]["distance_cm"].get<double>(), 50.0, 0.01 );
+}//BOOST_AUTO_TEST_CASE( test_refusedChangeClosesWindow )
+
+
+/** The fit can not use a peak without a nuclide; the window says so when one is marked. */
+BOOST_AUTO_TEST_CASE( test_markPeakWithoutNuclide )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  interspec->peakModel()->addPeaks( vector<PeakDef>{ PeakDef( 500.0, 0.6, 1.0E4 ) } );
+
+  const json params = { {"peak_energies", {500.0}}, {"use_for_fit", true} };
+  for( size_t i = 0; i < 2; ++i )
+  {
+    json result;
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "mark_peaks_for_activity_fit", params, interspec ) );
+    BOOST_CHECK_MESSAGE( !result["errors"].empty() || !result.value( "warnings", json::array() ).empty(),
+                         "The reply does not say that the peak will not be used: " << result.dump() );
+  }
+  BOOST_CHECK( !interspec->peakModel()->peaks()->front()->useForShieldingSourceFit() );
+
+  // The same for an escape peak, and when editing the peaks; un-marking them, or marking others, is okay
+  PeakDef escape( 2103.5, 1.0, 1.0E4 ), normal( 661.66, 0.7, 1.0E4 );
+  PeakModel::setNuclideXrayReaction( escape, "Th232 S.E. 2614.53 keV", -1.0 );
+  PeakModel::setNuclideXrayReaction( normal, "Cs137 661.66 keV", -1.0 );
+  BOOST_REQUIRE( escape.parentNuclide() && (escape.sourceGammaType() == PeakDef::SingleEscapeGamma) && normal.parentNuclide() );
+  escape.useForShieldingSourceFit( false );
+  normal.useForShieldingSourceFit( false );
+  interspec->peakModel()->addPeaks( vector<PeakDef>{ escape, normal } );
+
+  for( const double energy : { 500.0, 2103.5, 661.66 } )
+  {
+    for( const bool use : { true, false } )
+    {
+      json marked, edited;
+      const bool expect_remark = (use && (energy != 661.66));
+      BOOST_REQUIRE_NO_THROW( marked = registry.executeTool( "mark_peaks_for_activity_fit",
+                                                       { {"peak_energies", {energy}}, {"use_for_fit", use} }, interspec ) );
+      BOOST_CHECK_MESSAGE( marked["errors"].empty() != expect_remark, energy << ", " << use << ": " << marked.dump() );
+      BOOST_REQUIRE_NO_THROW( edited = registry.executeTool( "edit_analysis_peak",
+                                                       { {"energy", energy}, {"useForShieldingSourceFit", use} }, interspec ) );
+      BOOST_CHECK_MESSAGE( SpecUtils::icontains( edited.dump(), "activity fit will not use" ) == expect_remark,
+                           energy << ", " << use << ": " << edited.dump() );
+    }
+  }//for( loop over peaks )
+}//BOOST_AUTO_TEST_CASE( test_markPeakWithoutNuclide )
+
+
+/** 'same_age_isotopes' is on by default in the one-off fit too, so the ages must then be the same, or the reply not say so. */
+BOOST_AUTO_TEST_CASE( test_activityFitOneOffSameAge )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {2614.5, 2.4, 1.0E4, "Th232 2614.53 keV"}, {238.6, 1.2, 1.0E4, "Th228 238.63 keV"} } );
+
+  const auto num_ages = [&]( const json &options, bool &reported ) -> size_t {
+    json result;
+    json params = { {"peak_energies", {238.6, 2614.5}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+    if( !options.is_null() )
+      params["options"] = options;
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+    BOOST_REQUIRE_EQUAL( result["sources"].size(), 2 );
+    reported = result["fit_configuration"]["fit_options"]["element_nuclides_same_age"].get<bool>();
+    set<double> ages;
+    for( const json &src : result["sources"] )
+    {
+      BOOST_TEST_MESSAGE( "Options " << options.dump() << ", " << src["nuclide"] << ": " << src["age"].dump() );
+      ages.insert( src["age"]["seconds"].get<double>() );
+    }
+    return ages.size();
+  };
+
+  bool reported = false;
+  for( const json &options : vector<json>{ nullptr, {{"same_age_isotopes", true}} } )
+  {
+    const size_t num = num_ages( options, reported );
+    BOOST_CHECK_MESSAGE( reported == (num == 1), "Reported same age: " << reported << ", but there are " << num << " ages" );
+  }
+  BOOST_CHECK_EQUAL( num_ages( {{"same_age_isotopes", true}}, reported ), 1 );
+  BOOST_CHECK_EQUAL( num_ages( {{"same_age_isotopes", false}}, reported ), 2 );
+  BOOST_CHECK( !reported );
+
+  // An age given for one of them goes before the youngest default; different ones before the default of the option
+  json params = { {"peak_energies", {238.6, 2614.5}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+  params["sources"] = json::array( { { {"nuclide", "Th232"}, {"age", "15 years"} }, { {"nuclide", "Th228"} } } );
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+  BOOST_CHECK( result["fit_configuration"]["fit_options"]["element_nuclides_same_age"].get<bool>() );
+  BOOST_REQUIRE_EQUAL( result["sources"].size(), 2 );
+  for( const json &src : result["sources"] )
+    BOOST_CHECK_CLOSE( src["age"]["seconds"].get<double>(), 15.0*PhysicalUnits::year/PhysicalUnits::second, 0.1 );
+
+  params["sources"][1]["age"] = "3 years";
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+  BOOST_CHECK( !result["fit_configuration"]["fit_options"]["element_nuclides_same_age"].get<bool>() );
+  for( const json &src : result["sources"] )
+  {
+    const double expected = (src["nuclide"].get<string>() == "Th232") ? 15.0 : 3.0;
+    BOOST_CHECK_CLOSE( src["age"]["seconds"].get<double>(), expected*PhysicalUnits::year/PhysicalUnits::second, 0.1 );
+  }
+
+  params["options"] = { {"same_age_isotopes", true} };
+  BOOST_CHECK( !tool_error( registry, "activity_fit_one_off", params, interspec ).empty() );
+
+  // The option is for all elements, so if the ages given for one element differ, those of the others are not shared either
+  add_source_peaks( interspec, { {185.7, 1.2, 1.0E4, "U235 185.7 keV"}, {1001.0, 1.6, 1.0E4, "U238 1001.03 keV"} } );
+  const vector<string> nuclides{ "U235", "U238", "Th232", "Th228" };
+  for( const vector<string> &ages : vector<vector<string>>{ {"20 years", "40 years", "", ""}, {"", "", "15 years", "3 years"},
+                                                            {"20 years", "", "", ""} } )
+  {
+    params = { {"peak_energies", {185.7, 238.6, 1001.0, 2614.5}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+    params["sources"] = json::array();
+    for( size_t i = 0; i < nuclides.size(); ++i )
+    {
+      json source = json::object();
+      source["nuclide"] = nuclides[i];
+      if( !ages[i].empty() )
+        source["age"] = ages[i];
+      params["sources"].push_back( source );
+    }
+
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+    BOOST_REQUIRE_EQUAL( result["sources"].size(), nuclides.size() );
+    const bool same_age = result["fit_configuration"]["fit_options"]["element_nuclides_same_age"].get<bool>();
+    BOOST_CHECK_EQUAL( same_age, (ages[1].empty() && ages[3].empty()) );
+
+    size_t num_shared = 0;
+    for( const json &src : result["sources"] )
+    {
+      BOOST_TEST_MESSAGE( "Same age " << same_age << ", " << src["nuclide"] << ": " << src["age"].dump() );
+      num_shared += src["age"].contains( "defining_nuclide" );
+
+      const string nuclide = src["nuclide"].get<string>();
+      const size_t index = std::find( begin(nuclides), end(nuclides), nuclide ) - begin(nuclides);
+      BOOST_REQUIRE( index < nuclides.size() );
+      const double expected = !ages[index].empty() ? PhysicalUnits::stringToTimeDuration( ages[index] )
+                                    : PeakDef::defaultDecayTime( DecayDataBaseServer::database()->nuclide( nuclide ) );
+      if( !same_age )
+        BOOST_CHECK_CLOSE( src["age"]["seconds"].get<double>(), expected/PhysicalUnits::second, 0.1 );
+    }
+    BOOST_CHECK_EQUAL( num_shared, (same_age ? 2 : 0) );
+  }//for( loop over which ages are given )
+}//BOOST_AUTO_TEST_CASE( test_activityFitOneOffSameAge )
+
+
+/** The source as it is in the Activity/Shielding Fit window. */
+static ShieldingSourceFitCalc::SourceFitDef window_source( InterSpec *interspec, const string &nuclide )
+{
+  ShieldingSourceDisplay * const display = interspec->shieldingSourceFit( true );
+  BOOST_REQUIRE( display );
+  const ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize( false );
+  BOOST_REQUIRE( state.config );
+  for( const ShieldingSourceFitCalc::SourceFitDef &src : state.config->sources )
+  {
+    if( src.nuclide && (src.nuclide->symbol == nuclide) )
+      return src;
+  }
+  BOOST_REQUIRE_MESSAGE( false, "No source " << nuclide );
+  return ShieldingSourceFitCalc::SourceFitDef();
+}//window_source(...)
+
+
+/** The window shows the activities and ages that a setup has, but if a change by the assistant changes the activity of a source in a
+ layer, the new one, without the uncertainty of the old one. */
+BOOST_AUTO_TEST_CASE( test_activityOfSourcesInLayers )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {1001.0, 1.7, 1.0E4, "U238 1001 keV"}, {583.19, 1.5, 1.0E4, "Th232 583.19 keV"} } );
+  ShieldingSourceDisplay * const display = interspec->shieldingSourceFit( true );
+  BOOST_REQUIRE( display );
+
+  const auto modify = [&]( const json &params ){
+    BOOST_TEST_CONTEXT( params.dump() )
+      BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  };
+  const auto modify_th232 = [&]( json params ){
+    params["operation"] = "modify_source";
+    params["nuclide"] = "Th232";
+    modify( params );
+  };
+  const auto set_uncertainties = [&](){
+    ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize( false );
+    auto config = make_shared<GammaInteractionCalc::ShieldSourceConfig>( *state.config );
+    for( ShieldingSourceFitCalc::SourceFitDef &src : config->sources )
+      src.activityUncertainty = 0.05*src.activity;
+    state.config = config;
+    display->deSerialize( state, Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+    BOOST_REQUIRE( window_source( interspec, "U238" ).activityUncertainty && window_source( interspec, "Th232" ).activityUncertainty );
+  };
+
+  modify( { {"operation", "set_distance"}, {"distance", "100 cm"} } );
+  for( const string material : { "aluminum", "uranium", "Fe" } )
+    modify( { {"operation", "add_shielding"}, {"material", material}, {"radial_thickness", "1 cm"} } );
+
+  // Self-attenuating: what is in the layer
+  modify( { {"operation", "modify_source"}, {"nuclide", "U238"}, {"source_type", "Intrinsic"}, {"index", 1} } );
+  const shared_ptr<const Material> uranium = display->serialize( false ).config->shieldings.at(1).m_material;
+  const SandiaDecay::Nuclide * const u238 = DecayDataBaseServer::database()->nuclide( "U238" );
+  const double sphere_grams = uranium->density * (4.0/3.0) * PhysicalUnits::pi * PhysicalUnits::cm3 / PhysicalUnits::gram;
+  const double sphere_activity = 0.99274 * sphere_grams * u238->activityPerGram();
+  BOOST_CHECK_CLOSE( window_source( interspec, "U238" ).activity, 7.0*sphere_activity, 0.1 );
+
+  // Trace: a new activity replaces the old one, and its uncertainty
+  modify_th232( { {"source_type", "Trace"}, {"index", 2}, {"activity", "50 kBq"}, {"age", "35 years"} } );
+  BOOST_CHECK_CLOSE( window_source( interspec, "Th232" ).activity, 50.0*PhysicalUnits::kBq, 0.01 );
+  BOOST_CHECK_CLOSE( window_source( interspec, "Th232" ).age, 35.0*PhysicalUnits::year, 0.01 );
+  set_uncertainties();
+  modify_th232( { {"activity", "70 kBq"} } );
+  BOOST_CHECK_CLOSE( window_source( interspec, "Th232" ).activity, 70.0*PhysicalUnits::kBq, 0.01 );
+  BOOST_CHECK( !window_source( interspec, "Th232" ).activityUncertainty );
+  BOOST_CHECK_CLOSE( window_source( interspec, "Th232" ).age, 35.0*PhysicalUnits::year, 0.01 );
+
+  // A change that has nothing to do with the activities
+  BOOST_CHECK( window_source( interspec, "U238" ).activityUncertainty );
+  modify( { {"operation", "set_distance"}, {"distance", "50 cm"} } );
+  BOOST_CHECK( window_source( interspec, "U238" ).activityUncertainty );
+
+  // The uranium becomes a sphere
+  modify( { {"operation", "remove_shielding"}, {"index", 0} } );
+  BOOST_CHECK_CLOSE( window_source( interspec, "U238" ).activity, sphere_activity, 0.1 );
+  BOOST_CHECK( !window_source( interspec, "U238" ).activityUncertainty );
+  BOOST_CHECK_CLOSE( window_source( interspec, "Th232" ).activity, 70.0*PhysicalUnits::kBq, 0.01 );
+}//BOOST_AUTO_TEST_CASE( test_activityOfSourcesInLayers )
+
+
+/** Adds peaks of Th232 with the areas it would give at 100 cm, for an age and activity. */
+static void add_th232_peaks( InterSpec *interspec, const double age, const double activity )
+{
+  const shared_ptr<const SpecMeas> meas = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( meas && meas->detector() && data );
+  SandiaDecay::NuclideMixture mixture;
+  mixture.addAgedNuclideByActivity( DecayDataBaseServer::database()->nuclide( "Th232" ), activity, age );
+  const vector<SandiaDecay::EnergyRatePair> gammas = mixture.gammas( 0.0, SandiaDecay::NuclideMixture::OrderByEnergy, true );
+
+  vector<SourcePeak> peaks{ {238.63, 1.2, 0.0, "Th232 238.63 keV"}, {583.19, 1.5, 0.0, "Th232 583.19 keV"},
+                            {911.20, 1.7, 0.0, "Th232 911.20 keV"}, {2614.53, 2.4, 0.0, "Th232 2614.53 keV"} };
+  for( SourcePeak &peak : peaks )
+  {
+    double rate = 0.0;
+    for( const SandiaDecay::EnergyRatePair &gamma : gammas )
+      rate += (fabs(gamma.energy - peak.mean) < 0.1) ? gamma.numPerSecond : 0.0;
+    peak.area = rate * data->live_time() * meas->detector()->efficiency( static_cast<float>(peak.mean), 100.0*PhysicalUnits::cm );
+    BOOST_REQUIRE_GT( peak.area, 100.0 );
+  }
+  add_source_peaks( interspec, peaks );
+}//add_th232_peaks(...)
+
+
+/** A value that is set did not come from a fit, so the uncertainty and lower limit of the fitted value it replaces must go, as they do
+ when it is typed in the window, which otherwise keeps showing, e.g., "9+ y" for the age. */
+BOOST_AUTO_TEST_CASE( test_setValueAfterFit )
+{
+  for( const double true_age : { 5.0*PhysicalUnits::year, 45.0*PhysicalUnits::year } )
+  {
+    InterSpecTestFixture fixture;
+    InterSpec * const interspec = fixture.m_interspec;
+    const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+    add_th232_peaks( interspec, true_age, 10.0E-6*PhysicalUnits::ci );
+    const auto modify = [&]( json params ){
+      params["operation"] = "modify_source";
+      params["nuclide"] = "Th232";
+      BOOST_TEST_CONTEXT( params.dump() )
+        BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+    };
+    const auto fit = [&](){
+      json result;
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit", json::object(), interspec ) );
+      BOOST_REQUIRE_EQUAL( result.value( "status", "" ), "success" );
+      BOOST_TEST_MESSAGE( "Fit: " << result["sources"].dump() );
+    };
+    const auto shown = [&]( const SourceFitModel::Columns column ) -> string {
+      SourceFitModel * const model = interspec->shieldingSourceFit( true )->sourceFitModel();
+      BOOST_REQUIRE( model && (model->rowCount() == 1) );
+      return Wt::asString( model->data( model->index( 0, column, Wt::WModelIndex() ), Wt::ItemDataRole::Display ) ).toUTF8();
+    };
+
+    BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", { {"operation", "set_distance"}, {"distance", "100 cm"} }, interspec ) );
+    modify( { {"fit_age", true} } );
+    fit();
+    ShieldingSourceFitCalc::SourceFitDef src = window_source( interspec, "Th232" );
+    BOOST_TEST_MESSAGE( "Fitted age is shown as " << shown( SourceFitModel::kAge ) << ", activity as " << shown( SourceFitModel::kActivity ) );
+    BOOST_REQUIRE( src.fitAge && (src.ageUncertainty || src.ageLowerLimit) && src.activityUncertainty );
+    BOOST_CHECK_EQUAL( src.ageLowerLimit.has_value(), (true_age > 20.0*PhysicalUnits::year) );
+
+    modify( { {"age", "30 years"}, {"activity", "7 uCi"} } );
+    src = window_source( interspec, "Th232" );
+    BOOST_CHECK_CLOSE( src.age, 30.0*PhysicalUnits::year, 0.01 );
+    BOOST_CHECK_CLOSE( src.activity, 7.0E-6*PhysicalUnits::ci, 0.01 );
+    BOOST_CHECK( !src.ageUncertainty );
+    BOOST_CHECK( !src.ageLowerLimit );
+    BOOST_CHECK( !src.activityUncertainty );
+    BOOST_CHECK_EQUAL( shown( SourceFitModel::kAge ), "30.00 y" );
+    BOOST_TEST_MESSAGE( "Age set to 30 years is shown as " << shown( SourceFitModel::kAge ) << ", activity set to 7 uCi as " << shown( SourceFitModel::kActivity ) );
+
+    // Turning the fit of the age off, as in the window
+    fit();
+    modify( { {"fit_age", false} } );
+    BOOST_CHECK( !window_source( interspec, "Th232" ).ageLowerLimit );
+  }//for( loop over ages )
+}//BOOST_AUTO_TEST_CASE( test_setValueAfterFit )
+
+
+/** The same for isotopes that share the fitted age: it is replaced for all of them, whichever it is set for, by the assistant or in
+ the window.  And their age is reported as fit for all of them. */
+BOOST_AUTO_TEST_CASE( test_setSharedAgeAfterFit )
+{
+  for( const double true_age : { 5.0*PhysicalUnits::year, 45.0*PhysicalUnits::year } )
+  {
+    InterSpecTestFixture fixture;
+    InterSpec * const interspec = fixture.m_interspec;
+    const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+    add_th232_peaks( interspec, true_age, 10.0E-6*PhysicalUnits::ci );
+    add_source_peaks( interspec, { {240.99, 1.2, 1.0E3, "Th228 240.99 keV"} } );
+    BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", { {"operation", "set_distance"}, {"distance", "100 cm"} }, interspec ) );
+    BOOST_REQUIRE( window_source( interspec, "Th228" ).ageDefiningNuc == DecayDataBaseServer::database()->nuclide( "Th232" ) );
+
+    // The two must be reported to have the same age, and with the same uncertainty
+    const auto check_reported_ages = []( json result ){
+      BOOST_REQUIRE_EQUAL( result["sources"].size(), 2 );
+      json ages[2] = { result["sources"][0]["age"], result["sources"][1]["age"] };
+      BOOST_TEST_MESSAGE( "Ages: " << ages[0].dump() << ", " << ages[1].dump() );
+      for( const char * const field : { "was_fit", "seconds", "uncertainty_seconds", "is_lower_limit" } )
+      {
+        BOOST_REQUIRE( ages[0].contains( field ) );
+        BOOST_CHECK_MESSAGE( ages[0][field] == ages[1].value( field, json() ), field << " is not the same for both" );
+      }
+      BOOST_CHECK( ages[0]["was_fit"].get<bool>() );
+      BOOST_CHECK_GT( ages[0]["uncertainty_seconds"].get<double>(), 0.0 );
+    };
+    const auto fit = [&](){
+      BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config",
+                                      { {"operation", "modify_source"}, {"nuclide", "Th232"}, {"fit_age", true} }, interspec ) );
+      json result;
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit", json::object(), interspec ) );
+      BOOST_REQUIRE_EQUAL( result.value( "status", "" ), "success" );
+      check_reported_ages( result );
+      const ShieldingSourceFitCalc::SourceFitDef src = window_source( interspec, "Th232" );
+      BOOST_REQUIRE( src.ageUncertainty || src.ageLowerLimit );
+    };
+
+    SourceFitModel * const model = interspec->shieldingSourceFit( true )->sourceFitModel();
+    for( const string nuclide : { "Th232", "Th228" } )
+    {
+      for( const bool in_window : { false, true } )
+      {
+        fit();
+        const Wt::WModelIndex index = model->index( DecayDataBaseServer::database()->nuclide( nuclide ), SourceFitModel::kAge );
+        if( in_window )
+          BOOST_REQUIRE( model->setData( index, Wt::cpp17::any( Wt::WString("30 y") ), Wt::ItemDataRole::Edit ) );
+        else
+          BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config",
+                                      { {"operation", "modify_source"}, {"nuclide", nuclide}, {"age", "30 years"} }, interspec ) );
+        for( int row = 0; row < model->rowCount(); ++row )
+        {
+          const string shown = Wt::asString( model->data( model->index( row, SourceFitModel::kAge, Wt::WModelIndex() ), Wt::ItemDataRole::Display ) ).toUTF8();
+          BOOST_CHECK_MESSAGE( shown == "30.00 y", model->nuclide( row )->symbol << " is shown as '" << shown << "' after setting 30 y for "
+                               << nuclide << (in_window ? " in the window" : " with the tool") );
+        }
+      }//for( set the age with the tool, and in the window )
+    }//for( loop over the nuclide the age is set for )
+
+    json params = { {"peak_energies", {240.99, 238.63, 583.19, 911.2, 2614.53}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+    params["sources"] = json::array( { { {"nuclide", "Th232"}, {"fit_age", true} },
+                                       { {"nuclide", "Th228"}, {"age_defining_nuclide", "Th232"} } } );
+    json result;
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+    check_reported_ages( result );
+  }//for( loop over ages )
+}//BOOST_AUTO_TEST_CASE( test_setSharedAgeAfterFit )
+
+
+/** The mark of a peak the fit can not use is kept for later, so un-marking it must remove it. */
+BOOST_AUTO_TEST_CASE( test_unmarkPeakWithoutNuclide )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  PeakDef escape( 2103.5, 1.0, 1.0E4 );
+  PeakModel::setNuclideXrayReaction( escape, "Th232 S.E. 2614.53 keV", -1.0 );
+  BOOST_REQUIRE( escape.sourceGammaType() == PeakDef::SingleEscapeGamma );
+  interspec->peakModel()->addPeaks( vector<PeakDef>{ PeakDef( 661.66, 0.6, 1.0E4 ), escape } );
+
+  for( const double energy : { 661.66, 2103.5 } )
+  {
+    for( const bool use : { true, false, true, false } )
+    {
+      json result;
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "mark_peaks_for_activity_fit",
+                                                             { {"peak_energies", {energy}}, {"use_for_fit", use} }, interspec ) );
+      shared_ptr<const PeakDef> peak;
+      for( const shared_ptr<const PeakDef> &p : *interspec->peakModel()->peaks() )
+      {
+        if( fabs( p->mean() - energy ) < 0.01 )
+          peak = p;
+      }
+      BOOST_REQUIRE( peak );
+      BOOST_CHECK_MESSAGE( peak->useForShieldingSourceFitUserPreference() == use,
+                           energy << " keV: use_for_fit=" << use << " left the mark at " << !use << ", with the reply " << result.dump() );
+    }
+  }//for( loop over peaks )
+
+  // The "all peaks" check box of the window
+  for( const bool use : { true, false } )
+  {
+    interspec->peakModel()->setAllPeaksUseForShieldingSourceFit( use );
+    for( const shared_ptr<const PeakDef> &p : *interspec->peakModel()->peaks() )
+      BOOST_CHECK_MESSAGE( p->useForShieldingSourceFitUserPreference() == (use && p->parentNuclide()), p->mean() << " keV: " << use );
+    BOOST_CHECK_EQUAL( interspec->peakModel()->setAllPeaksUseForShieldingSourceFit( use ), 0 );
+  }
+}//BOOST_AUTO_TEST_CASE( test_unmarkPeakWithoutNuclide )
+
+
+/** If the peaks can not determine an age that isotopes share, it is fit for none of them. */
+BOOST_AUTO_TEST_CASE( test_sharedAgeThatCanNotBeFit )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {2614.5, 2.4, 1.0E4, "Th232 2614.53 keV"}, {238.6, 1.2, 1.0E4, "Th228 238.63 keV"} } );
+
+  json params = { {"peak_energies", {238.6, 2614.5}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+  params["sources"] = json::array( { { {"nuclide", "Th232"}, {"fit_age", true} },
+                                     { {"nuclide", "Th228"}, {"age_defining_nuclide", "Th232"} } } );
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+  BOOST_REQUIRE_EQUAL( result["sources"].size(), 2 );
+  BOOST_TEST_MESSAGE( "Warnings: " << result.value( "warnings", json::array() ).dump() );
+  BOOST_REQUIRE( SpecUtils::icontains( result.value( "warnings", json::array() ).dump(), "was not fit" ) );
+  for( const json &src : result["sources"] )
+    BOOST_CHECK_MESSAGE( !src["age"]["was_fit"].get<bool>(), src["nuclide"] << ": " << src["age"].dump() );
+
+  // The fit in the window must say too why the age that was asked for was not fit
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", { {"operation", "set_distance"}, {"distance", "100 cm"} }, interspec ) );
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit", json::object(), interspec ) );
+  BOOST_REQUIRE_EQUAL( result["sources"].size(), 2 );
+  BOOST_CHECK( !SpecUtils::icontains( result.value( "warnings", json::array() ).dump(), "was not fit" ) );  //not asked for yet
+  const SandiaDecay::Nuclide * const definer = window_source( interspec, "Th232" ).ageDefiningNuc;
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config",
+                                      { {"operation", "modify_source"}, {"nuclide", definer ? definer->symbol : string("Th232")}, {"fit_age", true} }, interspec ) );
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit", json::object(), interspec ) );
+  BOOST_CHECK( SpecUtils::icontains( result.value( "warnings", json::array() ).dump(), "was not fit" ) );
+  for( const json &src : result["sources"] )
+    BOOST_CHECK_MESSAGE( !src["age"]["was_fit"].get<bool>(), src["nuclide"] << ": " << src["age"].dump() );
+}//BOOST_AUTO_TEST_CASE( test_sharedAgeThatCanNotBeFit )
+
+
+/** A data-defined background peak can not be subtracted; the reply must not say that there was none at the fitted peak. */
+BOOST_AUTO_TEST_CASE( test_activityFitDataDefinedBackgroundPeak )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const shared_ptr<SpecMeas> background = interspec->measurment( SpecUtils::SpectrumType::Background );
+  const shared_ptr<const SpecUtils::Measurement> back_spec = interspec->displayedHistogram( SpecUtils::SpectrumType::Background );
+  BOOST_REQUIRE( background && back_spec );
+  auto data_defined = make_shared<PeakDef>( 658.0, 665.0, 661.66, back_spec, nullptr );
+  BOOST_REQUIRE( !data_defined->gausPeak() );
+  BOOST_TEST_MESSAGE( "Data defined area: " << data_defined->peakArea() );
+  background->setPeaks( { data_defined }, interspec->displayedSamples( SpecUtils::SpectrumType::Background ) );
+
+  json result;
+  for( const json &options : vector<json>{ json::object(), {{"background_peak_subtract", true}} } )
+  {
+    const json params = { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "Spherical"}, {"options", options} };
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+    BOOST_TEST_MESSAGE( options.dump() << ": errors=" << result.value( "errors", json::array() ).dump() << ", warnings="
+                        << result.value( "warnings", json::array() ).dump() << ", subtract="
+                        << result["fit_configuration"]["fit_options"]["background_peak_subtract"] );
+    const string messages = result.value( "errors", json::array() ).dump() + result.value( "warnings", json::array() ).dump();
+    BOOST_CHECK_MESSAGE( !SpecUtils::icontains( messages, "no background peak overlapped" ), messages );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( messages, "gaussian" ) || SpecUtils::icontains( messages, "data-defined" ), messages );
+  }
+}//BOOST_AUTO_TEST_CASE( test_activityFitDataDefinedBackgroundPeak )
 
 
 BOOST_AUTO_TEST_CASE( test_executeActivityFit_SinglePeak )
@@ -1022,7 +2642,6 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_SinglePeak )
   json add_peak_params;
   add_peak_params["energy"] = 554.35;
   add_peak_params["specType"] = "Foreground";
-  add_peak_params["addToUsersPeaks"] = true;
   add_peak_params["nuclide"] = "Br82";  // Assign nuclide
 
   json add_result;
@@ -1036,6 +2655,7 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_SinglePeak )
   BOOST_CHECK_THROW( registry->executeTool( "activity_fit", select_params, interspec ), std::exception );
 
   json fit_params;
+  fit_params["detail"] = "full";
 
   json result;
   try
@@ -1257,7 +2877,7 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_WithAge )
   
   // Perform fit from app state
   json fit_params;
-  fit_params["mode"] = "from_app_state";
+  fit_params["detail"] = "full";
   
   json result;
   BOOST_REQUIRE_NO_THROW( result = registry->executeTool( "activity_fit", fit_params, interspec ) );
@@ -1334,7 +2954,6 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_CustomMode )
     json add_peak_params;
     add_peak_params["energy"] = energy;
     add_peak_params["specType"] = "Foreground";
-    add_peak_params["addToUsersPeaks"] = true;
     add_peak_params["nuclide"] = "Br82";  // Assign nuclide
     
     json add_result;
@@ -1366,6 +2985,8 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_CustomMode )
 
   // Select the peaks we want
   fit_params["peak_energies"] = peak_energies;
+
+  fit_params["detail"] = "full";
 
   json result;
   try {
@@ -1575,7 +3196,6 @@ BOOST_AUTO_TEST_CASE( test_executeActivityFit_TraceSource )
     json add_peak_params;
     add_peak_params["energy"] = energy;
     add_peak_params["specType"] = "Foreground";
-    add_peak_params["addToUsersPeaks"] = true;
     add_peak_params["nuclide"] = "Br82";
 
     json add_result;
@@ -1784,7 +3404,6 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     json add_peak_params;
     add_peak_params["energy"] = energy;
     add_peak_params["specType"] = "Foreground";
-    add_peak_params["addToUsersPeaks"] = true;
     add_peak_params["nuclide"] = "Br82";
     json add_result;
     BOOST_REQUIRE_NO_THROW( add_result = registry->executeTool( "add_analysis_peak", add_peak_params, interspec ) );
@@ -1801,6 +3420,7 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     json shield;
     shield["material"] = "Concrete";
     shield["thickness"] = "5 cm";
+    shield["fit_thickness"] = true;  // The activity is not fit, so something else must be
     shield["trace_sources"] = json::array();
 
     json trace;
@@ -1823,7 +3443,9 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     const json &activity = source["activity"];
     BOOST_CHECK_EQUAL( activity["type"].get<string>(), "ActivityPerCm3" );
     BOOST_CHECK_EQUAL( activity["postfix"].get<string>(), "/cm³" );
-    BOOST_CHECK( activity.contains("display_bq") );
+    BOOST_REQUIRE( activity.contains("display_bq") );
+    BOOST_CHECK( !activity["was_fit"].get<bool>() );
+    BOOST_CHECK_CLOSE( activity["display_bq"].get<double>(), 2500.0, 0.01 );
     BOOST_CHECK( activity.contains("total_bq") );
     cout << "Test passed: '2.5 kBq/cm3' format -> ActivityPerCm3 with postfix '/cm³'" << endl;
   }
@@ -1839,6 +3461,7 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     json shield;
     shield["material"] = "Concrete";
     shield["thickness"] = "5 cm";
+    shield["fit_thickness"] = true;  // The activity is not fit, so something else must be
     shield["trace_sources"] = json::array();
 
     json trace;
@@ -1861,7 +3484,9 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     const json &activity = source["activity"];
     BOOST_CHECK_EQUAL( activity["type"].get<string>(), "ActivityPerCm3" );
     BOOST_CHECK_EQUAL( activity["postfix"].get<string>(), "/cm³" );
-    BOOST_CHECK( activity.contains("display_bq") );
+    BOOST_REQUIRE( activity.contains("display_bq") );
+    BOOST_CHECK( !activity["was_fit"].get<bool>() );
+    BOOST_CHECK_CLOSE( activity["display_bq"].get<double>(), 100.0, 0.01 );
     BOOST_CHECK( activity.contains("total_bq") );
     cout << "Test passed: '100 Bq per cm3' format -> ActivityPerCm3 with postfix '/cm³'" << endl;
   }
@@ -1877,6 +3502,7 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     json shield;
     shield["material"] = "Concrete";
     shield["thickness"] = "5 cm";
+    shield["fit_thickness"] = true;  // The activity is not fit, so something else must be
     shield["trace_sources"] = json::array();
 
     json trace;
@@ -1899,7 +3525,9 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     const json &activity = source["activity"];
     BOOST_CHECK_EQUAL( activity["type"].get<string>(), "ActivityPerGram" );
     BOOST_CHECK_EQUAL( activity["postfix"].get<string>(), "/g" );
-    BOOST_CHECK( activity.contains("display_bq") );
+    BOOST_REQUIRE( activity.contains("display_bq") );
+    BOOST_CHECK( !activity["was_fit"].get<bool>() );
+    BOOST_CHECK_CLOSE( activity["display_bq"].get<double>(), 50.0, 0.01 );
     BOOST_CHECK( activity.contains("total_bq") );
     cout << "Test passed: '50 Bq/g' format -> ActivityPerGram with postfix '/g'" << endl;
   }
@@ -1915,6 +3543,7 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     json shield;
     shield["material"] = "Concrete";
     shield["thickness"] = "5 cm";
+    shield["fit_thickness"] = true;  // The activity is not fit, so something else must be
     shield["trace_sources"] = json::array();
 
     json trace;
@@ -1937,7 +3566,9 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     const json &activity = source["activity"];
     BOOST_CHECK_EQUAL( activity["type"].get<string>(), "ActivityPerGram" );
     BOOST_CHECK_EQUAL( activity["postfix"].get<string>(), "/g" );
-    BOOST_CHECK( activity.contains("display_bq") );
+    BOOST_REQUIRE( activity.contains("display_bq") );
+    BOOST_CHECK( !activity["was_fit"].get<bool>() );
+    BOOST_CHECK_CLOSE( activity["display_bq"].get<double>(), 25.0, 0.01 );
     BOOST_CHECK( activity.contains("total_bq") );
     cout << "Test passed: '25 Bq per gram' format -> ActivityPerGram with postfix '/g'" << endl;
   }
@@ -1953,6 +3584,7 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     json shield;
     shield["material"] = "Concrete";
     shield["thickness"] = "5 cm";
+    shield["fit_thickness"] = true;  // The activity is not fit, so something else must be
     shield["trace_sources"] = json::array();
 
     json trace;
@@ -1975,7 +3607,9 @@ BOOST_AUTO_TEST_CASE( test_TraceActivityStringParsing )
     const json &activity = source["activity"];
     BOOST_CHECK_EQUAL( activity["type"].get<string>(), "TotalActivity" );
     BOOST_CHECK_EQUAL( activity["postfix"].get<string>(), "" );  // No postfix for TotalActivity
-    BOOST_CHECK( activity.contains("display_bq") );
+    BOOST_REQUIRE( activity.contains("display_bq") );
+    BOOST_CHECK( !activity["was_fit"].get<bool>() );
+    BOOST_CHECK_CLOSE( activity["display_bq"].get<double>(), 3.7E5, 0.01 );
     BOOST_CHECK( activity.contains("total_bq") );
     cout << "Test passed: '10 uCi' plain format -> TotalActivity with no postfix" << endl;
   }
@@ -2003,7 +3637,6 @@ BOOST_AUTO_TEST_CASE( test_executeCloseActivityShieldingDisplay )
 
   // First, ensure the GUI is open by calling activity_fit in from_app_state mode
   json fit_params;
-  fit_params["mode"] = "from_app_state";
 
   // This should create the GUI (even if fit fails due to no sources)
   try
@@ -2083,7 +3716,8 @@ BOOST_AUTO_TEST_CASE( test_activityFitOneOff_exactly_determined_matches_observed
     {"distance", "50 cm"},
     {"geometry", "Spherical"},
     {"peak_energies", json::array( {e401, e681} )},
-    {"shielding", json::array( { json{ {"material", "Pb"}, {"fit_thickness", true} } } )}
+    {"shielding", json::array( { json{ {"material", "Pb"}, {"fit_thickness", true} } } )},
+    {"detail", "full"}
   };
 
   json result;
@@ -2104,6 +3738,25 @@ BOOST_AUTO_TEST_CASE( test_activityFitOneOff_exactly_determined_matches_observed
     BOOST_CHECK_SMALL( comp["num_sigma_off"].get<double>(), 0.05 );
   }
 
+  // Without "detail": "full", there is a table with a row per peak, and activities are text with units
+  json compact_params = fit_params, compact;
+  compact_params.erase( "detail" );
+  BOOST_REQUIRE_NO_THROW( compact = registry.executeTool( "activity_fit_one_off", compact_params, interspec ) );
+  BOOST_REQUIRE( compact["solution_to_peak_comparison"].contains( "rows" ) );
+  BOOST_CHECK_EQUAL( compact["solution_to_peak_comparison"]["rows"].size(), 2 );
+  BOOST_CHECK_EQUAL( compact["solution_to_peak_comparison"]["rows"][0].size(), compact["solution_to_peak_comparison"]["columns"].size() );
+  BOOST_CHECK( !compact["sources"][0].contains( "peaks_this_source_contributes_to" ) );
+  const string activity_str = compact["sources"][0]["activity"]["str"].get<string>();
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( activity_str, "Bq" ) && SpecUtils::contains( activity_str, "Ci" ), activity_str );
+  BOOST_CHECK_LT( compact.dump().size(), result.dump().size() );
+
+  // The other tools call it "thickness", which is used here too, so it must not be said not to be
+  json thickness_params = compact_params, thickness;
+  thickness_params["shielding"] = json::array( { json{ {"material", "Pb"}, {"thickness", "1 mm"} } } );
+  BOOST_REQUIRE_NO_THROW( thickness = registry.executeTool( "activity_fit_one_off", thickness_params, interspec ) );
+  BOOST_CHECK_MESSAGE( !thickness.contains( "argumentsNotUsed" ), thickness.dump() );
+  BOOST_CHECK_CLOSE( thickness["shielding"]["shields"].at(0)["thickness_cm"].get<double>(), 0.1, 0.01 );
+
   // The per-peak entries agree, and carry the net count rate the fit used
   BOOST_REQUIRE( result.contains( "sources" ) && !result["sources"].empty() );
   const json &src_peaks = result["sources"][0]["peaks_this_source_contributes_to"];
@@ -2115,3 +3768,354 @@ BOOST_AUTO_TEST_CASE( test_activityFitOneOff_exactly_determined_matches_observed
     BOOST_CHECK_LE( peak["observed_cps"].get<double>(), peak["gross_cps"].get<double>() * 1.01 );
   }
 }//test_activityFitOneOff_exactly_determined_matches_observed
+
+
+/** A trace activity of zero is a valid thing to give.  Last in this file, since a failed assert ends the program. */
+BOOST_AUTO_TEST_CASE( test_zeroTraceActivity )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  json result;
+  for( const json &params : vector<json>{ { {"operation", "set_distance"}, {"distance", "100 cm"} },
+          { {"operation", "add_shielding"}, {"material", "water"}, {"radial_thickness", "10 cm"} },
+          { {"operation", "modify_source"}, {"nuclide", "Cs137"}, {"source_type", "Trace"}, {"index", 0}, {"activity", "0 Bq"} } } )
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  BOOST_CHECK_EQUAL( result["activity_bq"].get<double>(), 0.0 );
+
+  // It is only where the fit starts from
+  json fit;
+  BOOST_REQUIRE_NO_THROW( fit = registry.executeTool( "activity_fit", json::object(), interspec ) );
+  BOOST_CHECK_EQUAL( fit["status"].get<string>(), "success" );
+  BOOST_CHECK_GT( fit["sources"].at(0)["activity"]["display_bq"].get<double>(), 0.0 );
+}//BOOST_AUTO_TEST_CASE( test_zeroTraceActivity )
+
+
+namespace
+{
+/** An argument of a tool, that may be inside of others, and the other arguments the tool needs. */
+struct ArgumentPlace
+{
+  string tool;
+  json params;
+  string pointer;
+
+  json with( const json &value ) const
+  {
+    json answer = params;
+    answer[json::json_pointer( pointer )] = value;
+    return answer;
+  }
+
+  string name() const { return pointer.substr( pointer.rfind( '/' ) + 1 ); }
+};//struct ArgumentPlace
+
+
+json one_off_params( const json &fields )
+{
+  json params = { {"peak_energies", {661.66}}, {"distance", "100 cm"}, {"geometry", "Spherical"} };
+  params.update( fields );
+  return params;
+}
+
+
+/** A one-off fit with a trace source in a cylinder of concrete. */
+json one_off_trace_params( const json &trace_fields )
+{
+  json trace = { {"nuclide", "Cs137"}, {"activity", "10 kBq"} };
+  trace.update( trace_fields );
+  return one_off_params( { {"geometry", "CylinderEndOn"}, {"shielding", json::array( { {{"material", "concrete"}, {"radius", "20 cm"},
+                                                          {"length", "20 cm"}, {"trace_sources", json::array( {trace} )}} } )} } );
+}
+
+
+/** If two results of a fit are the same, up to the last digits of numbers (which may also be in text, like "10.3 kBq"). */
+bool nearly_same( const json &lhs, const json &rhs )
+{
+  if( lhs.is_number() && rhs.is_number() )
+    return (std::fabs( lhs.get<double>() - rhs.get<double>() ) <= 1.0E-3*std::max( std::fabs( lhs.get<double>() ), std::fabs( rhs.get<double>() ) ) + 1.0E-6);
+
+  if( (lhs.type() != rhs.type()) || (lhs.size() != rhs.size()) )
+    return false;
+
+  if( lhs.is_string() )
+  {
+    const string &a = lhs.get_ref<const string &>(), &b = rhs.get_ref<const string &>();
+    return (a == b) || (!a.empty() && !b.empty() && std::isdigit( static_cast<unsigned char>(a[0]) ) && std::isdigit( static_cast<unsigned char>(b[0]) ));
+  }
+
+  if( lhs.is_object() )
+  {
+    // ("shielding_index" is not set for a trace source)
+    return std::all_of( lhs.items().begin(), lhs.items().end(), [&rhs]( const auto &item ){
+      return rhs.contains( item.key() ) && ((item.key() == "shielding_index") || nearly_same( item.value(), rhs[item.key()] ));
+    } );
+  }
+
+  if( lhs.is_array() )
+    return std::equal( begin(lhs), end(lhs), begin(rhs), nearly_same );
+
+  return (lhs == rhs);
+}//nearly_same(...)
+}//namespace
+
+
+/** A length without a unit is refused, with a message that says that the unit is missing, and not taken as cm. */
+BOOST_AUTO_TEST_CASE( test_lengthsNeedUnit )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const auto check = [&]( const ArgumentPlace &place ){
+    BOOST_TEST_CONTEXT( place.tool << " " << place.params.value( "operation", string() ) << " " << place.pointer )
+    {
+      for( const json &value : { json(7), json(2.5), json("7"), json(" 7 "), json("1,000") } )
+      {
+        const string error = tool_error( registry, place.tool, place.with( value ), interspec );
+        BOOST_CHECK_MESSAGE( !error.empty(), value.dump() << " is not refused" );
+        BOOST_CHECK_MESSAGE( error.empty() || (SpecUtils::icontains( error, "unit" ) && SpecUtils::icontains( error, place.name() )),
+                             value.dump() << " gives '" << error << "'" );
+      }
+      BOOST_CHECK( SpecUtils::contains( tool_error( registry, place.tool, place.with( 7 ), interspec ), "7 cm" ) );
+      BOOST_CHECK( SpecUtils::contains( tool_error( registry, place.tool, place.with( "2.5" ), interspec ), "2.5 cm" ) );
+    }
+  };//check
+  const auto config = [&]() -> json {
+    return registry.executeTool( "get_shielding_source_config", json::object(), interspec )["config"];
+  };
+  const auto modify = [&]( const json &params ){
+    BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+  };
+
+  const json sphere = one_off_params( {{"shielding", json::array( {{{"material", "Fe"}}} )}} );
+  json cylinder = sphere;
+  cylinder["geometry"] = "CylinderEndOn";
+  cylinder["shielding"][0].update( {{"radius", "10 cm"}, {"length", "10 cm"}} );
+
+  check( { "activity_fit_one_off", one_off_params( json::object() ), "/distance" } );
+  check( { "activity_fit_one_off", sphere, "/shielding/0/radial_thickness" } );
+  check( { "activity_fit_one_off", sphere, "/shielding/0/thickness" } );
+  check( { "activity_fit_one_off", cylinder, "/shielding/0/radius" } );
+  check( { "activity_fit_one_off", cylinder, "/shielding/0/length" } );
+  for( const char * const name : { "relaxation_distance", "relaxation_length" } )
+    check( { "activity_fit_one_off", one_off_trace_params( {{"activity_type", "exponential"}} ), string("/shielding/0/trace_sources/0/") + name } );
+
+  // What is refused does not change the setup of the tool
+  modify( {{"operation", "set_distance"}, {"distance", "100 cm"}} );
+  json before = config();
+  check( { "modify_shielding_source_config", {{"operation", "set_distance"}}, "/distance" } );
+  check( { "modify_shielding_source_config", {{"operation", "add_shielding"}, {"material", "Fe"}}, "/radial_thickness" } );
+  BOOST_CHECK( config() == before );
+
+  while( !config()["shielding"].empty() )
+    modify( {{"operation", "remove_shielding"}, {"index", 0}} );
+  modify( {{"operation", "set_geometry"}, {"geometry", "CylinderEndOn"}} );
+  before = config();
+  check( { "modify_shielding_source_config", {{"operation", "add_shielding"}, {"material", "soil"}, {"length", "5 cm"}}, "/radius" } );
+  check( { "modify_shielding_source_config", {{"operation", "add_shielding"}, {"material", "soil"}, {"radius", "5 cm"}}, "/length" } );
+  BOOST_CHECK( config() == before );
+
+  while( !config()["shielding"].empty() )
+    modify( {{"operation", "remove_shielding"}, {"index", 0}} );
+  modify( {{"operation", "add_shielding"}, {"material", "soil"}, {"radius", "10 cm"}, {"length", "10 cm"}} );
+  const json trace = {{"operation", "modify_source"}, {"nuclide", "Cs137"}, {"source_type", "Trace"}, {"index", 0}, {"activity_type", "exponential"}};
+  before = config();
+  check( { "modify_shielding_source_config", trace, "/relaxation_distance" } );
+  BOOST_CHECK( config() == before );
+  modify( trace );
+  before = config();
+  check( { "modify_shielding_source_config", {{"operation", "modify_source"}, {"nuclide", "Cs137"}}, "/relaxation_distance" } );
+  BOOST_CHECK( config() == before );
+}//BOOST_AUTO_TEST_CASE( test_lengthsNeedUnit )
+
+
+/** What must stay: lengths with a unit, and densities and times that have their unit in the name of the argument. */
+BOOST_AUTO_TEST_CASE( test_lengthsWithUnit )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const auto fit = [&]( const json &params ) -> json {
+    json result;
+    BOOST_TEST_CONTEXT( params.dump() )
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "activity_fit_one_off", params, interspec ) );
+    return result;
+  };
+
+  for( const string distance : { "100 cm", "1 m", "1,000 mm", " 100cm " } )
+    BOOST_CHECK_CLOSE( fit( one_off_params( {{"distance", distance}} ) )["fit_configuration"]["distance_cm"].get<double>(), 100.0, 0.001 );
+  BOOST_CHECK_CLOSE( fit( one_off_params( {{"distance", "3 ft 3 in"}} ) )["fit_configuration"]["distance_cm"].get<double>(), 99.06, 0.001 );
+
+  const json layer = {{"material", "Fe"}, {"radial_thickness", "2 cm"}, {"density_g_per_cm3", 7.0}, {"length", ""}, {"radius", nullptr}};
+  const json shield = fit( one_off_params( {{"shielding", layer}} ) )["shielding"]["shields"].at( 0 );
+  BOOST_CHECK_CLOSE( shield["thickness_cm"].get<double>(), 2.0, 0.01 );
+  BOOST_CHECK_CLOSE( shield["density_g_per_cm3"].get<double>(), 7.0, 0.01 );
+
+  // A layer without a thickness is fit, and a blank one is one that is not given
+  json result;
+  for( const json &params : { json{{"operation", "add_shielding"}, {"material", "Fe"}}, json{{"operation", "add_shielding"}, {"material", "Fe"}, {"radial_thickness", ""}} } )
+  {
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config", params, interspec ) );
+    BOOST_CHECK( result["fit_thickness"].get<bool>() );
+    BOOST_CHECK_CLOSE( result["thickness_cm"].get<double>(), 0.5, 0.01 );
+  }
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_shielding_source_config",
+                            {{"operation", "add_shielding"}, {"material", "Fe"}, {"radial_thickness", "0.25 in"}}, interspec ) );
+  BOOST_CHECK( !result["fit_thickness"].get<bool>() );
+  BOOST_CHECK_CLOSE( result["thickness_cm"].get<double>(), 0.635, 0.01 );
+}//BOOST_AUTO_TEST_CASE( test_lengthsWithUnit )
+
+
+/** True and false may be written in any way that is clear; anything else is refused, and the message names the argument. */
+BOOST_AUTO_TEST_CASE( test_booleanSpellings )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"}, {185.7, 1.2, 1.0E4, "U235 185.7 keV"} } );
+
+  const vector<json> yes_values = { "True", " yes ", "Y", "t", "On", "enabled", "1", 1, 1.0, "\"true\"" };
+  const vector<json> no_values = { "False", "NO ", "n", "f", "off", "disabled", "0", 0, "'false'" };
+  const vector<json> bad_values = { "maybe", "2", 2, 0.5, json::array( {true} ) };
+
+  // What a call gives: the part of its result that depends on the arguments, or its error
+  const auto outcome = [&]( const ArgumentPlace &place, const json &value ) -> json {
+    json answer;
+    try
+    {
+      const json result = registry.executeTool( place.tool, place.with( value ), interspec );
+      if( place.tool != "activity_fit_one_off" )
+        return result;
+      for( const char * const part : { "success", "sources", "shielding", "fit_configuration" } )
+        answer[part] = result.value( part, json() );
+    }catch( std::exception &e )
+    {
+      answer["thrown"] = e.what();
+    }
+    return answer;
+  };//outcome
+
+  const auto check = [&]( const ArgumentPlace &place, const std::function<void()> &reset ){
+    BOOST_TEST_CONTEXT( place.tool << " " << place.params.value( "operation", string() ) << " " << place.pointer )
+    {
+      for( const bool wanted : { true, false } )
+      {
+        reset();
+        const json expected = outcome( place, wanted );
+        for( const json &value : (wanted ? yes_values : no_values) )
+        {
+          reset();
+          const json given = outcome( place, value );
+          BOOST_CHECK_MESSAGE( nearly_same( given, expected ), value.dump() << " is not " << wanted << ": " << given.value( "thrown", string("another result") ) );
+        }
+      }
+      for( const json &value : bad_values )
+      {
+        reset();
+        const string error = outcome( place, value ).value( "thrown", string() );
+        BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, place.name() ), value.dump() << " gives '" << error << "'" );
+      }
+      reset();
+    }
+  };//check
+
+  const json source = {{"nuclide", "U235"}, {"age", "20 years"}};
+  const json u235 = {{"peak_energies", {185.7}}, {"sources", json::array( {source} )}};
+  const json layer = {{"material", "Fe"}, {"radial_thickness", "1 mm"}};
+  const auto nothing = [](){};
+  for( const char * const option : { "multiple_nucs_contribute_to_peaks", "attenuate_for_air", "account_for_decay_during_meas",
+                                     "background_peak_subtract", "same_age_isotopes", "correct_for_random_summing", "fit_random_sum_time" } )
+    check( { "activity_fit_one_off", one_off_params( {{"options", json::object()}} ), string("/options/") + option }, nothing );
+  check( { "activity_fit_one_off", one_off_params( u235 ), "/sources/0/fit_activity" }, nothing );
+  check( { "activity_fit_one_off", one_off_params( u235 ), "/sources/0/fit_age" }, nothing );
+  check( { "activity_fit_one_off", one_off_params( {{"shielding", json::array( {layer} )}} ), "/shielding/0/fit_thickness" }, nothing );
+  check( { "activity_fit_one_off", one_off_trace_params( json::object() ), "/shielding/0/trace_sources/0/fit_activity" }, nothing );
+
+  // Options given as text
+  const json no_air = {{"attenuate_for_air", "no"}};
+  const json result = registry.executeTool( "activity_fit_one_off", one_off_params( {{"options", {{"attenuate_for_air", false}}}} ), interspec );
+  json text_result;
+  BOOST_CHECK_NO_THROW( text_result = registry.executeTool( "activity_fit_one_off", one_off_params( {{"options", no_air.dump()}} ), interspec ) );
+  BOOST_CHECK( text_result["fit_configuration"] == result["fit_configuration"] );
+
+  // The setup of the tool
+  const auto remove_layers = [&](){
+    while( !registry.executeTool( "get_shielding_source_config", json::object(), interspec )["config"]["shielding"].empty() )
+      registry.executeTool( "modify_shielding_source_config", {{"operation", "remove_shielding"}, {"index", 0}}, interspec );
+  };
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_shielding_source_config", {{"operation", "set_distance"}, {"distance", "100 cm"}}, interspec ) );
+  check( { "modify_shielding_source_config", {{"operation", "add_shielding"}, {"material", "Fe"}, {"radial_thickness", "1 mm"}}, "/fit_thickness" }, remove_layers );
+  check( { "modify_shielding_source_config", {{"operation", "set_fit_options"}}, "/attenuate_for_air" }, nothing );
+  check( { "modify_shielding_source_config", {{"operation", "modify_source"}, {"nuclide", "U235"}}, "/fit_age" }, nothing );
+  check( { "mark_peaks_for_activity_fit", {{"peak_energies", {661.66}}}, "/use_for_fit" }, [&](){
+    registry.executeTool( "mark_peaks_for_activity_fit", {{"peak_energies", {661.66}}, {"use_for_fit", true}}, interspec );
+  } );
+}//BOOST_AUTO_TEST_CASE( test_booleanSpellings )
+
+
+/** A flag for a dimension the geometry does not have is only refused if it is true; it may be written in any way. */
+BOOST_AUTO_TEST_CASE( test_flagsOfUnusedDimensions )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const auto error_of = [&]( const json &flag ) -> string {
+    const json layer = {{"material", "Fe"}, {"radial_thickness", "1 mm"}, {"fit_length", flag}};
+    return tool_error( registry, "activity_fit_one_off", one_off_params( {{"shielding", layer}} ), interspec );
+  };
+  BOOST_CHECK( error_of( false ).empty() );
+  BOOST_CHECK( error_of( nullptr ).empty() );
+  BOOST_CHECK( error_of( "" ).empty() );
+  BOOST_CHECK( !error_of( true ).empty() );
+  BOOST_CHECK( !error_of( "yes" ).empty() );
+  for( const json &no : vector<json>{ "false", "No", "off", 0, "0" } )
+    BOOST_CHECK_MESSAGE( error_of( no ).empty(), no.dump() << " is refused" );
+}//BOOST_AUTO_TEST_CASE( test_flagsOfUnusedDimensions )
+
+
+/** A value from a fixed list can be in another case, have spaces around it, and have "_", "-" and spaces for each other. */
+BOOST_AUTO_TEST_CASE( test_listedValueSpellings )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const interspec = fixture.m_interspec;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  add_source_peaks( interspec, { {661.66, 1.5, 1.0E4, "Cs137 661.66 keV"} } );
+
+  const auto check = [&]( const ArgumentPlace &place, const string &value, const vector<string> &same, const vector<string> &refused, const string &part ){
+    BOOST_TEST_CONTEXT( place.tool << " " << place.pointer << " " << value )
+    {
+      json expected, result;
+      BOOST_REQUIRE_NO_THROW( expected = registry.executeTool( place.tool, place.with( value ), interspec )[part] );
+      BOOST_REQUIRE( !expected.is_null() );
+      for( const string &given : same )
+      {
+        BOOST_CHECK_NO_THROW( result = registry.executeTool( place.tool, place.with( given ), interspec )[part] );
+        BOOST_CHECK_MESSAGE( nearly_same( result, expected ), "'" << given << "' is not '" << value << "'" );
+        result = json();
+      }
+      for( const string &given : refused )
+        BOOST_CHECK_MESSAGE( !tool_error( registry, place.tool, place.with( given ), interspec ).empty(), "'" << given << "' is taken" );
+    }
+  };//check
+
+  check( { "activity_fit_one_off", one_off_params( json::object() ), "/geometry" }, "Spherical", { "spherical", " SPHERICAL " }, { "sphere", "Cylinder" }, "sources" );
+  const json source = {{"nuclide", "Cs137"}};
+  check( { "activity_fit_one_off", one_off_params( {{"sources", json::array( {source} )}} ), "/sources/0/source_type" }, "Point",
+         { "point", "POINT " }, { "dot" }, "sources" );
+  const string trace_type = "/shielding/0/trace_sources/0/activity_type";
+  check( { "activity_fit_one_off", one_off_trace_params( json::object() ), trace_type }, "total_activity",
+         { "Total Activity", "TOTAL_ACTIVITY", "total-activity", "TotalActivity" }, { "total", "activity" }, "sources" );
+  check( { "activity_fit_one_off", one_off_trace_params( {{"activity", "1 Bq"}} ), trace_type }, "per_cm3", { "per cm3", "Per-cm3" }, { "per_cm", "cm3" }, "sources" );
+
+  const string tool = "modify_shielding_source_config";
+  check( { tool, {{"distance", "100 cm"}}, "/operation" }, "set_distance", { "Set Distance", "set-distance", "SET_DISTANCE" }, { "distance", "set" }, "new_distance_cm" );
+  check( { tool, {{"operation", "set_fit_options"}}, "/drf_uncert_method" }, "Likelihood", { "likelihood" }, { "like" }, "drf_uncert_method" );
+}//BOOST_AUTO_TEST_CASE( test_listedValueSpellings )

@@ -332,6 +332,10 @@ void InjaLogDialog::updateDisplay()
   if( template_index < 0 || static_cast<size_t>(template_index) >= m_template_options.size() )
     template_index = 0;
 
+  // Until the template is rendered there is nothing to download; what is left is from the previous template
+  m_current_content.clear();
+  m_download_button->setHidden( true );
+
   try
   {
     // Create inja environment with default setup
@@ -381,6 +385,8 @@ void InjaLogDialog::updateDisplay()
 
     m_iframe_holder->setText( iframe_html );
     m_iframe_holder->setTextFormat( Wt::TextFormat::UnsafeXHTML );
+    m_iframe_holder->setStyleClass( "InjaLogDialogIFrameHolder" );
+    m_download_button->setHidden( false );
 
   } catch( nlohmann::json::parse_error &e )
   {
@@ -389,8 +395,7 @@ void InjaLogDialog::updateDisplay()
     const std::string error_msg = "<p>" + Wt::WString::tr( "ild-json-parse-error" ).arg( Wt::Utils::htmlEncode( std::string( e.what() ) ) ).toUTF8() + "</p>";
     m_iframe_holder->setText( error_msg );
     m_iframe_holder->setTextFormat( Wt::TextFormat::UnsafeXHTML );
-    m_iframe_holder->removeStyleClass( "InjaLogDialogIFrameHolder" );
-    m_iframe_holder->addStyleClass( "InjaLogDialogJsonError" );
+    m_iframe_holder->setStyleClass( "InjaLogDialogJsonError" );
 
   } catch( inja::InjaError &e )
   {
@@ -404,16 +409,14 @@ void InjaLogDialog::updateDisplay()
 
     m_iframe_holder->setText( error_msg );
     m_iframe_holder->setTextFormat( Wt::TextFormat::UnsafeXHTML );
-    m_iframe_holder->removeStyleClass( "InjaLogDialogIFrameHolder" );
-    m_iframe_holder->addStyleClass( "InjaLogDialogInjaError" );
+    m_iframe_holder->setStyleClass( "InjaLogDialogInjaError" );
 
   } catch( std::exception &e )
   {
     const std::string error_msg = "<p>" + Wt::WString::tr( "ild-misc-error" ).arg( Wt::Utils::htmlEncode( std::string( e.what() ) ) ).toUTF8() + "</p>";
     m_iframe_holder->setText( error_msg );
     m_iframe_holder->setTextFormat( Wt::TextFormat::UnsafeXHTML );
-    m_iframe_holder->removeStyleClass( "InjaLogDialogIFrameHolder" );
-    m_iframe_holder->addStyleClass( "InjaLogDialogMiscError" );
+    m_iframe_holder->setStyleClass( "InjaLogDialogMiscError" );
   }
 }
 

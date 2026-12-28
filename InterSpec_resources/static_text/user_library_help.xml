@@ -107,7 +107,7 @@ A package is a zip file laid out like the user data folder, so you can also make
   <tr><td><code>report_templates/isotopics_auto/</code></td><td><em>Isotopics by nuclides</em> report templates, also per-file batch reports</td></tr>
   <tr><td><code>report_templates/isotopics_auto_summary/</code></td><td>Batch <em>Isotopics by nuclides</em> summary report templates</td></tr>
   <tr><td><code>ref_lines/</code></td><td>Reference-line sources (<code>.xml</code>, in the format of <code>add_ref_line.xml</code>); read when <b>InterSpec</b> starts</td></tr>
-  <tr><td><code>materials/</code></td><td>Shielding materials (<code>.txt</code>, in the format of <code>MaterialDataBase.txt</code>); read when <b>InterSpec</b> starts</td></tr>
+  <tr><td><code>materials/</code></td><td>Shielding materials (<code>.txt</code>, in the format of <code>MaterialDataBase.txt</code>, where the percentages of a material add up to 100); read when <b>InterSpec</b> starts</td></tr>
   <tr><td><code>nuclide_search_categories/</code></td><td><em>Nuclide Search</em> categories (<code>.xml</code>, in the format of <code>NuclideSearchCatagories.xml</code>), listed after <b>InterSpec</b>'s own</td></tr>
   <tr><td><code>source_libs/</code></td><td>Check-source libraries for <em>Make Detector Response</em> (<code>.lib</code>, in the format of <code>Source.lib</code>)</td></tr>
   <tr><td><code>color_themes/</code></td><td>Color themes (<code>.json</code>, as the <em>Color Themes</em> window exports them)</td></tr>

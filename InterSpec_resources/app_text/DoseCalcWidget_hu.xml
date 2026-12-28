@@ -16,11 +16,11 @@
   <message id="dcw-source-label">Forrás:</message>
   <message id="dcw-neutron">Neutron</message>
   <message id="dcw-tt-neut-not-imp">A neutron dózisszámítás még nincs implementálva.</message>
-  <message id="dcw-tt-distance">Távolság a forrás közepétől a detektor felületéig. A számot"
-    " mértékegységnek kell követnie; érvényes egységek: meters, m, cm, mm, km, feet,"
-    " ft, ', in, inches, vagy \".  Több távolságot is összeadhat,"
-    " például '3ft 4in', vagy '3.6E-2 m 12 cm', amelyek 40 hüvelyknek,"
-    " illetve 15,6 cm-nek felelnek meg.</message>
+  <message id="dcw-tt-distance">Távolság a forrás közepétől a detektor felületéig. A számot
+    mértékegységnek kell követnie; érvényes egységek: meters, m, cm, mm, km, feet,
+    ft, ', in, inches, vagy ".  Több távolságot is összeadhat,
+    például '3ft 4in', vagy '3.6E-2 m 12 cm', amelyek 40 hüvelyknek,
+    illetve 15,6 cm-nek felelnek meg.</message>
   <message id="dcw-shield-empty-text">Árnyékoló anyag</message>
   <message id="dcw-runtime-checks-failed">A futásidejű ellenőrzések sikertelenek!</message>
   <message id="dcw-runtime-check-msg">

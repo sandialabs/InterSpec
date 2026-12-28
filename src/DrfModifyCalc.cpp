@@ -521,10 +521,14 @@ bool applyPointRows( DetectorPeakResponse &working,
 
   // ---- CurvePairs: the rows are the curve's own numbers -------------------
   vector<DetectorPeakResponse::EnergyEfficiencyPair> pairs;
+  size_t num_nonzero = 0;
   for( const PointRow &row : rows )
   {
-    if( !row_is_usable( row, true ) )
+    // A curve can also have points where the efficiency is zero
+    const bool nonzero = row_is_usable( row, true );
+    if( !nonzero && ((row.efficiency != 0.0) || !row_is_usable( row, false )) )
       continue;
+    num_nonzero += nonzero;
 
     DetectorPeakResponse::EnergyEfficiencyPair pair;
     pair.energy = static_cast<float>( row.energy );
@@ -532,7 +536,7 @@ bool applyPointRows( DetectorPeakResponse &working,
     pairs.push_back( pair );
   }//for( const PointRow &row : rows )
 
-  if( pairs.size() < 2 )
+  if( num_nonzero < 2 )
   {
     problems.push_back( Problem( "dmw-err-need-two-points" ) );
     return false;
@@ -690,32 +694,25 @@ bool applyCoefficients( DetectorPeakResponse &working,
 
   const size_t n = coefficients.size();
 
-  vector<float> coefCov;
+  vector<double> coefCov;
   bool clear_covariance = false;   //the user zeroed it all: "I do not know", not "keep the old one"
   if( writeCovariance )
   {
-    const vector<double> cov = covarianceFromSigmaRho( sigmas, rho );
-    if( cov.size() != (n*n) )
+    coefCov = covarianceFromSigmaRho( sigmas, rho );
+    if( coefCov.size() != (n*n) )
     {
       problems.push_back( Problem( "dmw-err-cov-size" ) );
       return false;
     }
 
     std::string why;
-    if( !DetectorEfficiencyUncert::covarianceIsUsable( cov, &why ) )
+    if( !DetectorEfficiencyUncert::covarianceIsUsable( coefCov, &why ) )
     {
       problems.push_back( Problem( "dmw-err-cov-not-psd" ) );
       return false;
     }
 
-    bool any_nonzero = false;
-    coefCov.resize( n*n );
-    for( size_t i = 0; i < (n*n); ++i )
-    {
-      coefCov[i] = static_cast<float>( cov[i] );
-      any_nonzero = (any_nonzero || (coefCov[i] != 0.0f));
-    }
-
+    const bool any_nonzero = std::any_of( begin(coefCov), end(coefCov), []( const double val ){ return (val != 0.0); } );
     if( !any_nonzero )
     {
       coefCov.clear();  //all-zero is "no covariance given", not a covariance of zero
@@ -732,7 +729,7 @@ bool applyCoefficients( DetectorPeakResponse &working,
   {
     uncerts.resize( n );
     for( size_t i = 0; i < n; ++i )
-      uncerts[i] = std::sqrt( std::max( 0.0f, coefCov[i*n + i] ) );
+      uncerts[i] = static_cast<float>( std::sqrt( std::max( 0.0, coefCov[i*n + i] ) ) );
   }else if( !clear_covariance )
   {
     const shared_ptr<const DetectorEfficiencyCurve> existing_curve = working.efficiencyCurve();
@@ -767,7 +764,7 @@ bool applyCoefficients( DetectorPeakResponse &working,
       const shared_ptr<const DetectorEfficiencyUncert> existing = working.efficiencyUncert();
       auto uncert = existing ? make_shared<DetectorEfficiencyUncert>( *existing )
                              : make_shared<DetectorEfficiencyUncert>();
-      uncert->setCoefficientCovariance( coefCov );
+      uncert->setCoefficientCovariance( coefCov, energyUnits );
       curve->setUncertainty( uncert->isEmpty() ? nullptr : uncert );
     }else
     {
@@ -784,7 +781,7 @@ bool applyCoefficients( DetectorPeakResponse &working,
       if( existing && (clear_covariance || rank_mismatch) )
       {
         auto trimmed = make_shared<DetectorEfficiencyUncert>( *existing );
-        trimmed->setCoefficientCovariance( {} );
+        trimmed->setCoefficientCovariance( {}, energyUnits );
         curve->setUncertainty( trimmed->isEmpty() ? nullptr : trimmed );
         if( rank_mismatch )
           problems.push_back( Problem( "dmw-note-cov-dropped", string(), false ) );
@@ -879,7 +876,7 @@ std::vector<double> covarianceFromSigmaRho( const std::vector<double> &sigmas,
 }//covarianceFromSigmaRho(...)
 
 
-void sigmaRhoFromCovariance( const std::vector<float> &covRowMajor,
+void sigmaRhoFromCovariance( const std::vector<double> &covRowMajor,
                              std::vector<double> &sigmas,
                              std::vector<double> &rho )
 {
@@ -1028,12 +1025,11 @@ bool checkDrfSelfConsistent( const DetectorPeakResponse &drf, std::string &why )
   const shared_ptr<const DetectorEfficiencyUncert> uncert = drf.efficiencyUncert();
   if( uncert )
   {
-    const vector<float> &coef_cov = uncert->coefficientCovariance();
+    const vector<double> &coef_cov = uncert->coefficientCovariance();
     if( !coef_cov.empty() )
     {
-      const vector<double> as_dbl( begin(coef_cov), end(coef_cov) );
       std::string cov_why;
-      if( !DetectorEfficiencyUncert::covarianceIsUsable( as_dbl, &cov_why ) )
+      if( !DetectorEfficiencyUncert::covarianceIsUsable( coef_cov, &cov_why ) )
         return fail( "the stored coefficient covariance is not usable: " + cov_why );
 
       // A rank mismatch is not an error the DRF can detect at read time, but it means the covariance

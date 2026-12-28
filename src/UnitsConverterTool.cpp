@@ -46,9 +46,11 @@
 #include "InterSpec/AppUtils.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h" // Only for preferenceValue<bool>("DisplayBecquerel")
 #include "InterSpec/UnitsConverterTool.h"
@@ -111,27 +113,28 @@ int num_sig_figs( const string &val )
 }//num_sig_figs( const string &val )
 
 
+/** Prints `value` with `num_figs` decimals; or, if this would leave less than `num_figs` significant figures, with
+ `num_figs` significant figures (e.g., 1 g is "0.0022 lbs", and not "0.00 lbs").
+ */
+string print_value( const double value, const int num_figs, const char *unit )
+{
+  const bool is_small = ((value != 0.0) && (fabs(value) < 0.1));
+  
+  char buffer[64];
+  snprintf( buffer, sizeof(buffer), (is_small ? "%#.*G %s" : "%.*f %s"), num_figs, value, unit );
+  
+  return buffer;
+}//print_value(...)
+
+
 string convertActivity( const string &val )
 {
   try
   {
     const double dbvalue = PhysicalUnits::stringToActivity(val);
     
-    boost::smatch mtch;
-    boost::regex expr( string("(") + PhysicalUnits::sm_positiveDecimalRegex + string(")" "\\s*([a-zA-Z \\-]+)") );
-
-    bool input_in_bq = false; // input_in_ci = false;
-      
-    if( boost::regex_match( val, mtch, expr ) )
-    {
-      assert( mtch.size() == 7 );
-      //string number = string( mtch[1].first, mtch[1].second );
-      string letters = string( mtch[6].first, mtch[6].second );
-        
-      //PhysicalUnits::stringToActivity() should make sure is either bq or ci
-      input_in_bq = SpecUtils::icontains(letters, "b" );
-      //input_in_ci = SpecUtils::icontains(letters, "c" );
-    }//if( boost::regex_match( val, mtch, expr ) )
+    //PhysicalUnits::stringToActivity() should make sure is either bq or ci
+    const bool input_in_bq = SpecUtils::icontains( val, "b" );
       
     return PhysicalUnits::printToBestActivityUnits( dbvalue, num_sig_figs(val), input_in_bq );
   }catch(...)
@@ -201,11 +204,7 @@ string convertDistance( string val )
       unit = "miles";
     }
     
-    char formatflag[32], buffer[64];
-    snprintf(formatflag, sizeof(formatflag), "%%.%if %%s", num_sig_figs(val) );
-    snprintf(buffer, sizeof(buffer), formatflag, unitval, unit );
-    
-    return buffer;
+    return print_value( unitval, num_sig_figs(val), unit );
   }catch(...)
   {
   }
@@ -228,20 +227,31 @@ string convertMass( string val )
       return PhysicalUnits::printToBestMassUnits( dbvalue, num_sig_figs(val) + 1 );
     
     
-    const double unitval = 2.20462 * dbvalue / PhysicalUnits::kilogram;
-    const char *unit = "lbs";
-    
-    char formatflag[32], buffer[64];
-    snprintf(formatflag, sizeof(formatflag), "%%.%if %%s", num_sig_figs(val) );
-    snprintf(buffer, sizeof(buffer), formatflag, unitval, unit );
-    
-    return buffer;
+    return print_value( 2.20462 * dbvalue / PhysicalUnits::kilogram, num_sig_figs(val), "lbs" );
   }catch(...)
   {
   }
   
   return "";
 }//string convertMass( string val )
+
+
+/** "in", "cm", and "mg" are also elements, so what looks like a nuclide may just be a length or mass, like "120 in", or
+ "28 mg"; but not if it is written like an element, as in "28Mg".  Activities are not tried, as "14c" is more likely to be
+ C14, than 14 curie.
+
+ Returns the converted length or mass, or an empty string if `val` isnt one, or has the symbol of `nuc` in it.
+ */
+string convert_length_or_mass( const string &val, const SandiaDecay::Nuclide * const nuc )
+{
+  const string symbol = nuc->symbol.substr( 0, nuc->symbol.find_first_of( "0123456789" ) );
+  const boost::regex symbol_expr( "(^|[^a-zA-Z])" + symbol + "($|[^a-zA-Z])" );
+  if( boost::regex_search( val, symbol_expr ) )
+    return "";
+  
+  const string ans = convertDistance( val );
+  return ans.empty() ? convertMass( val ) : ans;
+}//string convert_length_or_mass( const string &val, const SandiaDecay::Nuclide *nuc )
 
 
 /** Returns pointer for detected nuclide, as well as input string with nuclide portion of it removed.
@@ -253,6 +263,7 @@ string convertMass( string val )
 pair<const SandiaDecay::Nuclide *, std::string> detect_nuclide( std::string val )
 {
   const SandiaDecay::Nuclide *nuc = nullptr;
+  string nuc_word;
   
   const auto db = DecayDataBaseServer::database();
   vector<string> parts;
@@ -265,11 +276,16 @@ pair<const SandiaDecay::Nuclide *, std::string> detect_nuclide( std::string val 
     auto nucptr = db->nuclide( nucstr );
     if( nucptr && !nucptr->isStable() )
     {
+      // In "28mg U235", and "U235 28mg", only U235 is the nuclide
+      if( nuc && !convert_length_or_mass( nucstr, nucptr ).empty() )
+        continue;
+      
       // Do a feeble check to make sure the user didnt input multiple nuclides
-      if( nuc )
+      if( nuc && convert_length_or_mass( nuc_word, nuc ).empty() )
         throw runtime_error( WString::tr("uct-mult-nucs").arg(nuc->symbol).arg(nucptr->symbol).toUTF8() );
       
       nuc = nucptr;
+      nuc_word = nucstr;
       
       // Reconstruct `val` with the parts we used removed; we arent simply removing all `nucstr`
       //  substrings, jic they are repeated
@@ -282,16 +298,25 @@ pair<const SandiaDecay::Nuclide *, std::string> detect_nuclide( std::string val 
     }//if( nucptr && !nucptr->isStable() )
   }//for( const string &nucstr : parts )
   
-  // Try successive works, like "U 238", "60 Cobalt", etc
+  // Try successive works, like "U 238", "60 Cobalt", etc; also if the word found above may just be a mass, as in "28mg U 235"
   //  TODO: not super robust or extensive (but we mostly expect single word input to specify nuclides)
-  if( !nuc )
+  const string mass_word = (nuc && !convert_length_or_mass( nuc_word, nuc ).empty()) ? nuc_word : string();
+  if( !nuc || !mass_word.empty() )
   {
     for( size_t i = 0; (i + 1) < parts.size(); ++i )
     {
       const string &first_word = parts[i];
       const string &second_word = parts[i+1];
       
+      if( !mass_word.empty() && ((first_word == mass_word) || (second_word == mass_word)) )
+        continue;
+      
       auto nucptr = db->nuclide( first_word + " " + second_word );
+      
+      // In "28mg 120 in" there is no nuclide besides the first word
+      if( !mass_word.empty() && nucptr && !convert_length_or_mass( first_word + " " + second_word, nucptr ).empty() )
+        continue;
+      
       if( nucptr && !nucptr->isStable() )
       {
         //Check for "meta", "meta-2", etc - not currently a very robust check
@@ -321,8 +346,11 @@ pair<const SandiaDecay::Nuclide *, std::string> detect_nuclide( std::string val 
             val += (val.empty() ? "" : " ") + parts[j];
         }
         
-        // Not currently checking the user only inputed a single nuclide here - more hassle than worth
-        break;
+        // Not currently checking the user only inputed a single nuclide here - more hassle than worth; but there may be
+        //  a nuclide after a mass, as in "28 mg Co 60"
+        if( convert_length_or_mass( first_word + " " + second_word, nuc ).empty() )
+          break;
+        ++i; //the next nuclide can not start with "mg"; e.g., "28 mg 20 uCi" is not Mg20
       }//
     }//for( size_t i = 0; (i + 1) < parts.size(); ++i )
   }//if( !nuc )
@@ -519,6 +547,7 @@ UnitsConverterTool::UnitsConverterTool()
   */
 
   m_input->setValidator( std::make_shared<UnitsInputValidator>() );
+  WidgetUtils::acceptThousandsCommas( m_input );
 
   //m_input->addStyleClass( "UnitsConverterToolInput" );
   m_input->setTextSize( 15 );
@@ -617,6 +646,7 @@ UnitsConverterTool::~UnitsConverterTool()
 
 std::string UnitsConverterTool::convert( std::string val )
 {
+  val = PhysicalUnitsLocalized::removeTypedThousandsCommas( val );
   SpecUtils::trim( val );
   
   if( val.empty() )
@@ -628,6 +658,11 @@ std::string UnitsConverterTool::convert( std::string val )
   
   if( nuc )
   {
+    // The text may just be a length or mass, like "120 in", "28 mg", or "5 g 28 mg"
+    const string length_or_mass = convert_length_or_mass( val, nuc );
+    if( !length_or_mass.empty() )
+      return length_or_mass;
+    
     val = nuc_res.second;
     
     // TODO: could specialize things to detect dose or activity, as well as distance to return activity or dose...

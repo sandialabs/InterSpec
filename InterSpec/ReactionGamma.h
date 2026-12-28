@@ -163,8 +163,8 @@ public:
      
      If false, yields are for the natural-abundance element - also when #targetNuclide is set,
      which then only says which isotope the lines are attributed to - so all such targets of an
-     element, for a reaction type, share one yield scale, and are what the element's reaction
-     (ex. "Fe(n,n)") is made of.
+     element, for a reaction type, share one yield scale.  They are made into one reaction (ex.
+     "Fe(n,n)") when the data file is read, with #targetNuclide set only if it is the same for all.
      */
     bool isotopic;
     
@@ -249,8 +249,22 @@ public:
     const SandiaDecay::Element *targetElement;  //may be null if rate is given for individual nuclide
     const SandiaDecay::Nuclide *productNuclide; //may be null if targetNuclide is null
     
+    /** If the yield of `line` is only known to about a factor of two, so isotopics should not tie the line to the others of
+     the reaction.
+     
+     This is so for estimated yields of alpha reactions.  Those of the other reactions are of weak decay lines following
+     neutron capture, whose strength was measured, but whose isotope is not known; they are used.
+     */
+    bool yield_is_rough( const EnergyYield &line ) const;
+    
+    /** If isotopics uses the line: its yield is known, and not only a rough estimate. */
+    bool used_by_isotopics( const EnergyYield &line ) const { return line.yield_known() && !yield_is_rough( line ); }
+    
     /** The sources that apply to `line` - its own if it has any, else the reactions. */
     const std::vector<const DataSource *> &line_sources( const EnergyYield &line ) const;
+
+    /** The line nearest to `energy` (keV); nullptr only if there are no lines. */
+    const EnergyYield *nearest_line( const float energy ) const;
 
     //less_than(...): sorts by atomic number, then by mass number (if available)
     //  or else
@@ -310,7 +324,12 @@ public:
   std::string gammas( const std::string &name,
                       std::vector<ReactionPhotopeak> &answer ) const;
 
-  // TODO: need to implement retrieving a Reaction by name
+  /** The reaction with the given name, which can be anything #gammas accepts; ex. "O18(a,n)" gives
+   the "O(a,n)" reaction, with the lines of all isotopes.
+   
+   Throws exception if there is no such reaction, or more than one.
+   */
+  const Reaction *reaction( const std::string &name ) const;
   
   //reactions(...): gives all reactions which initial element is
   //  specified by first argument; note reaction may be defined for specific

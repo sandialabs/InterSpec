@@ -20,11 +20,10 @@
   if( window.InterSpec.LlmJsSandbox )
     return;
 
-  /* The HTML loaded into the sandboxed iframe via srcdoc.  The bootstrap
-     installs a console shim, listens for postMessage, runs the supplied
-     code inside a try/catch, and posts the result back to the parent. */
-  const SANDBOX_HTML =
-    "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><script>\n" +
+  /* Runs in a Web Worker of the sandboxed iframe: installs a console shim,
+     listens for postMessage, runs the supplied code inside a try/catch, and
+     posts the result back. */
+  const WORKER_JS =
     "(function(){\n" +
     "  var __stdout = [], __stderr = [];\n" +
     "  function __fmt(args){\n" +
@@ -35,14 +34,14 @@
     "      }).join(' ');\n" +
     "    } catch(e){ return ''; }\n" +
     "  }\n" +
-    "  window.console = {\n" +
+    "  self.console = {\n" +
     "    log:   function(){ __stdout.push(__fmt(arguments)); },\n" +
     "    info:  function(){ __stdout.push(__fmt(arguments)); },\n" +
     "    debug: function(){ __stdout.push(__fmt(arguments)); },\n" +
     "    warn:  function(){ __stderr.push(__fmt(arguments)); },\n" +
     "    error: function(){ __stderr.push(__fmt(arguments)); }\n" +
     "  };\n" +
-    "  window.addEventListener('message', function(ev){\n" +
+    "  self.addEventListener('message', function(ev){\n" +
     " console.error(\"Error from insideiframe\");" +
     "    var req = ev.data || {};\n" +
     "    var requestId = req.requestId;\n" +
@@ -55,18 +54,37 @@
     "    try {\n" +
     //"      var fn = new Function('data', code);\n" +
     // If the JS code is a single line eval like `2 + 2;` we want to get the statments value - but if its multi-line, the `return (...);` will throw, which then hopefully its last line returns a value.
+    //  An ending `;`, and any comments after it, can not be inside the parentheses, so if it does not compile, it is
+    //  tried without them.  (A `;` inside of a string may look like the ending one, but the code up to it does not compile.)
     "      var fn;\n" +
     "      try {\n" +
-    "        fn = new Function('data', 'return (' + code + ');');\n" +
+    "        fn = new Function('data', 'return (' + code + '\\n);');\n" +
     "      } catch(exprErr) {\n" +
-    "        fn = new Function('data', code);\n" +
+    "        var ending = /^(?:[;\\s]|\\/\\/.*(?:[\\r\\n]|$)|\\/\\*(?:(?!\\*\\/)[^])*\\*\\/)*$/;\n" +
+    "        for( var i = code.indexOf(';'); !fn && (i >= 0); i = code.indexOf(';', i + 1) ){\n" +
+    "          if( ending.test( code.substring(i) ) ){\n" +
+    "            try { fn = new Function('data', 'return (' + code.substring(0, i) + '\\n);'); } catch(e){}\n" +
+    "          }\n" +
+    "        }\n" +
+    "        if( !fn )\n" +
+    "          fn = new Function('data', code);\n" +
     "      }\n" +
     "      result = fn(data);\n" +
     "      resultType = (result === null) ? 'null' : (typeof result);\n" +
     "    } catch(e){\n" +
-    "      errorMessage = (e && e.stack) ? String(e.stack) : String(e);\n" +
+    // `new Function` puts two lines of its own before the code, which are not counted here.  (The stack has the
+    //  line of the code as `<anonymous>:4:7` in Chrome, and as `> Function:4:7` in Firefox; in Safari only the error
+    //  has it.)  Chrome starts the stack with the error; Safari and Firefox leave it out.
+    "      var stack = String( (e && e.stack) || '' ).replace( /(<anonymous>:|> Function:)(\\d+)/g, function(match, start, line){\n" +
+    "        line = Math.max(line - 2, 1);\n" +
+    "        if( errorLine === null ) errorLine = line;\n" +
+    "        return start + line;\n" +
+    "      });\n" +
+    "      errorMessage = String(e);\n" +
+    "      if( stack ) errorMessage = (stack.indexOf(errorMessage) === 0) ? stack : (errorMessage + '\\n' + stack);\n" +
     "      errorName = (e && e.name) ? String(e.name) : null;\n" +
-    "      if( e && (typeof e.lineNumber === 'number') ) errorLine = e.lineNumber;\n" +
+    "      var line = (e instanceof Error) ? (e.lineNumber || e.line) : null;\n" +
+    "      if( typeof line === 'number' ) errorLine = Math.max(line - 2, 1);\n" +
     "    }\n" +
     "    var resultJson = null, resultString = null;\n" +
     "    if( !errorMessage ){\n" +
@@ -93,7 +111,7 @@
     "    }\n" +
     "    var elapsed = Date.now() - startMs;\n" +
     "    try {\n" +
-    "      parent.postMessage({\n" +
+    "      self.postMessage({\n" +
     "        requestId: requestId,\n" +
     "        resultJson: resultJson,\n" +
     "        resultString: resultString,\n" +
@@ -104,8 +122,31 @@
     "        errorName: errorName,\n" +
     "        errorLine: errorLine,\n" +
     "        executionTimeMs: elapsed\n" +
-    "      }, '*');\n" +
+    "      });\n" +
     "    } catch(e){}\n" +
+    "  });\n" +
+    "})();\n";
+
+  /* The HTML loaded into the sandboxed iframe via srcdoc.  The code is run in
+     a worker, since in WebKit the iframe shares its thread with the parent
+     page, so an endless loop would freeze InterSpec, including the timer that
+     should stop it.  Removing the iframe stops its workers. */
+  const SANDBOX_HTML =
+    "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><script>\n" +
+    "(function(){\n" +
+    "  var url = URL.createObjectURL( new Blob([" + JSON.stringify(WORKER_JS) + "], {type: 'text/javascript'}) );\n" +
+    "  window.addEventListener('message', function(ev){\n" +
+    "    var worker = new Worker( url );\n" +
+    "    function finish(result){\n" +
+    "      worker.terminate();\n" +
+    "      parent.postMessage( result, '*' );\n" +
+    "    }\n" +
+    "    worker.onmessage = function(e){ finish( e.data ); };\n" +
+    "    worker.onerror = function(e){\n" +
+    "      finish({ requestId: ev.data.requestId, resultType: 'undefined',\n" +
+    "               errorName: 'SandboxError', errorMessage: 'The sandbox failed: ' + (e.message || 'could not start') });\n" +
+    "    };\n" +
+    "    worker.postMessage( ev.data );\n" +
     "  });\n" +
     "})();\n" +
     "<\/script></body></html>";

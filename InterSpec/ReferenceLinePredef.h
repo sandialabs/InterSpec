@@ -59,7 +59,11 @@ namespace ReferenceLinePredef
      */
     double m_age_offset;
     
-    /** The relative activity for this nuclide - the total activity fractions dont need to add up to 1, they will be normalized. */
+    /** The relative activity for this nuclide - the total activity fractions dont need to add up to 1, they will be normalized.
+     
+     From the "act-frac" attribute of the <Nuc /> element, or calculated from its "mass-frac" attribute; a mixture can
+     not use both.
+     */
     double m_rel_act;
     
     /** The nuclide - must not be nullptr. */
@@ -138,8 +142,8 @@ namespace ReferenceLinePredef
      The user supplied bias weight for this nuclide - if multiple nuclides may be choosen between for a particular energy,
      then a larger value of this weight will make it more likely this nuclide is shown. Default is 1.0.
      */
-    float m_weight;
-    float m_max_branch_ratio;
+    float m_weight = 1.0f;
+    float m_max_branch_ratio = 0.0f;
     std::vector<CustomLine> m_lines;
   };//struct CustomSrcLines
 
@@ -169,15 +173,23 @@ namespace ReferenceLinePredef
     std::optional<Wt::WColor> m_color;
   };//struct IndividualSource
 
+  /** Gets the atomic number and areal density (in g/cm2) of a generic shielding, from text like "AN=26, AD=7.874".
+   Returns false, leaving `an` and `ad` unchanged, if the text isnt this.
+   */
+  bool parse_generic_shielding( const std::string &text, std::string &an, std::string &ad );
+
   /** Loads reference line information from an XML file.
+
+   A source with a mistake in it is left out, but the other sources in the file are still loaded.
 
    @param filepath Path to the XML file to load
    @param nuc_mixes Map to store loaded nuclide mixtures
    @param custom_lines Map to store loaded custom source lines
    @param individual_sources Optional vector of individual sources in the file; these are used for RefLineDynamic;
           cooresponds to <IndividualSource> XML elements.
+   @returns What is wrong with each source left out, or with the file (English, plain text); empty if all is fine.
    */
-  void load_ref_line_file( const std::string& filepath, 
+  std::vector<std::string> load_ref_line_file( const std::string& filepath, 
                           std::map<std::string,NucMix>& nuc_mixes, 
                           std::map<std::string,CustomSrcLines>& custom_lines,
                           std::vector<IndividualSource> *individual_sources );

@@ -577,6 +577,7 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     {
       edit->setTextSize( 6 );
       edit->setValidator( std::make_shared<WDoubleValidator>( 10.0, 10000.0 ) );
+      WidgetUtils::acceptThousandsCommas( edit );
       edit->changed().connect( this, &MakeMcResponseForDrf::handleOptionChanged );
       HelpSystem::attachToolTipOn( edit, WString::tr("mmr-tt-energy-range"), true );
     }
@@ -622,6 +623,8 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     validator->setInvalidNoMatchText( WString::tr("dgi-tt-dist-format") );
     m_refDistance->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_refDistance );
+    WidgetUtils::addMissingDistanceUnit( m_refDistance );
   }
   m_refDistance->changed().connect( this, &MakeMcResponseForDrf::handleGeometryChanged );
   HelpSystem::attachToolTipOn( m_refDistance, WString::tr("mmr-tt-ref-distance"), true );
@@ -675,6 +678,8 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
   m_chartDistance = chartCtrlRow->addNew<WLineEdit>( "25 cm" );
   m_chartDistance->setTextSize( 8 );
   distLabel->setBuddy( m_chartDistance );
+  WidgetUtils::addMissingDistanceUnit( m_chartDistance );
+  WidgetUtils::acceptThousandsCommas( m_chartDistance );
   m_chartDistance->changed().connect( this, &MakeMcResponseForDrf::handleChartOptionChanged );
   m_chartDistance->enterPressed().connect( this, &MakeMcResponseForDrf::handleChartOptionChanged );
   HelpSystem::attachToolTipOn( m_chartDistance, WString::tr("mmr-tt-chart-distance"), true );

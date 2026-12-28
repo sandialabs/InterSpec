@@ -128,10 +128,10 @@ namespace
     return WString::fromUTF8( english );
   }
 
-  /** A CSS color string as a `WColor`; the default color for an empty one. */
+  /** A CSS color string as a `WColor`, with its red, green and blue; the default color for an empty one. */
   WColor css_color( const std::string &css )
   {
-    return css.empty() ? WColor() : WColor( WString::fromUTF8(css) );
+    return css.empty() ? WColor() : ColorTheme::withRgb( WColor( WString::fromUTF8(css) ) );
   }
 
   /** `value` (a fraction) as a signed percent for the residual strip, e.g. "+5%", "\u221212.5%"
@@ -306,6 +306,7 @@ MakeDrfChart::MakeDrfChart()
   m_efficiencyCoefs{},
   m_efficiencyCoefUncerts{},
   m_efficiencyCoefCov{},
+  m_efficiencyCovEnergy( 1.0 ),
   m_fwhmEqnType( FwhmCoefType::Gadras ),
   m_xRangeChanged(),
   m_chartMarginBrush(),
@@ -724,7 +725,8 @@ void MakeDrfChart::updateEffEquationToModel()
       //  eff*ln(x)^i).  The individual coefficient uncertainties alone are not usable - the
       //  coefficients are strongly correlated, so combining them overstates the band hugely.
       const double sigma = DetectorPeakResponse::expOfLogPowerSeriesEfficiencyUncert( energy*units,
-                                                         m_efficiencyCoefs, m_efficiencyCoefCov );
+                                                         m_efficiencyCoefs, m_efficiencyCoefCov,
+                                                         m_efficiencyCovEnergy );
       if( sigma >= 0.0 )
       {
         upperval = Wt::cpp17::any( eff + 2.0*sigma );
@@ -830,10 +832,12 @@ void MakeDrfChart::updateColorTheme( std::shared_ptr<const ColorTheme> theme )
     axis(Chart::Axis::Y2).setPen( WPen(theme->spectrumAxisLines) );
   }
 
-  if( theme->spectrumChartMargins.isDefault() )
+  const WColor &marginColor = theme->spectrumChartMargins.isDefault() ? theme->spectrumChartBackground
+                                                                      : theme->spectrumChartMargins;
+  if( marginColor.isDefault() )
     m_chartMarginBrush = WBrush();
   else
-    m_chartMarginBrush = WBrush(theme->spectrumChartMargins);
+    m_chartMarginBrush = WBrush(marginColor);
 
   if( theme->spectrumChartBackground.isDefault() )
     setBackground( WBrush() );
@@ -1078,6 +1082,7 @@ bool MakeDrfChart::paintResidualStrip( Wt::WPainter &painter, const Wt::WRectF &
   MakeDrfFit::EffFitResult curve;
   curve.coefs = m_efficiencyCoefs;
   curve.covRowMajor = m_efficiencyCoefCov;
+  curve.covEnergy = m_efficiencyCovEnergy;
   const double units = (m_efficiencyEnergyUnits == EqnEnergyUnits::keV) ? 1.0 : 0.001;
 
   float mindata = 0.0f, maxdata = 0.0f;
@@ -1437,7 +1442,7 @@ void MakeDrfChart::paintFitImage( Wt::WPaintDevice &device, const FitImageInput 
   vector<float> eqn_coefs = fit.eff.coefs;
   if( !eqn_coefs.empty() && (geom.efficiencyMultiple > 0.0) && (geom.efficiencyMultiple != 1.0) )
     eqn_coefs[0] += static_cast<float>( std::log( geom.efficiencyMultiple ) );
-  chart.setEfficiencyCoefficients( eqn_coefs, fit.eff.uncerts, fit.eff.covRowMajor, units );
+  chart.setEfficiencyCoefficients( eqn_coefs, fit.eff.uncerts, fit.eff.covRowMajor, fit.eff.covEnergy, units );
 
   chart.showFwhmPoints( input.showFwhm );
   chart.prepareLayout( width, height );
@@ -1476,12 +1481,14 @@ void MakeDrfChart::setFwhmCoefficients( const std::vector<float> &coeffs,
 
 void MakeDrfChart::setEfficiencyCoefficients( const std::vector<float> &coeffs,
                                               const std::vector<float> &uncerts,
-                                              const std::vector<float> &covariance,
+                                              const std::vector<double> &covariance,
+                                              const double cov_energy,
                                               const EqnEnergyUnits units )
 {
   m_efficiencyCoefs = coeffs;
   m_efficiencyCoefUncerts = uncerts;
   m_efficiencyCoefCov = covariance;
+  m_efficiencyCovEnergy = cov_energy;
   m_efficiencyEnergyUnits = units;
   updateEffEquationToModel();
   updateYAxisRange();

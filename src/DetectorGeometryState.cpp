@@ -166,7 +166,7 @@ bool DetectorGeometryState::operator==( const DetectorGeometryState &rhs ) const
          && (dim1 == rhs.dim1) && (dim2 == rhs.dim2) && (dim3 == rhs.dim3)
          && (bulletRadius == rhs.bulletRadius)
          && (boreDiam == rhs.boreDiam) && (boreDepth == rhs.boreDepth)
-         && (deadFront == rhs.deadFront) && (deadSide == rhs.deadSide)
+         && (deadFront == rhs.deadFront) && (deadSide == rhs.deadSide) && (deadBack == rhs.deadBack)
          && (boreRounded == rhs.boreRounded)
          && (hasCollimator == rhs.hasCollimator)
          && (collimatorMaterial == rhs.collimatorMaterial)
@@ -275,8 +275,10 @@ ceelo::GeometryDescriptor toDescriptor( const DetectorGeometryState &state )
                                            "dgi-fld-dead-front", "front dead layer", true );
     const double dead_side = distance_cm( state.deadSide, Field::DeadSide, -1,
                                           "dgi-fld-dead-side", "side dead layer", true );
-    if( (dead_front > 0.0) || (dead_side > 0.0) )
-      gd.dead_layer = ceelo::DeadLayerConfig{ dead_front, dead_side, 0.0 };
+    const double dead_back = distance_cm( state.deadBack, Field::DeadBack, -1,
+                                          "dgi-fld-dead-back", "back dead layer", true );
+    if( (dead_front > 0.0) || (dead_side > 0.0) || (dead_back > 0.0) )
+      gd.dead_layer = ceelo::DeadLayerConfig{ dead_front, dead_side, dead_back };
   }
 
   //Everything CeeLo asserts on (fillet vs radius/length/dead layer, bore vs
@@ -293,10 +295,14 @@ ceelo::GeometryDescriptor toDescriptor( const DetectorGeometryState &state )
       switch( problems.front() )
       {
         case ceelo::GeometryProblem::DimensionsMissing:     field = Field::Dim1;         break;
+        case ceelo::GeometryProblem::CrystalMaterialMissing: field = Field::CrystalMaterial; break;
+        case ceelo::GeometryProblem::DeadLayerNotFinite:    field = Field::DeadFront;    break;
         case ceelo::GeometryProblem::DeadLayerTooThick:
           //Point at the side layer when the length still has room - it is the side that ran out
-          field = (gd.dead_layer && ((crystal_len - gd.dead_layer->front - gd.dead_layer->back) > 0.0))
-                  ? Field::DeadSide : Field::DeadFront;
+          if( gd.dead_layer && ((crystal_len - gd.dead_layer->front - gd.dead_layer->back) > 0.0) )
+            field = Field::DeadSide;
+          else
+            field = (gd.dead_layer && (gd.dead_layer->back > gd.dead_layer->front)) ? Field::DeadBack : Field::DeadFront;
           break;
         case ceelo::GeometryProblem::BulletOnNonCylinder:
         case ceelo::GeometryProblem::BulletNotFinite:
@@ -310,7 +316,9 @@ ceelo::GeometryDescriptor toDescriptor( const DetectorGeometryState &state )
         case ceelo::GeometryProblem::BoreTipTooBlunt:
         case ceelo::GeometryProblem::BoreOutsideFillet:
         case ceelo::GeometryProblem::BoreInsideDeadLayer:   field = Field::BoreDiameter; break;
+        case ceelo::GeometryProblem::LayerInvalid:          field = Field::None; break;  //layers are added below
         case ceelo::GeometryProblem::AperturePlateInvalid:  field = Field::None; break;  //not editable here
+        case ceelo::GeometryProblem::MaterialInvalid:       field = Field::CrystalMaterial; break;  //layers are added below
       }//switch( problems.front() )
 
       StateError error( ceelo::to_string( problems.front() ), field, -1,
@@ -358,11 +366,22 @@ ceelo::GeometryDescriptor toDescriptor( const DetectorGeometryState &state )
 
     back_thicknesses.push_back( back );
 
+    // A generic attenuator - "AN=13.2, AD=1.35 g/cm2" - is not a material name
+    //  and never will resolve as one; it is how a GADRAS import expresses a
+    //  layer the file gives only an effective atomic number and an areal density
+    //  for.  Its density is whatever gives that areal density over its thickness.
+    double gen_an = 0.0, gen_ad = 0.0;
+    const bool is_generic = CeeLoUtils::parseGenericAttenuatorName( mat_name, gen_an, gen_ad );
+    const double gen_thickness = (front > 0.0) ? front : ((side > 0.0) ? side : back);
+
     // A layer seeded from an imported descriptor may name a material this
     //  session's MaterialDB has never heard of (an ANGLE file defines its own
     //  materials inline, for instance).  As long as the user has not changed the
-    //  name, the composition it came in with is the right answer.
-    const bool use_seeded = layer.seeded && (mat_name == layer.seededName);
+    //  name - or, of a generic attenuator, the thickness, to the precision both
+    //  are shown with - the composition it came in with is the right answer.
+    bool use_seeded = layer.seeded && (mat_name == SpecUtils::trim_copy( layer.seededName ));
+    if( use_seeded && is_generic )
+      use_seeded = (std::fabs( layer.seeded->density_g_per_cm3*gen_thickness - gen_ad ) < 1.0E-3*gen_ad);
 
     // No material (or "vacuum"/"void") with a thickness is a gap - an evacuated cryostat space,
     //  say: it keeps its physical extent (recessing the crystal) and attenuates nothing.
@@ -379,23 +398,17 @@ ceelo::GeometryDescriptor toDescriptor( const DetectorGeometryState &state )
       continue;
     }//if( a vacuum gap )
 
-    // A generic attenuator - "AN=13.2, AD=1.35 g/cm2" - is not a material name
-    //  and never will resolve as one; it is how a GADRAS import expresses a
-    //  layer the file gives only an effective atomic number and an areal density
-    //  for.  Rebuilding it from the edited text is what lets the user change
-    //  either number and have it mean something.
-    double gen_an = 0.0, gen_ad = 0.0;
-    if( !use_seeded
-        && CeeLoUtils::parseGenericAttenuatorName( mat_name, gen_an, gen_ad ) )
+    // Rebuilding a generic attenuator from the edited text is what lets the user
+    //  change either number, or the thickness, and have it mean something.
+    if( !use_seeded && is_generic )
     {
-      const double thickness = (front > 0.0) ? front : ((side > 0.0) ? side : back);
-      if( thickness <= 0.0 )
+      if( gen_thickness <= 0.0 )
         throw StateError( no_thickness_msg, Field::LayerFront, layer_num, "dgi-err-layer" );
 
       ceelo::LayerSpec gspec;
       gspec.material_index = static_cast<int>( gd.materials.size() );
       gd.materials.push_back(
-            CeeLoUtils::genericAttenuatorMaterial( gen_an, gen_ad, thickness ) );
+            CeeLoUtils::genericAttenuatorMaterial( gen_an, gen_ad, gen_thickness ) );
       gspec.front_thickness_cm = front;
       gspec.side_thickness_cm = side;
       gspec.z_start_cm = 0.0;
@@ -522,6 +535,8 @@ DetectorGeometryState fromDescriptor( const ceelo::GeometryDescriptor &gd,
   {
     state.deadFront = cm_to_str( gd.dead_layer->front, lengthDecimals );
     state.deadSide = cm_to_str( gd.dead_layer->side, lengthDecimals );
+    if( gd.dead_layer->back > 0.0 )
+      state.deadBack = cm_to_str( gd.dead_layer->back, lengthDecimals );
   }//if( gd.dead_layer )
 
   for( size_t k = 0; k < gd.layers.size(); ++k )

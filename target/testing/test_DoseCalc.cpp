@@ -25,9 +25,21 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <functional>
 #include <limits>
 #include <iostream>
 
+#include <Wt/WText.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WLocale.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WComboBox.h>
+#include <Wt/Test/WTestEnvironment.h>
+
+#ifdef _WIN32
+#include "winsock2.h"
+#include "Windows.h"
+#endif
 
 //#define BOOST_TEST_DYN_LINK
 #define BOOST_TEST_MODULE DoseCalc_suite
@@ -51,10 +63,18 @@
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/DoseCalc.h"
+#include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/DoseCalcWidget.h"
+#include "InterSpec/ShieldingSelect.h"
+#include "InterSpec/NuclideSourceEnter.h"
+#include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/UserPreferences.h"
+#include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
@@ -1149,3 +1169,472 @@ BOOST_AUTO_TEST_CASE( PrintDose_Sv_Mega )
 {
   check_print_dose( 8.23688E6, "8.24 Msv/hr", true );
 }
+
+
+/** The activity units of the Dose Calc tool: the ones it opens with, and that a URL (also used for undo and redo) and a typed
+ in activity give the right ones. */
+BOOST_AUTO_TEST_CASE( ToolActivityUnits )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  InterSpec * const interspec = app->viewer();
+  BOOST_REQUIRE( interspec );
+  
+  struct Access : public DoseCalcWidget
+  {
+    /** The name of the selected unit, as it is on screen. */
+    static string activity_unit( const DoseCalcWidget *tool ){ return (tool->*(&Access::m_activityEnterUnits))->currentText().toUTF8(); }
+  };//struct Access
+  
+  const string mu = "\xCE\xBC";
+  const auto field = []( const string &url, const string &key ) -> string {
+    const size_t start = url.find( "&" + key + "=" );
+    BOOST_REQUIRE_MESSAGE( start != string::npos, "No " << key << " in " << url );
+    const size_t val_start = start + key.size() + 2;
+    return url.substr( val_start, url.find( '&', val_start ) - val_start );
+  };
+  
+  // What the tool opens with
+  for( const bool use_bq : { true, false } )
+  {
+    UserPreferences::setPreferenceValue<bool>( "DisplayBecquerel", use_bq, interspec );
+    DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", "VER=1&NUC=Cs137&AGE=20 y&DIST=100 cm" ) );
+    BOOST_CHECK_EQUAL( Access::activity_unit( tool ), (use_bq ? string("MBq") : (mu + "Ci")) );
+  }
+  
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
+  const auto url_with = []( const string &activity, const string &unit ) -> string {
+    return "VER=1&NUC=Cs137&AGE=20 y&ACT=" + activity + "&ACTINUNIT=" + unit + "&ACTOUTUNIT=curies"
+           "&DOSE=100&DOSEINUNIT=mR/hr&DOSEOUTUNIT=rem/hr&DIST=100 cm";
+  };
+  
+  // "mBq" and "MBq" only differ by case
+  for( const PhysicalUnits::UnitNameValuePair &unit : PhysicalUnits::sm_activityUnitHtmlNameValues )
+  {
+    string name = unit.first;
+    SpecUtils::ireplace_all( name, "&mu;", mu.c_str() );
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( "5", name ) ) );
+    BOOST_CHECK_EQUAL( Access::activity_unit( tool ), name );
+    
+    // The link that is written now gives the same unit
+    const string url = tool->encodeStateToUrl();
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( "5", (name == "ci") ? "bq" : "ci" ) ) );
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url.substr( url.find('?') + 1 ) ) );
+    BOOST_CHECK_EQUAL( Access::activity_unit( tool ), name );
+  }
+  
+  // The case is not important, unless there is no telling which unit is meant
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( "5", "GBQ" ) ) );
+  BOOST_CHECK_EQUAL( Access::activity_unit( tool ), "GBq" );
+  BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( "5", "MBQ" ) ), std::exception );
+  
+  // Typed in activities, with units; the text is split into the number, and the unit menu
+  struct Case{ string text, number, unit; };
+  for( const Case &c : { Case{"5 becquerel","5","bq"}, Case{"5 kilo-becquerel","5","kBq"}, Case{"5 microbq","5",mu + "Bq"},
+                         Case{"5 MBq","5","MBq"}, Case{"5 curie","5","ci"}, Case{"5 microcurie","5",mu + "Ci"} } )
+  {
+    BOOST_TEST_CONTEXT( c.text )
+    {
+      BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( c.text, "ci" ) ) );
+      const string url = tool->encodeStateToUrl();
+      BOOST_CHECK_EQUAL( field( url, "ACT" ), c.number );
+      BOOST_CHECK_EQUAL( Access::activity_unit( tool ), c.unit );
+    }
+  }
+}//BOOST_AUTO_TEST_CASE( ToolActivityUnits )
+
+
+/** The units in a link do not depend on capital letters: "mBq" and "MBq" are "milliBq" and "megaBq".  This also goes for undo and redo, which use
+ the same text; the names on screen, and links that were written before, stay as they are. */
+BOOST_AUTO_TEST_CASE( LinkUnitsWithoutCapitals )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  BOOST_REQUIRE( app->viewer() );
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( app->viewer() );
+
+  struct Access : public DoseCalcWidget
+  {
+    static Wt::WComboBox *activity_units( DoseCalcWidget *tool ){ return tool->*(&Access::m_activityEnterUnits); }
+    static Wt::WComboBox *dose_units( DoseCalcWidget *tool ){ return tool->*(&Access::m_doseEnterUnits); }
+    static string answer_units( DoseCalcWidget *tool )
+    {
+      return (tool->*(&Access::m_activityAnswerUnits))->currentText().toUTF8() + ", " + (tool->*(&Access::m_doseAnswerUnits))->currentText().toUTF8();
+    }
+  };//struct Access
+
+  const auto field = []( const string &url, const string &key ) -> string {
+    const size_t start = url.find( "&" + key + "=" );
+    BOOST_REQUIRE_MESSAGE( start != string::npos, "No " << key << " in " << url );
+    const size_t val_start = start + key.size() + 2;
+    return url.substr( val_start, url.find( '&', val_start ) - val_start );
+  };
+  const auto url_with = []( const string &act_unit, const string &dose_unit ) -> string {
+    return "VER=1&NUC=Cs137&AGE=20 y&ACT=5&ACTINUNIT=" + act_unit + "&ACTOUTUNIT=becquerels&DOSE=100&DOSEINUNIT=" + dose_unit
+           + "&DOSEOUTUNIT=sievert/hr&DIST=100 cm";
+  };
+  const auto menu_texts = []( const Wt::WComboBox *menu ) -> vector<string> {
+    vector<string> answer;
+    for( int i = 0; i < menu->count(); ++i )
+      answer.push_back( menu->itemText(i).toUTF8() );
+    return answer;
+  };
+
+  // On screen, and in the links of released versions, which have to stay readable
+  const string mu = "\xCE\xBC";
+  const vector<string> act_units = menu_texts( Access::activity_units( tool ) ), dose_units = menu_texts( Access::dose_units( tool ) );
+  BOOST_REQUIRE( act_units == vector<string>( { mu + "Bq", "mBq", "bq", "kBq", "MBq", "GBq", "TBq", "fCi", "pCi", "nCi", mu + "Ci", "mCi", "ci" } ) );
+  BOOST_REQUIRE( dose_units == vector<string>( { mu + "R/hr", "mR/hr", "R/hr", mu + "Sv/hr", "mSv/hr", "Sv/hr" } ) );
+
+  // In a new link; the units that can not be confused stay the same, so released versions can read those
+  const vector<string> act_link = { "microBq", "milliBq", "bq", "kBq", "megaBq", "GBq", "TBq", "fCi", "pCi", "nCi", "microCi", "milliCi", "ci" };
+  const vector<string> dose_link = { "microR/hr", "milliR/hr", "R/hr", "microSv/hr", "milliSv/hr", "Sv/hr" };
+
+  for( const bool is_act : { true, false } )
+  {
+    const vector<string> &units = is_act ? act_units : dose_units, &expected = is_act ? act_link : dose_link;
+    Wt::WComboBox * const menu = is_act ? Access::activity_units( tool ) : Access::dose_units( tool );
+    const string key = is_act ? "ACTINUNIT" : "DOSEINUNIT";
+
+    // Loads a link with the unit, and returns what is then selected, or a negative number if the link is refused
+    const auto load = [&]( const string &unit ) -> int {
+      menu->setCurrentIndex( (unit == units.front()) ? 1 : 0 );
+      try
+      {
+        tool->handleAppUrl( "dose", is_act ? url_with( unit, "R/hr" ) : url_with( "bq", unit ) );
+      }catch( std::exception & )
+      {
+        return -1;
+      }
+      BOOST_CHECK_EQUAL( Access::answer_units( tool ), "becquerels, sievert/hr" );
+      return menu->currentIndex();
+    };//load
+
+    for( size_t i = 0; i < units.size(); ++i )
+    {
+      BOOST_TEST_CONTEXT( "Unit '" << units[i] << "'" )
+      {
+        const int index = static_cast<int>( i );
+        BOOST_CHECK_EQUAL( load( units[i] ), index );
+
+        const string link_unit = field( tool->encodeStateToUrl(), key );
+        BOOST_CHECK_EQUAL( link_unit, expected[i] );
+        BOOST_CHECK_EQUAL( menu->currentText().toUTF8(), units[i] );  //on screen it is as before
+        BOOST_CHECK_EQUAL( load( link_unit ), index );
+        BOOST_CHECK_EQUAL( load( SpecUtils::to_lower_ascii_copy( link_unit ) ), index );
+        string upper = link_unit;
+        SpecUtils::to_upper_ascii( upper );
+        BOOST_CHECK_EQUAL( load( upper ), index );
+
+        // Released versions take the first unit that is the same without regard to case, and refuse the link if there is none
+        int released = -1;
+        for( size_t j = 0; (released < 0) && (j < units.size()); ++j )
+          released = SpecUtils::iequals_ascii( units[j], link_unit ) ? static_cast<int>(j) : -1;
+        const string released_unit = (released < 0) ? string("") : units[released];
+        BOOST_CHECK_MESSAGE( released_unit.empty() || (released == index), "Version 1.0.14 reads '" << link_unit << "' as '" << released_unit << "'" );
+      }//BOOST_TEST_CONTEXT
+    }//for( size_t i = 0; i < units.size(); ++i )
+  }//for( const bool is_act : { true, false } )
+
+  // There is no mega-curie, and so on, to select, which should not become the milli one
+  for( const char * const unit : { "MCi", "MCI" } )
+    BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( unit, "R/hr" ) ), std::exception );
+  for( const char * const unit : { "MSv/hr", "MR/hr" } )
+    BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( "bq", unit ) ), std::exception );
+
+  // The units of the answer are words already, that released versions can read
+  tool->handleAppUrl( "dose", url_with( "bq", "R/hr" ) );
+  BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "ACTOUTUNIT" ), "becquerels" );
+  BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "DOSEOUTUNIT" ), "sievert/hr" );
+}//BOOST_AUTO_TEST_CASE( LinkUnitsWithoutCapitals )
+
+
+/** "1,500" may be entered for 1500, with a unit, or with the one of the menu.  What is saved, or put in a link, has to be read by versions of
+ InterSpec that refuse the comma, and by users who mean a decimal one by it. */
+BOOST_AUTO_TEST_CASE( ToolThousandsSeparator )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  BOOST_REQUIRE( app->viewer() );
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( app->viewer() );
+
+  const auto field = []( const string &url, const string &key ) -> string {
+    const size_t start = url.find( "&" + key + "=" );
+    BOOST_REQUIRE_MESSAGE( start != string::npos, "No " << key << " in " << url );
+    const size_t val_start = start + key.size() + 2;
+    return url.substr( val_start, url.find( '&', val_start ) - val_start );
+  };
+  const auto state_with = [&]( const string &activity, const string &distance ) -> string {
+    BOOST_CHECK_NO_THROW( tool->handleAppUrl( "dose", "VER=1&NUC=Cs137&AGE=20 y&ACT=" + activity + "&ACTINUNIT=\xCE\xBC" "Ci&ACTOUTUNIT=curies"
+                                                      "&DOSE=100&DOSEINUNIT=mR/hr&DOSEOUTUNIT=rem/hr&DIST=" + distance ) );
+    return tool->encodeStateToUrl();
+  };
+  const auto state_activity = [&]( const string &url ) -> double {
+    double activity = -1.0;
+    try{ activity = PhysicalUnits::stringToActivity( field( url, "ACT" ) + " " + field( url, "ACTINUNIT" ) ); }catch( std::exception & ){}
+    return activity / PhysicalUnits::microCi;
+  };
+
+  const string plain_url = state_with( "1500 uCi", "1000 cm" );
+  BOOST_REQUIRE_CLOSE( state_activity( plain_url ), 1500.0, 1.0E-4 );
+  BOOST_REQUIRE_EQUAL( field( plain_url, "DIST" ), "1000 cm" );
+
+  for( const char * const activity : { "1,500 uCi", "1,500" } )
+  {
+    state_with( "5", "100 cm" );
+    BOOST_TEST_CONTEXT( "Activity '" << activity << "'" )
+    {
+      const string url = state_with( activity, "1,000 cm" );
+      BOOST_CHECK_CLOSE( state_activity( url ), 1500.0, 1.0E-4 );
+      BOOST_CHECK_MESSAGE( !SpecUtils::contains( field( url, "ACT" ), "," ), "The link has " << field( url, "ACT" ) );
+      BOOST_CHECK_MESSAGE( !SpecUtils::contains( field( url, "DIST" ), "," ), "The link has " << field( url, "DIST" ) );
+    }
+  }//for( loop over activities )
+}//BOOST_AUTO_TEST_CASE( ToolThousandsSeparator )
+
+
+/** A distance without a unit is in cm.  That has to be shown when the field is left, also if the dose can not be calculated yet; and a
+ blank distance stays blank, instead of becoming just the unit. */
+BOOST_AUTO_TEST_CASE( ToolDistanceWithoutUnit )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  BOOST_REQUIRE( app->viewer() );
+
+  struct Access : public DoseCalcWidget
+  {
+    static Wt::WLineEdit *distance( DoseCalcWidget *tool ){ return tool->*(&Access::m_distanceEnter); }
+  };//struct Access
+
+  const string url_start = "VER=1&NUC=Cs137&AGE=20 y&ACTINUNIT=MBq&ACTOUTUNIT=MBq&DOSE=1&DOSEINUNIT=mR/hr&DOSEOUTUNIT=rem/hr&DIST=1 m";
+  for( const string activity : { "&ACT=5", "" } )
+  {
+    for( const string shielding : { "", "&INSHIELD=&V=1&AN=26&AD=10" } )
+    {
+      BOOST_TEST_CONTEXT( "Activity '" << activity << "', shielding '" << shielding << "'" )
+      {
+        DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( app->viewer() );
+        BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_start + activity + shielding ) );
+        Wt::WLineEdit * const edit = Access::distance( tool );
+        BOOST_REQUIRE_EQUAL( edit->text().toUTF8(), "1 m" );
+
+        edit->setText( "25" );
+        edit->changed().emit();
+        edit->blurred().emit();
+        BOOST_CHECK_EQUAL( edit->text().toUTF8(), "25 cm" );
+
+        edit->setText( "30" );
+        edit->enterPressed().emit();
+        BOOST_CHECK_EQUAL( edit->text().toUTF8(), "30 cm" );
+
+        edit->setText( "" );
+        edit->changed().emit();
+        edit->blurred().emit();
+        BOOST_CHECK_EQUAL( edit->text().toUTF8(), "" );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over shielding )
+  }//for( loop over activity )
+}//BOOST_AUTO_TEST_CASE( ToolDistanceWithoutUnit )
+
+
+/** The age in a link is in English, whatever the language of the one who made it, so anybody can use the link. */
+BOOST_AUTO_TEST_CASE( LinkAgeInOtherLanguage )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  BOOST_REQUIRE( app->viewer() );
+  app->setLocale( Wt::WLocale( "fr" ) );
+
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( app->viewer() );
+  for( const string age : { "5 ans", "400 jours", "2.5 years" } )
+  {
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", "VER=1&NUC=Th232&ACT=5&ACTINUNIT=MBq&DIST=1 m&AGE=" + age ) );
+    const string url = tool->encodeStateToUrl() + "&";
+    const size_t start = url.find( "&AGE=" ) + 5;
+    const string url_age = url.substr( start, url.find( '&', start ) - start );
+    double english = -1.0;
+    BOOST_CHECK_NO_THROW( english = PhysicalUnits::stringToTimeDuration( url_age ) );
+    BOOST_CHECK_CLOSE( english, PhysicalUnitsLocalized::stringToTimeDuration( age ), 1.0E-3 );
+    BOOST_CHECK_MESSAGE( (url_age == age) || (age != "2.5 years"), "An age in English is changed to '" << url_age << "'" );
+  }
+}//BOOST_AUTO_TEST_CASE( LinkAgeInOtherLanguage )
+
+
+/** Undo and redo give back an age as it was typed, whatever the language; only the age in a link is changed to English. */
+BOOST_AUTO_TEST_CASE( UndoKeepsAgeInOtherLanguage )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  InterSpec * const viewer = app->viewer();
+  BOOST_REQUIRE( viewer && viewer->undoRedoManager() );
+  UndoRedoManager * const undo = viewer->undoRedoManager();
+  app->setLocale( Wt::WLocale( "fr" ) );
+
+  // There is only undo and redo with a foreground
+  const string spec_path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                                   "reference_spectra/Common_Field_Nuclides/Detective X/Br82_Unshielded.txt" );
+  const auto foreground = make_shared<SpecMeas>();
+  BOOST_REQUIRE( foreground->load_file( spec_path, SpecUtils::ParserType::Auto, spec_path ) && foreground->num_measurements() );
+  viewer->setSpectrum( foreground, { foreground->measurement_at_index(0)->sample_number() }, SpecUtils::SpectrumType::Foreground, {} );
+
+  struct Access : public DoseCalcWidget
+  {
+    static Wt::WLineEdit *distance( DoseCalcWidget *tool ){ return tool->*(&Access::m_distanceEnter); }
+    static NuclideSourceEnter *source( DoseCalcWidget *tool ){ return tool->*(&Access::m_gammaSource); }
+  };//struct Access
+
+  const auto tool = [viewer]() -> DoseCalcWidget * {
+    DoseCalcWindow * const window = viewer->showDoseTool();
+    BOOST_REQUIRE( window && window->tool() );
+    return window->tool();
+  };//tool
+  const auto shown = [&tool]() -> string {
+    return Access::distance( tool() )->text().toUTF8() + ", " + Access::source( tool() )->nuclideAgeStr().toUTF8();
+  };//shown
+
+  for( const string age : { "400 jours", "5 ans", "0.5 demi-vie", "2.5 years" } )
+  {
+    BOOST_TEST_CONTEXT( "Age '" << age << "'" )
+    {
+      BOOST_REQUIRE_NO_THROW( tool()->handleAppUrl( "dose", "VER=1&NUC=Th232&ACT=5&ACTINUNIT=MBq&DIST=1 m&AGE=" + age ) );
+      BOOST_REQUIRE_EQUAL( shown(), "1 m, " + age );
+      undo->clearUndoRedu();
+
+      Access::distance( tool() )->setText( "25" );
+      Access::distance( tool() )->changed().emit();
+      BOOST_REQUIRE_EQUAL( shown(), "25 cm, " + age );
+
+      BOOST_REQUIRE( undo->canUndo() );
+      undo->executeUndo();
+      BOOST_CHECK_EQUAL( shown(), "1 m, " + age );
+      BOOST_CHECK( !undo->canUndo() );
+      BOOST_REQUIRE( undo->canRedo() );
+      undo->executeRedo();
+      BOOST_CHECK_EQUAL( shown(), "25 cm, " + age );
+
+      // Closing the tool can be undone too
+      viewer->deleteDoseCalcTool();
+      BOOST_REQUIRE( undo->canUndo() );
+      undo->executeUndo();
+      BOOST_CHECK_EQUAL( shown(), "25 cm, " + age );
+
+      // A link still has it in English
+      const string url = tool()->encodeStateToUrl() + "&";
+      const size_t start = url.find( "&AGE=" ) + 5;
+      const string url_age = url.substr( start, url.find( '&', start ) - start );
+      BOOST_CHECK_NO_THROW( PhysicalUnits::stringToTimeDurationPossibleHalfLife( url_age, 1.0 ) );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over ages )
+}//BOOST_AUTO_TEST_CASE( UndoKeepsAgeInOtherLanguage )
+
+
+// Released versions wrote a shielding thickness into links as it was typed, and used just the start of, e.g., "1 cm 50"
+BOOST_AUTO_TEST_CASE( LinkWithOldShieldingThickness )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  InterSpec * const interspec = app->viewer();
+  BOOST_REQUIRE( interspec );
+  
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
+  const auto url_with = []( const string &thickness ) -> string {
+    return "VER=1&NUC=Cs137&AGE=20 y&ACT=5&ACTINUNIT=MBq&DIST=1 m&INSHIELD=&V=1&G=S&D1=" + thickness
+           + "&N=Fe (iron)&NTRACE=0&NSELF=0";
+  };
+  
+  // The field must show the thickness that is used
+  const pair<string,string> cases[] = { {"1 cm 50","1 cm"}, {"5 ft 10","1.524 m"}, {"2.5 cm","2.5 cm"}, {"1 ft 2 in","1 ft 2 in"} };
+  for( const pair<string,string> &val : cases )
+  {
+    BOOST_TEST_CONTEXT( val.first )
+    {
+      BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( val.first ) ) );
+      const string url = tool->encodeStateToUrl() + "&";
+      BOOST_CHECK_MESSAGE( url.find( "&D1=" + val.second + "&" ) != string::npos, "Shows another thickness: " << url );
+    }
+  }
+  
+  BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( "widgets" ) ), std::exception );
+}//BOOST_AUTO_TEST_CASE( LinkWithOldShieldingThickness )
+
+
+// A generic shielding with only one of its two values is not the same as no shielding, so there is a message, and no dose
+BOOST_AUTO_TEST_CASE( HalfEnteredGenericShielding )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  InterSpec * const interspec = app->viewer();
+  BOOST_REQUIRE( interspec );
+  
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", "VER=1&NUC=Cs137&AGE=20 y&ACT=5&ACTINUNIT=MBq&DIST=1 m&INSHIELD=&V=1&AN=26&AD=10" ) );
+  
+  ShieldingSelect *shielding = nullptr;  //the first one is that of the input
+  string texts;
+  const function<void(Wt::WWidget *)> visit = [&]( Wt::WWidget * const widget ){
+    if( ShieldingSelect * const select = dynamic_cast<ShieldingSelect *>( widget ) )
+      shielding = shielding ? shielding : select;
+    if( const Wt::WText * const text = dynamic_cast<Wt::WText *>( widget ) )
+      texts += text->text().toUTF8() + "\n";
+    for( Wt::WWidget * const child : widget->children() )
+      visit( child );
+  };//visit
+  visit( tool );
+  BOOST_REQUIRE( shielding && shielding->isGenericMaterial() );
+  
+  struct Case{ string an, ad; bool valid; };
+  for( const Case &c : { Case{"26","10",true}, Case{"","10",false}, Case{"26","",false}, Case{"26","0",true}, Case{"","",true} } )
+  {
+    BOOST_TEST_CONTEXT( "Atomic number '" << c.an << "', areal density '" << c.ad << "'" )
+    {
+      shielding->atomicNumberEdit()->setText( c.an );
+      shielding->arealDensityEdit()->setText( c.ad );
+      shielding->arealDensityEdit()->changed().emit();
+      texts.clear();
+      visit( tool );
+      BOOST_CHECK_EQUAL( texts.find( "Invalid shielding" ) == string::npos, c.valid );
+      BOOST_CHECK_EQUAL( texts.find( "rem/hr" ) != string::npos, c.valid );
+    }
+  }//for( loop over what is entered )
+}//BOOST_AUTO_TEST_CASE( HalfEnteredGenericShielding )

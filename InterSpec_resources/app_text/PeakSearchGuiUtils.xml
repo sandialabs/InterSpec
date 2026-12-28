@@ -93,6 +93,7 @@
   <message id="psgu-back-peaks-some-fit">{1} of {2} candidate peaks were significant and fit to the background.</message>
   <message id="psgu-back-peaks-manual-hint">(you can also manually fit background peaks by Alt-key (mac: Option-key) plus double<br />
   clicking on the spectrum, or by loading the background as the foreground)</message>
+  <message id="psgu-err-fitting-template-peaks">The peaks could not be fit to the displayed spectrum: {1}</message>
   <message id="psgu-err-adding-back-peaks">Error adding peaks to background: {1}</message>
   <message id="psgu-warn-no-back-spec">There is no background spectrum loaded, so can not subtract background peak areas from foreground.</message>
 </messages>

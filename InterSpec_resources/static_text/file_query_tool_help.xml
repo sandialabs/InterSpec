@@ -56,7 +56,7 @@
     <div style="text-align: center;"><strong>Spectrum File Quantities</strong></div>
     <table class="BorderedHelpTable" style="width: 80%; margin-left: auto; margin-right: auto;">
       <tr><th>Quantity</th><th>Description</th></tr>
-        <tr><th>Filename</th><td>The filename, including the absolute to the file.</td></tr>
+        <tr><th>Filename</th><td>The filename, including the absolute path to the file.</td></tr>
         <tr><th>Detector name</th><td>The name of the detector within the detection system, for example &quot;Aa1&quot;, &quot;Ba2&quot;, &quot;GM&quot;, etc.</td></tr>
         <tr><th>Serial number</th><td>The serial number provided in the spectrum files.  Usually a single serial number is provided, but some systems will give a serial number for each detector within the system, in which the test will be against a concatination of the serial numbers.</td></tr>
         <tr><th>Manufacturer</th><td>Typically the manufacturer as explicitly given within the file, but for some file formats that dont list a manufacturer an infered value may be filled in by the parsing code.</td></tr>
@@ -69,7 +69,7 @@
         <tr><th>Has RIID Analysis</th><td>This is a boolean field indicating if the file had a RIID analysis result section that could be read by the file parsing code, including even if no results were listed.</td></tr>
         <tr><th>RIID Ana result</th><td>This is a string representation of the analysis results provided in the file.  Formats and information content of this field vary from file format to file format.</td></tr>
         <tr><th>RIID IDed nuclide</th><td>Nuclides identified by the detection system.  For nuclides the format of the nuclide you enter does not need to match the format of the nuclide given by the RIID, for example &quot;Co-60&quot; would matche &quot;60Co&quot;.  For non-standardized sources (ex. &quot;neutron&quot;, &quot;n&quot;, &quot;nuclear&quot;, &quot;SNM&quot;, etc) a case-independent text search is used.  You can also enter multiple nuclides, separated by commas, to search for the &quot;OR&quot; of them.</td></tr>
-        <tr><th>Aquisition mode</th><td>Whether the system was operating in dwell mode (ex. a 300 spectrum), or portal/search mode (ex. spectra every tenth of a second).</td></tr>
+        <tr><th>Acquisition mode</th><td>Whether the system was operating in dwell mode (ex. a 300 spectrum), or portal/search mode (ex. spectra every tenth of a second).</td></tr>
         <tr><th>Has Neutron</th><td>If the system reported neutron data that could be read from the spectrum file, even if no neutrons were reported.</td></tr>
         <tr><th>Neutron CPS</th><td>The neutron counts per second.  If more than one neutron detector is reported, each of the detectors data is tested until one passes the criteria, or they all fail.</td></tr>
         <tr><th>Gamma CPS</th><td>The gamma counts per second.  If more than one gamma detector is reported, each of the detectors data is tested until one passes the criteria, or they all fail.</td></tr>

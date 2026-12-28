@@ -85,7 +85,8 @@ Material::Material(std::string name, double density_g_per_cm3,
     , composition_(std::move(composition))
     , cache_id_(next_cache_id())
 {
-    if (density_g_per_cm3_ <= 0.0) {
+    // Written so that NaN is refused too.
+    if (!(density_g_per_cm3_ > 0.0) || !std::isfinite(density_g_per_cm3_)) {
         throw std::invalid_argument("Material density must be positive");
     }
     if (composition_.empty()) {
@@ -98,7 +99,7 @@ Material::Material(std::string name, double density_g_per_cm3,
         if (c.Z < 1 || c.Z > kMaxZ) {
             throw std::invalid_argument("Invalid atomic number Z=" + std::to_string(c.Z));
         }
-        if (c.mass_fraction <= 0.0 || c.mass_fraction > 1.0) {
+        if (!(c.mass_fraction > 0.0 && c.mass_fraction <= 1.0)) {
             throw std::invalid_argument("Invalid mass fraction for Z=" + std::to_string(c.Z));
         }
         sum += c.mass_fraction;

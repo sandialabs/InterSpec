@@ -305,7 +305,7 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
   int add_hint_peak_pos( const std::shared_ptr<const PeakDef> &peak,
                         const std::deque< std::shared_ptr<const PeakDef> > &existing )
   {
-    if( !peak )
+    if( !peak || !peak->gausPeak() )  //a region peak has no width, and what uses the hint peaks expects one
       return -1;
     
     if( existing.empty() )
@@ -632,6 +632,7 @@ InterSpec::InterSpec()
   m_multimedia( nullptr ),
 #if( USE_REMOTE_RID )
   m_autoRemoteRidResultDialog( nullptr ),
+  m_autoRemoteRidNumber( 0 ),
 #endif
   m_gammaXsToolWindow( nullptr ),
   m_doseCalcWindow( nullptr ),
@@ -1560,7 +1561,14 @@ InterSpec::~InterSpec() noexcept(true)
   
   if( m_referencePhotopeakLines )
   {
-    m_referencePhotopeakLines->clearAllLines();
+    try
+    {
+      m_referencePhotopeakLines->clearAllLines();
+    }catch(...)
+    {
+      cerr << "Caught exception clearing reference lines - shouldnt have happened" << endl;
+    }
+    
     if( m_toolsTabs && m_toolsTabs->indexOf(m_referencePhotopeakLines.get()) >= 0 )
       safeRemoveTab( m_toolsTabs, m_referencePhotopeakLines.get(), false );
     else
@@ -2138,6 +2146,8 @@ void InterSpec::changeLocale( std::string languageCode )
     passMessage( WString::tr("warn-language-restart"), WarningWidget::WarningMsgHigh );
   }
   
+  WidgetUtils::updateThousandsCommas();
+  
   // The legend tooltips are made here, in the session's language
   updateLegendInfo( SpecUtils::SpectrumType::Foreground );
   updateLegendInfo( SpecUtils::SpectrumType::SecondForeground );
@@ -2328,17 +2338,20 @@ void InterSpec::makePeakFromRightClickHaveOwnContinuum()
   
   const bool isHPGe = PeakFitUtils::is_likely_high_res( this );
   
-  cont->setRange( -1.0, -1.0 );
-  size_t lowbin = findROILimit( newpeak, data, false, isHPGe );
-  size_t upbin  = findROILimit( newpeak, data, true, isHPGe );
-  double minx = data->gamma_channel_lower( lowbin );
-  double maxx = data->gamma_channel_upper( upbin );
-  cont->setRange( minx, maxx );
+  // A region peak does not have a width to get a range from, and is not fit, so stays as it is
+  if( newpeak.gausPeak() )
+  {
+    cont->setRange( -1.0, -1.0 );
+    const size_t lowbin = findROILimit( newpeak, data, false, isHPGe );
+    const size_t upbin  = findROILimit( newpeak, data, true, isHPGe );
+    cont->setRange( data->gamma_channel_lower( lowbin ), data->gamma_channel_upper( upbin ) );
+  }//if( newpeak.gausPeak() )
   
   m_peakModel->removePeak( peak );
   addPeak( newpeak, true, SpecUtils::SpectrumType::Foreground );
   
-  refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::Standard );
+  if( newpeak.gausPeak() )
+    refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::Standard );
   
   //Now we gotta refit the peaks that have the continuum we took this peak from
   std::shared_ptr<const std::deque< PeakModel::PeakShrdPtr > > peaks;
@@ -2346,22 +2359,33 @@ void InterSpec::makePeakFromRightClickHaveOwnContinuum()
   if( !peaks )
     return;
   
-  //const cast hack!  (I *think* its okay since the peak is refit anyway)
-  std::const_pointer_cast<PeakContinuum>(oldcont)->setRange( -1.0, -1.0 );
+  // The peaks left in the ROI get a new continuum too: the old one is that of the peaks undo brings back
+  const std::shared_ptr<PeakContinuum> neighborcont = std::make_shared<PeakContinuum>( *oldcont );
+  neighborcont->setRange( -1.0, -1.0 );
   
-  minx = std::numeric_limits<double>::infinity();
-  maxx = -std::numeric_limits<double>::infinity();
+  double minx = std::numeric_limits<double>::infinity();
+  double maxx = -std::numeric_limits<double>::infinity();
+  bool have_gaus_neighbor = false;
   vector<PeakModel::PeakShrdPtr > oldneighbors;
+  vector<PeakDef> newneighbors;
   for( deque< PeakModel::PeakShrdPtr >::const_iterator iter = peaks->begin();
        iter != peaks->end(); ++iter )
   {
     if( (*iter)->continuum() == oldcont )
     {
       oldneighbors.push_back( *iter );
-      lowbin = findROILimit( *(*iter), data, false, isHPGe );
-      upbin  = findROILimit( *(*iter), data, true, isHPGe );
-      const double a = data->gamma_channel_lower( lowbin );
-      const double z = data->gamma_channel_upper( upbin );
+      newneighbors.push_back( *(*iter) );
+      newneighbors.back().setContinuum( neighborcont );
+      
+      double a = (*iter)->lowerX(), z = (*iter)->upperX();  //of a region peak, see above
+      if( (*iter)->gausPeak() )
+      {
+        have_gaus_neighbor = true;
+        const size_t lowbin = findROILimit( newneighbors.back(), data, false, isHPGe );
+        const size_t upbin  = findROILimit( newneighbors.back(), data, true, isHPGe );
+        a = data->gamma_channel_lower( lowbin );
+        z = data->gamma_channel_upper( upbin );
+      }//if( (*iter)->gausPeak() )
       minx = std::min( minx, a );
       maxx = std::max( maxx, z );
     }//if( (*iter)->continuum() == oldcont )
@@ -2370,8 +2394,13 @@ void InterSpec::makePeakFromRightClickHaveOwnContinuum()
   if( oldneighbors.empty() )
     return;
   
-  //const cast hack!  (I *think* its okay since the peak is refit anyway)
-  std::const_pointer_cast<PeakContinuum>(oldcont)->setRange( minx, maxx );
+  neighborcont->setRange( minx, maxx );
+  for( PeakDef &neighbor : newneighbors )
+    neighbor.setAreaFromData( data );  //only for a region peak; the others are fit
+  m_peakModel->updatePeaks( oldneighbors, newneighbors );
+  if( !have_gaus_neighbor )
+    return;
+  
   const double oldenergy = m_rightClickEnergy;
   m_rightClickEnergy = oldneighbors[0]->mean();
   refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::Standard );
@@ -3587,16 +3616,21 @@ WModelIndex InterSpec::addPeak( PeakDef peak,
   if( !peaks && (spec_type != SpecUtils::SpectrumType::Foreground) )
     return WModelIndex();
 
+  // The PeakModel takes care of if this spectrum is also displayed as another type, and of redrawing the peaks
+  const auto add_non_foreground_peak = [this, &peaks, spec_type]( const PeakDef &p ){
+    const auto new_peak = make_shared<const PeakDef>( p );
+    deque<shared_ptr<const PeakDef>> new_peaks = *peaks;
+    const auto insert_pos = lower_bound( begin(new_peaks), end(new_peaks), new_peak, &PeakDef::lessThanByMeanShrdPtr );
+    new_peaks.insert( insert_pos, new_peak );
+    m_peakModel->setPeaks( new_peaks, spec_type );
+  };//add_non_foreground_peak lambda
+
   if( !associateShowingNuclideXrayRctn || (!m_referencePhotopeakLines && ref_line_name.empty()) || peak.hasSourceGammaAssigned() )
   {
     if( spec_type == SpecUtils::SpectrumType::Foreground )
       return m_peakModel->addNewPeak( peak );
 
-    auto new_peak = make_shared<PeakDef>( peak );
-    // Insert the new peak into peaks, sorted by energy
-    auto insert_pos = lower_bound(begin(*peaks), end(*peaks), new_peak, &PeakDef::lessThanByMeanShrdPtr );
-    peaks->insert(insert_pos, new_peak);
-    m_spectrum->schedulePeakRedraw( spec_type );
+    add_non_foreground_peak( peak );
     return WModelIndex();
   }
     
@@ -3752,10 +3786,7 @@ WModelIndex InterSpec::addPeak( PeakDef peak,
 
     assign_from_ref_lines( all_ref_lines, false );
 
-    shared_ptr<PeakDef> new_peak = make_shared<PeakDef>( peak );
-    auto insert_pos = lower_bound(begin(*peaks), end(*peaks), new_peak, &PeakDef::lessThanByMeanShrdPtr );
-    peaks->insert(insert_pos, new_peak);
-    m_spectrum->schedulePeakRedraw( spec_type );
+    add_non_foreground_peak( peak );
     return WModelIndex();
   }
 
@@ -3813,32 +3844,6 @@ void InterSpec::setPeaks( const SpecUtils::SpectrumType spectrum, std::shared_pt
 
 
 #if( USE_DB_TO_STORE_SPECTRA )
-namespace
-{
-  /** After a failed database transaction, undoes the in-memory changes to `obj`, so they wont be
-   written by a later flush: `Wt::Dbo` rollbacks leave objects added (but not yet flushed) in the
-   session to be added later, and re-queue already persisted, modified, objects to be saved again.
-   */
-  template<class T>
-  void discardFailedDbChanges( Wt::Dbo::ptr<T> &obj )
-  {
-    if( !obj )
-      return;
-    
-    try
-    {
-      if( obj.isTransient() )
-        obj.remove();  //For an object not in the database, this just drops it from the session
-      else
-        obj.reread();  //Discards any changes, so it will be re-read from the database
-    }catch( std::exception &e )
-    {
-      Wt::log("error") << "discardFailedDbChanges: caught: " << e.what();
-    }
-  }//discardFailedDbChanges(...)
-}//namespace
-
-
 std::vector<std::shared_ptr<SpecMeas>> InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry,
                                    const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFileHeaders,
                                    const bool skipUnstorableOtherFiles )
@@ -3931,11 +3936,11 @@ std::vector<std::shared_ptr<SpecMeas>> InterSpec::saveStateToDb( Wt::Dbo::ptr<Us
   vector<long long int> unusedRowIds;
 
   const auto discardChanges = [&](){
-    discardFailedDbChanges( entry );
-    for( Dbo::ptr<UserFileInDb> &row : touchedRows )
-      discardFailedDbChanges( row );
-    for( Dbo::ptr<UserFileInDbData> &data : touchedData )
-      discardFailedDbChanges( data );
+    DataBaseUtils::forgetChanges( entry );
+    for( const Dbo::ptr<UserFileInDb> &row : touchedRows )
+      DataBaseUtils::forgetChanges( row );
+    for( const Dbo::ptr<UserFileInDbData> &data : touchedData )
+      DataBaseUtils::forgetChanges( data );
   };//discardChanges
 
   try
@@ -5105,7 +5110,12 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
         string data = entry->gammaLinesXml;
         m_referencePhotopeakLines->deSerialize( data );
         
-        if( toolTabsHidden )
+        // With the tool tabs hidden, the lines last only as long as this window (which on phones is only
+        //  hidden when closed), so leave it open if there are lines to show.
+        const ReferenceLineInfo &lines = m_referencePhotopeakLines->currentlyShowingNuclide();
+        const bool hasLines = ((lines.m_validity == ReferenceLineInfo::InputValidity::Valid)
+                                || m_referencePhotopeakLines->persistedNuclides().size());
+        if( toolTabsHidden && (isPhone() || !hasLines) )
           closeGammaLinesWindow();
       }catch( std::exception &e )
       {
@@ -5119,7 +5129,8 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
       {
         string data = entry->isotopeSearchEnergiesXml;
         
-        bool display = (entry->currentTab == UserState::kIsotopeSearch);
+        // (`currentTab` isnt always the tab now showing, e.g., phones dont save it)
+        bool display = (m_toolsTabs && (m_toolsTabs->currentWidget() == m_nuclideSearchContainer));
         
         if( !wasDocked )
         {
@@ -5899,6 +5910,12 @@ void InterSpec::showWelcomeDialogWorker( const bool force )
   if( m_useInfoWindow )
     return;
   
+#if( USE_BATCH_GUI_TOOLS )
+  // InterSpec may have been started with files for the batch tool, which wouldnt react while another modal window is open
+  if( !force && m_fileManager && m_fileManager->isBatchDialogShown() )
+    return;
+#endif
+  
   std::function<void(bool)> dontShowAgainCallback;
   if( !force )
   {
@@ -5955,7 +5972,12 @@ void InterSpec::showWelcomeDialog( const bool force )
      confused by it.
      I tried setting a new loading indicator in deleteWelcomeDialog(), but it didnt work
      */
-    WServer::instance()->post( wApp->sessionId(), std::bind(&InterSpec::showWelcomeDialogWorker, this, force ) );
+    const WidgetUtils::WidgetHandle viewer_handle( this );  //"Clear Session..." may delete us before then
+    WServer::instance()->post( wApp->sessionId(), [viewer_handle, force](){
+      InterSpec * const viewer = viewer_handle.resolve_as<InterSpec>();
+      if( viewer )
+        viewer->showWelcomeDialogWorker( force );
+    } );
   }
 }//void showWelcomeDialog()
 
@@ -7190,6 +7212,10 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long
         const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
         memberModified = memberModified || (meas && meas->modified());
       }
+      
+      // The displayed background and secondary are saved with the state too
+      for( const std::shared_ptr<SpecMeas> &meas : { m_backgroundMeasurement, m_secondDataMeasurement } )
+        memberModified = memberModified || (meas && meas->modified());
       
       // We will only save a state if the foreground file (or other files of the state) has been modified
       //  since it was stored, or last auto-saved; we wont remove any previous auto-saved work, until we
@@ -9126,6 +9152,22 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
         for( const auto &i : *orig_peaks )
           input_peaks.push_back( *i );
         
+        // Region peaks are not fit: their continuum, and area, are from the new spectrum
+        unique_copy_continuum( input_peaks );
+        for( PeakDef &peak : input_peaks )
+        {
+          if( peak.gausPeak() )
+            continue;
+          
+          const std::shared_ptr<PeakContinuum> continuum = peak.continuum();
+          const PeakContinuum::OffsetType type = continuum->type();
+          if( type == PeakContinuum::External )
+            continuum->setExternalContinuum( estimateContinuum( newspec ) );
+          else if( continuum->isPolynomial() && PeakSearchGuiUtils::estimate_linear_continuum( peak, newspec ) )
+            continuum->setType( type );
+          peak.setAreaFromData( newspec );
+        }//for( PeakDef &peak : input_peaks )
+        
         std::shared_ptr<const SpecMeas> fore = measurment( SpecUtils::SpectrumType::Foreground );
         std::shared_ptr<const PeakFitDetPrefs> fitPrefs = fore ? fore->peakFitDetPrefs() : nullptr;
         assert( fitPrefs );
@@ -9139,6 +9181,18 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
         //re_fit_options |= PeakFitLM::PeakFitLMOptions::MediumRefinementOnly;
 
         refit_peaks = fitPeaksInRange( lowE, upE, 0.0, 0.0, 0.0, input_peaks, newspec, re_fit_options, detType );
+        
+        // The fit only gives back the region peaks that share their ROI with a Gaussian peak
+        for( const PeakDef &peak : input_peaks )
+        {
+          const bool have = peak.gausPeak()
+                            || std::any_of( begin(refit_peaks), end(refit_peaks), [&peak]( const PeakDef &p ){
+            return !p.gausPeak() && (p.mean() == peak.mean()) && (p.lowerX() == peak.lowerX()) && (p.upperX() == peak.upperX());
+          } );
+          if( !have )
+            refit_peaks.push_back( peak );
+        }//for( const PeakDef &peak : input_peaks )
+        std::sort( begin(refit_peaks), end(refit_peaks), &PeakDef::lessThanByMean );
         
         std::deque<std::shared_ptr<const PeakDef> > peakdeque;
         for( const auto &p : refit_peaks )
@@ -9897,9 +9951,9 @@ namespace
    */
   WColor chart_image_background( const ColorTheme *theme )
   {
-    if( theme && !theme->spectrumChartMargins.isDefault() )
+    if( theme && ColorTheme::isVisible( theme->spectrumChartMargins ) )
       return theme->spectrumChartMargins;
-    if( theme && !theme->spectrumChartBackground.isDefault() )
+    if( theme && ColorTheme::isVisible( theme->spectrumChartBackground ) )
       return theme->spectrumChartBackground;
     return WColor( 255, 255, 255 );
   }//chart_image_background(...)
@@ -10651,16 +10705,24 @@ DrfModifyWidget *InterSpec::drfModifyWidget() const
 #if( USE_DETECTION_LIMIT_TOOL )
 void InterSpec::showDetectionLimitTool( const std::string &query_str )
 {
-  if( m_detectionLimitWindow )
+  // Choosing the already open tool in the menu leaves it as it is, but the state of a URL has to be used
+  if( m_detectionLimitWindow && query_str.empty() )
     return;
-    
+  
+  const string prev_state = m_detectionLimitWindow ? m_detectionLimitWindow->tool()->encodeStateToUrl() : string();
+  
   auto tool = createDetectionLimitTool();
   if( tool && !query_str.empty() )
     tool->tool()->handleAppUrl( query_str );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto undo = [this](){ programmaticallyCloseDetectionLimit(); };
+    auto undo = [this,prev_state](){
+      if( prev_state.empty() )
+        programmaticallyCloseDetectionLimit();
+      else
+        showDetectionLimitTool( prev_state );
+    };
     auto redo = [this,query_str](){ showDetectionLimitTool(query_str); };
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show detection limit tool" );
   }//if( dialog && m_undo && m_undo->canAddUndoRedoNow() )
@@ -10705,7 +10767,7 @@ void InterSpec::handleDetectionLimitWindowClose()
       if( tool && tool->tool() )
         tool->tool()->handleAppUrl(state_uri);
     };
-    auto redo = [this](){ programmaticallyCloseSimpleMda(); };
+    auto redo = [this](){ programmaticallyCloseDetectionLimit(); };
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close Detection Limit Tool" );
   }//if( dialog && m_undo && m_undo->canAddUndoRedoNow() )
 }//void handleDetectionLimitWindowClose()
@@ -10718,7 +10780,7 @@ void InterSpec::programmaticallyCloseDetectionLimit()
   
   DetectionLimitWindow *dialog = m_detectionLimitWindow.get();
   m_detectionLimitWindow = nullptr; //Prevents undo/redo
-  dialog->hide();
+  AuxWindow::deleteAuxWindow( dialog );
 }//void programmaticallyCloseDetectionLimit()
 
 
@@ -10741,7 +10803,7 @@ void InterSpec::programmaticallyCloseSimpleMda()
   
   DetectionLimitSimpleWindow *dialog = m_simpleMdaWindow.get();
   m_simpleMdaWindow = nullptr; //Prevents undo/redo
-  dialog->done( DialogCode::Accepted );
+  AuxWindow::deleteAuxWindow( dialog );
 }//void programmaticallyCloseSimpleMda()
 
 
@@ -10998,7 +11060,7 @@ void InterSpec::programmaticallyCloseSimpleActivityCalc()
   
   SimpleActivityCalcWindow *dialog = m_simpleActivityCalcWindow.get();
   m_simpleActivityCalcWindow = nullptr;
-  dialog->done( DialogCode::Accepted );
+  AuxWindow::deleteAuxWindow( dialog );
 }//void programmaticallyCloseSimpleActivityCalc()
 
 void InterSpec::handleSimpleActivityCalcWindowClose()
@@ -11846,6 +11908,19 @@ void InterSpec::programaticallyCloseAutoRemoteRidResultDialog()
   if( dialog )
     dialog->done( Wt::DialogCode::Accepted );
 }//programaticallyCloseAutoRemoteRidResultDialog()
+
+
+int InterSpec::newAutoRemoteRidNumber()
+{
+  m_autoRemoteRidNumber += 1;
+  return m_autoRemoteRidNumber;
+}//int newAutoRemoteRidNumber()
+
+
+int InterSpec::lastAutoRemoteRidNumber() const
+{
+  return m_autoRemoteRidNumber;
+}//int lastAutoRemoteRidNumber() const
 #endif  //#if( USE_REMOTE_RID )
 
 
@@ -12430,7 +12505,7 @@ void InterSpec::deleteDoseCalcTool()
   if( m_doseCalcWindow )
   {
     DoseCalcWidget *tool = m_doseCalcWindow->tool();
-    string uri = tool ? tool->encodeStateToUrl() : string();
+    string uri = tool ? tool->encodeStateToUrl( true ) : string();
     auto undo = [this,uri](){
       // TODO: the GUI layout can be a bit messed up when undoing the close - not totally sure why.
       DoseCalcWindow *dosewin = showDoseTool();
@@ -12926,7 +13001,8 @@ void InterSpec::showGammaLinesWindow()
   setReferenceLineColors( nullptr );
 
   m_externalRidResultsRecieved.connect( this, [this]( std::shared_ptr<const ExternalRidResults> v ){
-    m_referencePhotopeakLines->setExternalRidResults( v );
+    if( m_referencePhotopeakLines )
+      m_referencePhotopeakLines->setExternalRidResults( v );
   } );
 
   if( xml_state.size() )
@@ -13678,7 +13754,13 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     //  the next go around of the event loop.
     // In Wt4, WApplication::bind() was removed; lambda passed directly to WServer::post()
     const std::string sessionId = wApp->sessionId();
-    WServer::instance()->post( sessionId, [this](){ deleteWelcomeDialog( false ); wApp->triggerUpdate(); } );
+    const WidgetUtils::WidgetHandle viewer_handle( this );  //"Clear Session..." may delete us before then
+    WServer::instance()->post( sessionId, [viewer_handle](){
+      InterSpec * const viewer = viewer_handle.resolve_as<InterSpec>();
+      if( viewer )
+        viewer->deleteWelcomeDialog( false );
+      wApp->triggerUpdate();
+    } );
   }//if( meas )
   
   std::shared_ptr<SpecMeas> previous = measurment(spec_type);
@@ -14602,6 +14684,12 @@ bool InterSpec::userOpenFileFromFilesystem( const std::string path, std::string 
     //  etc.), the same way in-app drag-drop does.  Only show the invalid-file message if nothing does.
     try
     {
+      // If a ZIP file has only one file in it, that is opened right away, without asking the user.
+      const int prev_num_files = m_fileManager ? m_fileManager->model()->rowCount() : 0;
+      if( m_fileManager && SpecMeasManager::isZipFile( path )
+         && m_fileManager->handleZippedFile( displayFileName, path, SpecUtils::SpectrumType::Foreground ) )
+        return (m_fileManager->model()->rowCount() > prev_num_files);
+      
       if( m_fileManager
          && m_fileManager->handleNonSpectrumFile( displayFileName, path, SpecUtils::SpectrumType::Foreground ) )
         return false;
@@ -14627,7 +14715,7 @@ void InterSpec::handleAppUrl( const std::string &url_encoded_url )
      || SpecUtils::istarts_with(url, "interspec://G0/") )
   {
 #if( USE_QR_CODES )
-    m_fileManager->handleSpectrumUrl( std::move(url) );
+    m_fileManager->handleSpectrumUrl( url_encoded_url );
     return;
 #else
     throw runtime_error( "This build of InterSpec does not support spectra encoded in URLs." );
@@ -15171,7 +15259,8 @@ void InterSpec::searchForHintPeaks( const std::shared_ptr<SpecMeas> &data,
   // Grab the detector.  If this is the background measurement and it doesnt have a detector, try to
   //  grab it from the foreground.
   shared_ptr<DetectorPeakResponse> drf = data->detector();
-  if( !drf && (data != m_dataMeasurement) && (data == m_backgroundMeasurement) && m_dataMeasurement )
+  if( !drf && (data != m_dataMeasurement) && (data == m_backgroundMeasurement) && m_dataMeasurement
+     && !PeakSearchGuiUtils::is_from_other_detector_kind( this, SpecUtils::SpectrumType::Background ) )
     drf = m_dataMeasurement->detector();
 
   // If we dont yet have a confident detector-resolution type, let the peaks the search finds refine
@@ -15712,8 +15801,15 @@ void InterSpec::startBackgroundPeakRecoveryIfReady()
   std::thread(
     [viewerHandle, fg_meas, fg_samples, fg_spectrum, bg_meas, bg_samples, bg_spectrum, fitPrefs, sessionId]()
   {
-    const bool changed = PeakSearchGuiUtils::ensure_background_peaks_recovered(
+    bool changed = false;
+    try
+    {
+      changed = PeakSearchGuiUtils::ensure_background_peaks_recovered(
         fg_meas, fg_samples, fg_spectrum, bg_meas, bg_samples, bg_spectrum, fitPrefs );
+    }catch( std::exception &e )  //would end the program, if not caught in this thread
+    {
+      cerr << "startBackgroundPeakRecoveryIfReady: background peak recovery failed: " << e.what() << endl;
+    }
 
     if( !changed )
       return;
@@ -15766,7 +15862,21 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
       all_peaks.erase( iter );
   }//for( peak in range ...)
   
-  const bool isHPGe = PeakFitUtils::is_likely_high_res( this );
+  // The ROIs are changed below, but the original peaks, that undo brings back, still have their continuums
+  unique_copy_continuum( peaks_in_range );
+  
+  // Use the foreground's DRF/prefs, unless the spectrum being erased from is from another kind of detector
+  const shared_ptr<const SpecMeas> fgMeas = measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecMeas> eraseMeas = forForeground ? fgMeas : measurment( type );
+  const bool otherKind = PeakSearchGuiUtils::is_from_other_detector_kind( this, type );
+  shared_ptr<const PeakFitDetPrefs> erasePrefs;
+  if( otherKind )
+    erasePrefs = PeakSearchGuiUtils::displayed_peak_fit_prefs( this, type );
+  else if( fgMeas )
+    erasePrefs = fgMeas->peakFitDetPrefs();
+
+  const bool isHPGe = otherKind ? (PeakFitUtils::effective_det_type( erasePrefs, data, eraseMeas ) == PeakFitUtils::CoarseResolutionType::High)
+                                : PeakFitUtils::is_likely_high_res( this );
   
   vector<PeakDef> peaks_to_keep;
   double minEffectedPeak = DBL_MAX, maxEffectedPeak = -DBL_MAX;
@@ -15812,22 +15922,20 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
     }//if / else
 
     continuum->setRange( lowx, upperx );
+    peak.setAreaFromData( data );  //only for a region peak; the others are fit
     
     peaks_to_keep.push_back( peak );
   }//for( PeakDef peak : peaks_in_range )
   
   
-  // Prefer the foreground's DRF/prefs, falling back to those of the spectrum being erased from
-  const shared_ptr<const SpecMeas> fgMeas = measurment( SpecUtils::SpectrumType::Foreground );
-  const shared_ptr<const SpecMeas> eraseMeas = forForeground ? fgMeas : measurment( type );
-  std::shared_ptr<const DetectorPeakResponse> detector = fgMeas ? fgMeas->detector() : nullptr;
+  // Fall back to the DRF/prefs of the spectrum being erased from, if the foreground has none
+  std::shared_ptr<const DetectorPeakResponse> detector = (fgMeas && !otherKind) ? fgMeas->detector() : nullptr;
   if( !detector && eraseMeas )
     detector = eraseMeas->detector();
   map<std::shared_ptr<const PeakContinuum>,PeakShrdVec > peaksinroi;
   for( PeakDef peak : peaks_to_keep )
     peaksinroi[peak.continuum()].push_back( std::make_shared<PeakDef>(peak) );
   
-  shared_ptr<const PeakFitDetPrefs> erasePrefs = fgMeas ? fgMeas->peakFitDetPrefs() : nullptr;
   if( !erasePrefs && eraseMeas )
     erasePrefs = eraseMeas->peakFitDetPrefs();
   if( !erasePrefs && detector )

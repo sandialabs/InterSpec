@@ -370,123 +370,15 @@ namespace
   };//class ColorDelegate
 #endif //ALLOW_PEAK_COLOR_DELEGATE
 
-/** Simple specialization of WItemDelegate that closes the editor on blur, if the user
- has pressed any keys that cause the value to change.
- 
- TODO: Should probably totally re-implement WItemDelegate for doubles, and to get the exact
-       behavior we would like, rather than hacking on top of WItemDelegate, which isnt great
- */
-class ItemDelegate : public Wt::WItemDelegate
-{
-public:
-  ItemDelegate()
-  : WItemDelegate()
-  {
-  }
-   
-protected:
-  
-  // Make sure we it is still safe to access lineEdit
-  //  (we get some decodeSignal() in the C++ if you press Esc or Enter while editing - even without
-  //   this checkWidgetInDom we dont get any crashes, but this is just to make sure)
-  bool checkWidgetInDom( const string &lineEditID ) const
-  {
-    auto app = wApp;
-    if( !app || !app->domRoot()->findById(lineEditID) )
-    {
-      cerr << "ItemDelegate: Somehow lineEdit disappeared from DOM" << endl;
-      return false;
-    }
-    return true;
-  }//checkWidgetInDom(... )
-  
-  
-  void closeOnBlur( WWidget *editor, WLineEdit *lineEdit, const string &lineEditID, shared_ptr<bool> changed ) const
-  {
-    if( !checkWidgetInDom(lineEditID) )
-    {
-      closeEditor().emit(editor, false);
-      return;
-    }
-    
-    bool save = false;
-    if( changed && (*changed) && lineEdit && !lineEdit->text().empty() )
-      save = true;
-
-    closeEditor().emit(editor, save);
-  }//closeOnBlur
-  
-  void onKeyDown( WLineEdit *e, const string &eID, shared_ptr<bool> changed,
-                  shared_ptr<Wt::Signals::connection> sig, WKeyEvent k ) const
-  {
-    if( !checkWidgetInDom(eID) )
-      return;
-    
-    assert( changed );
-    
-    switch( k.key() )
-    {
-      case Wt::Key::Enter: case Wt::Key::Tab: case Wt::Key::Shift: case Wt::Key::Control:
-      case Wt::Key::Alt: case Wt::Key::PageUp: case Wt::Key::PageDown: case Wt::Key::End:
-      case Wt::Key::Home: case Wt::Key::Left: case Wt::Key::Up: case Wt::Key::Right:
-      case Wt::Key::Down: case Wt::Key::Escape: case Wt::Key::Insert:
-      case Wt::Key::F1: case Wt::Key::F2: case Wt::Key::F3: case Wt::Key::F4: case Wt::Key::F5:
-      case Wt::Key::F6: case Wt::Key::F7: case Wt::Key::F8: case Wt::Key::F9: case Wt::Key::F10:
-      case Wt::Key::F11: case Wt::Key::F12:
-        break;
-        
-        // Only set changed if the key actually made a difference.
-      default:
-        if( changed)
-          (*changed) = true;
-        if( sig )
-          e->keyWentDown().disconnect( *sig );
-        break;
-    }//switch( k.key() )
-  }//onKeyDown
-  
-  
-  virtual std::unique_ptr<WWidget> createEditor( const WModelIndex& index,
-                                               WFlags<ViewItemRenderFlag> flags) const
-  {
-    std::unique_ptr<WWidget> wOwner = WItemDelegate::createEditor(index, flags);
-    WWidget *w = wOwner.get();
-    auto div = dynamic_cast<WContainerWidget *>( w );
-    assert( div );
-    if( !div )
-      return wOwner;
-
-    for( WWidget *d : div->children() )
-    {
-      auto e = dynamic_cast<WLineEdit *>( d );
-      if( e )
-      {
-        auto changed = make_shared<bool>( false );
-        auto keydownsig = make_shared<Wt::Signals::connection>();
-        e->blurred().connect( this, [this, w, e, eID = e->id(), changed](){
-          closeOnBlur( w, e, eID, changed );
-        } );
-
-        *keydownsig = e->keyWentDown().connect( this, [this, e, eID = e->id(), changed, keydownsig]( WKeyEvent k ){
-          onKeyDown( e, eID, changed, keydownsig, k );
-        } );
-      }//if( e )
-    }//
-
-    return wOwner;
-  }//createEditor(...)
-};//class ItemDelegate
-
-
 /** Delegate for the Mean column that shifts the ROI bounds when the mean is changed,
  but only for single-peak ROIs. For multi-peak ROIs, the edit is rejected if the new
  mean would fall outside the ROI.
  */
-class MeanDelegate : public ItemDelegate
+class MeanDelegate : public SaveChangedOnBlurDelegate
 {
 public:
   MeanDelegate( PeakModel *model )
-    : ItemDelegate(),
+    : SaveChangedOnBlurDelegate(),
       m_peakModel( model )
   {
   }
@@ -513,44 +405,49 @@ public:
 
     // Parse the new mean value from the edit state
     double newMean = oldMean;
+    Wt::cpp17::any modelEditState = editState;
     try
     {
       const WString txt = Wt::cpp17::any_cast<WString>( editState );
-      string valstr = txt.toUTF8();
+      
+      // The text of the cell is rounded, so leave the peak alone if the text wasnt changed
+      if( txt == Wt::asString( model->data( index, Wt::ItemDataRole::Edit ) ) )
+        return;
+      
+      string valstr = txt.toUTF8(), uncertstr;
 
-      // Strip uncertainty portion if present
-      string::size_type pos = valstr.find( "\xC2\xB1" );
-      if( pos == string::npos )
-        pos = valstr.find( "+-" );
-      if( pos == string::npos )
-        pos = valstr.find( "-+" );
-      if( pos != string::npos )
-        valstr = valstr.substr( 0, pos );
-      SpecUtils::trim( valstr );
-
-      // Try parsing with units first (e.g., "185 keV", "1.011 MeV"), then plain number (assumed keV)
-      try
+      // A number, that may have a unit and an uncertainty (e.g., "185 keV", "1.011 +- 0.001 MeV"; keV if there is no unit)
+      double uncert = -1.0;
+      if( !PeakModel::read_table_number( valstr, true, newMean, uncert ) )
       {
+        // Or a sum like "2614 keV - 511 keV", that may be followed by an uncertainty
+        string::size_type pos = valstr.find( "\xC2\xB1" );
+        if( pos == string::npos )
+          pos = valstr.find( "+-" );
+        if( pos == string::npos )
+          pos = valstr.find( "-+" );
+        if( pos != string::npos )
+        {
+          uncertstr = valstr.substr( pos );
+          valstr = valstr.substr( 0, pos );
+        }
+        SpecUtils::trim( valstr );
+
+        if( PeakModel::read_table_number( valstr, true, newMean ) )
+          throw runtime_error( "The uncertainty is not a number" );
         newMean = PhysicalUnits::stringToEnergy( valstr );
-      }catch(...)
-      {
-        if( !SpecUtils::parse_double( valstr.c_str(), valstr.size(), newMean ) )
-          return;
+        
+        // The model does not read sums
+        char meanBuf[64];
+        snprintf( meanBuf, sizeof(meanBuf), "%.10g keV ", newMean );
+        modelEditState = Wt::cpp17::any( WString::fromUTF8( meanBuf + uncertstr ) );
       }
     }catch(...)
     {
+      // The model will refuse this text, and tell the user
+      WItemDelegate::setModelData( editState, model, index );
       return;
     }
-
-    const double meanDelta = newMean - oldMean;
-    if( fabs( meanDelta ) < 1.0e-6 )
-      return;
-
-    // Convert the parsed mean (in keV) to a plain numeric string so the model
-    // doesnt re-parse units like "0.555 MeV" as 0.555 keV.
-    char meanBuf[64];
-    snprintf( meanBuf, sizeof(meanBuf), "%.6g", newMean );
-    const Wt::cpp17::any kevEditState = Wt::cpp17::any( WString::fromUTF8( meanBuf ) );
 
     const vector<shared_ptr<const PeakDef>> roiPeaks = m_peakModel->peaksSharingRoi( peak );
     const bool isSinglePeakRoi = (roiPeaks.size() == 1);
@@ -559,18 +456,33 @@ public:
     {
       // Multi-peak ROI: reject if the new mean would be outside the ROI
       if( meanWasInRoi && ((newMean < oldLower) || (newMean > oldUpper)) )
+      {
+        char lowerTxt[64], upperTxt[64];
+        snprintf( lowerTxt, sizeof(lowerTxt), "%.2f", oldLower );
+        snprintf( upperTxt, sizeof(upperTxt), "%.2f", oldUpper );
+        passMessage( WString::tr("pm-err-mean-outside-roi").arg( lowerTxt ).arg( upperTxt ), WarningWidget::WarningMsgHigh );
         return;
+      }
 
       // Mean stays within ROI; apply just the mean change
-      WItemDelegate::setModelData( kevEditState, model, index );
+      WItemDelegate::setModelData( modelEditState, model, index );
       return;
     }
 
     // Single peak ROI: apply the mean change, then shift the ROI bounds
-    WItemDelegate::setModelData( kevEditState, model, index );
+    WItemDelegate::setModelData( modelEditState, model, index );
 
-    const shared_ptr<const PeakDef> updatedPeak = m_peakModel->peak( index );
-    if( !updatedPeak )
+    // The peak may not be in the same row anymore, but it still has its continuum
+    shared_ptr<const PeakDef> updatedPeak;
+    for( const shared_ptr<const PeakDef> &p : *m_peakModel->peaks() )
+    {
+      if( p->continuum() == peak->continuum() )
+        updatedPeak = p;
+    }
+    
+    // The model keeps the digits of the mean that are not in the text, if only the uncertainty was changed
+    const double meanDelta = updatedPeak ? (updatedPeak->mean() - oldMean) : 0.0;
+    if( fabs( meanDelta ) < 1.0e-6 )
       return;
 
     const vector<shared_ptr<const PeakDef>> currentRoiPeaks = m_peakModel->peaksSharingRoi( updatedPeak );
@@ -1268,16 +1180,19 @@ void PeakInfoDisplay::init()
   meanDelegate->setTextFormat( "%.2f" );
   m_infoView->setItemDelegateForColumn( PeakModel::kMean, meanDelegate );
 
-  auto dblDelagate = std::make_shared<ItemDelegate>();
+  auto dblDelagate = std::make_shared<SaveChangedOnBlurDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
   m_infoView->setItemDelegateForColumn( PeakModel::kFwhm, dblDelagate );
   m_infoView->setItemDelegateForColumn( PeakModel::kLowerX, dblDelagate );
   m_infoView->setItemDelegateForColumn( PeakModel::kUpperX, dblDelagate );
 
-  auto dblDelagate2 = std::make_shared<ItemDelegate>();
+  auto dblDelagate2 = std::make_shared<SaveChangedOnBlurDelegate>();
   dblDelagate2->setTextFormat( "%.0f" );
   //m_infoView->setItemDelegateForColumn( PeakModel::kAmplitude, dblDelagate2 ); // We'll actually return a string for peak amplitude
   m_infoView->setItemDelegateForColumn( PeakModel::kRoiCounts, dblDelagate2 );
+  m_infoView->setItemDelegateForColumn( PeakModel::kAmplitude, std::make_shared<SaveChangedOnBlurDelegate>() );
+  const bool saveEmptyLabel = true;
+  m_infoView->setItemDelegateForColumn( PeakModel::kUserLabel, std::make_shared<SaveChangedOnBlurDelegate>( saveEmptyLabel ) );
 
   //tweak column widths
   m_infoView->setColumnWidth( PeakModel::kMean,       WLength(8, WLength::Unit::FontEx) );

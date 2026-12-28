@@ -70,6 +70,7 @@
   <message id="dlt-err-distance-invalid">Distance not valid</message>
   <message id="dlt-err-min-rel-intensity">Min relative intensity to show is invalid.</message>
   <message id="dlt-err-shielding">Error Calculating effects of shielding</message>
+  <message id="dlt-err-state-shielding">The shielding of the loaded state could not be used, so the limits are calculated without any shielding: {1}</message>
   <message id="dlt-err-gamma-yields">Error gamma yields - all intensities are zero.</message>
   <message id="dlt-err-no-peaks-selected">No peaks are selected</message>
   <message id="dlt-err-calculating-chi2">Error calculating Chi2: {1}</message>

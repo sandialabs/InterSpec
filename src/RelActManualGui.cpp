@@ -23,6 +23,8 @@
 
 #include "InterSpec_config.h"
 
+#include <algorithm>
+
 #include "rapidxml/rapidxml.hpp"
 #include "rapidxml/rapidxml_print.hpp"
 
@@ -62,14 +64,17 @@
 #include "SpecUtils/RapidXmlUtils.hpp"
 
 #include "InterSpec/SpecMeas.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/RelEffChart.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ReactionGamma.h"
@@ -221,7 +226,7 @@ public:
           {
             use_peak = (fabs(p->mean() - solution->m_input.peaks[i].m_mean) < 1.0);
             if( use_peak )
-              background_subtract = (fabs(p->amplitude() - solution->m_input.peaks[i].m_counts) > 1.0); //I dont think we have any other way to tell if we background subtracted or not
+              background_subtract = (fabs(p->peakArea() - solution->m_input.peaks[i].m_counts) > 1.0); //I dont think we have any other way to tell if we background subtracted or not
           }//
 
           if( !use_peak )
@@ -353,6 +358,7 @@ public:
         auto validator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
         validator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
         m_age_edit_tmp->setValidator(validator);
+        WidgetUtils::acceptThousandsCommas( m_age_edit_tmp );
         label->setBuddy( m_age_edit_tmp );
         m_age_edit_tmp->addStyleClass( "AgeEdit" );
         
@@ -613,6 +619,7 @@ RelActManualGui::RelActManualGui( InterSpec *viewer )
 : WContainerWidget(),
   m_renderFlags(),
   m_currentSolution{},
+  m_calc_number( 0 ),
   m_interspec( viewer ),
   m_layout( nullptr ),
   m_optionsColumn( nullptr ),
@@ -993,7 +1000,7 @@ void RelActManualGui::init()
   m_peakTable->setColumnWidth( PeakModel::kPhotoPeakEnergy, 94 );
 
   
-  auto dblDelagate = std::make_shared<WItemDelegate>();
+  auto dblDelagate = std::make_shared<SaveChangedOnBlurDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
   m_peakTable->setItemDelegateForColumn( PeakModel::kMean, dblDelagate );
 
@@ -1478,6 +1485,16 @@ RelActManualGui::RelActCalcRawInput RelActManualGui::get_raw_info_for_calc_input
   const auto fore = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
   if( fore )
     setup_input.detector = fore->detector();
+
+  // Finding the detector type can need a search for peaks, so only do it if it is needed
+  const bool uses_reaction = std::any_of( begin(setup_input.peaks), end(setup_input.peaks),
+                          []( const shared_ptr<const PeakDef> &p ) -> bool { return (p->reaction() != nullptr); } );
+  if( uses_reaction )
+  {
+    const PeakFitUtils::CoarseResolutionType det_type
+        = PeakFitUtils::effective_det_type( fore ? fore->peakFitDetPrefs() : nullptr, setup_input.fore_spec, fore );
+    setup_input.is_hpge = (det_type == PeakFitUtils::CoarseResolutionType::High);
+  }//if( uses_reaction )
   
   if( setup_input.state->m_relEffEqnFormIndex == RelActCalc::RelEffEqnForm::FramPhysicalModel )
   {
@@ -1589,6 +1606,7 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   }
   
   bool has_reaction = false;
+  vector<RelActCalc::BroadReactionLine> broad_lines;
   set<pair<float,float>> energy_cal_match_warning_energies;
   
   vector<SandiaDecayNuc> nuclides_to_match_to;
@@ -1605,11 +1623,23 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
 
     if( p && (p->parentNuclide() || p->reaction() || p->xrayElement()) && p->useForManualRelEff() )
     {
+      const ReactionGamma::Reaction::EnergyYield * const rctn_line
+                             = p->reaction() ? p->reaction()->nearest_line( p->reactionEnergy() ) : nullptr;
+      if( rctn_line && !p->reaction()->used_by_isotopics( *rctn_line ) )
+      {
+        // `fill_in_nuclide_info(...)` does not use these lines
+        char buffer[32];
+        snprintf( buffer, sizeof(buffer), "%.2f", p->mean() );
+        const char * const key = rctn_line->yield_known() ? "ramg-warn-estimated-yield" : "ramg-warn-unknown-yield";
+        setup_output.prep_warnings.push_back( WString::tr(key).arg( buffer ).arg( p->reaction()->name() ).toUTF8() );
+        continue;
+      }//if( the line is not used )
+
       GenericPeakInfo peak;
       peak.m_mean = peak.m_energy = p->mean();
       peak.m_fwhm = p->gausPeak() ? p->fwhm() : (2.35482 * 0.25 * p->roiWidth());
-      peak.m_counts = p->amplitude();
-      peak.m_counts_uncert = p->amplitudeUncert();
+      peak.m_counts = p->peakArea();
+      peak.m_counts_uncert = p->peakAreaUncert();
       peak.m_base_rel_eff_uncert = addUncert;
       
       lowest_energy_peak = std::min( lowest_energy_peak, peak.m_energy );
@@ -1651,13 +1681,18 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
       //  calibration is slightly off for HPGe detectors, we will miss the match
       if( srcData == RelActCalcManual::PeakCsvInput::NucDataSrc::SandiaDecay )
       {
-        if( (fabs(peak.m_energy - p->gammaParticleEnergy()) > (match_tol_sigma*(peak.m_fwhm/2.35482)))
+        // The energy of a reaction line may have been corrected a little since the peak was saved
+        const bool is_escape = (p->sourceGammaType() == PeakDef::SingleEscapeGamma)
+                               || (p->sourceGammaType() == PeakDef::DoubleEscapeGamma);
+        const float line_energy = (rctn_line && !is_escape) ? rctn_line->energy : p->gammaParticleEnergy();
+
+        if( (fabs(peak.m_energy - line_energy) > (match_tol_sigma*(peak.m_fwhm/2.35482)))
            && (match_tol_sigma > 0.0) )
         {
-          energy_cal_match_warning_energies.emplace( static_cast<float>(peak.m_energy), p->gammaParticleEnergy() );
+          energy_cal_match_warning_energies.emplace( static_cast<float>(peak.m_energy), line_energy );
         }
         
-        peak.m_energy = p->gammaParticleEnergy();
+        peak.m_energy = line_energy;
       }//if( using SandiaDecay nuc data )
       
       SandiaDecayNuc nuc;
@@ -1763,6 +1798,8 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
       {
         assert( p->reaction() );
         unique_isotopes.insert( p->reaction()->name() );
+        if( setup_input.is_hpge && rctn_line && rctn_line->doppler_broadened )
+          broad_lines.push_back( { p->reaction()->name(), rctn_line->energy, p->lowerX(), p->upperX() } );
       }
     }//
   }//for( const PeakModel::PeakShrdPtr &p : *m_peakModel->peaks() )
@@ -1771,6 +1808,14 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   {
     setup_output.prep_warnings.push_back( WString::tr("ramg-warn-reaction").toUTF8() );
   }//if( user is using reactions )
+  
+  if( !broad_lines.empty() )
+  {
+    string reactions, descriptions;
+    RelActCalc::describe_broad_reaction_lines( broad_lines, reactions, descriptions );
+    setup_output.prep_warnings.push_back( WString::tr("ramg-warn-broad-reaction-lines")
+                                            .arg( descriptions ).arg( reactions ).toUTF8() );
+  }//if( !broad_lines.empty() )
   
   if( background_sub && !num_peaks_back_sub )
   {
@@ -2053,6 +2098,7 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
 
 void RelActManualGui::calculateSolution()
 {
+  m_calc_number += 1;
   m_currentSolution.reset();
   m_chart->setData( vector<RelActCalcManual::GenericPeakInfo>{}, {}, "", {}, "" );
   m_results->clear();
@@ -2064,18 +2110,20 @@ void RelActManualGui::calculateSolution()
     const string sessionId = wApp->sessionId();
     // Wt4: the post-back below runs on the session thread later; this tool may have been closed by
     //  then.  Re-resolve via findById() instead of capturing a raw `this` -> avoids use-after-free.
+    //  Another calculation may also have been started by then, and even be done already.
     const string thisid = id();
+    const size_t calc_number = m_calc_number;
     auto solution = make_shared<RelActCalcManual::RelEffSolution>();
-    std::function<void()> updater = [thisid, solution](){
+    std::function<void()> updater = [thisid, solution, calc_number](){
       RelActManualGui *self = dynamic_cast<RelActManualGui *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
-      if( self )
+      if( self && (calc_number == self->m_calc_number) )
         self->updateGuiWithResults( solution );
     };
 
     auto errmsg = make_shared<WString>();
-    std::function<void()> err_updater = [thisid, errmsg](){
+    std::function<void()> err_updater = [thisid, errmsg, calc_number](){
       RelActManualGui *self = dynamic_cast<RelActManualGui *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
-      if( self )
+      if( self && (calc_number == self->m_calc_number) )
         self->updateGuiWithError( errmsg );
     };
     
@@ -2324,9 +2372,8 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
         {
           const double prev_ad = w->arealDensity();
           const double delta_ad = fabs(new_ad - prev_ad);
-          assert( delta_ad <= 0.0001*std::max(prev_ad, new_ad) );
           if( delta_ad > 0.0001*std::max(prev_ad, new_ad) )
-            w->setAtomicNumber( new_ad );
+            w->setArealDensity( new_ad );
         }//if( fit_areal_density ) / else
         
         if( input )
@@ -3426,7 +3473,7 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
   if( RelEffEqnOrder_node || (state.m_relEffEqnFormIndex != RelActCalc::RelEffEqnForm::FramPhysicalModel) )
   {
     const string rel_eff_order_str = SpecUtils::xml_value_str(RelEffEqnOrder_node);
-    if( !(stringstream(rel_eff_order_str) >> state.m_relEffEqnOrderIndex)
+    if( !XmlUtils::parse_number( rel_eff_order_str, state.m_relEffEqnOrderIndex )
        || (state.m_relEffEqnOrderIndex < 0) )
     {
       throw runtime_error( "RelActManualGui::deSerialize: '" + rel_eff_order_str + "' is invalid RelEffEqnOrder" );
@@ -3461,19 +3508,16 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
     throw runtime_error( "RelActManualGui::deSerialize: '" + data_src_str + "' is invalid NucDataSrc" );
   
   const string match_tol_str = SpecUtils::xml_value_str(MatchTolerance_node);
-  if( !(stringstream( match_tol_str ) >> state.m_matchToleranceValue)
-     || (state.m_matchToleranceValue < 0.0f)
-     || (state.m_matchToleranceValue > 5.0f)
-     || IsNan(state.m_matchToleranceValue))
-  {
+  double match_tolerance;
+  if( !XmlUtils::parse_number( match_tol_str, match_tolerance ) || (match_tolerance < 0.0) || (match_tolerance > 5.0) )
     throw runtime_error( "RelActManualGui::deSerialize: '" + match_tol_str + "' is invalid match tolerance" );
-  }
+  state.m_matchToleranceValue = static_cast<float>( match_tolerance );
   
   bool got_add_uncert = false;
-  state.m_addUncertIndex = RelActManualGui::AddUncert::FiftyPercent;
+  state.m_addUncertIndex = RelActManualGui::AddUncert::StatOnly;
   const string add_uncert_str = SpecUtils::xml_value_str(AddUncertainty_node);
   for( RelActManualGui::AddUncert uncert = RelActManualGui::AddUncert(0);
-      uncert <= RelActManualGui::AddUncert::NumAddUncert;
+      uncert < RelActManualGui::AddUncert::NumAddUncert;
       uncert = RelActManualGui::AddUncert(static_cast<int>(uncert) + 1) )
   {
     const char *test_str = RelActManualGui::to_str( uncert );
@@ -3486,8 +3530,7 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
   }//for( loop over AddUncert )
   
   if( !got_add_uncert )
-    cerr << "RelActManualGui::deSerialize: failed to decode '"
-         << add_uncert_str << "' into a AddUncert enum" << endl;
+    throw runtime_error( "RelActManualGui::deSerialize: '" + add_uncert_str + "' is invalid AddUncertainty" );
   
   state.m_resultTab = 0;
   const string tab_show_str = SpecUtils::xml_value_str(ResultTabShowing_node);
@@ -3522,11 +3565,8 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
     }
     
     double age;
-    if( !(stringstream(age_str) >> age) )
-    {
-      cerr << "RelActManualGui::deSerialize: Age '" << age_str << "'" << endl;
-      continue;
-    }
+    if( !XmlUtils::parse_number( age_str, age ) )
+      throw runtime_error( "RelActManualGui::deSerialize: '" + age_str + "' is invalid age for " + nuc );
     
     state.nucAge[nuc] = age;
     
@@ -3571,6 +3611,10 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
 
 bool RelActManualGui::GuiState::operator==( const RelActManualGui::GuiState &rhs ) const
 {
+  const auto same_shield = []( const unique_ptr<RelEffShieldState> &a, const unique_ptr<RelEffShieldState> &b ) -> bool {
+    return (!a || !b) ? (!a && !b) : (*a == *b);
+  };
+
   return (m_relEffEqnFormIndex == rhs.m_relEffEqnFormIndex)
     && (m_relEffEqnOrderIndex == rhs.m_relEffEqnOrderIndex)
     && (m_physModelUseHoerl == rhs.m_physModelUseHoerl)
@@ -3583,5 +3627,8 @@ bool RelActManualGui::GuiState::operator==( const RelActManualGui::GuiState &rhs
     && (nucAge == rhs.nucAge)
     && (nucDecayCorrect == rhs.nucDecayCorrect)
     && (nucProfileUncert == rhs.nucProfileUncert)
+    && same_shield( m_selfAttenShield, rhs.m_selfAttenShield )
+    && std::equal( begin(m_externalShields), end(m_externalShields),
+                   begin(rhs.m_externalShields), end(rhs.m_externalShields), same_shield )
   ;
 }//RelActManualGui::GuiState::GuiState::operator==

@@ -151,8 +151,6 @@ protected:
   //  m_currentPeak, but not m_originalPeak
   void fitTypeChanged( PeakPars t );
   
-  void setAmplitudeForDataDefinedPeak();
-  
   void isotopeChanged();
   void transitionChanged();
   bool nuclideInfoIsDirty() const;

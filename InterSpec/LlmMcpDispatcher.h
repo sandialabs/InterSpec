@@ -64,6 +64,8 @@ namespace LlmTools
  Used by `LlmMcpResource` (HTTP, at `/mcp-api`), and by the stdio server (target/mcp_stdio).
 
  This implements the MCP revisions with an `initialize` handshake (2024-11-05 through 2025-11-25).
+ One of them, 2025-03-26, also has batches - an array of messages - which are answered with an array of
+ replies, once all of them are ready.
  */
 class LlmMcpDispatcher
 {
@@ -140,7 +142,7 @@ public:
     std::function<void( const void *key, uint64_t seen_version, std::function<void()> )> listen;
 
     /** Returns the complete JSON-RPC message to send, or nullopt if not ready; once the deadline has
-     passed (`deadline_passed`) it must return a message.
+     passed (`deadline_passed`) it must return a message.  Not to be called by two threads at once.
      */
     std::function<std::optional<nlohmann::json>( bool deadline_passed )> poll;
 
@@ -162,6 +164,9 @@ public:
      then stale, and should do nothing.
      */
     std::atomic<uint64_t> wake_generation{ 0 };
+
+    /** For the transport: its wake-up timer, which is cancelled when this is replaced, or destroyed. */
+    std::shared_ptr<void> wake_timer;
 
     /** The `notifications/progress` messages to send now, for a streaming reply whose client gave a
      progress token: one per progress item since the last call, or else a heartbeat, so clients that
@@ -210,7 +215,7 @@ public:
   /** Offers tools handled by the `ToolInterceptor` (their schemas are given as-is). */
   void addTools( const std::vector<ToolInfo> &tools, ToolInterceptor interceptor );
 
-  /** Handles one JSON-RPC message; never throws (errors become JSON-RPC error replies). */
+  /** Handles one JSON-RPC message, or a batch of them; never throws (errors become JSON-RPC error replies). */
   Outcome handle( const nlohmann::json &message, const RequestContext &context );
 
   /** Serializes a message to send, on a single line; invalid UTF-8 (e.g., from a file's text) is
@@ -241,6 +246,11 @@ public:
    */
   static void cancelDeliveries();
 
+  /** Finishes the calls still running in the session with an error, as a session that ended can not finish them itself: a
+   peak fit, for example, goes on without it, possibly for minutes.  To be called when the session ends, from any thread.
+   */
+  static void sessionEnded( const std::string &wt_session_id );
+
   /** The MCP revisions supported, newest first. */
   static const std::vector<std::string> &supportedProtocolVersions();
 
@@ -258,6 +268,8 @@ public:
   static constexpr int sm_async_stop_grace_ms = 15000;
 
 private:
+  Outcome handle_batch( const nlohmann::json &messages, const RequestContext &context );
+
   Outcome handle_tool_call( const nlohmann::json &id, const std::string &tool_name, nlohmann::json arguments,
                             const nlohmann::json &progress_token, const RequestContext &context );
 

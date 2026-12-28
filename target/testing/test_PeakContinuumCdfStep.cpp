@@ -1325,6 +1325,65 @@ BOOST_AUTO_TEST_CASE( bilinear_step_cdf_csv_round_trips )
 }
 
 
+// A data-defined ("region") peak has no shape to make a step from, but the user can choose a CDF step for its ROI; this used
+//  to throw, so the ROI was not drawn, and could not be read from a CSV file.
+BOOST_AUTO_TEST_CASE( data_defined_peak_makes_no_step )
+{
+  const SyntheticRoi roi = make_synthetic_roi();
+  
+  for( const PeakContinuum::OffsetType type : { PeakContinuum::FlatStepCDF, PeakContinuum::LinearStepCDF,
+                                                PeakContinuum::BiLinearStepCDF } )
+  {
+    auto cont = make_shared<PeakContinuum>();
+    cont->setType( type );
+    cont->setRange( roi.lower_energy, roi.upper_energy );
+    vector<double> pars( PeakContinuum::num_parameters(type), 0.0 );
+    pars[0] = 300.0;
+    pars[PeakContinuum::num_linear_fit_pars(type)] = -30.0/roi.amplitude;
+    cont->setParameters( roi.ref_energy, pars, {} );
+    
+    auto gaus = make_shared<PeakDef>( roi.mean, roi.sigma, roi.amplitude );
+    gaus->setContinuum( cont );
+    auto region = make_shared<PeakDef>( roi.mean, 0.0, 0.0 );
+    region->m_type = PeakDef::DataDefined;
+    region->setContinuum( cont );
+    region->setAreaFromData( roi.data );
+    
+    // The step of the Gaussian peak is the same with, and without, the region peak
+    const double x0 = roi.mean + roi.sigma, x1 = x0 + 0.35;
+    const double without = cont->offset_integral( x0, x1, roi.data, vector<shared_ptr<const PeakDef>>{ gaus } );
+    double with = 0.0, alone = 0.0;
+    BOOST_REQUIRE_NO_THROW( with = cont->offset_integral( x0, x1, roi.data, vector<shared_ptr<const PeakDef>>{ gaus, region } ) );
+    BOOST_REQUIRE_NO_THROW( alone = cont->offset_integral( x0, x1, roi.data, vector<shared_ptr<const PeakDef>>{ region } ) );
+    BOOST_CHECK_EQUAL( with, without );
+    BOOST_CHECK_CLOSE( alone, 300.0*(x1 - x0), 1.0E-6 );
+    BOOST_CHECK( without < (alone - 1.0) );
+    
+#if( SpecUtils_ENABLE_D3_CHART )
+    for( const vector<shared_ptr<const PeakDef>> &peaks : { vector<shared_ptr<const PeakDef>>{ region },
+                                                            vector<shared_ptr<const PeakDef>>{ gaus, region } } )
+    {
+      const string json = PeakDef::peak_json( peaks, roi.data, Wt::WColor("#0000ff"), 255 );
+      BOOST_CHECK_MESSAGE( json.find( PeakContinuum::offset_type_str(type) ) != string::npos,
+                           PeakContinuum::offset_type_str(type) << " ROI of " << peaks.size() << " peaks not drawn: " << json );
+    }
+#endif
+    
+    stringstream csv;
+    PeakModel::write_peak_csv( csv, "synthetic", PeakModel::PeakCsvType::Full, { gaus, region }, roi.data );
+    const vector<PeakDef> read_peaks = PeakModel::csv_to_candidate_fit_peaks( roi.data, csv );
+    BOOST_REQUIRE_EQUAL( read_peaks.size(), size_t(2) );
+    for( const PeakDef &peak : read_peaks )
+    {
+      BOOST_CHECK( peak.continuum()->type() == type );
+      if( !peak.gausPeak() )
+        BOOST_CHECK_CLOSE( peak.peakArea(), region->peakArea(), 0.1 );
+    }
+    BOOST_CHECK( read_peaks[0].gausPeak() != read_peaks[1].gausPeak() );
+  }//for( loop over CDF step types )
+}//data_defined_peak_makes_no_step
+
+
 // A CSV claiming a convention this InterSpec does not know must not have its coefficients read
 // under todays meaning; the row falls back to the continuum derived from the data.
 BOOST_AUTO_TEST_CASE( future_continuum_convention_is_not_read_as_current )

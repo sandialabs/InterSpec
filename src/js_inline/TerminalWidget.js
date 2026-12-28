@@ -31,7 +31,7 @@ function( arg1 ){
 
 WT_DECLARE_WT_MEMBER
 (TerminalWidgetExampleClientJsFcn, Wt::JavaScriptFunction, "TerminalWidgetExampleClientJsFcn",
-function( edit ){
+function( id, edit ){
  console.log("TerminalWidgetExampleClientJsFcn being called");
   if( edit.classList.contains("Wt-edit-emptyText") )
   {

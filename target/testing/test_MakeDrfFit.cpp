@@ -22,6 +22,7 @@
  */
 
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <random>
 #include <vector>
@@ -29,12 +30,19 @@
 #include <stdexcept>
 #include <algorithm>
 
+#include <Eigen/Dense>
+
 #define BOOST_TEST_MODULE test_MakeDrfFit_suite
 #include <boost/test/included/unit_test.hpp>
+
+#include "rapidxml/rapidxml.hpp"
+
+#include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/MakeDrfFit.h"
 #include "InterSpec/MakeDrfCalc.h"
+#include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/BersteinPolynomial.hpp"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -949,8 +957,8 @@ BOOST_AUTO_TEST_CASE( test_performEfficiencyFit_recovers_truth )
 
  `DetectorEfficiencyUncert::covarianceIsUsable` calls a matrix positive semi-definite to within
  1.0E-6 of its scale.  That looks generous, and the temptation is to tighten it.  This pins why not:
- the fit is badly conditioned (the design matrix is powers of ln(E) over barely one decade) and the
- result is stored as float, so the smallest eigenvalue of a genuine high-order fit is slightly
+ the fit is badly conditioned (the design matrix is powers of ln(E) over barely one decade) and earlier
+ versions saved the result as floats, so the smallest eigenvalue of a genuine high-order fit is slightly
  negative - measurably more so as terms are added.  A tolerance near 1.0E-8 would start dropping the
  coefficient covariance of every 7-term DRF, which is the most uncertainty-bearing thing they carry.
 
@@ -971,16 +979,661 @@ BOOST_AUTO_TEST_CASE( test_performEfficiencyFit_covariance_is_storable )
                            "order " << order << " fit produced no coefficient covariance"
                            " (warnings: " << fit.warnings << ")" );
 
-    const std::vector<double> cov( begin(fit.covRowMajor), end(fit.covRowMajor) );
+    // The matrix as earlier versions saved it
+    const std::vector<float> as_float( begin(fit.covRowMajor), end(fit.covRowMajor) );
+    const std::vector<double> cov( begin(as_float), end(as_float) );
     std::string why;
     BOOST_CHECK_MESSAGE( DetectorEfficiencyUncert::covarianceIsUsable( cov, &why ),
                          "order " << order << " fit covariance is not storable: " << why );
 
     // And it actually goes in, which is what the DRF needs.
     DetectorEfficiencyUncert uncert;
-    BOOST_CHECK_NO_THROW( uncert.setCoefficientCovariance( fit.covRowMajor ) );
+    BOOST_CHECK_NO_THROW( uncert.setCoefficientCovariance( fit.covRowMajor, PhysicalUnits::keV ) );
   }//for( int order = 3; order <= 7; ++order )
 }//test_performEfficiencyFit_covariance_is_storable
+
+
+/** The same points fit in keV and in MeV are the same curve, with the same uncertainty.  In keV the terms of the
+ variance are up to about 1E15 times their sum, so any rounding of the covariance matters - also when the detector is
+ saved, or sent as a URL.
+ */
+BOOST_AUTO_TEST_CASE( test_equation_uncertainty_does_not_depend_on_units )
+{
+  const std::vector<std::vector<double>> calibrations = {
+    { 59.54, 81.0, 121.78, 244.7, 302.85, 344.28, 356.01, 411.12, 443.97, 661.66,
+      778.9, 867.4, 964.1, 1085.9, 1112.1, 1173.2, 1332.5, 1408.0, 2614.5 },
+    { 121.78, 244.7, 344.28, 411.12, 443.97, 778.9, 867.4, 964.1, 1085.9, 1112.1, 1408.0 },  //Eu152
+  };
+
+  for( const std::vector<double> &energies : calibrations )
+  {
+    const auto make_drf = [&energies]( const int order, const float units ) -> std::shared_ptr<DetectorPeakResponse> {
+      std::vector<MakeDrfFit::EffFitPoint> points;
+      for( size_t i = 0; i < energies.size(); ++i )
+      {
+        const double x = std::log( energies[i] / 1000.0 );
+        MakeDrfFit::EffFitPoint p;
+        p.energy = static_cast<float>( energies[i] / units );
+        p.efficiency = static_cast<float>( std::exp( -1.9 - 0.85*x - 0.12*x*x - 0.05*x*x*x + 0.012*(((i*7) % 5) - 2.0) ) );
+        p.fracStatUncert = 0.02f;
+        points.push_back( p );
+      }
+
+      const MakeDrfFit::EffFitResult fit = MakeDrfFit::performEfficiencyFit( points, order, 1000.0/units );
+      BOOST_REQUIRE_EQUAL( fit.covRowMajor.size(), static_cast<size_t>( order*order ) );
+
+      auto drf = std::make_shared<DetectorPeakResponse>( "Det", "" );
+      drf->fromExpOfLogPowerSeries( fit.coefs, fit.uncerts, 0.0, 60.0f, units, 50.0f, 3000.0f,
+                                    DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+      auto uncert = std::make_shared<DetectorEfficiencyUncert>();
+      uncert->setCoefficientCovariance( fit.covRowMajor, fit.covEnergy*units );
+      drf->setEfficiencyUncert( uncert );
+
+      for( const double energy : energies )
+        BOOST_CHECK_CLOSE( MakeDrfCalc::efficiencyFracUncert( energy/units, fit ),
+                           drf->efficiencyCurve()->fracUncertainties( { energy } ).at( 0 ), 0.01 );
+
+      return drf;
+    };//make_drf
+
+    for( int order = 3; order <= 8; ++order )
+    {
+      const std::shared_ptr<DetectorPeakResponse> mev = make_drf( order, 1000.0f );
+      const std::shared_ptr<DetectorPeakResponse> kev = make_drf( order, 1.0f );
+      const std::vector<double> expected = mev->efficiencyCurve()->fracUncertainties( energies );
+      BOOST_REQUIRE_EQUAL( expected.size(), energies.size() );
+
+      const auto check = [&]( const DetectorPeakResponse &drf, const double tolerance, const char *what ){
+        const std::vector<double> uncerts = drf.efficiencyCurve()->fracUncertainties( energies );
+        BOOST_REQUIRE_EQUAL( uncerts.size(), energies.size() );
+        for( size_t i = 0; i < uncerts.size(); ++i )
+          BOOST_CHECK_MESSAGE( std::fabs(uncerts[i] - expected[i]) < tolerance*expected[i],
+                               what << ", with " << order << " terms: the uncertainty at " << energies[i] << " keV is "
+                               << 100.0*uncerts[i] << "%, but should be " << 100.0*expected[i] << "%" );
+      };//check
+
+      check( *kev, 0.001, "In keV" );
+
+      // The covariance of the coefficients in keV, as a CSV file has it, is only used if it still gives the uncertainty
+      std::vector<double> kev_cov = DetectorEfficiencyUncert::coefCovarianceInUnits(
+                                              kev->efficiencyUncert()->coefficientCovariance(), 1000.0, 1.0 );
+      const bool usable = DetectorEfficiencyUncert::checkCoefCovarianceRounding( kev_cov, 1.0 );
+      BOOST_CHECK( usable || (order >= 7) );
+      if( usable )
+      {
+        DetectorPeakResponse from_csv( *kev );
+        auto uncert = std::make_shared<DetectorEfficiencyUncert>();
+        uncert->setCoefficientCovariance( kev_cov, 1.0 );
+        from_csv.setEfficiencyUncert( uncert );
+        check( from_csv, 0.25, "In keV, from a CSV" );
+      }
+
+      for( const std::shared_ptr<DetectorPeakResponse> &drf : { mev, kev } )
+      {
+        rapidxml::xml_document<char> doc;
+        drf->toXml( &doc, &doc );
+        DetectorPeakResponse from_xml;
+        BOOST_REQUIRE_NO_THROW( from_xml.fromXml( doc.first_node( "DetectorPeakResponse" ) ) );
+        BOOST_REQUIRE( from_xml.efficiencyUncert() );
+        BOOST_CHECK( *from_xml.efficiencyUncert() == *drf->efficiencyUncert() );
+        check( from_xml, 0.001, (drf == kev) ? "In keV, from XML" : "In MeV, from XML" );
+
+        DetectorPeakResponse from_url;
+        BOOST_REQUIRE_NO_THROW( from_url.fromAppUrl( drf->toAppUrl() ) );
+        check( from_url, 0.05, (drf == kev) ? "In keV, from a URL" : "In MeV, from a URL" );
+
+        // Files of earlier versions have the covariance as floats, with nine digits, and always in the units of the
+        //  equation: it is used, unless that is too few digits.  Here the detector then has no uncertainty; if made
+        //  from points, it still has the one of the points.
+        const float units = drf->efficiencyEnergyUnits();
+        const std::shared_ptr<const DetectorEfficiencyUncert> uncert = drf->efficiencyUncert();
+        std::vector<double> floats = DetectorEfficiencyUncert::coefCovarianceInUnits( uncert->coefficientCovariance(),
+                                                                       uncert->coefficientCovarianceUnits(), units );
+        std::string as_text;
+        for( double &val : floats )
+        {
+          char buffer[64];
+          val = static_cast<float>( val );
+          snprintf( buffer, sizeof(buffer), "%s%1.8E", (as_text.empty() ? "" : " "), val );
+          as_text += buffer;
+        }
+
+        rapidxml::xml_node<char> *cov_node = doc.first_node( "DetectorPeakResponse" )->first_node( "EfficiencyUncert" )
+                                                      ->first_node( (drf == kev) ? "CoefCovMatrixMeV" : "CoefCovMatrix" );
+        BOOST_REQUIRE( cov_node );
+        cov_node->name( "CoefCovMatrix" );
+        cov_node->value( as_text.c_str(), as_text.size() );
+
+        DetectorPeakResponse from_old_xml;
+        BOOST_REQUIRE_NO_THROW( from_old_xml.fromXml( doc.first_node( "DetectorPeakResponse" ) ) );
+        if( order <= ((drf == mev) ? 5 : 4) )
+        {
+          check( from_old_xml, 0.15, "From an earlier version" );
+          BOOST_REQUIRE( from_old_xml.efficiencyUncert() );
+          BOOST_CHECK( from_old_xml.efficiencyUncert()->coefficientCovariance() == floats );
+        }else if( drf == kev )
+        {
+          BOOST_CHECK( !from_old_xml.efficiencyUncert() );
+        }
+      }//for( loop over units )
+    }//for( int order = 3; order <= 8; ++order )
+  }//for( loop over calibrations )
+}//test_equation_uncertainty_does_not_depend_on_units
+
+
+namespace
+{
+  /** An equation in `units`, fit to points with 2% uncertainty that are exactly on a curve, together with the
+   uncertainty of the points; and the result of the fit. */
+  std::shared_ptr<DetectorPeakResponse> drf_from_points( const std::vector<double> &energies, const int order,
+                                                         const double units, MakeDrfFit::EffFitResult &fit )
+  {
+    const double middle = std::sqrt( energies.front() * energies.back() );
+    std::vector<MakeDrfFit::EffFitPoint> points;
+    std::vector<float> node_energies, node_cov( energies.size()*energies.size(), 0.0f );
+    for( size_t i = 0; i < energies.size(); ++i )
+    {
+      const double x = std::log( energies[i] / middle );
+      MakeDrfFit::EffFitPoint p;
+      p.energy = static_cast<float>( energies[i] / units );
+      p.efficiency = static_cast<float>( std::exp( -1.9 - 0.5*x - 0.12*x*x ) );
+      p.fracStatUncert = 0.02f;
+      points.push_back( p );
+      node_energies.push_back( static_cast<float>( energies[i] ) );
+      node_cov[i*energies.size() + i] = 0.02f * 0.02f;
+    }
+
+    fit = MakeDrfFit::performEfficiencyFit( points, order, 1000.0/units );
+
+    auto drf = std::make_shared<DetectorPeakResponse>( "Det", "" );
+    drf->fromExpOfLogPowerSeries( fit.coefs, fit.uncerts, 0.0, 60.0f, static_cast<float>(units), 5.0f, 3000.0f,
+                                  DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+    auto uncert = std::make_shared<DetectorEfficiencyUncert>();
+    uncert->setNodeCovariance( node_energies, node_cov );
+    uncert->setCoefficientCovariance( fit.covRowMajor, fit.covEnergy*units );
+    drf->setEfficiencyUncert( uncert );
+    return drf;
+  }//drf_from_points(...)
+
+
+  /** The covariance of the coefficients of a linear fit of ln(efficiency) to points with 2% uncertainty, with the
+   energies in `units`, from a QR decomposition; accurate as long as `units` is not far outside the energies. */
+  Eigen::MatrixXd linear_fit_cov( const std::vector<double> &energies, const int order, const double units )
+  {
+    Eigen::MatrixXd A( energies.size(), order );
+    for( size_t i = 0; i < energies.size(); ++i )
+      for( int k = 0; k < order; ++k )
+        A(i,k) = std::pow( std::log( static_cast<float>(energies[i]) / units ), k ) / 0.02;
+    const Eigen::MatrixXd R = Eigen::HouseholderQR<Eigen::MatrixXd>( A ).matrixQR().topRows( order )
+                                                                        .triangularView<Eigen::Upper>();
+    const Eigen::MatrixXd R_inv = R.triangularView<Eigen::Upper>().solve( Eigen::MatrixXd::Identity(order, order) );
+    return R_inv * R_inv.transpose();
+  }//linear_fit_cov(...)
+
+
+  /** The largest relative difference of the uncertainty of `drf` to the one of the linear fit, at the points. */
+  double worst_uncert_diff( const DetectorPeakResponse &drf, const std::vector<double> &energies, const int order )
+  {
+    const double middle = std::sqrt( energies.front() * energies.back() );
+    const Eigen::MatrixXd cov = linear_fit_cov( energies, order, middle );
+    const std::vector<double> uncerts = drf.efficiencyCurve()->fracUncertainties( energies );
+    BOOST_REQUIRE_EQUAL( uncerts.size(), energies.size() );
+
+    double worst = 0.0;
+    for( size_t i = 0; i < energies.size(); ++i )
+    {
+      Eigen::VectorXd x( order );
+      for( int k = 0; k < order; ++k )
+        x(k) = std::pow( std::log( energies[i] / middle ), k );
+      worst = std::max( worst, std::fabs( uncerts[i] / std::sqrt( x.dot(cov*x) ) - 1.0 ) );
+    }
+    return worst;
+  }//worst_uncert_diff(...)
+}//namespace
+
+
+/** The uncertainties of the equation of a low-energy detector, for which ln(E) is far from zero in MeV as well, and of
+ one that has only lines close to each other: compared to a linear fit around the middle of the energies.
+ */
+BOOST_AUTO_TEST_CASE( test_equation_uncertainty_at_low_energies )
+{
+  const std::vector<std::vector<double>> calibrations = {
+    { 5.9, 8.0, 13.9, 17.8, 20.8, 26.3, 33.2, 59.54 },
+    { 5.9, 13.9, 17.8, 22.1, 26.3, 59.54, 88.03 },
+    { 13.9, 17.8, 22.1, 26.3, 33.2, 59.54, 81.0, 88.03, 122.06, 136.47 },
+    { 59.54, 81.0, 88.03, 122.06, 136.47, 165.86, 279.2, 344.3, 414.0 },
+    { 1085.9, 1112.1, 1173.2, 1274.5, 1299.1, 1332.5, 1408.0, 1460.8 }
+  };
+
+  for( const std::vector<double> &energies : calibrations )
+  {
+    for( int order = 3; order < static_cast<int>( std::min( energies.size(), size_t(9) ) ); ++order )
+    {
+      for( const double units : { 1.0, 1000.0 } )
+      {
+        const std::string desc = std::to_string(order) + " terms, " + std::to_string(energies.front()) + " to "
+                                 + std::to_string(energies.back()) + " keV, equation in " + (units == 1.0 ? "keV" : "MeV");
+        MakeDrfFit::EffFitResult fit;
+        const std::shared_ptr<DetectorPeakResponse> drf = drf_from_points( energies, order, units, fit );
+        BOOST_REQUIRE_MESSAGE( fit.covRowMajor.size() == static_cast<size_t>(order*order), desc << ": " << fit.warnings );
+
+        const double diff = worst_uncert_diff( *drf, energies, order );
+        BOOST_CHECK_MESSAGE( diff < 0.01, desc << ": the uncertainty of the efficiency is off by " << 100.0*diff << "%" );
+
+        const Eigen::MatrixXd coef_cov = linear_fit_cov( energies, order, units );
+        for( int k = 0; k < order; ++k )
+          BOOST_CHECK_MESSAGE( std::fabs( fit.uncerts[k] / std::sqrt(coef_cov(k,k)) - 1.0 ) < 0.01,
+                               desc << ": the uncertainty of coefficient " << k << " is " << fit.uncerts[k]
+                               << ", but should be " << std::sqrt(coef_cov(k,k)) );
+
+        rapidxml::xml_document<char> doc;
+        drf->toXml( &doc, &doc );
+        DetectorPeakResponse from_xml;
+        BOOST_REQUIRE_NO_THROW( from_xml.fromXml( doc.first_node( "DetectorPeakResponse" ) ) );
+        const double xml_diff = worst_uncert_diff( from_xml, energies, order );
+        BOOST_CHECK_MESSAGE( xml_diff < 0.01, desc << ": from XML, off by " << 100.0*xml_diff << "%" );
+
+        DetectorPeakResponse from_url;
+        BOOST_REQUIRE_NO_THROW( from_url.fromAppUrl( drf->toAppUrl() ) );
+        BOOST_REQUIRE( from_url.efficiencyUncert() );
+        BOOST_CHECK_MESSAGE( !from_url.efficiencyUncert()->coefficientCovariance().empty(), desc << ": not in the URL" );
+        const double url_diff = worst_uncert_diff( from_url, energies, order );
+        BOOST_CHECK_MESSAGE( url_diff < 0.1, desc << ": from a URL, off by " << 100.0*url_diff << "%" );
+      }//for( loop over units )
+    }//for( loop over number of terms )
+  }//for( loop over calibrations )
+
+  // For eight terms below 60 keV, the covariance would need more digits than a double has: this must not go unnoticed
+  MakeDrfFit::EffFitResult fit;
+  drf_from_points( { 13.9, 16.1, 17.8, 20.8, 22.1, 25.0, 26.3, 33.2, 43.0, 59.54 }, 8, 1.0, fit );
+  BOOST_CHECK( fit.covRowMajor.empty() );
+  BOOST_CHECK( fit.warnings.find( "rounding" ) != std::string::npos );
+}//test_equation_uncertainty_at_low_energies
+
+
+/** The same source measured at a few distances gives fewer different energies than the equation has terms by default.
+ The curve is then the one with the smallest coefficients, and its uncertainty has to be the one of these: this checks
+ it at the lines and away from them, where another choice for the undetermined part gives up to 20000%.
+ */
+BOOST_AUTO_TEST_CASE( test_equation_uncertainty_with_few_energies )
+{
+  struct Calibration{ std::vector<double> lines; size_t num_distances; int order; };
+  const std::vector<Calibration> calibrations = {
+    { { 661.657 }, 2, 2 },
+    { { 661.657 }, 6, 4 },
+    { { 59.5409 }, 6, 4 },
+    { { 1173.228, 1332.492 }, 3, 4 },
+    { { 1173.228, 1332.492 }, 4, 6 },
+    { { 898.04, 1836.05 }, 3, 4 },
+    { { 661.657, 1173.228, 1332.492 }, 2, 4 },
+    { { 661.657, 1173.228, 1332.492 }, 3, 7 },
+    { { 59.5409, 661.657, 1173.228, 1332.492 }, 3, 7 },
+    { { 121.78, 244.7, 344.28, 778.9, 964.1, 1408.0 }, 2, 7 },
+    { { 5.9, 14.4, 22.163, 59.5409 }, 3, 7 }
+  };
+
+  for( const Calibration &calib : calibrations )
+  {
+    const size_t num_lines = calib.lines.size();
+    const int order = calib.order;
+
+    for( const double units : { 1.0, 1000.0 } )
+    {
+      const std::string desc = std::to_string(num_lines) + " lines from " + std::to_string(calib.lines.front())
+                               + " keV at " + std::to_string(calib.num_distances) + " distances, " + std::to_string(order)
+                               + " terms, equation in " + (units == 1.0 ? "keV" : "MeV");
+
+      std::vector<MakeDrfFit::EffFitPoint> points;
+      for( size_t i = 0; i < calib.num_distances*num_lines; ++i )
+      {
+        const double energy = calib.lines[i % num_lines];
+        MakeDrfFit::EffFitPoint p;
+        p.energy = static_cast<float>( energy / units );
+        p.efficiency = static_cast<float>( 0.1 * std::pow( energy/661.0, -0.8 ) );
+        p.fracStatUncert = 0.02f;
+        points.push_back( p );
+      }
+
+      const MakeDrfFit::EffFitResult fit = MakeDrfFit::performEfficiencyFit( points, order, 1000.0/units );
+      BOOST_CHECK_MESSAGE( fit.warnings.empty(), desc << ": " << fit.warnings );
+      BOOST_REQUIRE_MESSAGE( fit.covRowMajor.size() == static_cast<size_t>(order*order), desc << ": no covariance" );
+
+      // The pseudo-inverse gives the smallest coefficients for values of ln(efficiency) at the lines
+      Eigen::MatrixXd A( num_lines, order );
+      for( size_t i = 0; i < num_lines; ++i )
+        for( int k = 0; k < order; ++k )
+          A(i,k) = std::pow( std::log( static_cast<double>(points[i].energy) ), k );
+      const Eigen::MatrixXd coefs_from_values = A.completeOrthogonalDecomposition().pseudoInverse();
+      const double line_uncert = 0.02 / std::sqrt( static_cast<double>(calib.num_distances) );
+
+      const auto expected_uncert = [&]( const Eigen::VectorXd &coef_weights ) -> double {
+        return line_uncert * (coef_weights.transpose() * coefs_from_values).norm();
+      };
+
+      for( int k = 0; k < order; ++k )
+      {
+        const double expected = expected_uncert( Eigen::VectorXd::Unit( order, k ) );
+        BOOST_CHECK_MESSAGE( std::fabs( fit.uncerts[k] - expected ) < 0.02*expected,
+                             desc << ": the uncertainty of coefficient " << k << " is " << fit.uncerts[k]
+                             << ", but should be " << expected );
+      }
+
+      DetectorPeakResponse drf( "Det", "" );
+      drf.fromExpOfLogPowerSeries( fit.coefs, fit.uncerts, 0.0, 60.0f, static_cast<float>(units), 5.0f, 3000.0f,
+                                   DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+      auto uncert = std::make_shared<DetectorEfficiencyUncert>();
+      uncert->setCoefficientCovariance( fit.covRowMajor, fit.covEnergy*units );
+      drf.setEfficiencyUncert( uncert );
+
+      rapidxml::xml_document<char> doc;
+      drf.toXml( &doc, &doc );
+      DetectorPeakResponse from_xml, from_url;
+      BOOST_REQUIRE_NO_THROW( from_xml.fromXml( doc.first_node( "DetectorPeakResponse" ) ) );
+      BOOST_REQUIRE_NO_THROW( from_url.fromAppUrl( drf.toAppUrl() ) );
+
+      std::vector<double> energies = calib.lines;
+      for( const double energy : { 14.4, 30.0, 88.0, 122.0, 186.0, 414.0, 900.0, 2614.5 } )
+      {
+        if( (energy > 0.15*calib.lines.front()) && (energy < 5.0*calib.lines.back()) )
+          energies.push_back( energy );
+      }
+
+      const std::vector<double> uncerts = drf.efficiencyCurve()->fracUncertainties( energies );
+      const std::vector<double> xml_uncerts = from_xml.efficiencyCurve()->fracUncertainties( energies );
+      const std::vector<double> url_uncerts = from_url.efficiencyCurve()->fracUncertainties( energies );
+      BOOST_REQUIRE_EQUAL( uncerts.size(), energies.size() );
+      for( size_t i = 0; i < energies.size(); ++i )
+      {
+        Eigen::VectorXd x( order );
+        for( int k = 0; k < order; ++k )
+          x(k) = std::pow( std::log( energies[i] / units ), k );
+        const double expected = expected_uncert( x );
+        const std::string at = desc + ": at " + std::to_string(energies[i]) + " keV, the uncertainty ";
+
+        BOOST_CHECK_MESSAGE( std::fabs(uncerts[i] - expected) < 0.02*expected,
+                             at << "is " << 100.0*uncerts[i] << "%, but should be " << 100.0*expected << "%" );
+        BOOST_CHECK_MESSAGE( std::fabs(xml_uncerts[i] - expected) < 0.02*expected,
+                             at << "from XML is " << 100.0*xml_uncerts[i] << "%, but should be " << 100.0*expected << "%" );
+        BOOST_CHECK_MESSAGE( std::fabs(url_uncerts[i] - expected) < 0.1*expected,
+                             at << "from a URL is " << 100.0*url_uncerts[i] << "%, but should be " << 100.0*expected << "%" );
+        if( (num_lines == 3) && (energies[i] == 414.0) )
+          BOOST_CHECK_MESSAGE( uncerts[i] < 0.3, at << "is " << 100.0*uncerts[i] << "%" );
+      }//for( loop over energies )
+    }//for( loop over units )
+  }//for( loop over calibrations )
+}//test_equation_uncertainty_with_few_energies
+
+
+/** Earlier versions put the covariance into URLs and QR codes for the energy units of the equation, with four digits.  If
+ that is too few, which gave uncertainties of up to a million percent, the uncertainty of the points must be used instead.
+ */
+BOOST_AUTO_TEST_CASE( test_equation_uncertainty_from_url_of_earlier_version )
+{
+  // The value of "EFCC" that earlier versions wrote for the equation of `drf`
+  const auto earlier_encoding = []( const DetectorPeakResponse &drf, const int order ) -> std::string {
+    const std::shared_ptr<const DetectorEfficiencyUncert> uncert = drf.efficiencyUncert();
+    const std::vector<double> cov = DetectorEfficiencyUncert::coefCovarianceInUnits( uncert->coefficientCovariance(),
+                                             uncert->coefficientCovarianceUnits(), drf.efficiencyEnergyUnits() );
+    Eigen::MatrixXd m( order, order );
+    for( int i = 0; i < order; ++i )
+      for( int j = 0; j < order; ++j )
+        m(i,j) = static_cast<float>( cov[i*order + j] );
+
+    std::string answer;
+    for( const double jitter : { 0.0, 1.0E-12, 1.0E-9, 1.0E-6, 1.0E-4 } )
+    {
+      const Eigen::LLT<Eigen::MatrixXd> llt( m + jitter*m.diagonal().maxCoeff()*Eigen::MatrixXd::Identity(order, order) );
+      if( llt.info() != Eigen::Success )
+        continue;
+
+      const Eigen::MatrixXd L = llt.matrixL();
+      for( int j = 0; j < order; ++j )
+        for( int i = j; i < order; ++i )
+          answer += (answer.empty() ? "" : "*") + SpecUtils::printCompact( static_cast<float>(L(i,j)), 4 );
+      break;
+    }//for( const double jitter : ... )
+
+    return answer;
+  };//earlier_encoding
+
+  const std::vector<std::vector<double>> calibrations = {
+    { 59.54, 81.0, 121.78, 244.7, 302.85, 344.28, 356.01, 411.12, 443.97, 661.66,
+      778.9, 867.4, 964.1, 1085.9, 1112.1, 1173.2, 1332.5, 1408.0, 2614.5 },
+    { 121.78, 244.7, 344.28, 411.12, 443.97, 778.9, 867.4, 964.1, 1085.9, 1112.1, 1408.0 },  //Eu152
+    { 5.9, 8.0, 13.9, 17.8, 20.8, 26.3, 33.2, 59.54 }
+  };
+
+  for( const std::vector<double> &energies : calibrations )
+  {
+    const bool low_energy = (energies.back() < 100.0);
+    for( int order = 3; order < static_cast<int>( std::min( energies.size(), size_t(9) ) ); ++order )
+    {
+      for( const double units : { 1.0, 1000.0 } )
+      {
+        const std::string desc = std::to_string(order) + " terms, " + std::to_string(energies.front()) + " to "
+                                 + std::to_string(energies.back()) + " keV, equation in " + (units == 1.0 ? "keV" : "MeV");
+        MakeDrfFit::EffFitResult fit;
+        const std::shared_ptr<DetectorPeakResponse> drf = drf_from_points( energies, order, units, fit );
+
+        const std::string encoded = earlier_encoding( *drf, order );
+        BOOST_REQUIRE( !encoded.empty() );
+
+        std::string url = drf->toAppUrl();
+        const std::string key = (units == 1.0) ? "EFCM=" : "EFCC=";
+        const size_t start = url.find( key );
+        BOOST_REQUIRE( start != std::string::npos );
+        url.replace( start, std::min( url.find('&', start), url.size() ) - start, "EFCC=" + encoded );
+
+        DetectorPeakResponse from_url;
+        BOOST_REQUIRE_NO_THROW( from_url.fromAppUrl( url ) );
+        BOOST_REQUIRE( from_url.efficiencyUncert() );
+        const bool used = !from_url.efficiencyUncert()->coefficientCovariance().empty();
+
+        // Few terms, and MeV at usual energies, had enough digits; most others did not have nearly enough
+        if( (order <= 4) || ((units == 1000.0) && !low_energy && (order <= 7)) )
+          BOOST_CHECK_MESSAGE( used, desc << ": the covariance was not used" );
+        else if( low_energy ? (order >= 6) : (units == 1.0) )
+          BOOST_CHECK_MESSAGE( !used, desc << ": the covariance was used" );
+
+        if( used )
+        {
+          const double diff = worst_uncert_diff( from_url, energies, order );
+          BOOST_CHECK_MESSAGE( diff < 0.5, desc << ": the uncertainty is off by " << 100.0*diff << "%" );
+        }else
+        {
+          for( const double uncert : from_url.efficiencyCurve()->fracUncertainties( energies ) )
+            BOOST_CHECK_CLOSE( uncert, 0.02, 0.1 );
+        }
+      }//for( loop over units )
+    }//for( loop over number of terms )
+  }//for( loop over calibrations )
+}//test_equation_uncertainty_from_url_of_earlier_version
+
+
+/** A detector that an earlier version read from such a URL and then saved, e.g. in an N42 file: the covariance in the file
+ has enough digits, but was already rounded to four in the URL.  It must be left out here as well, as it gives uncertainties
+ of up to a billion percent.
+ */
+BOOST_AUTO_TEST_CASE( test_equation_uncertainty_from_file_saved_after_url )
+{
+  const std::vector<std::vector<double>> calibrations = {
+    { 59.54, 81.0, 121.78, 244.7, 302.85, 344.28, 356.01, 411.12, 443.97, 661.66,
+      778.9, 867.4, 964.1, 1085.9, 1112.1, 1173.2, 1332.5, 1408.0, 2614.5 },
+    { 121.78, 244.7, 344.28, 411.12, 443.97, 778.9, 867.4, 964.1, 1085.9, 1112.1, 1408.0 },  //Eu152
+    { 5.9, 8.0, 13.9, 17.8, 20.8, 26.3, 33.2, 59.54 }
+  };
+
+  for( const std::vector<double> &energies : calibrations )
+  {
+    for( int order = 3; order < static_cast<int>( std::min( energies.size(), size_t(9) ) ); ++order )
+    {
+      for( const double units : { 1.0, 1000.0 } )
+      {
+        const std::string desc = std::to_string(order) + " terms, " + std::to_string(energies.front()) + " to "
+                                 + std::to_string(energies.back()) + " keV, equation in " + (units == 1.0 ? "keV" : "MeV");
+        MakeDrfFit::EffFitResult fit;
+        const std::shared_ptr<DetectorPeakResponse> drf = drf_from_points( energies, order, units, fit );
+        const std::shared_ptr<const DetectorEfficiencyUncert> uncert = drf->efficiencyUncert();
+        const std::vector<double> cov = DetectorEfficiencyUncert::coefCovarianceInUnits( uncert->coefficientCovariance(),
+                                                                       uncert->coefficientCovarianceUnits(), units );
+
+        // The factor of the covariance, with four digits, as it was in the URL
+        Eigen::MatrixXd m( order, order ), L = Eigen::MatrixXd::Zero( order, order );
+        for( int i = 0; i < order; ++i )
+          for( int j = 0; j < order; ++j )
+            m(i,j) = static_cast<float>( cov[i*order + j] );
+        for( const double jitter : { 0.0, 1.0E-12, 1.0E-9, 1.0E-6, 1.0E-4 } )
+        {
+          const Eigen::LLT<Eigen::MatrixXd> llt( m + jitter*m.diagonal().maxCoeff()*Eigen::MatrixXd::Identity(order, order) );
+          if( llt.info() != Eigen::Success )
+            continue;
+          const Eigen::MatrixXd exact = llt.matrixL();
+          for( int i = 0; i < order; ++i )
+            for( int j = 0; j <= i; ++j )
+              L(i,j) = std::stof( SpecUtils::printCompact( static_cast<float>(exact(i,j)), 4 ) );
+          break;
+        }//for( const double jitter : ... )
+
+        // What the earlier version then saved
+        std::string as_text;
+        const Eigen::MatrixXd from_url = L * L.transpose();
+        for( int i = 0; i < order; ++i )
+        {
+          for( int j = 0; j < order; ++j )
+          {
+            char buffer[64];
+            snprintf( buffer, sizeof(buffer), "%s%1.8E", (as_text.empty() ? "" : " "), static_cast<float>( from_url(i,j) ) );
+            as_text += buffer;
+          }
+        }//for( int i = 0; i < order; ++i )
+
+        rapidxml::xml_document<char> doc;
+        drf->toXml( &doc, &doc );
+        rapidxml::xml_node<char> *cov_node = doc.first_node( "DetectorPeakResponse" )->first_node( "EfficiencyUncert" )
+                                                  ->first_node( (units == 1.0) ? "CoefCovMatrixMeV" : "CoefCovMatrix" );
+        BOOST_REQUIRE( cov_node );
+        cov_node->name( "CoefCovMatrix" );
+        cov_node->value( as_text.c_str(), as_text.size() );
+
+        DetectorPeakResponse from_xml;
+        BOOST_REQUIRE_NO_THROW( from_xml.fromXml( doc.first_node( "DetectorPeakResponse" ) ) );
+        BOOST_REQUIRE( from_xml.efficiencyUncert() );
+
+        // Few terms, and MeV at usual energies, had enough digits, and are still used
+        const bool used = !from_xml.efficiencyUncert()->coefficientCovariance().empty();
+        if( (order <= 3) || ((units == 1000.0) && (energies.back() > 100.0) && (order <= 7)) )
+          BOOST_CHECK_MESSAGE( used, desc << ": the covariance was not used" );
+
+        // The uncertainty of the points is 2%, and the one of the equation is less
+        const std::vector<double> expected = drf->efficiencyCurve()->fracUncertainties( energies );
+        const std::vector<double> uncerts = from_xml.efficiencyCurve()->fracUncertainties( energies );
+        double worst = 0.0;
+        for( size_t i = 0; i < uncerts.size(); ++i )
+          worst = std::max( worst, uncerts[i] / expected[i] );
+        BOOST_CHECK_MESSAGE( worst < 5.0, desc << ": the uncertainty is up to " << worst << " times what it should be" );
+      }//for( loop over units )
+    }//for( loop over number of terms )
+  }//for( loop over calibrations )
+}//test_equation_uncertainty_from_file_saved_after_url
+
+
+/** If the fit gives a covariance, and no warning, then a detector that is saved must still have it when it is read again. */
+BOOST_AUTO_TEST_CASE( test_fit_covariance_is_not_lost_on_reading )
+{
+  const std::vector<std::vector<double>> calibrations = {
+    { 13.9, 15.0, 17.0, 19.0, 21.0, 23.0, 26.3 },
+    { 13.9, 16.1, 17.8, 20.8, 22.1, 25.0, 26.3 },
+    { 5.9, 6.5, 8.0, 8.9, 13.9, 17.8, 20.8 },
+    { 13.9, 16.1, 17.8, 20.8, 22.1, 25.0, 26.3, 33.2, 59.54 }
+  };
+
+  for( const std::vector<double> &energies : calibrations )
+  {
+    for( int order = 3; order < static_cast<int>( std::min( energies.size(), size_t(9) ) ); ++order )
+    {
+      for( const double units : { 1.0, 1000.0 } )
+      {
+        MakeDrfFit::EffFitResult fit;
+        const std::shared_ptr<DetectorPeakResponse> drf = drf_from_points( energies, order, units, fit );
+        if( fit.covRowMajor.empty() || !fit.warnings.empty() )
+          continue;  //the user is told
+
+        rapidxml::xml_document<char> doc;
+        drf->toXml( &doc, &doc );
+        DetectorPeakResponse from_xml;
+        BOOST_REQUIRE_NO_THROW( from_xml.fromXml( doc.first_node( "DetectorPeakResponse" ) ) );
+        BOOST_REQUIRE( from_xml.efficiencyUncert() );
+        BOOST_CHECK_MESSAGE( !from_xml.efficiencyUncert()->coefficientCovariance().empty(),
+                             order << " terms, " << energies.size() << " lines from " << energies.front() << " to "
+                             << energies.back() << " keV, equation in " << (units == 1.0 ? "keV" : "MeV")
+                             << ": the covariance is lost, without a warning" );
+      }//for( loop over units )
+    }//for( loop over number of terms )
+  }//for( loop over calibrations )
+}//test_fit_covariance_is_not_lost_on_reading
+
+
+/** With as many terms as there are different energies, or more, the uncertainty right at a line can be a hundred times less
+ than a few percent away from it in energy; the digits in a URL have to be enough for the uncertainty at the line. */
+BOOST_AUTO_TEST_CASE( test_equation_uncertainty_from_url_at_lines )
+{
+  const std::vector<double> lines = { 80.9979, 276.3989, 302.8508, 356.0129, 383.8485, 661.657 };  //Ba133 and Cs137
+
+  // Normally distributed, and the same on every platform
+  std::mt19937 generator( 11 );
+  const auto random_normal = [&generator]() -> double {
+    const double u1 = (generator() + 1.0) / 4294967297.0, u2 = generator() / 4294967296.0;
+    return std::sqrt( -2.0*std::log(u1) ) * std::cos( 2.0*3.14159265358979323846*u2 );
+  };
+
+  for( const int num_distances : { 2, 3 } )
+  {
+    for( const int order : { 6, 7 } )
+    {
+      size_t num_bad = 0;
+      double worst = 1.0;
+      const size_t num_trials = 60;
+      for( size_t trial = 0; trial < num_trials; ++trial )
+      {
+        std::vector<MakeDrfFit::EffFitPoint> points;
+        for( int i = 0; i < num_distances; ++i )
+        {
+          for( const double energy : lines )
+          {
+            MakeDrfFit::EffFitPoint p;
+            p.energy = static_cast<float>( energy / 1000.0 );
+            p.efficiency = static_cast<float>( 0.1 * std::pow( energy/661.0, -0.8 ) * (1.0 + 0.02*random_normal()) );
+            p.fracStatUncert = 0.02f;
+            points.push_back( p );
+          }
+        }//for( int i = 0; i < num_distances; ++i )
+
+        const MakeDrfFit::EffFitResult fit = MakeDrfFit::performEfficiencyFit( points, order, 1.0 );
+        BOOST_REQUIRE_EQUAL( fit.covRowMajor.size(), static_cast<size_t>(order*order) );
+
+        DetectorPeakResponse drf( "Det", "" ), from_url;
+        drf.fromExpOfLogPowerSeries( fit.coefs, fit.uncerts, 0.0, 60.0f, 1000.0f, 50.0f, 3000.0f,
+                                     DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+        auto uncert = std::make_shared<DetectorEfficiencyUncert>();
+        uncert->setCoefficientCovariance( fit.covRowMajor, fit.covEnergy*1000.0 );
+        drf.setEfficiencyUncert( uncert );
+        BOOST_REQUIRE_NO_THROW( from_url.fromAppUrl( drf.toAppUrl() ) );
+
+        const std::vector<double> expected = drf.efficiencyCurve()->fracUncertainties( lines );
+        const std::vector<double> uncerts = from_url.efficiencyCurve()->fracUncertainties( lines );
+        BOOST_REQUIRE_EQUAL( uncerts.size(), lines.size() );
+        double trial_worst = 1.0;
+        for( size_t i = 0; i < lines.size(); ++i )
+          trial_worst = std::max( trial_worst, std::max( uncerts[i]/expected[i], expected[i]/uncerts[i] ) );
+        num_bad += (trial_worst > 1.3);
+        worst = std::max( worst, trial_worst );
+      }//for( size_t trial = 0; trial < num_trials; ++trial )
+
+      BOOST_CHECK_MESSAGE( num_bad == 0, num_distances << " distances, " << order << " terms: for " << num_bad << " of "
+                           << num_trials << " URLs the uncertainty at a line is off by more than 30%, and up to a factor of " << worst );
+    }//for( const int order : { 6, 7 } )
+  }//for( const int num_distances : { 2, 3 } )
+}//test_equation_uncertainty_from_url_at_lines
 
 
 BOOST_AUTO_TEST_CASE( test_performEfficiencyFit_block_covariance_shifts_common_mode )
@@ -1022,7 +1675,7 @@ BOOST_AUTO_TEST_CASE( test_performEfficiencyFit_block_covariance_shifts_common_m
 
   const double e_test = 200.0;  //a Eu152 energy
   const std::vector<double> j = { 1.0, std::log(e_test), std::pow(std::log(e_test), 2) };
-  auto curve_var = [&j]( const std::vector<float> &c ){
+  auto curve_var = [&j]( const std::vector<double> &c ){
     double v = 0.0;
     for( size_t a = 0; a < 3; ++a )
       for( size_t b = 0; b < 3; ++b )

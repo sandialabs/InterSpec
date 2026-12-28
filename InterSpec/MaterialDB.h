@@ -67,7 +67,7 @@ struct Material
   //chemicalFormula(): returns a string in the form of an elements followed
   //  by there density (in g/cm3).  Isotopic components have their names quoted
   //  in single quotes.  (fictional) Examples include: "C0.3O0.9Fe3.2",
-  //  "'U235'0.1'U233'0.2'U238'1.1"
+  //  "'U235'0.1'U233'0.2'U238'1.1".  Can be read by #parseChemicalFormula.
   std::string chemicalFormula() const;
 
   //parseChemicalFormula(...): parses chemical formulas such as
@@ -78,6 +78,10 @@ struct Material
   //  Before parsing, name, description, density and compnents of the material
   //  are reset.  Isotopic symbols should be quoted (single or double), such
   //  as in "'U235'0.1'U233'0.2'U238'1.1Fe1.2"
+  //  The density must come last, and may be followed by its unit, "g/cm3".
+  //  Every element needs its amount; the letter case of symbols is ignored, but
+  //  compounds like "CO2" (carbon and oxygen, or cobalt?), and nuclides without
+  //  quotes, like "U235", are not accepted.
   //  If the formula cant be parsed, than an exception is thrown.
   void parseChemicalFormula( std::string formula,
                              const SandiaDecay::SandiaDecayDataBase *db );
@@ -236,8 +240,10 @@ public:
    the symbol and the name, for instance "Fe (iron)" - in this case a
    material will be returned if it matches the string exactly
    e.g. "Fe (iron)", matches just the symbol, "Fe", or just the part in
-   parenthesis, "iron".  If for some reason this is ambiguous, the first
-   material found in the sorted alphabetical listing will be returned.
+   parenthesis, "iron".  A material with exactly this name, including its
+   case, is preferred ("Bone" and "bone" are different materials); otherwise, if
+   ambiguous, the first material found in the sorted alphabetical listing will
+   be returned.
 
    Throws std::runtime_error if it cant find material.
    */
@@ -302,6 +308,7 @@ private:
   //parseGadrasMaterialFile(...)
   //Will throw std::runtime_exception on failure or unexpected input formatting.
   //See data/MaterialGadras.lib or GADRAS users manual for example formatting.
+  //The mass percentages of each material must add up to about 100.
   //Ignores all lines of file before the "Air" material.
   //text after a '!' character will be ignored for descriptions and density lines.
   //If swapNameDescription==true, then the material name and descriptions will

@@ -652,6 +652,7 @@ void RelActAutoGuiRelEffOptions::setRelEffCurveInput( const RelActCalcAuto::RelE
 
   m_rel_eff_eqn_form->setCurrentIndex( static_cast<int>(rel_eff.rel_eff_eqn_type) );
   showAndHideOptionsForEqnType();
+  setCascadeSumming( rel_eff.cascade_summing );
 
   if( rel_eff.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel )
   {
@@ -719,19 +720,19 @@ void RelActAutoGuiRelEffOptions::setRelEffCurveInput( const RelActCalcAuto::RelE
     //  `RelActAutoGui`, via `setShieldingCurves(...)`.
   }else
   {
-    const int eqn_order = std::max( 0, std::min(m_rel_eff_eqn_order->count() - 1, static_cast<int>(rel_eff.rel_eff_eqn_order) ) );
+    // Configurations can have higher orders than we normally offer
+    const int eqn_order = static_cast<int>( rel_eff.rel_eff_eqn_order );
+    while( m_rel_eff_eqn_order->count() <= eqn_order )
+      m_rel_eff_eqn_order->addItem( std::to_string( m_rel_eff_eqn_order->count() ) );
     m_rel_eff_eqn_order->setCurrentIndex( eqn_order );
   }
 
   
-  if( rel_eff.pu242_correlation_method != RelActCalc::PuCorrMethod::NotApplicable )
-  {
-    // We will be a bit cheap here, and set one entry in pu correlation selector, and then
-    //  rely on `updateDuringRenderForNuclideChange()` to input all the actual options
-    m_pu_corr_method->clear();
-    m_pu_corr_method->addItem( RelActCalc::to_description(rel_eff.pu242_correlation_method) );
-    m_pu_corr_method->setCurrentIndex( m_pu_corr_method->count() - 1 );
-  }
+  // We will be a bit cheap here, and set one entry in pu correlation selector, and then
+  //  rely on `updateDuringRenderForNuclideChange()` to input all the actual options
+  m_pu_corr_method->clear();
+  m_pu_corr_method->addItem( RelActCalc::to_description(rel_eff.pu242_correlation_method) );
+  m_pu_corr_method->setCurrentIndex( m_pu_corr_method->count() - 1 );
 
   updatePuCorrelationOptions( rel_eff.nuclides );
     
@@ -1099,6 +1100,21 @@ void RelActAutoGuiRelEffOptions::setPhysModelCorr( const RelActCalcAuto::RelEffC
   m_phys_model_use_hoerl->setChecked( corr.corr_fcn == RelActCalc::PhysModelCorrFcn::Hoerl );
   updateCorrFcnWidgetVisibility();
   // The per-shield AD biasing is restored on each RelEffShieldWidget from its shield's `ad_bias`.
+}
+
+
+RelActCalcAuto::RelEffCurveInput::CascadeSummingInput RelActAutoGuiRelEffOptions::cascade_summing() const
+{
+  if( rel_eff_eqn_form() != RelActCalc::RelEffEqnForm::FramPhysicalModel )
+    return RelActCalcAuto::RelEffCurveInput::CascadeSummingInput{};
+
+  return m_cascade_summing;
+}
+
+
+void RelActAutoGuiRelEffOptions::setCascadeSumming( const RelActCalcAuto::RelEffCurveInput::CascadeSummingInput &cascade_summing )
+{
+  m_cascade_summing = cascade_summing;
 }
 
 

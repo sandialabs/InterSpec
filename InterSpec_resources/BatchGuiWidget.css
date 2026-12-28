@@ -33,6 +33,8 @@
   gap: 5px;
   flex-wrap: nowrap;
 
+  position: relative;
+  box-sizing: border-box; /* The size set in C++ includes the padding */
   padding-bottom: 5px;
 }
 

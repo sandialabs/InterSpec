@@ -3862,9 +3862,11 @@ PeakRejectionStatus check_highres_multi_peak_fit( const vector<std::shared_ptr<c
 
     bool outsideExpectedFwhm = (sigma < min_sigma || sigma > max_sigma);
     
-    // We checked against reasonable expected FWHM, but incase this failed for some reason,
-    //  we'll give it another opportunity by seeing if channel counts are reasonable.
-    if( outsideExpectedFwhm )
+    // Very high resolution spectra with <= 4096 channels (e.g., a 0-300 keV planar HPGe, at
+    //  0.075 keV/channel) don't get the fine-binning relaxation of `min_sigma`, and can have peaks
+    //  narrower than it - so accept a too-narrow peak if it spans a reasonable number of channels.
+    //  A too-wide peak is always rejected.
+    if( sigma < min_sigma )
     {
       auto cal = dataH->energy_calibration();
       if( cal && cal->valid() )
@@ -3873,13 +3875,13 @@ PeakRejectionStatus check_highres_multi_peak_fit( const vector<std::shared_ptr<c
         const double min_num_channel = 2.5;  // 2.5 seen on HPGe with 4096 channels and 3 MeV scale
         const double max_num_channel = 15.0; // 12 seen for the 2614 of a 16k channel, 3 MeV spec
         
-        const double lowerSigmaChannel = cal->channel_for_energy( mean - sigma );
-        const double upperSigmaChannel = cal->channel_for_energy( mean + sigma );
+        const double lowerSigmaChannel = PeakFitUtils::channel_for_energy_in_spectrum( *cal, mean - sigma );
+        const double upperSigmaChannel = PeakFitUtils::channel_for_energy_in_spectrum( *cal, mean + sigma );
         const double nchandiff = upperSigmaChannel - lowerSigmaChannel;
-        outsideExpectedFwhm = (nchandiff > min_num_channel && nchandiff < max_num_channel);
+        outsideExpectedFwhm = ((nchandiff < min_num_channel) || (nchandiff > max_num_channel));
       }
     
-    }//if( outsideExpectedFwhm )
+    }//if( sigma < min_sigma )
     
     if( outsideExpectedFwhm )
     {
@@ -5736,8 +5738,8 @@ bool chi2_significance_test( const PeakDef &peak,
   assert( gamma_counts );
 
   const size_t num_spec_channel = cal->num_channels();
-  const double lower_channelf = cal->channel_for_energy(xmin);
-  const double upper_channelf = cal->channel_for_energy(xmax);
+  const double lower_channelf = PeakFitUtils::channel_for_energy_in_spectrum( *cal, xmin );
+  const double upper_channelf = PeakFitUtils::channel_for_energy_in_spectrum( *cal, xmax );
 
   const size_t begin_channel = std::min( static_cast<size_t>(std::max(lower_channelf, 0.0) ), num_spec_channel );
   const size_t end_channel = std::min( static_cast<size_t>(std::ceil(upper_channelf)), num_spec_channel );

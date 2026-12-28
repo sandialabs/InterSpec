@@ -29,6 +29,7 @@
 #include <vector>
 #include <fstream>
 #include <stdexcept>
+#include <filesystem>
 
 #define BOOST_TEST_MODULE LlmKnowledgeBase_suite
 #include <boost/test/included/unit_test.hpp>
@@ -176,6 +177,139 @@ BOOST_AUTO_TEST_CASE( skill_references )
 
   SpecUtils::remove_file( SpecUtils::append_path( SpecUtils::append_path( base, "detector-models" ), "references/notes.txt" ) );
 }//BOOST_AUTO_TEST_CASE( skill_references )
+
+
+// Different ways to write the front matter (YAML) of a skill, and of its references.
+BOOST_AUTO_TEST_CASE( front_matter )
+{
+  struct Example{ string front_matter, name, description; };
+  const vector<Example> examples{
+    { "name: a\ndescription: >-\n  Use it for this,\n  and that.\n", "a", "Use it for this, and that." },
+    { "description: >\n  Use it for this.\n\n  name: not a key\nname: \"a\"\n", "a", "Use it for this. name: not a key" },
+    { "description: |\r\n\tUse it for this,\r\n\tand that.\r\nname: a\r\n", "a", "Use it for this,\nand that." },
+    { "description:\n  Use it for: this,\n  and that.\nname: a\n", "a", "Use it for: this, and that." },
+    { "description: Use it for this,\n  and that: these too.\nname: a\n", "a", "Use it for this, and that: these too." },
+    { "description: 'Use it for this,\n  and that.'\nname: a\n", "a", "Use it for this, and that." },
+    { "name: a\nmetadata:\n  name: b\n  description: Other.\ndescription: > 100 keV\n", "a", "> 100 keV" },
+    { "# Comment\nName: a\nDescription: See http://a.b: this.\n", "a", "See http://a.b: this." },
+    { "  name: a\n  description: Indented.\n", "a", "Indented." },
+    { "name: a\n  description: Badly indented.\n", "a", "Badly indented." },
+    { "name: a\n  # Comment\ndescription: Use it.\n  # Comment: here\n", "a", "Use it." },
+    { "name: a\nmetadata:\n# Comment\n  name: b\ndescription:\n  # Comment\n  Use it.\n", "a", "Use it." },
+    { "description: >- # Comment\n  Use it for: this.\n  # Text\nname: a\n", "a", "Use it for: this. # Text" },
+    { "description: \"Use it for this,\n  peaks: all of them,\n  # 5, and more.\"\n  # Comment\nname: a\n",
+      "a", "Use it for this, peaks: all of them, # 5, and more." },
+    { "name: a\nmetadata: { author: me,\n  name: b }\ndescription: Use it.\n", "a", "Use it." },
+    { "description: 'It''s for this,\n  peaks: all of them.'\nname: a\n", "a", "It's for this, peaks: all of them." },
+    { "name: \"a\"\n  description: \"Badly \\\"indented\\\".\"\n", "a", "Badly \"indented\"." }
+  };
+
+  const string base = make_knowledge_dir();
+  const string skill_dir = SpecUtils::append_path( base, "detector-models" );
+  for( const Example &example : examples )
+  {
+    BOOST_TEST_CONTEXT( example.front_matter )
+    {
+      const string text = "---\n" + example.front_matter + "---\n# Title\nBody.\n";
+      write_file( SpecUtils::append_path( skill_dir, "SKILL.md" ), text );
+      write_file( SpecUtils::append_path( skill_dir, "references/detective-family.md" ), text );
+
+      const vector<LlmKnowledgeBase::SkillInfo> skills = LlmKnowledgeBase::loadSkillsFromKnowledgeDir( base );
+      BOOST_REQUIRE_EQUAL( skills.size(), 2 );
+      BOOST_CHECK_EQUAL( skills[1].skill_name, example.name );
+      BOOST_CHECK_EQUAL( skills[1].description, example.description );
+      BOOST_CHECK_EQUAL( skills[1].body, "# Title\nBody." );
+      BOOST_REQUIRE_EQUAL( skills[1].references.size(), 2 );
+      BOOST_CHECK_EQUAL( skills[1].references[0].summary, example.description );
+    }
+  }//for( const Example &example : examples )
+
+  std::filesystem::remove_all( base );
+}//BOOST_AUTO_TEST_CASE( front_matter )
+
+
+// Comments at the end of a line, and escaped quotes; the expected values are what YAML gives.
+BOOST_AUTO_TEST_CASE( front_matter_comments_and_escapes )
+{
+  struct Example{ string front_matter, name, description; };
+  const vector<Example> examples{
+    { "name: x # note\ndescription: Use it.\t# why\n", "x", "Use it." },
+    { "name: \"x\" # note\ndescription: 'Use # 5.'  # why\n", "x", "Use # 5." },
+    { "name: x\ndescription: 'It''s for this.'\n", "x", "It's for this." },
+    { "name: x\ndescription: \"For \\\"this\\\".\"\n", "x", "For \"this\"." },
+    { "name: x\ndescription: # why\n  Use it, # and\n  that.\n", "x", "Use it, that." },
+    { "name: x\ndescription: 'Use it,\n  # 5.' # why\n", "x", "Use it, # 5." },
+    { "name: x\ndescription: |\n  Use # 5.\n", "x", "Use # 5." },
+
+    // These are not comments
+    { "name: x\ndescription: See http://a.b/#c for C#.\n", "x", "See http://a.b/#c for C#." },
+    { "name: x\ndescription: \"Detector # 5\"\n", "x", "Detector # 5" }
+  };
+
+  const string base = make_knowledge_dir();
+  const string skill_dir = SpecUtils::append_path( base, "detector-models" );
+  for( const Example &example : examples )
+  {
+    BOOST_TEST_CONTEXT( example.front_matter )
+    {
+      write_file( SpecUtils::append_path( skill_dir, "SKILL.md" ), "---\n" + example.front_matter + "---\n# Title\nBody.\n" );
+      const vector<LlmKnowledgeBase::SkillInfo> skills = LlmKnowledgeBase::loadSkillsFromKnowledgeDir( base );
+      BOOST_REQUIRE_EQUAL( skills.size(), 2 );
+      BOOST_CHECK_EQUAL( skills[1].skill_name, example.name );
+      BOOST_CHECK_EQUAL( skills[1].canonical_name, "x" );
+      BOOST_CHECK_EQUAL( skills[1].description, example.description );
+    }
+  }//for( const Example &example : examples )
+
+  std::filesystem::remove_all( base );
+}//BOOST_AUTO_TEST_CASE( front_matter_comments_and_escapes )
+
+
+// No contents of a reference may keep the skills from loading, or its text from being given to the LLM.
+BOOST_AUTO_TEST_CASE( reference_contents )
+{
+  struct Example{ string contents, summary, body; };
+  const vector<Example> examples{
+    { "########\n# Title\nText", "Title", "########\n# Title\nText" },
+    { "##\nText", "", "##\nText" },
+    { "\xEF\xBB\xBF# Title\nText", "Title", "# Title\nText" },
+    { "# Dose in \xC2\xB5Sv/h\nText", "Dose in \xC2\xB5Sv/h", "# Dose in \xC2\xB5Sv/h\nText" },
+    { "# Dose in \xB5Sv/h\nText", "Dose in \xC2\xB5Sv/h", "# Dose in \xC2\xB5Sv/h\nText" }, // Windows-1252
+    { string(48*1024 - 1, 'a') + "\xC2\xB5" "bc", "", string(48*1024 - 1, 'a') + "\n\n[... reference truncated ...]" }
+  };
+
+  const string base = make_knowledge_dir();
+  const string ref_path = SpecUtils::append_path( base, "detector-models/references/detective-family.md" );
+  vector<LlmKnowledgeBase::SkillInfo> skills;
+  for( const Example &example : examples )
+  {
+    BOOST_TEST_CONTEXT( example.contents.substr( 0, 40 ) )
+    {
+      write_file( ref_path, example.contents );
+
+      skills.clear();
+      BOOST_CHECK_NO_THROW( skills = LlmKnowledgeBase::loadSkillsFromKnowledgeDir( base ) );
+      BOOST_CHECK_EQUAL( skills.size(), 2 );
+      if( skills.size() != 2 )
+        continue;
+
+      BOOST_REQUIRE_EQUAL( skills[1].references.size(), 2 );
+      BOOST_CHECK_EQUAL( skills[1].references[0].summary, example.summary );
+
+      const json result = LlmKnowledgeBase::executeSkillTool( skills[1], json{ {"reference", "detective-family"} } );
+      BOOST_CHECK_NO_THROW( result.dump() );
+      BOOST_CHECK( result["body"].get<string>() == example.body );
+    }
+  }//for( const Example &example : examples )
+
+  // UTF-16 can not be read, but only that file is affected
+  write_file( ref_path, string("\xFF\xFE#\0 \0", 6) );
+  skills = LlmKnowledgeBase::loadSkillsFromKnowledgeDir( base );
+  BOOST_REQUIRE_EQUAL( skills.size(), 2 );
+  BOOST_CHECK_EQUAL( skills[1].references.size(), 1 );
+
+  std::filesystem::remove_all( base );
+}//BOOST_AUTO_TEST_CASE( reference_contents )
 
 
 // Checks every skill shipped in `<datadir>/llm_knowledge` against the loader's limits, so a

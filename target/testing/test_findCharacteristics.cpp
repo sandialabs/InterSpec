@@ -44,7 +44,9 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/IsotopeId.h"
+#include "InterSpec/PeakModel.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/ReactionGamma.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
@@ -164,6 +166,37 @@ BOOST_AUTO_TEST_CASE( testFindCharacteristics )
   
   char_nucs.clear();
 }//BOOST_AUTO_TEST_CASE( testFindCharacteristics ) 
+
+
+// The lines of a reaction another peak is assigned to are suggested, as a nuclide's are
+BOOST_AUTO_TEST_CASE( testReactionFromOtherPeaks )
+{
+  set_data_dir();
+
+  const ReactionGamma * const reaction_db = ReactionGammaServer::database();
+  BOOST_REQUIRE( reaction_db );
+  vector<ReactionGamma::ReactionPhotopeak> fe_lines;
+  BOOST_REQUIRE_NO_THROW( reaction_db->gammas( "Fe(n,g)", fe_lines ) );
+  BOOST_REQUIRE( !fe_lines.empty() && fe_lines[0].reaction );
+
+  auto fe_peak = make_shared<PeakDef>( 7631.1, 3.0, 1.0E5 );
+  fe_peak->setReaction( fe_lines[0].reaction, 7631.13f, PeakDef::NormalGamma );
+  auto peak = make_shared<PeakDef>( 7645.5, 3.0, 1.0E5 );
+  auto peaks = make_shared<deque<shared_ptr<const PeakDef>>>();
+  peaks->push_back( fe_peak );
+  peaks->push_back( peak );
+
+  vector<string> suggested;
+  IsotopeId::isotopesFromOtherPeaks( suggested, peak, peaks, PeakFitUtils::CoarseResolutionType::High );
+  const auto pos = std::find_if( begin(suggested), end(suggested), []( const string &s ){
+    return SpecUtils::istarts_with( s, "Fe(n,g) 7645." );
+  } );
+  BOOST_REQUIRE_MESSAGE( pos != end(suggested), "Fe(n,g) not suggested; got " << suggested.size() << " suggestions" );
+
+  // The text is one the peak's source can be set from
+  BOOST_CHECK( PeakModel::setNuclideXrayReaction( *peak, *pos, 4.0 ) != PeakModel::SetGammaSource::FailedSourceChange );
+  BOOST_CHECK( peak->reaction() == fe_lines[0].reaction );
+}//BOOST_AUTO_TEST_CASE( testReactionFromOtherPeaks )
 
 
 BOOST_AUTO_TEST_CASE( testFindCandidates )

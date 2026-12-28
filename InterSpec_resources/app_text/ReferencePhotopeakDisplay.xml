@@ -38,7 +38,7 @@
   <message id="rpd-opt-betas">Show Betas</message>
   <message id="rpd-opt-cascade">Cascade Sums</message>
   <message id="rpd-cascade-dist">Dist:</message>
-  <message id="rpd-tt-cascade-dist">Assumed source-to-detector-face distance for the coincidence-summing estimate; closer distances give more summing.  Enter a distance with units, e.g. 2.54 cm.</message>
+  <message id="rpd-tt-cascade-dist">Assumed source-to-detector-face distance for the coincidence-summing estimate; closer distances give more summing.  Enter a distance, e.g. 2.54 cm; a number without units is in cm.</message>
   <message id="rpd-warn-cascade-example-drf">No detector; summing uses an example HPGe efficiency.</message>
   <message id="rpd-warn-cascade-approx-drf">Summing total-efficiency from an example detector.</message>
   <message id="rpd-opt-random-sums">Random Sums</message>
@@ -69,6 +69,8 @@
   <message id="rpd-csv-export-msg">The 'Nuclide Decay Info' tool provides additional capabilities for exporting nuclide, decay products, and decay information to CSV files.</message>
   <message id="rpd-changed-age">Changed age to a more reasonable value for {1} from '{2}' to '{3}'</message>
   <message id="rpd-changed-age-fission">Changed age to {1}, to be valid.</message>
+  <message id="rpd-err-restore-lines">Could not restore the reference lines of a source: {1}</message>
+  <message id="rpd-err-restore-shielding">Could not restore the shielding of the reference lines, so it has been removed: {1}</message>
   <message id="rpd-det-id">Detector ID</message>
   <message id="rpd-ext-rid">External RID</message>
   <message id="rpd-prev">Previous</message>

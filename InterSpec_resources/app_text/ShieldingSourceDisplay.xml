@@ -6,8 +6,8 @@
     x2g- is short for ShieldingSourceDisplay::Chi2Graphic - e.g., the chart on this page
   -->
   <message id="ssd-tt-distance">
-    Distance from center of source to face of detector. Number must be
-    followed by units; valid units are: meters, m, cm, mm, km, feet,
+    Distance from center of source to face of detector. A number without
+    units is in cm; valid units are: meters, m, cm, mm, km, feet,
     ft, ', in, inches, or ".  You may also add multiple distances,
     such as '3ft 4in', or '3.6E-2 m 12 cm' which are equivalent to
     40inches and 15.6cm respectively.  With a detector response that models the
@@ -146,7 +146,7 @@
     from any nuclide, will be summed and attributed to the peak. The default value is 1.25 sigma, but if the peak is
     obviously widened due to interferences, or its a poor fit, you may wish to increase this value.
     Decreasing it to 0.0 will cause only the gammas associated with the peak to be used
-    (same as unchecking \"Multiple nuclides contribute to peak\").
+    (same as unchecking "Multiple nuclides contribute to peak").
   </message>
   <message id="ssd-cb-atten-for-air">Attenuate for air</message>
   <message id="ssd-tt-atten-for-air">When checked attenuation due to air between the source, or outer shielding, and detector will be accounted for in the calculations.</message>
@@ -351,6 +351,7 @@
   <message id="ssd-err-opening-import-model">Error opening uploaded Source Shielding Fit Model: {1}</message>
   <message id="ssd-import-model-window-title">Import Source Shielding XML Model</message>
   <message id="ssd-err-opening-db-model">Error opening Source Shielding Fit Model from database: {1}</message>
+  <message id="ssd-warn-fractions-scaled">The {1} nuclide fractions saved for the shielding '{2}' add up to {3}% of its {1}, because earlier versions of InterSpec used them as fractions of the whole material. They have been scaled to add up to 100%, so activities will be lower than when this was saved.</message>
   <message id="ssd-err-loading-model">Unable to load selected model - sorry :(</message>
   <message id="ssd-prev-saved-window-title">Previously Saved Models</message>
   <message id="ssd-models-prev-for-fore">Models Previously used with this foreground:</message>
@@ -364,6 +365,7 @@
   <message id="ssd-save-to-db-desc">Enter model description (optional):</message>
   <message id="ssd-must-enter-name">You must enter a name</message>
   <message id="ssd-err-saving-to-db">Error saving to the database</message>
+  <message id="ssd-saved-to-db">Saved “{1}” to the database.</message>
   <message id="ssd-Best">Best</message>
   <message id="ssd-fit-in-progress">Fit in progress - best so far</message>
   <message id="ssd-calculating">Calculating…</message>

@@ -4,7 +4,7 @@
   -->
   <message id="uct-mult-nucs">Несколько нуклидов ({1} + {2})</message>
   <message id="uct-instructions">Преобразование между единицами, связанными с излучением.<br />
-    Примеры: 5 МБк, 2 нКи, 1.2рад, 15E-3гр, 0.2мбэр, 8футов, 9милли-зиверт, 10 грамм U235, 1.2 мкКи Pu238
+    Примеры: 5 MBq, 2 nCi, 1.2rad, 15E-3gy, 0.2mrem, 8feet, 9milli-sievert, 10 gram U235, 1.2 uCi Pu238
   </message>
   <message id="uct-input-label">Ввод: </message>
   <message id="uct-output-label">Вывод: </message>
@@ -15,9 +15,9 @@
   <message id="uct-nuc-unknown">Не удалось сделать что-либо с {1} '{2}'</message>
   <message id="uct-invalid-input">Недействительный ввод</message>
   <message id="uct-err-gen">Ошибка: {1}.<br />
-    Допустимые единицы активности: бк, беккерель, ки, кюри, грей, Гр, рад, зиверт, Зв, бэр,
-    рентген, м, метр, фт, дюйм, дюйм, грамм, г, унция, унц, фунт, фунт и гран.<br />
-    Допустимые (необязательные) приставки: н, нано, мк, µ, микро, м, милли,
-     к, кило, М, мега, Г, гига, Т и тера
+    Допустимые единицы активности: bq, becquerel, ci, curie, gray, Gy, rad, sievert, Sv, rem,
+    roentgen, m, meter, ft, inch, in, gram, g, ounce, oz, pound, lb и grain.<br />
+    Допустимые (необязательные) приставки: n, nano, u, µ, micro, m, milli,
+     k, kilo, M, mega, G, Giga, T и Tera
   </message>
 </messages>

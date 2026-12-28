@@ -152,9 +152,12 @@ public:
    
    If the write fails, `error_callback` (may be null) is called in the current thread, without this object being
    locked.  A partially written file may be left behind.
+   
+   If `peaks` is not null, they are written as the user's peaks, instead of the ones this object has.
    */
   virtual bool save2012N42File( const std::string &filename,
-                              std::function<void()> error_callback );
+                              std::function<void()> error_callback,
+                              std::shared_ptr<const SampleNumsToPeakMap> peaks = nullptr );
   
   //write_2006_N42(...): writes a 2006 N42 simple spectrometer file (similar to
   //  Cambio, see SpectrumInfo::write_2006_N42(...)), but with the addition of
@@ -355,7 +358,12 @@ public:
    */
   std::shared_ptr<std::atomic<bool>> peak_search_cancel_flag() const;
 
-  /** If a cancel token has been created, sets `*m_peakSearchCanceled = true`.
+  /** Also sets `flag` when the peak searches are cancelled; for work that has a cancel flag of its own (e.g., a tool call of
+   the assistant, that may be given up on).  If they already are, `flag` is set right away.
+   */
+  void cancel_with_peak_search( const std::shared_ptr<std::atomic<bool>> &flag ) const;
+
+  /** If a cancel token has been created, sets `*m_peakSearchCanceled = true`, and the flags of `cancel_with_peak_search(...)`.
    Any in-flight peak search worker that holds a `shared_ptr` to the same token
    will observe the change at its next cooperative check point and return.
    Safe to call multiple times.
@@ -366,6 +374,9 @@ public:
   /** Calls `info->save2012N42File( filename, error_callback )` from one of the WServer's threads, and then
    `success_callback` if the write succeeded.
    
+   The user's peaks, and conversations with the assistant, written are the ones there are when this function is called,
+   which must be by the session `info` is used in, as changing them does not lock `info` (see `PeakModel`).
+
    Either callback may be null.  They are called from the WServer's thread, so must make sure what they use
    is still alive.
    */
@@ -738,6 +749,9 @@ protected:
   static const char *toString( const XmlPeakSource source );
   static XmlPeakSource xmlPeakSourceFromString( const std::string &val );
   
+  /** Returns `m_peaksToWrite` if it is set, or else `m_peaks`. */
+  std::shared_ptr<const SampleNumsToPeakMap> peaksToWrite() const;
+  
   static void addPeaksToXmlHelper(
                   const SpecMeas::SampleNumsToPeakMap &peaks,
                   const XmlPeakSource source,
@@ -750,6 +764,12 @@ protected:
   //  a single spetrum file, the memmorry usage could kinda grow (but I expect
   //  a PeakDeque to be relatively small in size, in general)
   std::shared_ptr< SampleNumsToPeakMap > m_peaks;
+
+  /** If not null, what is written to N42 files instead of `m_peaks`; only set, with `mutex_` locked, during
+   `save2012N42File(...)`.
+   */
+  std::shared_ptr<const SampleNumsToPeakMap> m_peaksToWrite;
+
   std::shared_ptr<DetectorPeakResponse> m_detector;
 
   /** See #detectorFromFile. */
@@ -801,7 +821,18 @@ protected:
   std::map<int,std::vector<RadItemState>> m_radItemStates;
 
 #if( USE_LLM_INTERFACE )
+  /** Makes `m_llmHistoryCopies` the same as `m_llmConversationHistory` is now; only to be called by the session. */
+  void updateLlmHistoryCopies();
+
   SampleNumsToLlmHistoryMap m_llmConversationHistory;
+
+  /** Copies of the conversations in `m_llmConversationHistory`, which are what other threads than the session's write to N42
+   files, as the assistant may be adding to the conversations themselves, without locking anything.
+
+   They are of when the session last set the conversations, or last gave this file to another thread.  Conversations without
+   a copy are as they were read from a file.  The copies are never modified, so can be shared.
+   */
+  SampleNumsToLlmHistoryMap m_llmHistoryCopies;
 #endif
   
   Wt::Signal<> m_aboutToBeDeleted;
@@ -813,6 +844,9 @@ protected:
    created.
    */
   mutable std::shared_ptr<std::atomic<bool>> m_peakSearchCanceled;
+
+  /** The flags given to `cancel_with_peak_search(...)`.  Also protected by `m_peakSearchCanceledMutex`. */
+  mutable std::vector<std::weak_ptr<std::atomic<bool>>> m_cancelWithPeakSearch;
   mutable std::mutex m_peakSearchCanceledMutex;
   
   /** ToDo/hack: we are currently using sample numbers to match peaks fit by

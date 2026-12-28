@@ -139,7 +139,7 @@
   {% if HasErrorMessage %}
   <h2 style="color: red;">Error Message</h2>
   <div id="error" style="width: 90vw; margin-left: auto; margin-right: auto; margin-bottom: 20px; color: red; border: solid 1px red; padding: 5px;">
-    {{ ErrorMessage }}
+    {{ htmlEscape(ErrorMessage) }}
   </div>
   {% endif %}
 
@@ -173,7 +173,7 @@
 
   {% if exists("DetectorEff") %}
   <div id="det-eff-note" style="text-align: center; font-style: italic; color: #444; margin: -8px auto 16px auto; width: 90vw;">
-    Detector efficiency model - point sources: {{ DetectorEff.PointModel }}{% if HasVolumetricSource %}; volumetric sources: {{ DetectorEff.VolumetricModel }}{% endif %}{% if DetectorEff.HasNote %}&#32;[{{ DetectorEff.Note }}]{% endif %}
+    Detector efficiency model - point sources: {{ DetectorEff.PointModel }}{% if HasVolumetricSource %}; volumetric sources: {{ DetectorEff.VolumetricModel }}{% endif %}{% if DetectorEff.HasNote %}&#32;[{{ htmlEscape(DetectorEff.Note) }}]{% endif %}
     <br />Detector efficiency uncertainty used: {{ DetectorEff.UncertUsedDescription }}
   </div>
   {% endif %}
@@ -992,7 +992,7 @@ Contributions to peaks from fit model:
 <div class="mass_frac_{{ htmlEscape(shield.Name) }}" style="margin-top: 15px">
 Mass fractions for {{ htmlEscape(shield.Name) }}:
 <table class="InfoTable">
-  <thead><tr><th>Nuclide</th><th>Mass Fraction</th><th>Fit Mass Frac?</th><th>Mass Fraction Uncert</th><th>Activity</th><th>ActivityUncert</th></tr></thead>
+  <thead><tr><th>Nuclide</th><th>Mass Fraction of Element</th><th>Fit Mass Frac?</th><th>Mass Fraction Uncert</th><th>Activity</th><th>ActivityUncert</th></tr></thead>
   <tbody>
 ##for shieldSrc in shield.SelfAttenSources
     <tr>
@@ -1106,11 +1106,11 @@ None
   <li>&chi;<sup>2</sup> = {{ printCompact(FitChi2,4) }} for {{ NumDof }} degrees of freedom{% if exists("FitChi2PerDofStr") %}, or &chi;<sup>2</sup>/dof = {{ FitChi2PerDofStr }}{% endif %}</li>
   <li>{% if exists("NumFitParameters") %}{{ NumFitParameters }} parameter{% if NumFitParameters != 1 %}s{% endif %}&#32;fit, using {% endif %}{% if exists("PeaksUsedForActivityFitting") %}{{ length(PeaksUsedForActivityFitting.Peaks) }} peaks, {% endif %}with {{ NumberFcnCalls }} model evaluations</li>
   {% endif %}
-  {% if exists("ExemplarFile") %}<li>Exemplar File: {{ ExemplarFile }}{% if exists("ExemplarSampleNumbers") %}, exemplar samples: {{ ExemplarSampleNumbers }}{% endif %}</li>{% endif %}
+  {% if exists("ExemplarFile") %}<li>Exemplar File: {{ htmlEscape(ExemplarFile) }}{% if exists("ExemplarSampleNumbers") %}, exemplar samples: {{ ExemplarSampleNumbers }}{% endif %}</li>{% endif %}
   <li>Analysis Performed at: {{ AnalysisTime }}, 
-    from CWD=<code>{{CurrentWorkingDirectory}}</code>, 
+    from CWD=<code>{{ htmlEscape(CurrentWorkingDirectory) }}</code>, 
     with InterSpec compiled {{ InterSpecCompileDateIso }}{% if exists("InterSpecExecutablePath") %},
-    and executable at <code>{{ InterSpecExecutablePath }}</code> 
+    and executable at <code>{{ htmlEscape(InterSpecExecutablePath) }}</code> 
     {% endif %}
   </li>
 </ul>

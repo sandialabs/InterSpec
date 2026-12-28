@@ -67,6 +67,7 @@
   <message id="dlt-err-distance-invalid">A távolság érvénytelen</message>
   <message id="dlt-err-min-rel-intensity">A megjelenítendő minimális relatív intenzitás érvénytelen.</message>
   <message id="dlt-err-shielding">Hiba az árnyékolás hatásainak számításánál</message>
+  <message id="dlt-err-state-shielding">A betöltött állapot árnyékolását nem lehetett használni, ezért a határértékek árnyékolás nélkül lesznek kiszámítva: {1}</message>
   <message id="dlt-err-gamma-yields">Hiba a gamma-hozamokban - minden intenzitás nulla.</message>
   <message id="dlt-err-no-peaks-selected">Nincsenek kiválasztott csúcsok</message>
   <message id="dlt-err-calculating-chi2">Hiba a Chi2 számításánál: {1}</message>

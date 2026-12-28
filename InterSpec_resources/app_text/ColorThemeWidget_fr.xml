@@ -76,7 +76,7 @@
   <message id="ctwidget-time-background">Arrière-Plan Graphique Temps</message>
   <message id="ctwidget-time-background-desc">Couleur arrière-plan pour graphique temps</message>
   <message id="ctwidget-time-margins">Marges Graphique Temps</message>
-  <message id="ctwidget-time-margins-desc">Couleur pour marges graphique spectre</message>
+  <message id="ctwidget-time-margins-desc">Couleur pour marges graphique temps</message>
   <message id="ctwidget-same-as-background">Même que arrière-plan</message>
   <message id="ctwidget-time-text">Texte Graphique Temps</message>
   <message id="ctwidget-time-text-desc">Couleur texte pour graphique temps (étiquettes axe x et y)</message>

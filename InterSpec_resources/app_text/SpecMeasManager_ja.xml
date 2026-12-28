@@ -33,7 +33,7 @@
   <message id="smm-failed-reading-nonspec-file">非スペクトルファイルの読み取りに失敗。</message>
   <message id="smm-not-spec-file">スペクトルファイルではありません</message>
   <message id="smm-llm-config-invalid-title">無効なLLM設定ファイル</message>
-  <message id="smm-llm-config-invalid-msg">このファイルはLLMアシスタントの設定ファイルのようですが、読み取れませんでした。形式が不正であるか、互換性のないバージョンのファイルである可能性があります。</message>
+  <message id="smm-llm-config-invalid-msg">このファイルはLLMアシスタントの設定ファイルのようですが、読み取れませんでした。形式が不正であるか、互換性のないバージョンのファイルである可能性があります。<br />{1}</message>
   <message id="smm-image-file">画像ファイル選択済み</message>
   <message id="smm-icd2">これは生スペクトルではなく分析結果を含むN42 ICD2ファイルのようです。
     <br />

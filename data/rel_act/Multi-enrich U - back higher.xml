@@ -58,7 +58,7 @@
 					<ShieldedByCurves>
 						<RelEffCurveIndex>1</RelEffCurveIndex>
 					</ShieldedByCurves>
-					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (default Hoerl if absent).">None</CorrectionFcnType>
+					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (None if absent).">None</CorrectionFcnType>
 					<PhysModelUseHoerl remark="Legacy element kept for backward compatibility; superseded by &lt;CorrectionFcnType&gt;. true =&gt; Hoerl correction, false =&gt; none.">false</PhysModelUseHoerl>
 				</PhysicalModelOptions>
 				<MassFractionConstraints>
@@ -126,7 +126,7 @@
 							<ArealDensityBias remark="Weak prior pulling this shield's fitted areal density toward 0 g/cm^2. true/false enables; optional 'value' attribute sets the weight (default 0.05 for a self-attenuating shield / 0.1 for an external shield; sigma ~ 1/weight in g/cm^2). Off by default.">true</ArealDensityBias>
 						</PhysicalModelShield>
 					</ExtAtten>
-					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (default Hoerl if absent).">None</CorrectionFcnType>
+					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (None if absent).">None</CorrectionFcnType>
 				</PhysicalModelOptions>
 				<MassFractionConstraints>
 					<MassFractionConstraint version="0">

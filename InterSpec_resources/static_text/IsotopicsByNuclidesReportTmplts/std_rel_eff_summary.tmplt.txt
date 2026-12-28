@@ -1,5 +1,5 @@
 {% if status.success %}
-{% if status.usable_with_warnings %}Solution is usable with warnings.{% else %}Solution was successfully found.{% endif %}
+{% if status.usable_with_warnings %}Solution is usable with warnings.{% else %}Solution was successfully found.{% endif %}{{ "" }}
 {% else if status.status_code == 1 %}
 Problem was not initialized.
 {% else if status.status_code == 2 %}
@@ -58,44 +58,44 @@ Rel. eff. curve separation: {{ curve_separation_display }}
 {% if evidence_purity %}
   Attributed share per (curve, nuclide) - the fraction of the counts in each nuclide's peak regions the fit assigns to this curve (>0.8 own resolved peaks; 0.3-0.8 peak regions shared; <0.3 no individually resolved peaks - value follows from the fitted physics):
 {% for curve_purity in evidence_purity %}
-    {% if curve_purity %}{{ curve_purity.0.curve_label }}{% else %}curve {{ loop.index }}{% endif %}: {% for p in curve_purity %}{% if not loop.is_first %}, {% endif %}{{ p.source }} = {{ p.purity_str }}{% endfor %}
+    {% if curve_purity %}{{ curve_purity.0.curve_label }}{% else %}curve {{ loop.index }}{% endif %}: {% for p in curve_purity %}{% if not loop.is_first %}, {% endif %}{{ p.source }} = {{ p.purity_str }}{% endfor %}{{ "" }}
 {% endfor %}
 {% endif %}
 {% if source_count_attribution %}
   Peak-count attribution per nuclide (how the fit divides each nuclide's detected peak counts - counts in the measured spectrum, after attenuation and detector efficiency, not emitted source counts - between the curves):
 {% for a in source_count_attribution %}
-    {{ a.source }}: {% for c in a.curves %}{% if not loop.is_first %}, {% endif %}{{ c.curve_label }} {{ c.percent_str }}{% endfor %}
+    {{ a.source }}: {% for c in a.curves %}{% if not loop.is_first %}, {% endif %}{{ c.curve_label }} {{ c.percent_str }}{% endfor %}{{ "" }}
 {% endfor %}
 {% endif %}
 {% endif %}
 
 {% for curve in rel_eff_curves %}
-Rel. Eff. Eqn.{% if have_multiple_rel_eff %} {{ curve.index }}{% endif %}: y = {{ curve.equation_text }}
+Rel. Eff. Eqn.{% if have_multiple_rel_eff %}{{ " " }}{{ curve.index }}{% endif %}: y = {{ curve.equation_text }}
 {% endfor %}
 {% if energy_calibration.was_fit %}
-Energy calibration was fit for: {% for adj in energy_calibration.adjustments %}{% if not loop.is_first %}, {% endif %}{{ adj.type }}={{ printCompact(adj.physical_value, 6) }} {{ adj.units }}{% endfor %}{% if length(energy_calibration.deviation_pair_offsets) > 0 %}. DevPairs=[{% for dev in energy_calibration.deviation_pair_offsets %}{% if not loop.is_first %}, {% endif %}{{ dev.display }}{% endfor %}]{% endif %}
+Energy calibration was fit for: {% for adj in energy_calibration.adjustments %}{% if not loop.is_first %}, {% endif %}{{ adj.type }}={{ printCompact(adj.physical_value, 6) }} {{ adj.units }}{% endfor %}{% if length(energy_calibration.deviation_pair_offsets) > 0 %}. DevPairs=[{% for dev in energy_calibration.deviation_pair_offsets %}{% if not loop.is_first %}, {% endif %}{{ dev.display }}{% endfor %}]{% endif %}{{ "" }}
 {% endif %}
 {% for curve_acts in relative_activities %}
 
 {% if existsIn(curve_acts, "ratios") %}
 {% if length(curve_acts.ratios.pairs) > 0 %}
-Activity ratios{% if have_multiple_rel_eff %} {{ curve_acts.curve_index }}{% endif %}:
+Activity ratios{% if have_multiple_rel_eff %}{{ " " }}{{ curve_acts.curve_index }}{% endif %}:
 {% for pair in curve_acts.ratios.pairs %}
-    {{ pair.numerator }} / {{ pair.denominator }}	act: {{ pair.activity_ratio_str }}{% if existsIn(pair, "mass_ratio_str") %},	mass: {{ pair.mass_ratio_str }}{% endif %}
-	{{ pair.denominator }} / {{ pair.numerator }}	act: {{ pair.activity_ratio_inv_str }}{% if existsIn(pair, "mass_ratio_inv_str") %},	mass: {{ pair.mass_ratio_inv_str }}{% endif %}
+    {{ pair.numerator }} / {{ pair.denominator }}	act: {{ pair.activity_ratio_str }}{% if existsIn(pair, "mass_ratio_str") %},	mass: {{ pair.mass_ratio_str }}{% endif %}{{ "" }}
+	{{ pair.denominator }} / {{ pair.numerator }}	act: {{ pair.activity_ratio_inv_str }}{% if existsIn(pair, "mass_ratio_inv_str") %},	mass: {{ pair.mass_ratio_inv_str }}{% endif %}{{ "" }}
 {% endfor %}
 
 {% endif %}
 {% endif %}
-Relative Activities{% if have_multiple_rel_eff %} {{ curve_acts.curve_index }}{% endif %}:
+Relative Activities{% if have_multiple_rel_eff %}{{ " " }}{{ curve_acts.curve_index }}{% endif %}:
 {% for nuc in curve_acts.nuclides %}
     {{ nuc.name }} act: {{ printCompact(nuc.rel_activity, 5) }} +- {{ printCompact(nuc.rel_activity_uncertainty, 5) }}
 {% endfor %}
 {% if existsIn(curve_acts, "pu") %}
 
-Plutonium Enrichment{% if have_multiple_rel_eff %} {{ curve_acts.curve_index }}{% endif %}:
+Plutonium Enrichment{% if have_multiple_rel_eff %}{{ " " }}{{ curve_acts.curve_index }}{% endif %}:
 {% for row in curve_acts.pu.rows %}
-    {{ row.nuclide }}{% if row.is_by_corr %} (by corr){% endif %}{% if row.correlation_extrapolated %} [correlation extrapolated]{% endif %}: {{ pct(row.mass_frac, 4) }}%{% if row.uncertainty_kind == "non_identifiable" %} (non-identifiable){% else if row.has_primary_interval %} (68%: {{ pct(row.primary_lower, 4) }}% to {{ pct(row.primary_upper, 4) }}%){% else if row.uncertainty_kind == "locally_unreliable" %} (local Gaussian uncertainty unreliable){% else if row.uncertainty_kind == "gaussian" and row.mass_frac_uncert >= 0 %} ± {{ pct(row.mass_frac_uncert, 4) }}%{% endif %}{% if existsIn(row, "profile_95_lower") %} (95%: {{ pct(row.profile_95_lower, 4) }}% to {{ pct(row.profile_95_upper, 4) }}%){% endif %}
+    {{ row.nuclide }}{% if row.is_by_corr %}{{ " (by corr)" }}{% endif %}{% if row.correlation_extrapolated %}{{ " [correlation extrapolated]" }}{% endif %}: {{ pct(row.mass_frac, 4) }}%{% if row.uncertainty_kind == "non_identifiable" %}{{ " (non-identifiable)" }}{% else if row.has_primary_interval %}{{ " (68%: " }}{{ pct(row.primary_lower, 4) }}% to {{ pct(row.primary_upper, 4) }}%){% else if row.uncertainty_kind == "locally_unreliable" %}{{ " (local Gaussian uncertainty unreliable)" }}{% else if row.uncertainty_kind == "gaussian" and row.mass_frac_uncert >= 0 %}{{ " ± " }}{{ pct(row.mass_frac_uncert, 4) }}%{% endif %}{% if existsIn(row, "profile_95_lower") %}{{ " (95%: " }}{{ pct(row.profile_95_lower, 4) }}% to {{ pct(row.profile_95_upper, 4) }}%){% endif %}{{ "" }}
 {% endfor %}
 {% endif %}
 {% endfor %}

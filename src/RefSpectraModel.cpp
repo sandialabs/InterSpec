@@ -140,14 +140,13 @@ Wt::WModelIndex RefSpectraModel::addBaseDirectory( const std::string &path, cons
 {
   try 
   {
-    fs::path fsPath( path );
-    if( !fs::exists( fsPath ) || !fs::is_directory( fsPath ) )
+    if( !SpecUtils::is_directory( path ) )
       return Wt::WModelIndex();
 
     std::string name = displayName;
     if( name.empty() )
     {
-      name = fsPath.filename().string();
+      name = SpecUtils::filename( path );
       SpecUtils::ireplace_all( name, "_", " " ); // Replace underscores with spaces
     }
     
@@ -274,6 +273,33 @@ void RefSpectraModel::setHiddenPaths( const std::set<std::string> &paths )
 }//setHiddenPaths(...)
 
 
+std::vector<std::pair<std::string,bool>> RefSpectraModel::folderContents( const std::string &path )
+{
+  // On Windows, converting between a fs::path and a std::string uses the computer's code page, and throws
+  //  for characters not in it, so convert to and from UTF-8 through wide strings.
+#ifdef _WIN32
+  const fs::path folder( SpecUtils::convert_from_utf8_to_utf16( path ) );
+#else
+  const fs::path folder( path );
+#endif
+
+  std::vector<std::pair<std::string,bool>> contents;
+  for( const fs::directory_entry &entry : fs::directory_iterator( folder ) )
+  {
+#ifdef _WIN32
+    const std::string entry_path = SpecUtils::convert_from_utf16_to_utf8( entry.path().wstring() );
+#else
+    const std::string entry_path = entry.path().string();
+#endif
+
+    std::error_code ec; // So an entry we cant get the status of doesnt keep us from the others
+    contents.emplace_back( entry_path, entry.is_directory( ec ) );
+  }
+
+  return contents;
+}//std::vector<std::pair<std::string,bool>> folderContents( const std::string &path )
+
+
 void RefSpectraModel::populateNode( Node *node ) const
 {
   try 
@@ -282,12 +308,11 @@ void RefSpectraModel::populateNode( Node *node ) const
     assert( db );
 
     vector<tuple<std::string,std::string,bool,const SandiaDecay::Nuclide *>> dir_entries;
-    for( const auto &entry : fs::directory_iterator(node->fullPath) )
+    for( const std::pair<std::string,bool> &entry : folderContents(node->fullPath) )
     {
-      const fs::path entryPath = entry.path();
-      std::string entryName = entryPath.filename().string();
-      const std::string entryPathStr = entryPath.string();
-      const bool isDir = entry.is_directory();
+      const std::string &entryPathStr = entry.first;
+      const bool isDir = entry.second;
+      const std::string entryName = SpecUtils::filename( entryPathStr );
 
       if( entryName.empty() || entryName.front() == '.' )
         continue;
@@ -307,7 +332,7 @@ void RefSpectraModel::populateNode( Node *node ) const
                                                   : nullptr;
 
       dir_entries.emplace_back( entryName, entryPathStr, isDir, nuc );
-    }//for( const auto &entry : fs::directory_iterator(node->fullPath) )
+    }//for( loop over folderContents(node->fullPath) )
 
 
 

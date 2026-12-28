@@ -46,7 +46,7 @@ ExecutorService myExecutor = Executors.newCachedThreadPool();
             android:hardwareAccelerated="true"
             android:exported="true"
             android:windowSoftInputMode="adjustPan"
-            android:configChanges="keyboard|keyboardHidden|screenLayout|screenSize|orientation"
+            android:configChanges="keyboard|keyboardHidden|navigation|screenLayout|screenSize|smallestScreenSize|orientation|uiMode|density|fontScale|locale|layoutDirection"
             android:screenOrientation="unspecified"
             android:launchMode="singleTask">
 

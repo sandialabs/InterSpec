@@ -23,9 +23,11 @@
 
 #include "InterSpec_config.h"
 
+#include <chrono>
 #include <string>
 #include <memory>
 #include <vector>
+#include <cstdlib>
 #include <iostream>
 #include <functional>
 
@@ -45,6 +47,7 @@
 #endif
 
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/NativeHttpClient.h"
 #include "InterSpec/NativeHttpClientImpl.h"
@@ -103,6 +106,13 @@ struct WtRequestData
    `cancelBackendRequest`.  `Wt::Http::Client` is a `WObject`, hence a boost::signals2
    `trackable`, whose auto-disconnect on destruction is not thread-safe. */
   Wt::Http::Client *client = nullptr;
+
+  /** The body size the response's Content-Length gives; negative if it does not have one. */
+  long long contentLength = -1;
+
+  /** When anything last arrived.  Like `contentLength`, only used from the client's signals, which
+   it emits one at a time. */
+  std::chrono::steady_clock::time_point lastReceived = std::chrono::steady_clock::now();
 };//struct WtRequestData
 
 
@@ -369,15 +379,26 @@ void startBackendRequest( const std::shared_ptr<RequestState> &state )
 
   // Signals must be connected before request() is called: Wt only wires headersReceived and
   //  bodyDataReceived through to its internals `if (...isConnected())` at request time.
-  client->headersReceived().connect( [state]( const Wt::Http::Message &response ){
+  client->headersReceived().connect( [state, data]( const Wt::Http::Message &response ){
+      data->lastReceived = std::chrono::steady_clock::now();
       HeaderList headers;
+      bool chunked = false;
       const std::vector<Wt::Http::Message::Header> &hdrs = response.headers();
       for( const Wt::Http::Message::Header &h : hdrs )
+      {
         headers.emplace_back( h.name(), h.value() );
+        if( SpecUtils::iequals_ascii( h.name(), "Content-Length" ) )
+          data->contentLength = std::atoll( h.value().c_str() );
+        else if( SpecUtils::iequals_ascii( h.name(), "Transfer-Encoding" ) )
+          chunked = true;
+      }
+      if( chunked )
+        data->contentLength = -1;  // it does not apply then
       state->deliverHeaders( response.status(), std::move(headers) );
     } );
 
-  client->bodyDataReceived().connect( [state]( const std::string &text ){
+  client->bodyDataReceived().connect( [state, data]( const std::string &text ){
+      data->lastReceived = std::chrono::steady_clock::now();
       state->deliverChunk( text );
     } );
 
@@ -390,9 +411,22 @@ void startBackendRequest( const std::shared_ptr<RequestState> &state )
         state->deliverComplete( state->stoppedByHandler.load() ? Error::AbortedByHandler
                                                                : Error::Cancelled,
                                 "Cancelled by the application" );
+      }else if( err && (state->request.idleTimeout.count() > 0)
+               && ((std::chrono::steady_clock::now() - data->lastReceived) >= state->request.idleTimeout) )
+      {
+        // Wt ends too long a wait by shutting down the socket, and may then report the error this
+        //  causes (an end-of-file, or for TLS a truncated stream), rather than the timeout.
+        state->deliverComplete( Error::IdleTimeout, "Nothing received for "
+                                + std::to_string(state->request.idleTimeout.count()) + " seconds" );
       }else if( err )
       {
         state->deliverComplete( map_asio_error(err), err.message() );
+      }else if( (data->contentLength >= 0)
+               && (state->bytesReceived.load() < static_cast<std::size_t>(data->contentLength)) )
+      {
+        // Wt takes the connection closing as the end of the body, however little of it has arrived.
+        state->deliverComplete( Error::ConnectFailed,
+                                "The connection closed before the response was complete" );
       }else
       {
         state->deliverComplete( Error::Ok, std::string() );

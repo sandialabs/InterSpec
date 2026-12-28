@@ -1,0 +1,5 @@
+# A germanium detector with 0.075 keV per channel, whose peaks are narrower (FWHM 0.28 keV) than those of other detectors, but have
+#  enough channels: a second peak can be added to a region
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/narrow_peaks.csv","name":"narrow_peaks.csv","type":"FOREGROUND"},"expectCal":{"numChannels":1600}}
+{"method":"fitRoiDrag","params":{"lower":99,"upper":102,"npeaks":1,"isFinal":true},"expectPeakCount":1}
+{"method":"fitPeakAt","params":{"energy":100.6,"pixPerKeV":30},"expectPeakCount":2}

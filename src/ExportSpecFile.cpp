@@ -138,7 +138,7 @@ std::string clean_uuid( string uuid )
   SpecUtils::trim(uuid);
   for( size_t i = 0; i < uuid.size(); ++i )
   {
-    if( !std::isalpha( (int)uuid[i] ) && !std::isalnum( (int)uuid[i] ) )
+    if( !std::isalnum( static_cast<unsigned char>(uuid[i]) ) )
       uuid[i] = ' ';
   }
   
@@ -146,7 +146,7 @@ std::string clean_uuid( string uuid )
   
   for( size_t i = 0; i < uuid.size(); ++i )
   {
-    if( !std::isalpha( (int)uuid[i] ) && !std::isalnum( (int)uuid[i] ) )
+    if( !std::isalnum( static_cast<unsigned char>(uuid[i]) ) )
       uuid[i] = '-';
   }
   
@@ -1913,7 +1913,7 @@ pair<set<int>,string> ExportSpecFileTool::sampleNumbersFromTxtRange( string full
         continue;
       
       std::smatch matches;
-      std::regex range_expression( "(\\d+)\\s*(\\-|to|through)\\s*(\\d+)",
+      std::regex range_expression( "(\\-?\\d+)\\s*(\\-|to|through)\\s*(\\-?\\d+)",
                                   std::regex::ECMAScript | std::regex::icase );
       if( std::regex_match( textStr, matches, range_expression ) )
       {
@@ -1938,6 +1938,9 @@ pair<set<int>,string> ExportSpecFileTool::sampleNumbersFromTxtRange( string full
         answer.insert( firstPos, lastPos );
       }else
       {
+        if( !std::regex_match( textStr, std::regex("\\-?\\d+") ) )
+          throw runtime_error( WString::tr("esf-err-sample-num-txt").arg(textStr).toUTF8() );
+        
         const int sample = std::stoi( textStr );
         
         if( !samples.count(sample) )
@@ -4085,7 +4088,7 @@ void ExportSpecFileTool::handleAppUrl( std::string query_str )
   {
     m_customSamples->setChecked( true );
     const string txt = parts["SAMPLES"];
-    const pair<set<int>,string> samplenums = sampleNumbersFromTxtRange( txt, spec, true );
+    const pair<set<int>,string> samplenums = sampleNumbersFromTxtRange( txt, spec, false );
     m_customSamplesEdit->setText( samplenums.second );
   }else if( m_customSamples )
   {

@@ -452,9 +452,11 @@ protected:
   
   /** Returns the current gamma lines information.
 
+   @param use_shielding If false, the lines are for no shielding, whatever the user entered.
+
    May throw exception if error calculating attenuation, or no current valid nuclide.
    */
-  std::vector<GammaLineInfo> gammaLines() const;
+  std::vector<GammaLineInfo> gammaLines( const bool use_shielding = true ) const;
   
   
   InterSpec *m_interspec;

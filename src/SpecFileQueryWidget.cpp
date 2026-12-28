@@ -23,12 +23,14 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
 #include <mutex>
 #include <list>
 #include <atomic>
 #include <cerrno>
 #include <limits>
 #include <sstream>
+#include <algorithm>
 
 #include <boost/regex.hpp>
 #include <boost/filesystem.hpp>
@@ -78,11 +80,13 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/SpecFileQuery.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/DirectorySelector.h"
@@ -116,6 +120,20 @@ using namespace std;
 namespace
 {
   using namespace SpecFileQuery;
+  
+  /** The largest value of the "Max file size" option, in MB. */
+  const int sm_max_file_size_mb = 2*1024;
+  
+  /** Converts the value of the "Max file size" option, to the maximum number of bytes a file can have.
+   Both zero, and the largest value of the option, are for no limit.
+   */
+  size_t max_file_size_bytes( const int megabytes )
+  {
+    if( (megabytes <= 0) || (megabytes >= sm_max_file_size_mb) )
+      return std::numeric_limits<size_t>::max();
+    
+    return static_cast<size_t>(megabytes) * 1024 * 1024;
+  }
   
   bool file_smaller_than( const std::string &path, void *maxsizeptr )
   {
@@ -211,11 +229,11 @@ namespace
               if( !from_string(operator_str, type) )
                 throw runtime_error( "Couldnt not map '" + Wt::Utils::htmlEncode(operator_str) + "' to a NumericFieldMatchType." );
               
-              const boost::posix_time::ptime test_time = to_ptime( SpecUtils::time_from_string( value_str.c_str() ) );
-              if( test_time.is_special() )
+              const SpecUtils::time_point_t test_time = AppUtils::time_from_user_text( value_str );
+              if( SpecUtils::is_special(test_time) )
                 throw runtime_error( "Could not convert string '" + Wt::Utils::htmlEncode(value_str) + "' to a time" );
               
-              testitem.set_date_test_info( info->m_label, test_time, type );
+              testitem.set_date_test_info( info->m_label, to_ptime(test_time), type );
               break;
             }
           }//switch( testinfo.m_type )
@@ -329,14 +347,15 @@ namespace
             if( !from_string(operator_str, matchtype) ) //shouldnt ever happen!
               throw runtime_error( "Could not map '" + operator_str + "' to a NumericFieldMatchType" );
             
-            //if( !(stringstream(value_str) >> value) ) //Should have been valideted client-side, but lets be safe
-            //  throw runtime_error( "Could not convert '" + value_str + "' to a floating point" );
-            double value = std::numeric_limits<double>::infinity();
-#if( SpecFileQuery_TIME_AS_SECONDS )
-            stringstream(value_str) >> value;
-#else
-            try{ value = PhysicalUnits::stringToTimeDuration( value_str ); }catch(...){}
-#endif
+            double value = 0.0;
+            try
+            {
+              value = PhysicalUnitsLocalized::stringToTimeDuration( value_str );
+            }catch( std::exception & )
+            {
+              throw runtime_error( "Could not convert '" + Wt::Utils::htmlEncode(value_str) + "' to a time duration;"
+                                  " it should be like \"300s\", \"1h 5 min 8 sec\", or \"01:14:16\"." );
+            }
             
             testitem.set_numeric_test( field, value, matchtype );
             break;
@@ -391,7 +410,7 @@ namespace
             if( !from_string(operator_str, matchtype) ) //shouldnt ever happen!
               throw runtime_error( "Could not map '" + operator_str + "' to a NumericFieldMatchType for time comparison" );
             
-            SpecUtils::time_point_t comptime = SpecUtils::time_from_string( value_str.c_str() );
+            SpecUtils::time_point_t comptime = AppUtils::time_from_user_text( value_str );
             if( SpecUtils::is_special(comptime) ) //Can definetly happen!
               throw runtime_error( "The string '" + value_str + "' is not a valid date/time string." );
             
@@ -647,6 +666,39 @@ namespace
   };//class ResultCsvResource : public Wt::WResource
 
   
+  /** The count rates of a result, like "1234.5;0.0341777", as they are shown: with at most six significant figures, and two
+   decimals; but two significant figures for a rate below 0.1, so that it is not shown as zero. */
+  string displayed_count_rates( const string &rates )
+  {
+    vector<string> parts;
+    SpecUtils::split( parts, rates, ";" );
+
+    string answer;
+    for( const string &part : parts )
+    {
+      string text = part;
+      double cps = 0.0;
+      if( XmlUtils::parse_number( part, cps ) && (cps < 1.0E6) )
+      {
+        const int num_digits = (cps < 1.0) ? 0 : (1 + static_cast<int>( std::log10(cps) ));  //before the decimal point
+        char buffer[64];
+        snprintf( buffer, sizeof(buffer), ((cps < 0.1) ? "%.*g" : "%.*f"), std::min( 2, 6 - num_digits ), cps );
+        text = buffer;
+        if( (cps >= 0.1) && (text.find('.') != string::npos) )
+        {
+          text.erase( text.find_last_not_of('0') + 1 );
+          if( text.back() == '.' )
+            text.pop_back();
+        }
+      }//if( not the "..." at the end of a long list, or a rate that has an exponent )
+
+      answer += (answer.empty() ? "" : ";") + text;
+    }//for( const string &part : parts )
+
+    return answer;
+  }//string displayed_count_rates( const string &rates )
+
+
   vector<string> get_result_fields( const SpecFileInfoToQuery &meas, const string &base_search_dir,
                                     const std::vector<EventXmlFilterInfo> &xmlfilters )
   {
@@ -676,7 +728,7 @@ namespace
 #if( PERFORM_DEVELOPER_CHECKS )
             log_developer_error( __func__, "Unexpected exception getting relative path between fi" );
 #endif
-            row[f] = SpecUtils::parent_path(meas.filename);
+            row[f] = SpecUtils::parent_path(meas.file_path);
             if( SpecUtils::starts_with(row[f], base_search_dir.c_str()) )
               row[f] = row[f].substr(base_search_dir.size());
           }
@@ -901,7 +953,7 @@ namespace
           for( const float cps : meas.neutron_count_rate )
           {
             char buff[64];
-            snprintf( buff, sizeof(buff), "%.2g", cps);
+            snprintf( buff, sizeof(buff), "%.6g", cps);
             row[f] += (row[f].empty()?"":";") + string(buff);
             if( row[f].size() > max_cell_size )
               break;
@@ -914,7 +966,7 @@ namespace
           for( const float cps : meas.gamma_count_rate )
           {
             char buff[64];
-            snprintf( buff, sizeof(buff), "%.2g", cps);
+            snprintf( buff, sizeof(buff), "%.6g", cps);
             row[f] += (row[f].empty()?"":";") + string(buff);
             if( row[f].size() > max_cell_size )
               break;
@@ -963,13 +1015,10 @@ namespace
       }//for( size_t result = 0; result < pos->second.size(); ++result )
     }//for( size_t i = 0; i < xmlfilters.size(); ++i )
     
-    //ToDo: do we really need to replace commas and quotes?  I think we properly
-    //      quote things when saving to CSV.  Oh well for now.
+    // The path of the file is made from the ParentPath and Filename columns, so these must not be altered (the CSV
+    //  export quotes text when it needs to be)
     for( string &col : row )
     {
-      SpecUtils::ireplace_all(col,",", " ");
-      SpecUtils::ireplace_all(col, "\"", "&quot;");
-      
       if( col.size() > max_cell_size )
       {
         SpecUtils::utf8_limit_str_size( col, max_cell_size-5 ); //count '\n' as twoa characters for windows
@@ -1053,8 +1102,11 @@ protected:
     {
     }
     
-    bool operator()( const vector<string> &lhs, const vector<string> &rhs ) const
+    bool operator()( const vector<string> &first, const vector<string> &second ) const
     {
+      const vector<string> &lhs = (m_order == Wt::SortOrder::Ascending) ? first : second;
+      const vector<string> &rhs = (m_order == Wt::SortOrder::Ascending) ? second : first;
+      
       if( m_column < 0 )
         return false;
       
@@ -1071,10 +1123,7 @@ protected:
       
       //Take care of when it is an Event XML column
       if( m_column >= NumFileDataFields )
-      {
-        lesthan = (lhs[m_column] < rhs[m_column]);
-        return ((m_order==Wt::SortOrder::Ascending) ? lesthan : !lesthan);
-      }//if( m_column >= NumFileDataFields )
+        return (lhs[m_column] < rhs[m_column]);
       
       
       switch( FileDataField(m_column) )
@@ -1102,9 +1151,9 @@ protected:
         case FileDataField::IndividualSpectrumRealTime:
         {
           const size_t lhssemi = lhs[m_column].find( ';' );
-          const size_t rhssemi = lhs[m_column].find( ';' );
+          const size_t rhssemi = rhs[m_column].find( ';' );
           const string lhsstr = ((lhssemi==string::npos) ? lhs[m_column] : lhs[m_column].substr(0,lhssemi));
-          const string rhsstr = ((rhssemi==string::npos) ? rhs[m_column] : rhs[m_column].substr(0,lhssemi));
+          const string rhsstr = ((rhssemi==string::npos) ? rhs[m_column] : rhs[m_column].substr(0,rhssemi));
           
           bool pl = true, pr = true;
           double lhsval, rhsval;
@@ -1146,9 +1195,9 @@ protected:
         case FileDataField::GammaCountRate:
         {
           const size_t lhssemi = lhs[m_column].find( ';' );
-          const size_t rhssemi = lhs[m_column].find( ';' );
+          const size_t rhssemi = rhs[m_column].find( ';' );
           const string lhsstr = ((lhssemi==string::npos) ? lhs[m_column] : lhs[m_column].substr(0,lhssemi));
-          const string rhsstr = ((rhssemi==string::npos) ? rhs[m_column] : rhs[m_column].substr(0,lhssemi));
+          const string rhsstr = ((rhssemi==string::npos) ? rhs[m_column] : rhs[m_column].substr(0,rhssemi));
           
           double lhsval, rhsval;
           const bool pl = !!(stringstream(lhsstr) >> lhsval);
@@ -1190,7 +1239,7 @@ protected:
           break;
       }//switch( FileDataField(column) )
       
-      return ((m_order==Wt::SortOrder::Ascending) ? lesthan : !lesthan);
+      return lesthan;
     }
   };
   
@@ -1373,6 +1422,9 @@ public:
       return Wt::cpp17::any();
     }
     
+    if( (col == FileDataField::GammaCountRate) || (col == FileDataField::NeutronCountRate) )
+      return WString::fromUTF8( displayed_count_rates( fields[col] ) );  //sorting uses all the digits
+
     return WString::fromUTF8( fields[col] );
   }//data(...)
   
@@ -1586,8 +1638,7 @@ void SpecFileQueryWidget::init()
       if( !SpecUtils::is_directory( defpath ) )
         defpath = "";
       
-      if( maxsize < 1 || maxsize > 2048 )
-        maxsize = 32;
+      maxsize = std::clamp( maxsize, 0, sm_max_file_size_mb );
     }catch(...)
     {
       cerr << "Failed to get def path" << endl;
@@ -1646,7 +1697,7 @@ void SpecFileQueryWidget::init()
   label->setMargin( 15, Wt::Side::Left );
 
   m_maxFileSize = maxFileSizeDiv->addNew<WSpinBox>();
-  m_maxFileSize->setMaximum( 2*1024 );
+  m_maxFileSize->setMaximum( sm_max_file_size_mb );
   m_maxFileSize->setMinimum( 0 );
   m_maxFileSize->setValue( maxsize );
   m_maxFileSize->setWidth( 45 );
@@ -1691,7 +1742,7 @@ void SpecFileQueryWidget::init()
     item->addWidget( std::unique_ptr<Wt::WWidget>(cb2.release()) );
   }
   
-  m_filterUnique->setChecked( dofilter );
+  UserPreferences::associateWidget( "SpecFileQueryUnique", m_filterUnique, m_viewer );
   m_filterUnique->checked().connect( this, &SpecFileQueryWidget::setResultsStale );
   m_filterUnique->unChecked().connect( this, &SpecFileQueryWidget::setResultsStale );
   
@@ -1844,11 +1895,12 @@ void SpecFileQueryWidget::init()
     layout->addWidget( std::move(line4_owner), 4, 0 );
   }
   
-  const string init_js_call = "Wt.WT.FileQueryInit('" + m_conditions->id() + "','" + id() + "', " + addfilters + ");";
+  const string init_js_call = "Wt.WT.FileQueryInit('" + m_conditions->id() + "','" + id() + "', " + addfilters
+                              + ", " + WWebWidget::jsStringLiteral( PhysicalUnitsLocalized::timeUnitsRegex() ) + ");";
   
   doJavaScript( init_js_call );
   
-#if( !BUILD_AS_OSX_APP )
+#if( !BUILD_AS_OSX_APP && !BUILD_AS_ELECTRON_APP )
   if( defpath.size() )
   {
     //TODO: Should do this basePathChanged in a non-gui thread.  Not sure if all
@@ -1856,7 +1908,7 @@ void SpecFileQueryWidget::init()
     //  maybe be a race condition, so not niavely doing now.
     //  The reason fo rthis is if there is a persisted database, it can take a
     //  few seconds on the main GUI thread to do the initial sanity query.
-    basePathChanged();
+    m_baseLocation->setPath( defpath ); //calls basePathChanged()
   }
 #endif
 }//void init()
@@ -1877,8 +1929,6 @@ std::string SpecFileQueryWidget::prepareEventXmlFilters()
   //To unzip all zip files in current directory, and recursively in each subdirectory
   //  find . -iname '*.zip' -exec sh -c 'unzip -d "${1%.*}" "$1"' _ {} \;
   
-  
-  string filters = "[";
   
   vector<string> jsonfilenames;
   const string default_file = SpecUtils::append_path( InterSpec::staticDataDirectory(), "file_query_event_xml_fields.json" );
@@ -1947,7 +1997,7 @@ std::string SpecFileQueryWidget::prepareEventXmlFilters()
   
     //Allow a comment section at the beggining of the file, e.g., /*....*/
     SpecUtils::trim( jsonsourcestr );
-    if( jsonsourcestr.size() > 4 && jsonsourcestr[0]=='/' && jsonsourcestr[0]=='*' )
+    if( jsonsourcestr.size() > 4 && jsonsourcestr[0]=='/' && jsonsourcestr[1]=='*' )
     {
       auto pos = jsonsourcestr.find("*/");
       if( pos != string::npos )
@@ -1960,7 +2010,7 @@ std::string SpecFileQueryWidget::prepareEventXmlFilters()
       these_filters = EventXmlFilterInfo::parseJsonString( jsonsourcestr );
     }catch( std::exception &e )
     {
-      passMessage( e.what(), WarningWidget::WarningMsgHigh );
+      passMessage( Wt::Utils::htmlEncode( string(e.what()) ), WarningWidget::WarningMsgHigh );
       continue;
     }
   
@@ -1979,74 +2029,71 @@ std::string SpecFileQueryWidget::prepareEventXmlFilters()
         continue;
       
       m_eventXmlFilters.push_back( et );
-      
-      string thisfilter;
-      const string label = Wt::Utils::htmlEncode( et.m_label );
-    
-      thisfilter += (m_eventXmlFilters.size()>1 ? ",{" : "{");
-      thisfilter += "\n\tid: '" + label + "'"
-                  ",\n\tlabel: '" + label + "'";
-    
-      switch( et.m_type )
-      {
-        case EventXmlFilterInfo::InputType::Select:
-        {
-          thisfilter += ",\n\ttype: 'string'";
-          thisfilter += ",\n\tinput: 'select'";
-          thisfilter += ",\n\tvalues: [";
-          for( size_t i = 0; i < et.m_discreet_options.size(); ++i )
-            thisfilter += string(i?",":"") + "'" + et.m_discreet_options[i] + "'";
-          thisfilter += "]";
-          break;
-        }//case EventXmlFilterInfo::InputType::Select:
-        
-        case EventXmlFilterInfo::InputType::Text:
-        {
-          thisfilter += ",\n\ttype: 'string'";
-          if( !et.m_placeholder.empty() )
-            thisfilter += ",\n\tplaceholder: '" + et.m_placeholder + "'";
-          thisfilter += ",\n\tsize: 65";
-          break;
-        }
-    
-        case EventXmlFilterInfo::InputType::Date:
-        {
-          // We could do:
-          //    thisfilter += ",\n\ttype: 'date'";
-          //    thisfilter += ",\n\tvalidation: {format:'YYYY/MM/DD'}";
-          // But this would require using moment.js, but since this is the only
-          //  place that uses that library, we'll just to the validation on the
-          //  server-side.  There is a client-side regex to validate below, that works,
-          //  but then this limits the formats the users can input, which maybe wouldnt
-          //  be a bad thing...
-          
-          thisfilter += ",\n\ttype: 'string'";
-          //thisfilter += ",\n\tvalidation:"
-          //"{format:/"
-          //  "^([2][0]\\d{2}\\/([0]\\d|[1][0-2])\\/([0-2]\\d|[3][0-1]))$|^"
-          //  "([2][0]\\d{2}\\/([0]\\d|[1][0-2])\\/([0-2]\\d|[3][0-1])(\\s([0-1]\\d|[2][0-3])\\:[0-5]\\d(\\:[0-5]\\d)?))?"
-          //"$/}";
-          thisfilter += ",\n\tplaceholder: 'YYYY/MM/DD HH:mm:ss'";
-          
-          break;
-        }//
-      }//switch( et.second.m_type )
-    
-      thisfilter += ",\n\toperators: [";
-      for( size_t i = 0; i < et.m_operators.size(); ++i )
-        thisfilter += (i?",'":"'") + et.m_operators[i] + "'";
-    
-      thisfilter += "]";
-      thisfilter += "\n}";
-    
-      filters += thisfilter;
-    }//for( const auto &et : m_eventXmlFilters )
+    }//for( const auto &et : these_filters )
   }//for( const string jsonfilename : jsonfilenames )
-    
-  filters += "]";
   
-  return filters;
+  return eventXmlFiltersToJson( m_eventXmlFilters );
 }//std::string prepareEventXmlFilters()
+
+
+std::string SpecFileQueryWidget::eventXmlFiltersToJson( const std::vector<EventXmlFilterInfo> &filters )
+{
+  // The query builder puts the label, placeholder, and options into its HTML as they are.
+  const auto to_html = []( const string &text ) -> Json::Value {
+    string html = Wt::Utils::htmlEncode( text );
+    SpecUtils::ireplace_all( html, "\"", "&quot;" );
+    return Json::Value( WString::fromUTF8(html) );
+  };//to_html
+  
+  Json::Array answer;
+  for( size_t i = 0; i < filters.size(); ++i )
+  {
+    const EventXmlFilterInfo &et = filters[i];
+    
+    Json::Object filter;
+    
+    // The id is also put into the HTML, but is then compared to what the browser made of it, so it can not have any
+    //  special characters.  The field is what identifies the filter in the JSON of the query, see `add_logic(...)`.
+    filter["id"] = Json::Value( WString("EventXml{1}").arg( static_cast<int>(i) ) );
+    filter["field"] = Json::Value( WString::fromUTF8(et.m_label) );
+    filter["label"] = to_html( et.m_label );
+    filter["type"] = Json::Value( "string" );
+    
+    switch( et.m_type )
+    {
+      case EventXmlFilterInfo::InputType::Select:
+      {
+        Json::Array values;
+        for( const string &option : et.m_discreet_options )
+          values.push_back( to_html(option) );
+        filter["input"] = Json::Value( "select" );
+        filter["values"] = Json::Value( std::move(values) );
+        break;
+      }//case EventXmlFilterInfo::InputType::Select:
+        
+      case EventXmlFilterInfo::InputType::Text:
+        if( !et.m_placeholder.empty() )
+          filter["placeholder"] = to_html( et.m_placeholder );
+        filter["size"] = Json::Value( 65 );
+        break;
+        
+      case EventXmlFilterInfo::InputType::Date:
+        // We could use {type: 'date', validation: {format:'YYYY/MM/DD'}}, but this would require using moment.js, but
+        //  since this is the only place that uses that library, we'll just do the validation on the server-side.
+        filter["placeholder"] = Json::Value( "YYYY/MM/DD HH:mm:ss" );
+        break;
+    }//switch( et.m_type )
+    
+    Json::Array operators;
+    for( const string &op : et.m_operators )
+      operators.push_back( Json::Value( WString::fromUTF8(op) ) );
+    filter["operators"] = Json::Value( std::move(operators) );
+    
+    answer.push_back( Json::Value( std::move(filter) ) );
+  }//for( size_t i = 0; i < filters.size(); ++i )
+  
+  return Json::serialize( answer );
+}//std::string eventXmlFiltersToJson(...)
 
 
 void SpecFileQueryWidget::setResultsStale()
@@ -2173,39 +2220,24 @@ void SpecFileQueryWidget::basePathChanged()
   m_update->enable();
 
 
-  const std::string basepath = baseDirectory();
-
-  if( basepath.empty() || !SpecUtils::is_directory( basepath ) )
-  {
-    m_numberResults->setText( "Not a valid base directory" );
-    m_baseLocation->addStyleClass( "SpecFileQueryErrorTxt" );
-    m_update->disable();
-    return;
-  }
-  
+  // Save the options even if there is not a valid path, so they will be remembered
   const bool recursive = m_recursive->isChecked();
   const bool docache = m_cacheParseResults->isChecked();
   const bool filter = m_filterByExtension->isChecked();
-  const bool filterUnique = m_filterUnique->isChecked();
-  const int maxsize = ((m_maxFileSize->value()==0) ? 2*1024 : m_maxFileSize->value());
   
-  string prefpath;
+  // A number that is typed in, is not limited to the range of the field
+  const int maxsize = std::clamp( m_maxFileSize->value(), 0, sm_max_file_size_mb );
+  if( maxsize != m_maxFileSize->value() )
+    m_maxFileSize->setValue( maxsize );
+  
   int prevmaxsize = 32;
-  bool prevrecursive = true, prevfilter = true, prevFilterUnique = true, prevcache = true;
+  bool prevrecursive = true, prevfilter = true, prevcache = true;
   try
   {
     prevmaxsize = UserPreferences::preferenceValue<int>( "SpecFileQueryMaxSize", m_viewer );
     prevcache = UserPreferences::preferenceValue<bool>( "SpecFileQueryCacheParse", m_viewer );
     prevfilter = UserPreferences::preferenceValue<bool>( "SpecFileQueryFilter", m_viewer );
     prevrecursive = UserPreferences::preferenceValue<bool>( "SpecFileQueryRecursive", m_viewer );
-    prevFilterUnique = UserPreferences::preferenceValue<bool>( "SpecFileQueryUnique", m_viewer );
-#if( BUILD_AS_OSX_APP || BUILD_AS_ELECTRON_APP )
-    prefpath = "";
-#else
-    prefpath = UserPreferences::preferenceValue<string>( "SpecFileQueryPath", m_viewer );
-    if( prefpath == "None" )
-      prefpath = "";
-#endif
   }catch(...)
   {
 #if( PERFORM_DEVELOPER_CHECKS )
@@ -2222,19 +2254,36 @@ void SpecFileQueryWidget::basePathChanged()
     if( prevfilter != filter )
       UserPreferences::setPreferenceValue( "SpecFileQueryFilter", filter, m_viewer );
     if( maxsize != prevmaxsize )
-      UserPreferences::setPreferenceValue( "SpecFileQueryFilter", maxsize, m_viewer );
-    if( filterUnique != prevFilterUnique )
-      UserPreferences::setPreferenceValue( "SpecFileQueryUnique", filterUnique, m_viewer );
-#if( !BUILD_AS_OSX_APP && !BUILD_AS_ELECTRON_APP )
-    if( prefpath != basepath )
-      UserPreferences::setPreferenceValue( "SpecFileQueryPath", basepath, m_viewer );
-#endif
+      UserPreferences::setPreferenceValue( "SpecFileQueryMaxSize", maxsize, m_viewer );
   }catch( ... )
   {
 #if( PERFORM_DEVELOPER_CHECKS )
     log_developer_error( __func__, "Unexpected error setting prefefence value" );
 #endif
   }
+  
+  const std::string basepath = baseDirectory();
+
+  if( basepath.empty() || !SpecUtils::is_directory( basepath ) )
+  {
+    m_numberResults->setText( "Not a valid base directory" );
+    m_baseLocation->addStyleClass( "SpecFileQueryErrorTxt" );
+    m_update->disable();
+    return;
+  }
+  
+#if( !BUILD_AS_OSX_APP && !BUILD_AS_ELECTRON_APP )
+  try
+  {
+    if( UserPreferences::preferenceValue<string>( "SpecFileQueryPath", m_viewer ) != basepath )
+      UserPreferences::setPreferenceValue( "SpecFileQueryPath", basepath, m_viewer );
+  }catch( ... )
+  {
+#if( PERFORM_DEVELOPER_CHECKS )
+    log_developer_error( __func__, "Unexpected error setting prefefence value" );
+#endif
+  }
+#endif
   
 #if( !BUILD_AS_OSX_APP  && !BUILD_AS_ELECTRON_APP )
   m_baseLocation->removeStyleClass( "SpecFileQueryErrorTxt" );
@@ -2270,11 +2319,11 @@ void SpecFileQueryWidget::basePathChanged()
   if( server )
   {
     m_numberFiles->setText( "Updating # of files" );
-    const size_t maxsize_mb = static_cast<size_t>(maxsize*1024*1024);
-    boost::asio::post( server->ioService(), [basepath, recursive, filter, maxsize_mb,
+    const size_t maxsize_bytes = max_file_size_bytes( maxsize );
+    boost::asio::post( server->ioService(), [basepath, recursive, filter, maxsize_bytes,
         queryWidget = this, sessionId = wApp->sessionId(), widgetDeleted = m_widgetDeleted,
         database](){
-      SpecFileQueryWidget::updateNumberFiles( basepath, recursive, filter, maxsize_mb,
+      SpecFileQueryWidget::updateNumberFiles( basepath, recursive, filter, maxsize_bytes,
           queryWidget, sessionId, widgetDeleted, database );
     } );
   }else
@@ -2570,7 +2619,7 @@ void SpecFileQueryWidget::searchRequestedCallback( const std::string &queryJson 
     const std::string basepath = baseDirectory();
     const bool recursive = m_recursive->isChecked();
     const bool filter = m_filterByExtension->isChecked();
-    const size_t maxsize = 1024*1024*(m_maxFileSize->value() ? m_maxFileSize->value() : 2*1024);
+    const size_t maxsize = max_file_size_bytes( m_maxFileSize->value() );
     const bool filterUnique = m_filterUnique->isChecked();
     
     m_cancelUpdate->show();
@@ -2629,6 +2678,7 @@ void SpecFileQueryWidget::searchRequestedCallback( const std::string &queryJson 
 void SpecFileQueryWidget::finishUpdate( std::shared_ptr< std::vector< std::vector<std::string> > > result,
                                         const std::string description,
                                         const double clock_seconds,
+                                        const size_t num_not_checked,
                                         const bool wasCanceled,
                                         std::shared_ptr< std::atomic<bool> > widgetDeleted )
 {
@@ -2651,8 +2701,10 @@ void SpecFileQueryWidget::finishUpdate( std::shared_ptr< std::vector< std::vecto
   if( wasCanceled )
   {
     m_csv->disable();
-    m_numberResults->setText( "Search Canceled" );
     setResultsStale();
+    if( !m_numberResults->hasStyleClass( "SpecFileQueryErrorTxt" ) )  //dont hide what is wrong with the query
+      m_numberResults->setText( "Search Canceled" );
+    wApp->triggerUpdate();
     return;
   }
   
@@ -2663,7 +2715,10 @@ void SpecFileQueryWidget::finishUpdate( std::shared_ptr< std::vector< std::vecto
   const string timestr = PhysicalUnits::printToBestTimeUnits( clock_seconds, 1, 1.0 );
 
   const int numRows = m_resultmodel->rowCount();
-  m_numberResults->setText( std::to_string(numRows) + " matching files. Took " + timestr + "." );
+  if( num_not_checked )
+    m_numberResults->setText( WString::tr("sfqw-files-not-checked").arg( numRows ).arg( std::to_string(num_not_checked) ).arg( timestr ) );
+  else
+    m_numberResults->setText( std::to_string(numRows) + " matching files. Took " + timestr + "." );
   
   wApp->triggerUpdate();
 }//finishUpdate(...)
@@ -2712,6 +2767,7 @@ void SpecFileQueryWidget::updateSearchStatus( const size_t nfilestotal,
 void testfile( const string &filename, vector<string> &result,
                const SpecFileQuery::SpecLogicTest &query,
                HaveSeenUuid &uniquecheck,
+               std::atomic<size_t> &num_not_checked,
                std::shared_ptr< SpecFileQueryDbCache > database,
                const string &base_search_dir )
 {
@@ -2724,12 +2780,19 @@ void testfile( const string &filename, vector<string> &result,
     if( !db_test_info || !db_test_info->is_spectrum_file /*&& !db_test_info.is_event_xml_file*/ )
       return;
     
-    if( uniquecheck.have_seen( db_test_info->uuid ) )
-      return;
+    bool testresult = false;
+    try
+    {
+      testresult = query.test( *db_test_info );
+    }catch( std::exception & )
+    {
+      // The query is valid, so this is from boost giving up on a regular expression
+      ++num_not_checked;
+      throw;
+    }
     
-    const bool testresult = query.test( *db_test_info );
-    
-    if( testresult )
+    // (a duplicate can have another filename, so only the ones that pass the query count)
+    if( testresult && !uniquecheck.have_seen( db_test_info->uuid ) )
       result = get_result_fields( *db_test_info, base_search_dir, database->xml_filters() );
   }catch( ... )
   {
@@ -2782,13 +2845,15 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
   
   if( extfilter )
     description << "Candidate files pre-filtered based on file extension and other niave properties to exclude common non-spectrum files\r\n";
-  description << "Candidate files pre-filtered to have a size under " << (maxsize/1024/1024) << " MB\r\n";
+  if( maxsize != std::numeric_limits<size_t>::max() )
+    description << "Candidate files pre-filtered to have a size under " << (maxsize/1024/1024) << " MB\r\n";
   if( filterUnique )
     description << "Only considered unique spectrum files.\r\n";
   output_csv_field( description, "Search Query: " + query.summary() );
   description << "\r\n\r\n";
   
   HaveSeenUuid uniqueCheck( filterUnique );
+  std::atomic<size_t> num_not_checked( 0 );
   
   //If we are currently caching files to the database, we should stop that
   //  so we dont end up stepping on eachothers toes when parsing the same file
@@ -2849,11 +2914,13 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
     //  would really reduce the number of accesses, and speed things up.
     const int nfile_at_a_time = SpecUtilsAsync::num_physical_cpu_cores();
     
+#if( USE_DIRECTORY_ITERATOR_METHOD )
+    std::mutex result_mutex; //before `pool`, whose destructor waits for the jobs that use it (e.g., if canceled)
+#endif
     SpecUtilsAsync::ThreadPool pool;
     
 #if( USE_DIRECTORY_ITERATOR_METHOD )
     size_t ncheckssubmitted = 0;
-    std::mutex result_mutex;
     
 #ifdef _WIN32
     const std::wstring wbasedir = SpecUtils::convert_from_utf8_to_utf16( basedir );
@@ -2945,9 +3012,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
           }
         }
         
-        pool.post( [filename,&query,&uniqueCheck,&database,&basedir,&result,&result_mutex](){
+        pool.post( [filename,&query,&uniqueCheck,&num_not_checked,&database,&basedir,&result,&result_mutex](){
           vector<string> testres;
-          testfile( filename, testres, query, uniqueCheck, database, basedir );
+          testfile( filename, testres, query, uniqueCheck, num_not_checked, database, basedir );
           if( !testres.empty() )
           {
             std::unique_lock<std::mutex> lock( result_mutex );
@@ -2981,8 +3048,8 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
       vector< vector<string> > testres( nfilethisone );
       
       for( int j = 0; j < nfilethisone; ++j )
-        pool.post( [&file = files[i+j], &res = testres[j], &query, &uniqueCheck, database, &basedir](){
-          testfile( file, res, query, uniqueCheck, database, basedir );
+        pool.post( [&file = files[i+j], &res = testres[j], &query, &uniqueCheck, &num_not_checked, database, &basedir](){
+          testfile( file, res, query, uniqueCheck, num_not_checked, database, basedir );
         } );
       pool.join();
       
@@ -3007,7 +3074,7 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
   {
     const double total_clock_time = (SpecUtils::get_wall_time() - starttime);
     WServer::instance()->post( sessionid, [this, result, desc = description.str(), total_clock_time, widgetDeleted](){
-      finishUpdate( result, desc, total_clock_time, true, widgetDeleted );
+      finishUpdate( result, desc, total_clock_time, 0, true, widgetDeleted );
     } );
 
     // Must not fall through into the completion path below: it posts a *second* finishUpdate (which
@@ -3022,14 +3089,17 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
   
   description << "Search took " << (finishtime - starttime) << " wall seconds and " << (finishcpu - startcpu) << " cpu seconds \r\n";
   description << "There were " << (num_files_pass+result->size()) << " files that satisfied the test conditions\r\n";
+  if( num_not_checked )
+    description << "There were " << num_not_checked << " files that could not be checked because a regular expression is too complex for them\r\n";
   
   //ToDo: I guess there is, in principle, a slight chance that the previous post
   //      to updateSearchStatus() could happen _after_ this next post to
   //      finishUpdate().  But I guess life will go on for now (I dont think this
   //      will actually happen because although its not gaurnteed in the future,
   //      the underlying boost::asio scedules jobs serially - I think).
-  WServer::instance()->post( sessionid, [this, result, desc = description.str(), total_clock_time, widgetDeleted](){
-    finishUpdate( result, desc, total_clock_time, false, widgetDeleted );
+  WServer::instance()->post( sessionid, [this, result, desc = description.str(), total_clock_time,
+                                          num_not_checked = num_not_checked.load(), widgetDeleted](){
+    finishUpdate( result, desc, total_clock_time, num_not_checked, false, widgetDeleted );
   } );
 }//doSearch(...)
   

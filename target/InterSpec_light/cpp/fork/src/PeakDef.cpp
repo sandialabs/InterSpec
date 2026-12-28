@@ -1655,6 +1655,11 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
   
   const char *q = "\""; // for creating valid json format
 
+  // Text from files may not be valid UTF-8, for which dump() throws by default, so replace the invalid bytes
+  const auto json_str = []( const string &str ) -> string {
+    return nlohmann::json( str ).dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
+  };
+
   answer << "{" << q << "type" << q << ":" << q;
   switch( continuum->type() )
   {
@@ -1890,12 +1895,12 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
     {
       string label = p.userLabel();
       
-      answer << q << "userLabel" << q << ":" << nlohmann::json( label ).dump() << ",";
+      answer << q << "userLabel" << q << ":" << json_str( label ) << ",";
     }
 
     const Wt::WColor &peak_color = p.lineColor().isDefault() ? defaultPeakColor : p.lineColor();
     if( !peak_color.isDefault() )
-      answer << q << "lineColor" << q << ":" << nlohmann::json( peak_color.cssText() ).dump() << ",";
+      answer << q << "lineColor" << q << ":" << json_str( peak_color.cssText() ) << ",";
     
     answer << q << "type" << q << ":" << q << PeakDef::to_str(p.type()) << q << ",";
     
@@ -2252,16 +2257,16 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
         break;
 
       case PeakDef::Source::Kind::Nuclide:
-        answer << "," << q << "nuclide" << q << ":{" << q << "name" << q << ":" << nlohmann::json( src.name ).dump();
+        answer << "," << q << "nuclide" << q << ":{" << q << "name" << q << ":" << json_str( src.name );
         if( !src.decay_parent.empty() )
-          answer << "," << q << "decayParent" << q << ":" << nlohmann::json( src.decay_parent ).dump();
+          answer << "," << q << "decayParent" << q << ":" << json_str( src.decay_parent );
         answer << "," << q << "energy" << q << ":" << src_energy << srcTypeJSON( src.gamma_type ) << "}";
         break;
 
       case PeakDef::Source::Kind::Xray:
       case PeakDef::Source::Kind::Reaction:
         answer << "," << q << ((src.kind == PeakDef::Source::Kind::Xray) ? "xray" : "reaction") << q
-               << ":{" << q << "name" << q << ":" << nlohmann::json( src.name ).dump() << ","
+               << ":{" << q << "name" << q << ":" << json_str( src.name ) << ","
                << q << "energy" << q << ":" << src_energy << srcTypeJSON( src.gamma_type ) << "}";
         break;
     }//switch( src.kind )
@@ -2299,7 +2304,17 @@ string PeakDef::peak_json(const vector<std::shared_ptr<const PeakDef> > &inpeaks
 
   string json = "[";
   for( const ContinuumToPeakMap_t::value_type *vt : rois )
-    json += ((json.size()>2) ? "," : "") + gaus_peaks_to_json(vt->second,foreground,defaultPeakColor,override_alpha);
+  {
+    // Leave out a ROI that can not be drawn, so it does not keep the others, or the spectrum, from being drawn
+    try
+    {
+      const string roi_json = gaus_peaks_to_json(vt->second,foreground,defaultPeakColor,override_alpha);
+      json += ((json.size()>2) ? "," : "") + roi_json;
+    }catch( std::exception &e )
+    {
+      cerr << "Not drawing ROI at " << vt->second.front()->mean() << " keV: " << e.what() << endl;
+    }//try / catch
+  }//for( loop over ROIs )
 
   json += "]";
   
@@ -2400,6 +2415,58 @@ double PeakDef::areaFromData( std::shared_ptr<const Measurement> data ) const
   
   return sumval;
 }//double areaFromData( std::shared_ptr<const Measurement> data ) const;
+
+
+double PeakDef::netAreaFromData( const std::shared_ptr<const Measurement> &data, double *data_counts ) const
+{
+  if( data_counts )
+    *data_counts = 0.0;
+  
+  const shared_ptr<const SpecUtils::EnergyCalibration> cal = data ? data->energy_calibration() : nullptr;
+  if( !cal || !cal->valid() || !m_continuum->energyRangeDefined() )
+    return 0.0;
+  
+  const double lower = std::max( m_continuum->lowerEnergy(), static_cast<double>(data->gamma_energy_min()) );
+  const double upper = std::min( m_continuum->upperEnergy(), static_cast<double>(data->gamma_energy_max()) );
+  if( !(lower < upper) )
+    return 0.0;
+  
+  // A CDF-step continuum is defined by the Gaussian peaks of the ROI; only its polynomial part is used here
+  double continuum_counts = 0.0;
+  if( PeakContinuum::is_step_continuum( m_continuum->type() ) )
+  {
+    // How much of the step there is, is defined for each channel
+    const size_t last_channel = data->find_gamma_channel( upper );
+    for( size_t i = data->find_gamma_channel( lower ); i <= last_channel; ++i )
+    {
+      const double x0 = std::max( lower, static_cast<double>(data->gamma_channel_lower(i)) );
+      const double x1 = std::min( upper, static_cast<double>(data->gamma_channel_upper(i)) );
+      if( x0 < x1 )
+        continuum_counts += m_continuum->offset_integral( x0, x1, data, nullptr, 0 );
+    }
+  }else
+  {
+    continuum_counts = m_continuum->offset_integral( lower, upper, data, nullptr, 0 );
+  }//if( a step continuum ) / else
+  
+  const double counts = data->gamma_integral( lower, upper );
+  if( data_counts )
+    *data_counts = counts;
+  
+  return counts - continuum_counts;
+}//double netAreaFromData(...) const
+
+
+void PeakDef::setAreaFromData( const std::shared_ptr<const Measurement> &data )
+{
+  if( m_type != DefintionType::DataDefined )
+    return;
+  
+  double data_counts = 0.0;
+  const double area = netAreaFromData( data, &data_counts );
+  setPeakArea( std::max( area, 0.0 ) );
+  setPeakAreaUncert( std::sqrt( std::max( data_counts, 0.0 ) ) );
+}//void setAreaFromData( data )
 
 bool PeakDef::lessThanByMean( const PeakDef &lhs, const PeakDef &rhs )
 {
@@ -3770,8 +3837,8 @@ void PeakContinuum::calc_linear_continuum_eqn( const std::shared_ptr<const SpecU
   
   // We'll try to make the side channels be completely independent from the channels in the ROI, but
   //  we'll let there be up 10% of a channel overlap.
-  double lower_cont_bound = cal->channel_for_energy( roi_start );
-  double upper_cont_bound = cal->channel_for_energy( roi_end );
+  double lower_cont_bound = std::max( 0.0, PeakFitUtils::channel_for_energy_in_spectrum( *cal, roi_start ) );
+  double upper_cont_bound = PeakFitUtils::channel_for_energy_in_spectrum( *cal, roi_end );
   
   double frac_part = lower_cont_bound - std::floor(lower_cont_bound);
   if( frac_part > 0.9 )
@@ -4078,7 +4145,7 @@ double PeakContinuum::offset_integral_cdf_step( const double x0, const double x1
   for( size_t j = 0; j < num_peaks; ++j )
   {
     const PeakDef *peak = roi_peaks[j];
-    if( !peak )
+    if( !peak || !peak->gausPeak() )  //a data-defined peak has no shape, so makes no step
       continue;
 
     const double f0 = anchored ? PeakDists::peak_cdf( anchor_lower, peak->mean(), peak->sigma(),
@@ -4133,7 +4200,7 @@ void PeakContinuum::offset_integral_cdf_step( const float *energies, double *cha
   for( size_t j = 0; j < num_peaks; ++j )
   {
     const PeakDef *peak = roi_peaks[j];
-    if( !peak )
+    if( !peak || !peak->gausPeak() )  //a data-defined peak has no shape, so makes no step
       continue;
 
     const double * const skew_pars = peak->coefficients() + PeakDef::CoefficientType::SkewPar0;

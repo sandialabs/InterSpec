@@ -118,6 +118,26 @@ struct ColorTheme
    "red") gives the default colour (`isDefault()`) instead.
    */
   static Wt::WColor colorFromText( const std::string &text );
+
+  /** Returns the color with its red, green, blue and alpha filled in.
+
+   Wt only works these out for text like "#aabbcc" or "rgb(1,2,3)"; for a color given by name (e.g. "yellow"), or as
+   "hsl(60, 100%, 50%)" or "rgb(1 2 3)", it gives zeros (i.e., black), although #Wt::WColor::cssText is right.  So call
+   this before using the components.  A color that has its components already, or whose text is not known, is returned
+   as it is; so is "transparent" (see #isVisible).
+   */
+  static Wt::WColor withRgb( const Wt::WColor &color );
+
+  /** Returns false if no color is set (`isDefault()`), or it is fully transparent. */
+  static bool isVisible( const Wt::WColor &color );
+
+  /** Returns the color to paint with, in an image InterSpec draws itself: as #withRgb gives it, but any fully transparent
+   color, so "transparent" too, has an alpha of zero (`Wt` gives "transparent" as opaque black).
+   */
+  static Wt::WColor forPainting( const Wt::WColor &color );
+
+  /** Returns if two colors have the same red, green and blue, however they are written; alpha is ignored. */
+  static bool sameRgb( const Wt::WColor &lhs, const Wt::WColor &rhs );
   
   /** Not serialized to/from JSON, but used for saving to database.  Will be -1
       if not saved to DB.

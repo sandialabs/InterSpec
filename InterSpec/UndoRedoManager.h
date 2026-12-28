@@ -280,6 +280,9 @@ protected:
   /** Limits total number of steps held in #m_steps plus #m_prev to be less than that retunred by #maxUndoRedoSteps */
   void limitTotalStepsInMemory();
 
+  /** Calls #limitTotalStepsInMemory after `delay`, if this manager still exists then. */
+  void scheduleLimitTotalSteps( const std::chrono::milliseconds delay );
+
   /** Inserts a single, already-decided step into #m_steps: performs the #m_step_offset undo-recovery
    re-push, resets the offset, pushes the step, emits the menu signals, and schedules cleanup if
    needed.  Assumes all #addUndoRedoStep guard conditions have already passed and #m_steps is non-null.

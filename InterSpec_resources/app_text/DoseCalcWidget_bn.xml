@@ -14,7 +14,7 @@
   <message id="dcw-source-label">উৎস:</message>
   <message id="dcw-neutron">নিউট্রন</message>
   <message id="dcw-tt-neut-not-imp">নিউট্রন ডোজ গণনা এখনও বাস্তবায়িত হয়নি।</message>
-  <message id="dcw-tt-distance">উৎসের কেন্দ্র থেকে ডিটেক্টরের মুখ পর্যন্ত দূরত্ব। সংখ্যার সাথে ইউনিট প্রয়োজন; বৈধ ইউনিট: meters, m, cm, mm, km, feet, ft, ', in, inches, বা \"। আপনি একাধিক দূরত্ব যোগ করতে পারেন, যেমন '3ft 4in', বা '3.6E-2 m 12 cm' যা যথাক্রমে 40inches এবং 15.6cm এর সমতুল্য।</message>
+  <message id="dcw-tt-distance">উৎসের কেন্দ্র থেকে ডিটেক্টরের মুখ পর্যন্ত দূরত্ব। সংখ্যার সাথে ইউনিট প্রয়োজন; বৈধ ইউনিট: meters, m, cm, mm, km, feet, ft, ', in, inches, বা "। আপনি একাধিক দূরত্ব যোগ করতে পারেন, যেমন '3ft 4in', বা '3.6E-2 m 12 cm' যা যথাক্রমে 40inches এবং 15.6cm এর সমতুল্য।</message>
   <message id="dcw-shield-empty-text">শিল্ডিং উপাদান</message>
   <message id="dcw-runtime-checks-failed">রানটাইম স্যানিটি চেক ব্যর্থ!</message>
   <message id="dcw-runtime-check-msg">

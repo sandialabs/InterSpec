@@ -39,6 +39,8 @@ namespace  Wt
     class Transaction;
     class SqlConnection;
     class SqlConnectionPool;
+    template<class C> class ptr;
+    template<class C> struct dbo_traits;
   }//namespace Dbo
 }//namespace  Wt
 
@@ -144,6 +146,25 @@ namespace DataBaseUtils
     std::shared_ptr<Wt::Dbo::SqlConnectionPool> m_connection;
 #endif
   };//class DbSession
+  
+  
+  /** Makes the database session forget a change to `obj` (or that it was added or removed) that a failed transaction could
+   not store; `Wt::Dbo` would otherwise try it again with whatever is stored next.
+   
+   Call this once the transaction has been rolled back.  An object that was stored before is read from the database again
+   when it is next used, which must then be in a transaction.
+   */
+  template<class T>
+  void forgetChanges( Wt::Dbo::ptr<T> obj )
+  {
+    if( !obj )
+      return;
+    
+    if( obj.id() == Wt::Dbo::dbo_traits<T>::invalidId() )
+      obj.remove();  //It was never stored, so this only drops it from the session
+    else
+      obj.reread();
+  }//forgetChanges(...)
   
 #if( USE_MYSQL_DB )
   //getMySqlDatabaseConnectionInfo(): A helper function to retrive

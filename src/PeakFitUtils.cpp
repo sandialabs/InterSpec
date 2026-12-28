@@ -1466,4 +1466,18 @@ bool find_spectroscopic_extent( std::shared_ptr<const SpecUtils::Measurement> me
   return true;
 }//bool find_spectroscopic_extent(...)
 
+
+double channel_for_energy_in_spectrum( const SpecUtils::EnergyCalibration &cal, const double energy )
+{
+  if( cal.type() == SpecUtils::EnergyCalType::LowerChannelEdge )
+  {
+    if( static_cast<float>(energy) < cal.lower_energy() )
+      return 0.0;
+    if( static_cast<float>(energy) >= cal.upper_energy() )
+      return static_cast<double>( cal.num_channels() );
+  }//if( calibration is given by the channel edges )
+  
+  return cal.channel_for_energy( energy );
+}//double channel_for_energy_in_spectrum(...)
+
 }//namespace PeakFitUtils

@@ -90,6 +90,9 @@ public:
   /** The physical-model correction form + biasing options selected in the GUI. */
   RelActCalcAuto::RelEffCurveInput::PhysModelCorrInput phys_model_corr() const;
   void setPhysModelCorr( const RelActCalcAuto::RelEffCurveInput::PhysModelCorrInput &corr );
+  /** The cascade summing correction that was loaded, if this is a physical model; there is no input for it. */
+  RelActCalcAuto::RelEffCurveInput::CascadeSummingInput cascade_summing() const;
+  void setCascadeSumming( const RelActCalcAuto::RelEffCurveInput::CascadeSummingInput &cascade_summing );
   bool physModelSameCorrFcnOnAllCurves() const;
   void setPhysModelSameCorrFcnOnAllCurves(const bool same_corr_fcn_all_curves);
   bool physModelSameExtShieldAllCurves() const;
@@ -191,6 +194,9 @@ protected:
   Wt::Signal<RelActAutoGuiRelEffOptions *> m_options_changed_signal;
   
   bool m_has_multiple_phys_models;
+
+  /** See #cascade_summing. */
+  RelActCalcAuto::RelEffCurveInput::CascadeSummingInput m_cascade_summing;
 
   void emitAddRelEffCurve();
   void emitDelRelEffCurve();

@@ -49,7 +49,7 @@
     dari nuklida apa pun, akan dijumlahkan dan diatribusikan ke puncak. Nilai default adalah 1,25 sigma, tetapi jika puncak
     jelas melebar karena interferensi, atau pencocokannya buruk, Anda mungkin ingin meningkatkan nilai ini.
     Menguranginya menjadi 0,0 akan menyebabkan hanya gamma yang terkait dengan puncak yang digunakan
-    (sama dengan tidak mencentang \"Beberapa nuklida berkontribusi pada puncak\").
+    (sama dengan tidak mencentang "Beberapa nuklida berkontribusi pada puncak").
   </message>
   <message id="ssd-cb-atten-for-air">Atenuasi untuk udara</message>
   <message id="ssd-tt-atten-for-air">Ketika dicentang, atenuasi karena udara antara sumber, atau perisai luar, dan detektor akan diperhitungkan dalam perhitungan.</message>

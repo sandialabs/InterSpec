@@ -292,11 +292,13 @@ void ColorSelect::colorSetCallback( const std::string &val )
 
   try
   {
-    WColor newcolor( val );
+    // With "HSL" selected in the picker, `val` is, e.g., "hsl(10, 69%, 47%)", which we turn into "rgb(...)"
+    const WColor newcolor = ColorTheme::withRgb( WColor(val) );
+    const string newval = newcolor.cssText( true );
     m_hasBeenSet = true;
-    if( old != val )
+    if( old != newval )
     {
-      setAttributeValue( "value", val );
+      setAttributeValue( "value", newval );
       m_cssColorChanged.emit( newcolor );
     }
   }catch( std::exception & )

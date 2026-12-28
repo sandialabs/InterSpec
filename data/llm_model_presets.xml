@@ -102,7 +102,10 @@
          modelTier                 - "small", "medium", or "frontier": the capability tier the agent
                                      instructions are tailored to (templates branch on `model.tier`);
                                      used at run time for models whose llm_config.xml tier is "auto".
-                                     A model no entry gives a tier to is treated as "medium".
+                                     For a model no entry gives a tier to, it is guessed.  If the name gives
+                                     its size (e.g. "-31b-"): "small" up to 150B parameters, else "medium".
+                                     If not: "small" if the name has a word like "nano", "mini" or "lite", or
+                                     if the endpoint is on this computer or the local network; else "medium".
          requiresFormat            - "openai_chat", "openai_responses", or "anthropic": the only wire
                                      format the model works with; not a setting, it just warns the
                                      user if the endpoint uses a different one (usually given with an
@@ -168,7 +171,7 @@
     <Model match="*claude-3.5*" modelTier="medium" supportsImages="true" reasoning="false" maxTokens="8192" contextLength="200000" />
     <Model match="*claude-3*" modelTier="small" supportsImages="true" reasoning="false" maxTokens="4096" contextLength="200000" />
     <Model match="*claude*haiku*" modelTier="small" supportsImages="true" reasoning="high" maxTokens="32000" contextLength="200000" />
-    <Model match="*claude*sonnet*" modelTier="medium" supportsImages="true" reasoning="medium" maxTokens="32000" contextLength="200000" />
+    <Model match="*claude*sonnet*" modelTier="frontier" supportsImages="true" reasoning="medium" maxTokens="32000" contextLength="200000" />
     <!-- Fable, Mythos, Opus -->
     <Model match="*claude*" modelTier="frontier" supportsImages="true" reasoning="medium" maxTokens="32000" contextLength="200000" />
 

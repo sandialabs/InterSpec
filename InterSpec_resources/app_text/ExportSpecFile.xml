@@ -27,6 +27,7 @@
   <message id="esf-all-samples">All Samples</message>
   <message id="esf-custom-samples">Custom Samples</message>
   <message id="esf-custom-samples-tt">Enter the sample number you'de like displayed here. You may enter a range of sample numbers similar to '33-39' or '33 to 39', or CSV sample numbers like '34,39,84'</message>
+  <message id="esf-err-sample-num-txt">'{1}' is not a sample number, or a range of them like '33-39'; separate multiple entries with commas.</message>
   <message id="esf-filter-detectors">Filter Detectors</message>
   
   <!-- Options section -->

@@ -90,7 +90,8 @@ App.ecal.render = function( cal ) {
   const readCoefs = () => inputs.map( (inp) => {
     if( inp.value === inp.dataset.shown )
       return parseFloat( inp.dataset.exact );
-    const v = parseFloat( inp.value );
+    const txt = inp.value.trim();
+    const v = txt ? Number( txt ) : NaN;  //parseFloat() would take "-1,5" as -1
     if( !isFinite( v ) )
       throw new Error( 'Invalid coefficient "' + inp.value + '"' );
     return v;
@@ -108,23 +109,37 @@ App.ecal.render = function( cal ) {
 
   typeSel.addEventListener( 'change', () => {
     // Re-express the same calibration in the other form; not applied until "Apply"
+    const from = (typeSel.value === 'Polynomial') ? 'FullRangeFraction' : 'Polynomial';
     try
     {
-      const from = (typeSel.value === 'Polynomial') ? 'FullRangeFraction' : 'Polynomial';
       coefs = App.call( 'convertCalCoefs', { from: from, to: typeSel.value, coefs: readCoefs() } ).coefs;
       drawRows();
     }catch( e )
     {
+      typeSel.value = from;  //what is typed is still in this form
       App.toast( e.message, true );
     }
   } );
 
   drawRows();
 
+  /** Sets `coefs` to what is typed; if it is invalid, tells the user, and returns false. */
+  const keepTyped = () => {
+    try
+    {
+      coefs = readCoefs();
+      return true;
+    }catch( e )
+    {
+      App.toast( e.message, true );
+    }
+    return false;
+  };
+
   const addBtn = App.el( 'button', { class: 'btn-sm', text: '+ coef', title: 'Add a higher order coefficient',
-    onclick: () => { try{ coefs = readCoefs(); }catch( e ){} if( coefs.length < MAX_CAL_COEFS ){ coefs.push( 0 ); drawRows(); } } } );
+    onclick: () => { if( keepTyped() && (coefs.length < MAX_CAL_COEFS) ){ coefs.push( 0 ); drawRows(); } } } );
   const rmBtn = App.el( 'button', { class: 'btn-sm', text: '− coef', title: 'Remove the highest order coefficient',
-    onclick: () => { try{ coefs = readCoefs(); }catch( e ){} if( coefs.length > 2 ){ coefs.pop(); drawRows(); } } } );
+    onclick: () => { if( keepTyped() && (coefs.length > 2) ){ coefs.pop(); drawRows(); } } } );
 
   const applyBtn = App.el( 'button', { class: 'btn primary', text: 'Apply', onclick: apply } );
   const fitBtn = App.el( 'button', { class: 'btn', text: 'Fit from peaks',

@@ -95,7 +95,9 @@ public:
     std::string wt_session_id;
 
     std::chrono::system_clock::time_point created;
-    std::chrono::system_clock::time_point expires;
+
+    /** When the maximum lifetime ends the session; empty if there is no maximum. */
+    std::optional<std::chrono::system_clock::time_point> expires;
   };//struct SessionInfo
 
   /** What a download or upload token refers to. */
@@ -111,7 +113,7 @@ public:
    The browser is started lazily, by the first `createSession`.
 
    @param settings  The `<AgentServer>` settings.
-   @param app_host  Host the browser reaches the server at, e.g. "127.0.0.1".
+   @param app_host  Host the browser reaches the server at, from `browserHost`.
    @param app_port  Port the server listens on.
 
    @throws std::exception if the exchange directory can not be created or written to.
@@ -202,6 +204,20 @@ public:
    appending "-1", "-2", ... before the extension as needed.
    */
   static std::string uniqueFilename( const std::string &directory, const std::string &filename );
+
+  /** Moves the file at `path` into `directory` (on the same file system), under a name from
+   `uniqueFilename`.  Files moved at the same time, by any session, never get the same name.
+
+   @returns the name given to the file.
+   @throws std::runtime_error, after deleting the file at `path`, if it could not be moved.
+   */
+  static std::string moveToUniqueName( const std::string &path, const std::string &directory,
+                                       const std::string &filename );
+
+  /** The host to use in URLs for the browser on this machine to reach a server bound to
+   `http_address`: loopback if that is all interfaces, and an IPv6 address in square brackets.
+   */
+  static std::string browserHost( const std::string &http_address );
 
   /** Total size of the files in the session's directory. */
   uint64_t sessionBytesUsed( const std::string &handle ) const;

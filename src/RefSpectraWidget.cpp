@@ -26,7 +26,6 @@
 #include <set>
 #include <fstream>
 #include <iostream>
-#include <filesystem>
 #include <algorithm>
 
 #include <Wt/WText.h>
@@ -75,8 +74,6 @@
 using namespace Wt;
 using namespace std;
 
-namespace fs = std::filesystem;
-
 namespace 
 {
   const SpecUtils::SpectrumType ns_spectrum_types[] = {
@@ -86,15 +83,15 @@ namespace
   };
   const size_t ns_spectrum_types_size = sizeof( ns_spectrum_types ) / sizeof( ns_spectrum_types[0] );
 
-  bool has_spectra_files( const fs::path &path )
+  bool has_spectra_files( const string &path )
   {
     try
     {
-      for( const auto &entry : fs::directory_iterator( path ) )
+      for( const pair<string,bool> &entry : RefSpectraModel::folderContents( path ) )
       {
-        if( !SpecUtils::likely_not_spec_file( entry.path().string() ) )
+        if( !SpecUtils::likely_not_spec_file( entry.first ) )
           return true;
-        if( fs::is_directory( entry.path() ) && has_spectra_files( entry.path() ) )
+        if( entry.second && has_spectra_files( entry.first ) )
           return true;
       }
     }catch( std::exception &e )
@@ -103,7 +100,7 @@ namespace
     }
     
     return false;
-  }//bool has_spectra_files( const fs::path &path )
+  }//bool has_spectra_files( const string &path )
 }// anonymous namespace
 
 
@@ -958,10 +955,10 @@ void RefSpectraWidget::handleSelectionChanged()
     try
     {
       // We can get an exception if file path isnt allowed
-      for( fs::directory_iterator itr( filePath ); itr != fs::directory_iterator(); ++itr )
+      for( const pair<string,bool> &entry : RefSpectraModel::folderContents( filePath ) )
       {
-        const std::string file = itr->path().string();
-        if( fs::is_directory( itr->path() ) )
+        const std::string &file = entry.first;
+        if( entry.second )
         {
           num_dirs += 1;
           continue;
@@ -1255,7 +1252,7 @@ void RefSpectraWidget::updateCheckboxVisibility()
       const string parent_path = SpecUtils::parent_path( filePath );
       const vector<string> background_files = SpecUtils::ls_files_in_directory( parent_path,
         []( const std::string &fname, void *userdata ) -> bool{
-          return SpecUtils::starts_with( SpecUtils::filename(fname), "background." );
+          return SpecUtils::istarts_with( SpecUtils::filename(fname), "background." );
       }, nullptr );
       background_available = !background_files.empty();
     }
@@ -1425,22 +1422,23 @@ void RefSpectraWidget::initBaseDirs()
       vector<string> dirs_to_add;
       try
       {
-        for( const auto &entry : fs::directory_iterator( user_ref_spectra_dir ) )
+        for( const pair<string,bool> &entry : RefSpectraModel::folderContents( user_ref_spectra_dir ) )
         {
-          const std::string entry_name = entry.path().filename().string();
+          const std::string &entry_path = entry.first;
+          const std::string entry_name = SpecUtils::filename( entry_path );
           if( entry_name.empty() || entry_name.front() == '.' )
             continue;
 
-          if( disabled.count( SpecUtils::lexically_normalize_path( entry.path().string() ) ) )
+          if( disabled.count( SpecUtils::lexically_normalize_path( entry_path ) ) )
             continue;
 
-          if( fs::is_directory( entry.path() ) )
+          if( entry.second )
           {
             // Only add the directory if it has spectra files, or children directories that have spectra files
-            if( has_spectra_files( entry.path() ) )
-              dirs_to_add.push_back( entry.path().string() );
+            if( has_spectra_files( entry_path ) )
+              dirs_to_add.push_back( entry_path );
           }else{
-            if( !SpecUtils::likely_not_spec_file( entry.path().string() ) )
+            if( !SpecUtils::likely_not_spec_file( entry_path ) )
               has_spectra_files_in_base = true;
           }
         }

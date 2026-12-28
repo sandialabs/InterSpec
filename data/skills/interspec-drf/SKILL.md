@@ -117,8 +117,8 @@ Look at:
 comparing it with the curve: fitting the far spectra and seeing how the close ones are predicted
 is the best check of the geometry there is.
 
-Keep the number of terms modest (`efficiency_terms`; default leaves two degrees of freedom, at
-most 7): a curve with as many terms as it can have chases scatter.
+Keep the number of terms modest (`efficiency_terms`; default leaves two degrees of freedom, and
+is fewer if points share their energies, at most 7): a curve with as many terms as it can have chases scatter.
 
 ### 5. Coincidence summing - read this before trusting close-in points
 

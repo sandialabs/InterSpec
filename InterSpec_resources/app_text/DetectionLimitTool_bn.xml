@@ -66,6 +66,7 @@
   <message id="dlt-err-distance-invalid">দূরত্ব বৈধ নয়</message>
   <message id="dlt-err-min-rel-intensity">প্রদর্শনের জন্য ন্যূনতম আপেক্ষিক তীব্রতা অবৈধ।</message>
   <message id="dlt-err-shielding">রক্ষণাবেক্ষণের প্রভাব গণনা ত্রুটি</message>
+  <message id="dlt-err-state-shielding">লোড করা অবস্থার রক্ষণাবেক্ষণ ব্যবহার করা যায়নি, তাই সীমাগুলি কোনো রক্ষণাবেক্ষণ ছাড়াই গণনা করা হচ্ছে: {1}</message>
   <message id="dlt-err-gamma-yields">গামা ফলন ত্রুটি - সমস্ত তীব্রতা শূন্য।</message>
   <message id="dlt-err-no-peaks-selected">কোনও পিক নির্বাচিত নেই</message>
   <message id="dlt-err-calculating-chi2">Chi2 গণনা ত্রুটি: {1}</message>

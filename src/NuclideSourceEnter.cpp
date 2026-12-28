@@ -41,6 +41,7 @@
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/NuclideSourceEnter.h"
@@ -119,6 +120,7 @@ NuclideSourceEnterController::NuclideSourceEnterController( Wt::WLineEdit *nucli
   auto validator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   validator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
   m_nuclideAgeEdit->setValidator(validator);
+  WidgetUtils::acceptThousandsCommas( m_nuclideAgeEdit );
   
   m_nuclideAgeEdit->changed().connect( this, &NuclideSourceEnterController::handleAgeUserChange );
   m_nuclideAgeEdit->blurred().connect( this, &NuclideSourceEnterController::handleAgeUserChange );

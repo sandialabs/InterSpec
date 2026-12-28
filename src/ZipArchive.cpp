@@ -206,6 +206,7 @@ size_t read_file_from_zip( std::istream &instrm,
   
   size_t total_read = 0;
   size_t total_uncompressed = 0;
+  uLong crc = crc32( 0L, Z_NULL, 0 );
   const unsigned int buffer_size = 512;
   unsigned char in[buffer_size], out[buffer_size];
   const uint16_t DEFLATE = 8;
@@ -240,11 +241,10 @@ size_t read_file_from_zip( std::istream &instrm,
       
       while( strm.avail_out != 0 )
       {
-        if( strm.avail_in == 0 ) // buffer empty, read some more from file
+        // If buffer is empty, read some more from file.  Once everything has been read, `inflate` may still have output left
+        //  that didnt fit in `out`; if not, it returns Z_BUF_ERROR.
+        if( (strm.avail_in == 0) && (total_read < header->compressed_size) )
         {
-          if( header->compressed_size <= total_read )
-            throw runtime_error( "ZipArchive: read size error" );
-          
           const size_t nToRead = std::min<size_t>( buffer_size,
                                                    header->compressed_size - total_read );
              
@@ -256,7 +256,7 @@ size_t read_file_from_zip( std::istream &instrm,
           strm.avail_in = static_cast<unsigned int>(count);
           total_read += strm.avail_in;
           strm.next_in = reinterpret_cast<Bytef *>(in);
-        }//if( strm.avail_in == 0 )
+        }//if( strm.avail_in == 0 and there is more to read )
         
         const int ret = inflate( &strm, Z_NO_FLUSH ); // decompress
         switch( ret )
@@ -293,11 +293,14 @@ size_t read_file_from_zip( std::istream &instrm,
         if( !output )
           throw runtime_error( "ZipArchive: failed writing extracted member" );
         total_uncompressed += unzip_count;
+        crc = crc32( crc, out, static_cast<uInt>(unzip_count) );
       }
     }
 
     if( total_uncompressed != header->uncompressed_size )
       throw runtime_error( "ZipArchive: uncompressed size does not match archive header" );
+    if( crc != header->crc )
+      throw runtime_error( "ZipArchive: contents are damaged (checksum does not match)" );
     return total_uncompressed;
   }else if( (header->compression_type == UNCOMPRESSED)
            && (header->compressed_size == header->uncompressed_size) )
@@ -320,6 +323,7 @@ size_t read_file_from_zip( std::istream &instrm,
         throw runtime_error( "ZipArchive: failed writing extracted member" );
       num_bytes -= std::min( bytes_read, static_cast<std::streamsize>(num_bytes) );
       num_written += bytes_read;
+      crc = crc32( crc, in, static_cast<uInt>(bytes_read) );
 
       if( bytes_read < static_cast<std::streamsize>(nread) )
         throw runtime_error( "ZipArchive: truncated uncompressed member" );
@@ -327,6 +331,8 @@ size_t read_file_from_zip( std::istream &instrm,
 
     if( num_written != header->uncompressed_size )
       throw runtime_error( "ZipArchive: uncompressed size does not match archive header" );
+    if( crc != header->crc )
+      throw runtime_error( "ZipArchive: contents are damaged (checksum does not match)" );
     
     return num_written;
   }else
@@ -384,13 +390,20 @@ std::vector<std::shared_ptr<const ZipFileHeader>> list_zip_entries( std::istream
   
   instrm.read( buf.get(),read_start);
   
+  // An uncompressed zip file within this one, or the comment, may contain the signature as well, so use the last record whose
+  //  comment goes to the end of the file, or if there isnt one (something was added to the file), the last record.
   size_t headerstart = -1;
-  for( size_t i = 0; static_cast<std::streamoff>(i) < read_start-3; i++)
+  for( std::streamoff i = read_start - static_cast<std::streamoff>(read_size_before_comment); i >= 0; --i )
   {
     if( buf[i]==0x50 && buf[i+1]==0x4b && buf[i+2]==0x05 && buf[i+3]==0x06 )
     {
-      headerstart = i;
-      break;
+      const std::streamoff comment_size = static_cast<unsigned char>(buf[i+20])
+                                          + 256*static_cast<unsigned char>(buf[i+21]);
+      const bool ends_at_eof = ((i + static_cast<std::streamoff>(read_size_before_comment) + comment_size) == read_start);
+      if( ends_at_eof || (headerstart == -1) )
+        headerstart = static_cast<size_t>( i );
+      if( ends_at_eof )
+        break;
     }
   }
   buf.reset();

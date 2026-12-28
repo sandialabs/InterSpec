@@ -8434,7 +8434,10 @@ struct RelActAutoCostFcn
             {
               gammas.reserve( nuc_reaction->gammas.size() );
               for( const ReactionGamma::Reaction::EnergyYield &rctn_gamma : nuc_reaction->gammas )
-                gammas.emplace_back( ns_decay_act_mult*rctn_gamma.abundance, rctn_gamma.energy );
+              {
+                if( !nuc_reaction->yield_is_rough( rctn_gamma ) )
+                  gammas.emplace_back( ns_decay_act_mult*rctn_gamma.abundance, rctn_gamma.energy );
+              }
             }else
             {
               assert( 0 );
@@ -13070,7 +13073,10 @@ struct RelActAutoCostFcn
         }else if( const ReactionGamma::Reaction *rctn = RelActCalcAuto::reaction(nuc_output.source) )
         {
           for( const ReactionGamma::Reaction::EnergyYield &reaction : rctn->gammas )
-            gammas.emplace_back( ns_decay_act_mult*reaction.abundance, reaction.energy );
+          {
+            if( !rctn->yield_is_rough( reaction ) )
+              gammas.emplace_back( ns_decay_act_mult*reaction.abundance, reaction.energy );
+          }
         }else
         {
           assert( 0 );
@@ -14024,6 +14030,9 @@ struct RelActAutoCostFcn
       
       for( const ReactionGamma::Reaction::EnergyYield &reaction_yield : gammas )
       {
+        if( reaction->yield_is_rough( reaction_yield ) )
+          continue;
+
         NucInputGamma::EnergyYield info;
         info.energy = reaction_yield.energy;
         info.yield = reaction_yield.abundance;
@@ -22654,14 +22663,7 @@ SrcVariant source_from_string( const std::string &name )
   if( !reaction_db )
     throw runtime_error( "Couldnt load reaction DB" );
       
-  vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
-  reaction_db->gammas( name, possible_rctns );
-      
-  // TODO: we are currently taking the first reaction; however, in principle there could be multiple - however, `ReactionGamma` doesnt have an interface to just return a reaction by name, I guess because
-  for( const ReactionGamma::ReactionPhotopeak &r : possible_rctns )
-    return r.reaction;
-
-  return std::monostate();
+  return reaction_db->reaction( name );  //throws if not a reaction
 }//source_from_string()
 
 
@@ -23941,9 +23943,9 @@ void NucInputInfo::toXml( ::rapidxml::xml_node<char> *parent ) const
     if( force_profile_mass_fraction )
       append_bool_node( base_node, "ForceMassFractionProfile", true );
     if( fit_age_min.has_value() )
-      append_string_node( base_node, "FitAgeMin", PhysicalUnits::printToBestTimeUnits(fit_age_min.value()) );
+      append_string_node( base_node, "FitAgeMin", PhysicalUnits::printToBestTimeUnits(fit_age_min.value(), 10) );
     if( fit_age_max.has_value() )
-      append_string_node( base_node, "FitAgeMax", PhysicalUnits::printToBestTimeUnits(fit_age_max.value()) );
+      append_string_node( base_node, "FitAgeMax", PhysicalUnits::printToBestTimeUnits(fit_age_max.value(), 10) );
   }else if( RelActCalcAuto::element(source) )
   {
     append_string_node( base_node, "Element", src_name );
@@ -24060,18 +24062,7 @@ void NucInputInfo::fromXml( const ::rapidxml::xml_node<char> *nuc_info_node )
       if( !reaction_db )
         throw runtime_error( "Couldnt load reaction DB" );
       
-      vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
-      reaction_db->gammas( reaction_str, possible_rctns );
-      
-      const ReactionGamma::Reaction *reaction = nullptr;
-      // TODO: we are currently taking the first reaction; however, in principle there could be multiple - however, `ReactionGamma` doesnt have an interface to just return a reaction by name, I guess because
-      for( size_t i = 0; !reaction && (i < possible_rctns.size()); ++i )
-        reaction = possible_rctns[i].reaction;
-      
-      if( !reaction )
-        throw runtime_error( "Invalid reaction '" + reaction_str + "'" );
-
-      source = reaction;
+      source = reaction_db->reaction( reaction_str );  //throws if not a reaction
     }else
     {
       assert( 0 );
@@ -24090,7 +24081,7 @@ void NucInputInfo::fromXml( const ::rapidxml::xml_node<char> *nuc_info_node )
     {
       const string strval = SpecUtils::xml_value_str(energy_node);
       double energy;
-      if( !(stringstream(strval) >> energy) )
+      if( !XmlUtils::parse_number( strval, energy ) )
         throw runtime_error( "Invalid exclude energy '" + strval + "'" );
       gammas_to_exclude.push_back( energy );
     }//foreach( <Energy> node under <GammasToExclude> )
@@ -25652,9 +25643,12 @@ void Options::fromXml( const ::rapidxml::xml_node<char> *parent )
     const rapidxml::xml_node<char> *seed_coef_node = XML_FIRST_NODE( parent, "StartingFwhmCoefficients" );
     if( seed_form_node && seed_coef_node )
     {
-      const int form_int = std::stoi( SpecUtils::xml_value_str( seed_form_node ) );
+      int form_int;
+      if( !XmlUtils::parse_number( SpecUtils::xml_value_str( seed_form_node ), form_int ) )
+        throw runtime_error( "Invalid 'StartingFwhmForm' value '" + SpecUtils::xml_value_str( seed_form_node ) + "'" );
       vector<float> coefs;
-      SpecUtils::split_to_floats( SpecUtils::xml_value_str( seed_coef_node ), coefs );
+      if( !SpecUtils::split_to_floats( SpecUtils::xml_value_str( seed_coef_node ), coefs ) )
+        throw runtime_error( "Invalid 'StartingFwhmCoefficients' value '" + SpecUtils::xml_value_str( seed_coef_node ) + "'" );
       if( (form_int >= 0) && (form_int < static_cast<int>(DetectorPeakResponse::ResolutionFnctForm::kNumResolutionFnctForm))
           && !coefs.empty() )
       {
@@ -25682,7 +25676,7 @@ void Options::fromXml( const ::rapidxml::xml_node<char> *parent )
         const string s = SpecUtils::xml_value_str( n );
         std::vector<int> ints;
         if( !SpecUtils::split_to_ints( s.c_str(), s.size(), ints ) )
-          return;
+          throw runtime_error( "Invalid '" + SpecUtils::xml_name_str( n ) + "' value '" + s + "'" );
         out.insert( ints.begin(), ints.end() );
       };
       parse_samples( XML_FIRST_NODE( parent, "ForegroundSampleNumbers" ), foreground_sample_numbers );
@@ -25696,6 +25690,19 @@ void Options::fromXml( const ::rapidxml::xml_node<char> *parent )
     if( !skew_str.empty() )
       skew_type = PeakDef::skew_from_string( skew_str );
 
+    // Returns nullopt if there is no such node, or it is empty
+    const auto optional_number = [parent]( const string &name ) -> std::optional<double> {
+      const rapidxml::xml_node<char> * const node = parent->first_node( name.c_str(), name.size(), true );
+      const string val_str = SpecUtils::xml_value_str( node );
+      if( val_str.empty() )
+        return std::nullopt;
+
+      double value;
+      if( !XmlUtils::parse_number( val_str, value ) )
+        throw runtime_error( "Invalid '" + name + "' value '" + val_str + "'" );
+      return value;
+    };//optional_number
+
     // fixed skew parameters - optional, default to nullopt
     {
       const char *lower_names[6] = { "FixedLowerSkew0", "FixedLowerSkew1",
@@ -25706,43 +25713,16 @@ void Options::fromXml( const ::rapidxml::xml_node<char> *parent )
                                      "FixedUpperSkew4", "FixedUpperSkew5" };
       for( size_t i = 0; i < 6; ++i )
       {
-        fixed_lower_skew[i] = std::nullopt;
-        fixed_upper_skew[i] = std::nullopt;
-
-        const rapidxml::xml_node<char> *lower_node
-          = parent->first_node( lower_names[i], strlen(lower_names[i]), true );
-        if( lower_node )
-        {
-          const string val_str = SpecUtils::xml_value_str( lower_node );
-          if( !val_str.empty() )
-            fixed_lower_skew[i] = std::stod( val_str );
-        }
-
-        const rapidxml::xml_node<char> *upper_node
-          = parent->first_node( upper_names[i], strlen(upper_names[i]), true );
-        if( upper_node )
-        {
-          const string val_str = SpecUtils::xml_value_str( upper_node );
-          if( !val_str.empty() )
-            fixed_upper_skew[i] = std::stod( val_str );
-        }
+        fixed_lower_skew[i] = optional_number( lower_names[i] );
+        fixed_upper_skew[i] = optional_number( upper_names[i] );
       }//for( i )
     }//fixed skew params
 
     // Starting skew values, and how peak-fit preferences are used (added in v7) - optional.
     for( size_t i = 0; i < 6; ++i )
     {
-      start_lower_skew[i] = std::nullopt;
-      start_upper_skew[i] = std::nullopt;
-
-      const string lower_name = "StartLowerSkew" + std::to_string(i);
-      const string upper_name = "StartUpperSkew" + std::to_string(i);
-      const rapidxml::xml_node<char> *lower_node = parent->first_node( lower_name.c_str(), lower_name.size(), true );
-      const rapidxml::xml_node<char> *upper_node = parent->first_node( upper_name.c_str(), upper_name.size(), true );
-      if( lower_node && !SpecUtils::xml_value_str(lower_node).empty() )
-        start_lower_skew[i] = std::stod( SpecUtils::xml_value_str(lower_node) );
-      if( upper_node && !SpecUtils::xml_value_str(upper_node).empty() )
-        start_upper_skew[i] = std::stod( SpecUtils::xml_value_str(upper_node) );
+      start_lower_skew[i] = optional_number( "StartLowerSkew" + std::to_string(i) );
+      start_upper_skew[i] = optional_number( "StartUpperSkew" + std::to_string(i) );
     }//for( size_t i = 0; i < 6; ++i )
 
     skew_from_peak_fit_prefs = false;
@@ -25790,14 +25770,9 @@ void Options::fromXml( const ::rapidxml::xml_node<char> *parent )
       fwhm_channel_floor_factor = std::max( 0.0, static_cast<double>( get_float_node_value( parent, "FwhmChannelFloorFactor" ) ) );
 
     // Additional uncertainty added 202250125, so we'll allow it to be missing.
-    try
-    {
-      additional_br_uncert = get_float_node_value( parent, "AddUncert" );
-      additional_br_uncert = std::max( additional_br_uncert, 0.0 );
-    }catch( ... )
-    {
-      additional_br_uncert = 0.0;
-    }
+    additional_br_uncert = 0.0;
+    if( XML_FIRST_NODE(parent, "AddUncert") )
+      additional_br_uncert = std::max( get_float_node_value( parent, "AddUncert" ), 0.0 );
 
     // v4 post-fit inference option.  Older files get the new safe automatic behavior.
     auto_profile_weak_mass_fractions = true;
@@ -25882,10 +25857,7 @@ void Options::fromXml( const ::rapidxml::xml_node<char> *parent )
     auto_simplify_max_dchi2 = 1.0;
     if( const rapidxml::xml_node<char> *as_n = XML_FIRST_NODE( parent, "AutoRemoveDegeneraciesChi2Delta" ) )
     {
-      const string s = SpecUtils::xml_value_str( as_n );
-      double v = 1.0;
-      if( SpecUtils::parse_double( s.c_str(), s.size(), v ) )
-        auto_simplify_max_dchi2 = v;
+      auto_simplify_max_dchi2 = optional_number( "AutoRemoveDegeneraciesChi2Delta" ).value_or( 1.0 );
 
       bool enabled = true;  // default true when the element is present
       const rapidxml::xml_attribute<char> *en = as_n->first_attribute( "enabled" );
@@ -26685,8 +26657,7 @@ void RelEffCurveInput::MassFractionConstraint::fromXml( const ::rapidxml::xml_no
   
   if( mass_fraction_node )
   {
-    if( !SpecUtils::parse_double(mass_fraction_node->value(), mass_fraction_node->value_size(), lower_mass_fraction_value) )
-      throw std::runtime_error( "Invalid MassFraction XML value ('" + SpecUtils::xml_value_str(mass_fraction_node) + "')." );
+    lower_mass_fraction_value = XmlUtils::get_float_node_value( parent, "MassFraction" );
     upper_mass_fraction_value = lower_mass_fraction_value;
   }else
   {
@@ -26812,7 +26783,7 @@ rapidxml::xml_node<char> *RelEffCurveInput::toXml( ::rapidxml::xml_node<char> *p
     xml_node<char> *corr_node = append_string_node( phys_node, "CorrectionFcnType",
                                                     RelActCalc::to_str(phys_model_corr.corr_fcn) );
     XmlUtils::append_attrib( corr_node, "remark", "The empirical correction form. Possible values: None,"
-      " Hoerl, Chebyshev (default Hoerl if absent)." );
+      " Hoerl, Chebyshev (None if absent)." );
 
     // Note: the self-/external-attenuation areal-density biasing priors live on each shield
     //  (`<PhysicalModelShield><ArealDensityBias>`), written by `PhysicalModelShieldInput::toXml`.
@@ -26906,8 +26877,10 @@ void RelEffCurveInput::fromXml( const ::rapidxml::xml_node<char> *parent )
   if( (rel_eff_eqn_type != RelActCalc::RelEffEqnForm::FramPhysicalModel) || rel_eff_order_node )
   {
     const string rel_eff_order_str = SpecUtils::xml_value_str( rel_eff_order_node );
-    if( !(stringstream(rel_eff_order_str) >> rel_eff_eqn_order) || (rel_eff_eqn_order > 12) )
+    int order;
+    if( !XmlUtils::parse_number( rel_eff_order_str, order ) || (order < 0) || (order > 12) )
       throw runtime_error( "Invalid 'RelEffEqnOrder' value '" + rel_eff_order_str + "'" );
+    rel_eff_eqn_order = order;
   }else
   {
     rel_eff_eqn_order = 0;
@@ -26956,9 +26929,9 @@ void RelEffCurveInput::fromXml( const ::rapidxml::xml_node<char> *parent )
     {
       XML_FOREACH_CHILD( index_node, outer_curve_node, "RelEffCurveIndex" )
       {
-        size_t index;
+        int index;
         const string index_str = SpecUtils::xml_value_str( index_node );
-        if( !(stringstream(index_str) >> index) )
+        if( !XmlUtils::parse_number( index_str, index ) || (index < 0) )
           throw runtime_error( "Invalid 'RelEffCurveIndex' value '" + index_str + "'" );
         shielded_by_other_phys_model_curve_shieldings.insert( index );
       }//
@@ -27008,7 +26981,8 @@ void RelEffCurveInput::fromXml( const ::rapidxml::xml_node<char> *parent )
       }
     }//for( loop over RelActCalc::PuCorrMethod types )
       
-    assert( found );
+    if( !found )
+      throw runtime_error( "Invalid Pu242CorrMethod '" + pu242_corr_str + "'" );
   }//if( !pu242_corr_str.empty() )
 
   // Get the ActRatioConstraints
@@ -27237,15 +27211,12 @@ void RelActAutoGuiState::deSerialize( const rapidxml::xml_node<char> *base_node 
   
   
   {// Begin get extra options
-    const xml_node<char> *opt_node = XML_FIRST_NODE(node, "BackgroundSubtract");
-    string val = SpecUtils::xml_value_str( opt_node );
-    background_subtract = SpecUtils::iequals_ascii(val, "true");
+    background_subtract = (XML_FIRST_NODE(node, "BackgroundSubtract")
+                           && get_bool_node_value( node, "BackgroundSubtract" ));
+    show_ref_lines = (XML_FIRST_NODE(node, "ShowRefGammaLines")
+                      && get_bool_node_value( node, "ShowRefGammaLines" ));
     
-    opt_node = XML_FIRST_NODE(node, "ShowRefGammaLines");
-    val = SpecUtils::xml_value_str( opt_node );
-    show_ref_lines = SpecUtils::iequals_ascii(val, "true");
-    
-    opt_node = XML_FIRST_NODE(node, "LowerDisplayEnergy");
+    const xml_node<char> *opt_node = XML_FIRST_NODE(node, "LowerDisplayEnergy");
     const string lower_display_energy_str = SpecUtils::xml_value_str( opt_node );
     opt_node = XML_FIRST_NODE(node, "UpperDisplayEnergy");
     const string upper_display_energy_str = SpecUtils::xml_value_str( opt_node );
@@ -27626,7 +27597,7 @@ std::ostream &RelActAutoSolution::print_summary( std::ostream &out ) const
   if( ene_cal_fit )
   {
     static_assert( RelActCalcAuto::RelActAutoSolution::sm_num_energy_cal_pars <= 3 );
-    const char * const label[3] = { "offset", "gain", "cubic" };
+    const char * const label[3] = { "offset", "gain", "quadratic" };
     const char * const post_script[3] = { "keV", "keV/chnl", "keV/chnl2" };
     
     const auto cal = m_spectrum ? m_spectrum->energy_calibration() : nullptr;
@@ -28168,6 +28139,18 @@ std::ostream &RelActAutoSolution::print_summary( std::ostream &out ) const
 
 
 
+static void html_sanitize( string &val )
+{
+  // We'll do some really stupid/simple sanitization
+  SpecUtils::ireplace_all( val, "&", "&amp;" );
+  SpecUtils::ireplace_all( val, "<", "&lt;" );
+  SpecUtils::ireplace_all( val, ">", "&gt;" );
+  SpecUtils::ireplace_all( val, "'", "&#39;" );
+  SpecUtils::ireplace_all( val, "\"", "&quot;" );
+  SpecUtils::ireplace_all( val, "$", "&#36;" );  // so "${...}" isn't a template placeholder
+}//static void html_sanitize( string &val )
+
+
 void RelActAutoSolution::print_html_report( std::ostream &out ) const
 {
   // TODO: we should probably use WTemplate to form this HTML - and then we could maybe share some models or whatever with the GUI.
@@ -28208,16 +28191,6 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
   SpecUtils::ireplace_all( html, "${D3_SCRIPT}", d3_js.c_str() );
   SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_JS}", spectrum_chart_d3_js.c_str() );
   SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_CSS}", spectrum_chart_d3_css.c_str() );
-  
-  auto html_sanitize = []( string &val ){
-    // We'll do some really stupid/simple sanitization
-    SpecUtils::ireplace_all( val, "&", "&amp;" );
-    SpecUtils::ireplace_all( val, "<", "&lt;" );
-    SpecUtils::ireplace_all( val, ">", "&gt;" );
-    SpecUtils::ireplace_all( val, "'", "&#39;" );
-    SpecUtils::ireplace_all( val, "\"", "&quot;" );
-    SpecUtils::ireplace_all( val, "$", "&#36;" );  // so "${...}" isn't a template placeholder
-  };
   
   string html_title = m_options.spectrum_title;
   html_sanitize( html_title );
@@ -28286,8 +28259,8 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
           " 1.5-3 marginal; &lt;1.5 not distinguished.\">Enrichment-difference detection:<ul>\n";
         for( const EnrichmentDiffZ &diff : m_enrichment_diff_z )
           results_html << "<li>" << RelActCalcAuto::to_name(diff.nuclide) << ": "
-            << curve_label(diff.curve_a) << " = " << enrich_html(diff.enrichment_a, diff.sigma_a) << ", "
-            << curve_label(diff.curve_b) << " = " << enrich_html(diff.enrichment_b, diff.sigma_b) << " &rarr; z = "
+            << curve_label(diff.curve_a, true) << " = " << enrich_html(diff.enrichment_a, diff.sigma_a) << ", "
+            << curve_label(diff.curve_b, true) << " = " << enrich_html(diff.enrichment_b, diff.sigma_b) << " &rarr; z = "
             << SpecUtils::printCompact(diff.z, 3)
             << z_row_annotation(diff)
             << "</li>\n";
@@ -28297,6 +28270,8 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
       if( m_merged_single_curve_comparison.has_value() )
       {
         const MergedCurveComparison &merged = *m_merged_single_curve_comparison;
+        string merged_message = merged.message;
+        html_sanitize( merged_message );
         if( merged.valid )
         {
           const bool merged_better = (merged.delta_chi2 < 0.0);
@@ -28323,18 +28298,18 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
                        " well determined"))
             << ").";
           if( !SpecUtils::trim_copy(merged.message).empty() )
-            results_html << " Note: " << merged.message << ".";
+            results_html << " Note: " << merged_message << ".";
           // Same anti-contradiction note as print_summary() and the report templates - including
           //  the merged_better exclusion (that branch reports a fit defect, not a two-curve claim).
           const string none_reason = (merged_better || merged.single_curve_adequate)
-                                     ? string() : distinct_basis_none_reason();
+                                     ? string() : distinct_basis_none_reason(true);
           if( !none_reason.empty() )
             results_html << " Note: this did not on its own establish two curves - " << none_reason
                          << ".";
           results_html << "</div>\n";
         }else
         {
-          results_html << "<div>Single-curve comparison: not available (" << merged.message
+          results_html << "<div>Single-curve comparison: not available (" << merged_message
                        << ").</div>\n";
         }
       }//if( merged single-curve comparison attempted )
@@ -28345,8 +28320,8 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
           " effectively one normalization degree of freedom (high &rho; alone is accounted for by"
           " the widened uncertainties).\">Cross-curve correlations:<ul>\n";
         for( const CrossCurveCorrelation &corr : m_cross_curve_correlations )
-          results_html << "<li>" << corr.param_a << " of " << curve_label(corr.curve_a) << " &times; "
-            << corr.param_b << " of " << curve_label(corr.curve_b) << ": &rho; = "
+          results_html << "<li>" << corr.param_a << " of " << curve_label(corr.curve_a, true) << " &times; "
+            << corr.param_b << " of " << curve_label(corr.curve_b, true) << ": &rho; = "
             << SpecUtils::printCompact(corr.correlation, 3) << "</li>\n";
         results_html << "</ul></div>\n";
       }//if( have cross-curve correlations )
@@ -28363,7 +28338,7 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
         {
           if( m_evidence_purity[re].empty() )
             continue;
-          results_html << "<li>" << curve_label(re) << ": ";
+          results_html << "<li>" << curve_label(re, true) << ": ";
           bool first = true;
           for( const auto &src_purity : m_evidence_purity[re] )
           {
@@ -28391,7 +28366,7 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
             bool first = true;
             for( const pair<size_t,double> &curve_frac : attrib.curve_fractions )
             {
-              results_html << (first ? "" : ", ") << curve_label(curve_frac.first) << " "
+              results_html << (first ? "" : ", ") << curve_label(curve_frac.first, true) << " "
                            << SpecUtils::printCompact(100.0*curve_frac.second, 3) << "%";
               first = false;
             }
@@ -28426,7 +28401,9 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
         break;
     }
 
-    results_html << "<div style=\"color: red; font-size: 150%;\">Calculation failed, " << fail_reason << ": " << m_error_message << "</div>\n";
+    string error_message = m_error_message;
+    html_sanitize( error_message );
+    results_html << "<div style=\"color: red; font-size: 150%;\">Calculation failed, " << fail_reason << ": " << error_message << "</div>\n";
   }//if( m_status == Status::Success ) /  else
 
   for( size_t rel_eff_index = 0; rel_eff_index < m_rel_eff_coefficients.size(); ++rel_eff_index )
@@ -28972,7 +28949,7 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
                  "<td></td>"          // yield (empty for free peaks)
                  + (have_multiple_rel_eff ? "<td></td>"s : ""s)
                  + "<td>%1.6G</td>"   // amplitude
-                 "<td>%1.6G</td>"     // amplitude uncertainty
+                 "<td>%1.2G%%</td>"   // amplitude uncertainty
                  "<td></td>"          // cps/yield (empty for free peaks)
                  "<td></td>"          // fit rel eff
                  "<td></td>"          // fit rel eff uncertainty
@@ -28985,7 +28962,7 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
                  energy,
                  (model_peak ? label.c_str() : ""),
                  info.amplitude(),
-                 ((info.amplitude() > 0.0) ? (info.amplitudeUncert() / info.amplitude()) : 0.0),
+                 ((info.amplitude() > 0.0) ? (100.0 * info.amplitudeUncert() / info.amplitude()) : 0.0),
                  Wt::WString::tr(PeakContinuum::offset_type_label_tr( info.continuum()->type() )).toUTF8().c_str(),
                  info.continuum()->lowerEnergy(),
                  info.continuum()->upperEnergy()
@@ -29028,14 +29005,23 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
     assert( !self_atten || (rel_eff.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel) );
     assert( external_attens.empty() || (rel_eff.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel) );
 
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    const double amp_uncert_percent = (info.amplitude() != 0.0)
+                                      ? (100.0 * info.amplitudeUncert() / info.amplitude())
+                                      : nan_val;
+
     if( !nuc || !nuc_info )
     {
-      const char *rel_eff_label = (have_multiple_rel_eff ? "<td></td>" : "");
+      const string rel_eff_label = have_multiple_rel_eff ? ("<td>" + std::to_string(rel_eff_index) + "</td>") : ""s;
       
+      // An x-ray or reaction peak; its yield, CPS/yield, and relative efficiency are left blank.
       snprintf( buffer, sizeof(buffer),
-                 "  <tr><td>%.2f</td><td></td><td></td>%s<td>%1.6G</td><td>%1.6G</td>"
-                 "<td></td><td></td><td></td><td></td><td></td><td></td></tr>\n",
-                 energy, rel_eff_label, info.amplitude(), info.amplitudeUncert() );
+                 "  <tr><td>%.2f</td><td>%s</td><td></td>%s<td>%1.6G</td><td>%1.2G%%</td>"
+                 "<td></td><td></td><td></td><td>%s</td><td>%.1f-%.1f</td></tr>\n",
+                 energy, RelActCalcAuto::to_name(peak_src).c_str(), rel_eff_label.c_str(), info.amplitude(), amp_uncert_percent,
+                 Wt::WString::tr(PeakContinuum::offset_type_label_tr( info.continuum()->type() )).toUTF8().c_str(),
+                 info.continuum()->lowerEnergy(),
+                 info.continuum()->upperEnergy() );
     }else
     {
       double yield = 0;
@@ -29046,7 +29032,6 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
       }
         
       const double rel_act = nuc_info->rel_activity;
-      const double nan_val = std::numeric_limits<double>::quiet_NaN();
       // Guard against zero yield (no matching gamma branching ratio) or zero relative
       // efficiency at the edge of the fit's energy range. NaN renders as "nan" via %G,
       // which is acceptable per the report's formatting conventions.
@@ -29074,6 +29059,13 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
           
         }
       }//try / catch
+      
+      // Left blank if they could not be computed
+      char rel_eff_str[32] = { '\0' }, rel_eff_uncert_str[32] = { '\0' };
+      if( fit_rel_eff != -1.0 )
+        snprintf( rel_eff_str, sizeof(rel_eff_str), "%1.6G", fit_rel_eff );
+      if( fit_rel_eff_uncert != -1.0 )
+        snprintf( rel_eff_uncert_str, sizeof(rel_eff_uncert_str), "%1.2G%%", 100*fit_rel_eff_uncert );
         
       std::string format_str = "  <tr>"s
                  "<td>%.2f</td>"    // energy
@@ -29083,25 +29075,21 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
                  + "<td>%1.3G</td>"   // amplitude
                  "<td>%1.2G%%</td>" // amplitude uncertainty
                  "<td>%1.3G</td>"   // cps/yield
-                 "<td>%1.6G</td>"   // fit rel eff
-                 "<td>%1.2G%%</td>" // fit rel eff uncertainty
+                 "<td>%s</td>"      // fit rel eff
+                 "<td>%s</td>"      // fit rel eff uncertainty
                  "<td>%s</td>"      // continuum type
                  "<td>%.1f-%.1f</td>" // continuum range
                  "</tr>\n"s;
-
-      const double amp_rel_uncert = (info.amplitude() != 0.0)
-                                      ? (info.amplitudeUncert() / info.amplitude())
-                                      : nan_val;
 
       snprintf(buffer, sizeof(buffer), format_str.c_str(),
                  energy,
                  nuc->symbol.c_str(),
                  yield,
                  info.amplitude(),
-                 amp_rel_uncert,
+                 amp_uncert_percent,
                  cps_over_yield,
-                 fit_rel_eff,
-                 100*fit_rel_eff_uncert,
+                 rel_eff_str,
+                 rel_eff_uncert_str,
                  Wt::WString::tr(PeakContinuum::offset_type_label_tr( info.continuum()->type() )).toUTF8().c_str(),
                  info.continuum()->lowerEnergy(),
                  info.continuum()->upperEnergy()
@@ -29121,7 +29109,7 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
     if( ene_cal_fit )
     {
       static_assert( RelActCalcAuto::RelActAutoSolution::sm_num_energy_cal_pars <= 3 );
-      const char * const label[3] = { "offset adjustment", "gain adjustment", "cubic adjust" };
+      const char * const label[3] = { "offset adjustment", "gain adjustment", "quadratic adjustment" };
       const char * const post_script[3] = { "keV", "keV/chnl", "keV/chnl2" };
       
       const auto cal = m_spectrum ? m_spectrum->energy_calibration() : nullptr;
@@ -31141,13 +31129,18 @@ std::vector<RelActAutoSolution::SourceCountAttribution> RelActAutoSolution::sour
 }//source_count_attributions() const
 
 
-std::string RelActAutoSolution::curve_label( const size_t rel_eff_index ) const
+std::string RelActAutoSolution::curve_label( const size_t rel_eff_index, const bool html ) const
 {
   if( (rel_eff_index < m_options.rel_eff_curves.size())
       && !m_options.rel_eff_curves[rel_eff_index].name.empty() )
-    return "'" + m_options.rel_eff_curves[rel_eff_index].name + "'";
+  {
+    string name = m_options.rel_eff_curves[rel_eff_index].name;
+    if( html )
+      html_sanitize( name );
+    return "'" + name + "'";
+  }
   return "curve " + std::to_string(rel_eff_index);
-}//std::string curve_label( const size_t rel_eff_index ) const
+}//std::string curve_label( const size_t rel_eff_index, const bool html ) const
 
 
 bool RelActAutoSolution::poor_fit_quality() const
@@ -31200,7 +31193,7 @@ std::string RelActAutoSolution::z_row_annotation( const EnrichmentDiffZ &diff ) 
 }//std::string z_row_annotation( const EnrichmentDiffZ &diff ) const
 
 
-std::string RelActAutoSolution::curve_separation_trigger_text() const
+std::string RelActAutoSolution::curve_separation_trigger_text( const bool html ) const
 {
   // A self-atten AD railed near the physical ceiling is the most specific/actionable diagnosis: an
   //  unconstrained shield absorbing the free composition parameters rather than a genuine second curve.
@@ -31211,7 +31204,7 @@ std::string RelActAutoSolution::curve_separation_trigger_text() const
 
     const double ad_g_per_cm2 = m_phys_model_results[re]->self_atten->areal_density
                                 / PhysicalUnits::g_per_cm2;
-    return "the self-attenuation areal density of " + curve_label(re) + " is railed to an unphysical "
+    return "the self-attenuation areal density of " + curve_label(re, html) + " is railed to an unphysical "
            + SpecUtils::printCompact(ad_g_per_cm2, 4) + " g/cm2 (physical ceiling "
            + SpecUtils::printCompact(
                RelActCalc::PhysicalModelShieldInput::sm_upper_allowed_areal_density_in_g_per_cm2, 4)
@@ -31246,8 +31239,8 @@ std::string RelActAutoSolution::curve_separation_trigger_text() const
     for( const auto &src_purity : m_evidence_purity[re] )
       max_share = (std::max)( max_share, src_purity.second );
     if( max_share < 0.3 )
-      return "no nuclide on " + curve_label(re) + " has individually resolved peaks - averaged over"
-             " the energy regions where " + curve_label(re) + " contributes, the fit attributes"
+      return "no nuclide on " + curve_label(re, html) + " has individually resolved peaks - averaged over"
+             " the energy regions where " + curve_label(re, html) + " contributes, the fit attributes"
              " most of the counts to the other curve(s) (largest attributed share "
              + SpecUtils::printCompact(max_share, 2) + "; 0.3 or more would mean at least partially"
              " resolved peaks) - so its results rest entirely on the fitted attenuation physics /"
@@ -31258,13 +31251,13 @@ std::string RelActAutoSolution::curve_separation_trigger_text() const
   {
     return "their normalizations trade against each other (correlation "
            + SpecUtils::printCompact(m_cross_curve_max_corr->correlation, 3) + " between "
-           + m_cross_curve_max_corr->param_a + " of " + curve_label(m_cross_curve_max_corr->curve_a)
+           + m_cross_curve_max_corr->param_a + " of " + curve_label(m_cross_curve_max_corr->curve_a, html)
            + " and " + m_cross_curve_max_corr->param_b + " of "
-           + curve_label(m_cross_curve_max_corr->curve_b) + ") on a rank-deficient/ill-conditioned fit";
+           + curve_label(m_cross_curve_max_corr->curve_b, html) + ") on a rank-deficient/ill-conditioned fit";
   }
 
   return "the fit is rank-deficient/ill-conditioned across the curves";
-}//std::string curve_separation_trigger_text() const
+}//std::string curve_separation_trigger_text( const bool html ) const
 
 
 std::string RelActAutoSolution::curve_split_basis_text( const bool sentence_start ) const
@@ -31294,7 +31287,7 @@ std::string RelActAutoSolution::curve_split_basis_text( const bool sentence_star
 }//std::string curve_split_basis_text( const bool sentence_start ) const
 
 
-std::string RelActAutoSolution::blended_source_caveat_text( const bool /*html*/ ) const
+std::string RelActAutoSolution::blended_source_caveat_text( const bool html ) const
 {
   // Per-source note for the expected-physics case: a source with attributed share < 0.3 on a curve
   //  that is otherwise anchored (some other source on it reaches share 0.3).  A whole unanchored
@@ -31337,14 +31330,14 @@ std::string RelActAutoSolution::blended_source_caveat_text( const bool /*html*/ 
 
       answer += (answer.empty() ? "" : "  ");
       answer += "Note: the " + RelActCalcAuto::to_name(src_share.first) + " result for "
-                + curve_label(re) + " is not determined from peaks of its own: the other curve(s)"
+                + curve_label(re, html) + " is not determined from peaks of its own: the other curve(s)"
                 " dominate the energy regions where its " + RelActCalcAuto::to_name(src_share.first)
                 + " peaks fall (attributed share " + SpecUtils::printCompact(src_share.second, 2)
                 + ", counts-weighted)";
       if( !counts_frac_txt.empty() )
         answer += ", with only " + counts_frac_txt + "% of all detected "
                   + RelActCalcAuto::to_name(src_share.first) + " peak counts assigned to "
-                  + curve_label(re);
+                  + curve_label(re, html);
       answer += " - so its value follows from the fitted attenuation physics and the curve's other"
                 " nuclides.";
     }//for( each source on this curve )
@@ -31889,7 +31882,7 @@ bool RelActAutoSolution::curves_detected_distinct() const
 }//bool curves_detected_distinct()
 
 
-std::string RelActAutoSolution::distinct_basis_none_reason() const
+std::string RelActAutoSolution::distinct_basis_none_reason( const bool html ) const
 {
   // Empty when the curves WERE detected as distinct - the reason column only explains a None.
   if( curves_distinct_basis() != CurveDistinctBasis::None )
@@ -31898,7 +31891,7 @@ std::string RelActAutoSolution::distinct_basis_none_reason() const
   // The railed self-atten AD is the most specific cause; curve_separation_trigger_text() already
   //  leads with it, so reuse that single source rather than re-wording here.
   if( detection_rests_on_railed_self_atten() )
-    return curve_separation_trigger_text();
+    return curve_separation_trigger_text( html );
 
   // A tied fit that could not reach the merged fit's chi2 no longer hard-vetoes (Tiers 1-3 could
   //  still fire on independent evidence); when none did, say so.
@@ -31990,7 +31983,7 @@ std::string RelActAutoSolution::distinct_basis_none_reason() const
   }
 
   return std::string();
-}//std::string distinct_basis_none_reason() const
+}//std::string distinct_basis_none_reason( const bool html ) const
 
 
 const char *RelActAutoSolution::curve_separation_display() const
@@ -32052,7 +32045,7 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
       if( src_purity.second < min_purity )
       {
         min_purity = src_purity.second;
-        min_purity_label = RelActCalcAuto::to_name(src_purity.first) + " of " + curve_label(re);
+        min_purity_label = RelActCalcAuto::to_name(src_purity.first) + " of " + curve_label(re, html);
       }
     }
   }
@@ -32114,9 +32107,9 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
         if( max_z_entry )
           txt += "  Fitted values: " + RelActCalcAuto::to_name(max_z_entry->nuclide) + " = "
                  + enrich_txt(max_z_entry->enrichment_a, max_z_entry->sigma_a) + " on "
-                 + curve_label(max_z_entry->curve_a) + " vs "
+                 + curve_label(max_z_entry->curve_a, html) + " vs "
                  + enrich_txt(max_z_entry->enrichment_b, max_z_entry->sigma_b) + " on "
-                 + curve_label(max_z_entry->curve_b) + ".";
+                 + curve_label(max_z_entry->curve_b, html) + ".";
         return txt;
       }//case CurveDistinctBasis::TiedEnrichment
 
@@ -32126,9 +32119,9 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
         string txt = "The data clearly shows the curves have different compositions: "
                + RelActCalcAuto::to_name(max_z_entry->nuclide) + " = "
                + enrich_txt(max_z_entry->enrichment_a, max_z_entry->sigma_a) + " on "
-               + curve_label(max_z_entry->curve_a) + " vs "
+               + curve_label(max_z_entry->curve_a, html) + " vs "
                + enrich_txt(max_z_entry->enrichment_b, max_z_entry->sigma_b) + " on "
-               + curve_label(max_z_entry->curve_b) + " (z = "
+               + curve_label(max_z_entry->curve_b, html) + " (z = "
                + SpecUtils::printCompact(max_z_entry->z, 3) + "; z"
                + (html ? " &ge; " : " ≥ ") + "3 is a clear detection).";
 
@@ -32156,9 +32149,9 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
                " fitted compositions differ consistently ("
                + RelActCalcAuto::to_name(max_z_entry->nuclide) + " = "
                + enrich_txt(max_z_entry->enrichment_a, max_z_entry->sigma_a) + " on "
-               + curve_label(max_z_entry->curve_a) + " vs "
+               + curve_label(max_z_entry->curve_a, html) + " vs "
                + enrich_txt(max_z_entry->enrichment_b, max_z_entry->sigma_b) + " on "
-               + curve_label(max_z_entry->curve_b) + ", z = "
+               + curve_label(max_z_entry->curve_b, html) + ", z = "
                + SpecUtils::printCompact(max_z_entry->z, 3) + " - marginal on its own, but"
                " consistent with the single-curve rejection).";
       }//case CurveDistinctBasis::ZCorroboratedByMerged
@@ -32218,7 +32211,7 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
   const bool worth_naming = !curves_detected_distinct()
             && !detection_rests_on_railed_self_atten()
             && (tie_marginal_and_uncorroborated() || merged_rejected);
-  const string none_reason = worth_naming ? distinct_basis_none_reason() : string();
+  const string none_reason = worth_naming ? distinct_basis_none_reason( html ) : string();
   const string uncorroborated_tie_note
         = none_reason.empty() ? string() : ("  Note: " + none_reason + ".");
 
@@ -32280,7 +32273,7 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
     case CurveSeparationStatus::PoorlySeparated:
     {
       string verdict;
-      const string trigger = curve_separation_trigger_text();
+      const string trigger = curve_separation_trigger_text( html );
 
       // A fit that does not describe the data supports no statement about the curves - not even a
       //  detection backed by its own delta-chi2/z (S4) - so the failed-fit trigger IS the whole
@@ -36026,6 +36019,53 @@ namespace
       }//for( const NucInputInfo &nuc : curve.nuclides )
     }//for( loop over curves )
   }//add_age_fit_results(...)
+
+
+  /** Warns about the Doppler-broadened lines of reactions that are in the ROIs fit, if it is a germanium detector; see
+   `RelActCalc::BroadReactionLine`.
+
+   @param det_type If Unknown, the type is found from `prefs`, or else from the spectrum.
+   */
+  void add_broad_reaction_line_warning( RelActAutoSolution &sol, const PeakFitUtils::CoarseResolutionType det_type,
+                                        const std::shared_ptr<const PeakFitDetPrefs> &prefs,
+                                        const std::shared_ptr<const SpecUtils::Measurement> &foreground )
+  {
+    if( !RelActAutoSolution::is_usable_status(sol.m_status) )
+      return;
+
+    vector<RelActCalc::BroadReactionLine> lines;
+    for( const RelEffCurveInput &curve : sol.m_options.rel_eff_curves )
+    {
+      for( const NucInputInfo &nuc : curve.nuclides )
+      {
+        const ReactionGamma::Reaction * const rctn = RelActCalcAuto::reaction( nuc.source );
+        if( !rctn )
+          continue;
+
+        for( const ReactionGamma::Reaction::EnergyYield &line : rctn->gammas )
+        {
+          // Only the lines the fit used
+          if( !line.doppler_broadened || !(line.abundance > 0.0f) || rctn->yield_is_rough( line ) )
+            continue;
+
+          for( const RoiRange &roi : sol.m_final_roi_ranges )
+          {
+            if( (line.energy >= roi.lower_energy) && (line.energy <= roi.upper_energy) )
+              lines.push_back( { rctn->name(), line.energy, roi.lower_energy, roi.upper_energy } );
+          }
+        }//for( loop over lines of the reaction )
+      }//for( const NucInputInfo &nuc : curve.nuclides )
+    }//for( loop over curves )
+
+    if( lines.empty() )
+      return;
+
+    const PeakFitUtils::CoarseResolutionType type = (det_type != PeakFitUtils::CoarseResolutionType::Unknown)
+                                              ? det_type
+                                              : PeakFitUtils::effective_det_type( prefs, foreground, nullptr );
+    if( type == PeakFitUtils::CoarseResolutionType::High )
+      sol.m_warnings.push_back( RelActCalc::broad_reaction_lines_warning( lines ) );
+  }//add_broad_reaction_line_warning(...)
 }//namespace
 
 
@@ -36060,8 +36100,10 @@ static RelActAutoSolution solve_given_options( const Options &input_options,
   // Plain-language messages about parameters that ended at a limit, built once on the solution that is
   //  returned (not on the intermediate solves the rescues and comparisons make along the way).
   vector<string> age_fit_warnings;
-  const auto add_bound_limit_messages = [&age_fit_warnings]( RelActAutoSolution &sol ){
+  const auto add_bound_limit_messages = [&age_fit_warnings, &peak_fit_prefs, &foreground, det_type]( RelActAutoSolution &sol ){
     sol.m_warnings.insert( end(sol.m_warnings), begin(age_fit_warnings), end(age_fit_warnings) );
+    add_broad_reaction_line_warning( sol, det_type, peak_fit_prefs, foreground );
+
     try
     {
       add_age_fit_results( sol );

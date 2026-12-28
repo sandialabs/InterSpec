@@ -180,6 +180,7 @@ ColorThemeWindow::ColorThemeWindow( InterSpec *interspec )
 m_interspec(interspec),
 m_menu( nullptr ),
 m_edit( nullptr ),
+m_shownItem( nullptr ),
 m_removeIcn( nullptr ),
 m_addIcn( nullptr ),
 m_readOnlyNote( nullptr ),
@@ -429,6 +430,7 @@ m_apply( nullptr )
   {
     m_menu->select( currentItem );
     m_edit->setTheme( currentItem->theme(), currentItem->editable() );
+    m_shownItem = currentItem;
     m_removeIcn->setHidden( !currentItem->editable() );
     m_readOnlyNote->setHidden( currentItem->editable() );
     m_readOnlyText->setText( WString::tr( currentItem->filePath().empty() ? "ctw-builtin-readonly"
@@ -562,19 +564,26 @@ void ColorThemeWindow::removeThemeCallback()
   auto doDelete = [this,dbIndex,item,conf](){
     if( dbIndex >= 0 )
     {
+      Dbo::ptr<ColorThemeInfo> dbentry;
       try
       {
         std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
         
         DataBaseUtils::DbTransaction transaction( *sql );
-        Dbo::ptr<ColorThemeInfo> dbentry = m_interspec->user()->colorThemes().find().where( "id = ?" ).bind( dbIndex );
+        dbentry = m_interspec->user()->colorThemes().find().where( "id = ?" ).bind( dbIndex );
         dbentry.remove();
         transaction.commit();
       }catch( Wt::Dbo::Exception & )
       {
+        // The theme is still there, so keep it in the list
+        DataBaseUtils::forgetChanges( dbentry );
         m_interspec->logMessage( "Error removing theme from database.", 2 ); //2 = WarningWidget::WarningMsgLevel::WarningMsgMedium
+        conf->hide();
+        return;
       }
     }//if( in DB )
+    
+    m_edit->m_currentTheme.reset();  //edits to a theme being deleted do not matter
     
     std::unique_ptr<WMenuItem> removed = m_menu->removeItem( item );
     m_menu->select( 0 );
@@ -640,7 +649,7 @@ void ColorThemeWindow::uploadThemeCallback()
     upload->hide();
     try
     {
-      ifstream input( filename.c_str() );
+      ifstream input( filename.c_str(), ios::in | ios::binary );
       if( !input )
         throw runtime_error( WString::tr("ctw-upload-error-open").toUTF8() );
       input.unsetf(ios::skipws);
@@ -812,6 +821,12 @@ void ColorThemeWindow::checkForSavesAndCleanUp()
     return;
   }
   
+  askToSaveEdits( nullptr );
+}//void checkForSavesAndCleanUp()
+
+
+void ColorThemeWindow::askToSaveEdits( Wt::WMenuItem *next )
+{
   if( m_savePrompt )
     return;
   
@@ -822,17 +837,32 @@ void ColorThemeWindow::checkForSavesAndCleanUp()
   // A clicked SimpleDialog deletes itself, so we let go of it before deleting ourselves - our
   //  destructor only cleans up a prompt that is still pending.
   WPushButton *discard = dialog->addButton( WString::tr("ctw-discard-btn"), WidgetUtils::ButtonRole::Destructive );
-  discard->clicked().connect( this, [this](){
+  discard->clicked().connect( this, [this, next](){
     m_savePrompt.reset();
-    AuxWindow::deleteAuxWindow( this );
+    if( !next )
+    {
+      AuxWindow::deleteAuxWindow( this );
+      return;
+    }
+    
+    m_edit->m_currentTheme.reset();
+    m_menu->select( next );
   } );
 
   WPushButton *save = dialog->addButton( WString::tr("Save"), WidgetUtils::ButtonRole::Affirm );
-  save->clicked().connect( this, [this](){
+  save->clicked().connect( this, [this, next](){
     m_savePrompt.reset();
-    saveAndDelete();
+    if( !next )
+    {
+      saveAndDelete();
+      return;
+    }
+    
+    saveCallback();
+    if( !m_edit->m_currentTheme )  //else they could not be saved, and the user has been told
+      m_menu->select( next );
   } );
-}//void checkForSavesAndCleanUp()
+}//void askToSaveEdits(...)
 
 
 void ColorThemeWindow::dismissSaveChangesPrompt()
@@ -843,9 +873,11 @@ void ColorThemeWindow::dismissSaveChangesPrompt()
 
 void ColorThemeWindow::saveAndDelete()
 {
-  saveThemeToDb( m_edit->m_currentTheme.get() );
-  AuxWindow::deleteAuxWindow( this );
-}
+  if( saveThemeToDb( m_edit->m_currentTheme.get() ) )
+    AuxWindow::deleteAuxWindow( this );
+  else
+    show(); //`saveThemeToDb(...)` has told the user; keep their edits, so they can try again
+}//void saveAndDelete()
 
 
 unique_ptr<ColorTheme> ColorThemeWindow::saveThemeToDb( const ColorTheme *theme )
@@ -897,13 +929,15 @@ unique_ptr<ColorTheme> ColorThemeWindow::saveThemeToDb( const ColorTheme *theme 
     }
   } else
   {
+    Wt::Dbo::ptr<ColorThemeInfo> dbtheme;
+    
     try
     {
       DataBaseUtils::DbTransaction transaction( *sql );
       
       const Wt::Dbo::collection< Wt::Dbo::ptr<ColorThemeInfo> > &userthemes = user->colorThemes();
       
-      Wt::Dbo::ptr<ColorThemeInfo> dbtheme = userthemes.find().where( "id = ?" ).bind( theme->dbIndex );
+      dbtheme = userthemes.find().where( "id = ?" ).bind( theme->dbIndex );
       
       if( !dbtheme )
         throw std::runtime_error( "Could not find wanted color theme in database." );
@@ -926,6 +960,9 @@ unique_ptr<ColorTheme> ColorThemeWindow::saveThemeToDb( const ColorTheme *theme 
       errormsg = "Error serializing existing color theme: " + string( e.what() );
       newTheme.reset();
     }
+    
+    if( !errormsg.empty() )
+      DataBaseUtils::forgetChanges( dbtheme );  //or the changes would be stored with whatever is stored next
   }//if( in not in database ) / else ( already in DB )
   
   if( errormsg.empty() )
@@ -982,13 +1019,19 @@ void ColorThemeWindow::saveCallback()
     return;
   }
   
-  if( !m_edit->m_currentTheme )
+  // A new copy of a theme is not in the database yet, so it is saved even if it has not been edited.
+  const ColorTheme *toSave = m_edit->m_currentTheme.get();
+  if( !toSave && (item->theme()->dbIndex < 0) )
+    toSave = item->theme();
+  
+  if( !toSave )
     return;
   
-  auto newTheme = saveThemeToDb( m_edit->m_currentTheme.get() );
+  auto newTheme = saveThemeToDb( toSave );
+  if( !newTheme )
+    return; //`saveThemeToDb(...)` has told the user; keep their edits, so they can try again
   
-  if( newTheme )
-    item->setTheme( std::move(newTheme) );
+  item->setTheme( std::move(newTheme) );
   
   m_edit->setTheme( item->theme(), true );
   
@@ -1005,8 +1048,16 @@ void ColorThemeWindow::applyCallback()
     return;
   }
   
+  // Saving gives `item` a new theme object, so it has to be done before getting the theme.
+  if( item->editable() )
+    saveCallback();
+  
   const ColorTheme *theme = item->theme();
   assert( theme ); //def shouldnt ever happen
+  
+  // If the theme couldnt be saved, there is no database entry to remember it by.
+  if( item->editable() && (m_edit->m_currentTheme || (theme->dbIndex < 0)) )
+    return;
 
 #if( USE_USER_LIBRARY )
   // A theme from a file is used from that file (so a package update changes it).
@@ -1021,8 +1072,6 @@ void ColorThemeWindow::applyCallback()
   UserPreferences::setPreferenceValue<string>( "ColorThemeFile", "", m_interspec );
 #endif
 
-  saveCallback();
-  
   UserPreferences::setPreferenceValue( "ColorThemeIndex", static_cast<int>(theme->dbIndex), m_interspec );
   
   m_interspec->applyColorTheme( make_shared<ColorTheme>(*theme) );
@@ -1100,7 +1149,19 @@ void ColorThemeWindow::themeSelected( Wt::WMenuItem *item )
     return;
   }
   
+  if( m_edit->m_currentTheme && m_shownItem )
+  {
+    if( item == m_shownItem )
+      return;  //the edits are being shown already
+    
+    // Go on showing the edits, until the user has decided about them.
+    m_menu->select( m_shownItem );
+    askToSaveEdits( item );
+    return;
+  }//if( there are unsaved edits )
+  
   m_edit->setTheme( themeItem->theme(), themeItem->editable() );
+  m_shownItem = item;
   m_removeIcn->setHidden( !themeItem->editable() );
   m_readOnlyNote->setHidden( themeItem->editable() );
   m_readOnlyText->setText( WString::tr( themeItem->filePath().empty() ? "ctw-builtin-readonly"

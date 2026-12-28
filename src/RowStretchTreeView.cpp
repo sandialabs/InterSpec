@@ -24,15 +24,49 @@
 #include "InterSpec_config.h"
 
 #include <cmath>
+#include <memory>
 
 #include <Wt/WTreeView.h>
 #include <Wt/WApplication.h>
+#include <Wt/WItemDelegate.h>
 #include <Wt/WAbstractItemModel.h>
 
 #include "InterSpec/RowStretchTreeView.h"
 
 using namespace Wt;
 using namespace std;
+
+namespace
+{
+  /** Works around a Wt 4 bug (as of 4.15.0) that shifts the cells of a row by one column.
+
+   When a cell gains or loses its check box, link, or icon, `WItemDelegate::update(...)` removes the old widget from the row,
+   and returns a new one.  WTreeView then replaces the widget it finds in that column, which by then is the cell of the next
+   column.  So for these changes we hide the old widget from `WItemDelegate`, and the view then replaces the right one.
+   */
+  class KeepCellsInColumnDelegate : public WItemDelegate
+  {
+  public:
+    virtual std::unique_ptr<WWidget> update( WWidget *widget, const WModelIndex &index,
+                                             WFlags<ViewItemRenderFlag> flags ) override
+    {
+      // The names are those `WItemDelegate` gives its widgets; an editor does not have a "t" (text).
+      const auto comes_or_goes = [widget, &index]( const ItemDataRole role, const char * const name ) -> bool {
+        return (cpp17::any_has_value( index.data(role) ) != (widget->find(name) != nullptr));
+      };
+
+      if( widget && widget->find("t") && !flags.test(ViewItemRenderFlag::Editing)
+          && (comes_or_goes( ItemDataRole::Checked, "c" )
+              || comes_or_goes( ItemDataRole::Link, "a" )
+              || comes_or_goes( ItemDataRole::Decoration, "i" )) )
+      {
+        widget = nullptr;
+      }
+
+      return WItemDelegate::update( widget, index, flags );
+    }//update(...)
+  };//class KeepCellsInColumnDelegate
+}//namespace
 
 WT_DECLARE_WT_MEMBER(TreeViewCheckWidth, Wt::JavaScriptFunction, "TreeViewCheckWidth",
   function(el){
@@ -145,6 +179,8 @@ RowStretchTreeView::RowStretchTreeView()
 #endif
 #endif
   
+  setItemDelegate( std::make_shared<KeepCellsInColumnDelegate>() );
+
   setLayoutSizeAware( true );
   m_rowWidthChanged.connect( this, &RowStretchTreeView::widthChanged );
   

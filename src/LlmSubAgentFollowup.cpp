@@ -37,6 +37,7 @@
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/LlmConfig.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/LlmInterface.h"
 #include "InterSpec/InterSpecServer.h"
@@ -45,6 +46,18 @@
 
 using namespace Wt;
 using namespace std;
+
+
+void LlmSubAgentFollowup::start( std::shared_ptr<LlmInteraction> interaction )
+{
+  InterSpec * const viewer = InterSpec::instance();
+  if( !viewer )
+    throw std::runtime_error( "LlmSubAgentFollowup: no InterSpec instance" );
+
+  // It hands itself back via removeChild() in startDeleteSelf(), when the user closes its dialog.
+  LlmSubAgentFollowup * const followup = viewer->addChild( std::make_unique<LlmSubAgentFollowup>( interaction ) );
+  followup->showDialog();
+}//void start( std::shared_ptr<LlmInteraction> interaction )
 
 
 LlmSubAgentFollowup::LlmSubAgentFollowup( std::shared_ptr<LlmInteraction> interaction )
@@ -96,6 +109,7 @@ LlmSubAgentFollowup::LlmSubAgentFollowup( std::shared_ptr<LlmInteraction> intera
   m_llmInterface->setHistory( history );
 
   m_llmInterface->conversationFinished().connect( this, &LlmSubAgentFollowup::handleConversationFinished );
+  m_llmInterface->responseError().connect( this, &LlmSubAgentFollowup::handleConversationFinished );
 }//LlmSubAgentFollowup constructor
 
 
@@ -115,24 +129,22 @@ void LlmSubAgentFollowup::startDeleteSelf()
   if( !app )
     return;
 
-  //  Capturing a raw `this` is safe here only because our owner is `wApp` itself and this function
-  //  is the *only* thing that ever removes us: `WServer::post` will not dispatch to a dead session,
-  //  so if we run at all, wApp - and therefore we - are still alive.  (A `WidgetUtils::WidgetHandle`
-  //  cannot be used: we are a WObject, not a widget, so there is nothing to look up by DOM id.  An
-  //  observing_ptr must not be used either - `post` copy-constructs the std::function, and
-  //  `observable::observers_` has no mutex.)  The `m_deleting` latch above covers the one remaining
-  //  hazard: two different code paths call this, and a second removeChild() would be a double-free.
+  //  Capturing a raw `this` is safe here only because this function is the *only* thing that ever removes us
+  //  from our owner, the InterSpec: so if it still exists ("Clear Session..." replaces it), then so do we.  (A
+  //  `WidgetUtils::WidgetHandle` cannot be used for `this`: we are a WObject, not a widget, so there is nothing
+  //  to look up by DOM id.)  The `m_deleting` latch covers the one remaining hazard: two different code paths
+  //  call this, and a second removeChild() would be a double-free.
   if( m_deleting )
     return;
   m_deleting = true;
 
-  const std::string sessionId = app->sessionId();
-  WServer::instance()->post( sessionId, [this, sessionId](){
-    WApplication * const inner_app = WApplication::instance();
-    if( inner_app && (inner_app->sessionId() == sessionId) )
+  const WidgetUtils::WidgetHandle viewer_handle( InterSpec::instance() );
+  WServer::instance()->post( app->sessionId(), [this, viewer_handle](){
+    InterSpec * const viewer = viewer_handle.resolve_as<InterSpec>();
+    if( viewer )
     {
-      inner_app->removeChild( this );   //owner is wApp; see the creation site
-      inner_app->triggerUpdate();
+      viewer->removeChild( this );   //our owner; see start(...)
+      wApp->triggerUpdate();
     }
   } );
 }//startDeleteSelf()
@@ -188,7 +200,7 @@ void LlmSubAgentFollowup::handleConversationFinished()
       const shared_ptr<LlmInteraction> &lastConvo = convos.back();
       if( lastConvo )
       {
-        // Walk backwards through responses to find the last FinalLlmResponse
+        // Walk backwards through responses to find the last FinalLlmResponse, or the error there is instead of one
         for( auto it = lastConvo->responses.rbegin(); it != lastConvo->responses.rend(); ++it )
         {
           const LlmInteractionFinalResponse *resp
@@ -196,6 +208,15 @@ void LlmSubAgentFollowup::handleConversationFinished()
           if( resp )
           {
             responseText = resp->content();
+            if( resp->cutOff() )
+              responseText += "\n\n(" + WString::tr( "lcw-answer-cut-off" ).toUTF8() + ")";
+            break;
+          }
+
+          const LlmInteractionError *error = dynamic_cast<const LlmInteractionError *>( it->get() );
+          if( error )
+          {
+            responseText = "Error: " + error->errorMessage();
             break;
           }
         }//for reverse iterate responses

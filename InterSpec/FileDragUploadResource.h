@@ -26,7 +26,9 @@
 #include "InterSpec_config.h"
 
 #include <tuple>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include <Wt/WEvent.h>
 #include <Wt/WResource.h>
@@ -34,12 +36,31 @@
 #include <Wt/Http/Response.h>
 
 
+/** A temporary file on disk, e.g. an upload, that gets deleted together with this object.
+
+ Whatever needs the file after the function that was given its path returns (e.g., a dialog for the user to choose what to
+ open from it) should hold on to the `std::shared_ptr` to this.
+ */
+class SpooledFile
+{
+public:
+  explicit SpooledFile( const std::string &path );
+  ~SpooledFile();
+
+  SpooledFile( const SpooledFile & ) = delete;
+  SpooledFile &operator=( const SpooledFile & ) = delete;
+
+private:
+  const std::string m_path;
+};//class SpooledFile
+
+
 class FileDragUploadResource : public Wt::WResource
 {
   //FileDragUploadResource is intended to provide a URL to post a file to from
   //  the client side in order to open the file.
-  //Uploaded file are kept on disk until this object is destructed - which
-  //  could be a source of optimization
+  //Uploaded files are kept on disk until this object is destructed, unless they
+  //  are taken (#takeSpooledFile, #takeSpooledFiles), or cleared (#clearSpooledFiles).
 
 public:
   FileDragUploadResource();
@@ -55,6 +76,13 @@ public:
   */
   std::vector<std::tuple<std::string,std::string,bool>> takeSpooledFiles();
 
+  /** Take ownership of a single file, so it gets deleted once nothing holds the returned object any more.
+
+   Returns nullptr if the file must not be deleted, as it is the users own (see #takeSpooledFiles), or if this object doesnt
+   own the file.
+   */
+  std::shared_ptr<const SpooledFile> takeSpooledFile( const std::string &spoolName );
+
   /** Get currently spooled files.
    *  The first string is the display name, the second is the spooled file name,
    *  and the boolean is true if the file is owned by this object (e.g., it is a temporary file
@@ -64,6 +92,13 @@ public:
    * Does not transfer ownership of the files.
   */
   const std::vector<std::tuple<std::string,std::string,bool>> &spooledFiles() const;
+
+  /** Adds files that are already on this computer, as if the user had dropped them all at once.
+
+   They are the users own files, and not temporary copies, so they will not be deleted.
+   The display name of each is its filename, without the folder.
+   */
+  void addLocalFiles( const std::vector<std::string> &paths );
 
   /** Clear all files currently owned by this object; e.g., deletes from disk. */
   void clearSpooledFiles();

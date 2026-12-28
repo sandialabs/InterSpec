@@ -98,7 +98,8 @@ SimpleDialog *createEntryWindow( InterSpec *viewer )
   // To be generous to the user, we will allow them to have stuff before the relevant part of the
   //  URI, so we'll serach for URIs beginning with following paths:
   const string acceptable_paths[] = {
-    "G0", "drf", "specsum", "flux", "specexport", "decay", "decaybatch", "dose", "gammaxs", "1overr2", "unit", "about", "welcome"
+    "G0", "drf", "specsum", "flux", "specexport", "decay", "decaybatch", "dose", "gammaxs", "1overr2", "unit", "about", "welcome",
+    "simple-activity"
 #if( USE_REMOTE_RID )
     , "remoterid"
 #endif
@@ -159,6 +160,19 @@ SimpleDialog *createEntryWindow( InterSpec *viewer )
     //  already been uri-decoded
     SpecUtils::trim( uri );
 
+    // The URI to use, without anything before the relevant part
+    string app_uri = uri;
+    bool found_uri = (SpecUtils::istarts_with(uri, "interspec://") || SpecUtils::istarts_with(uri, "raddata://"));
+    for( size_t i = 0; !found_uri && (i < std::size(acceptable_paths)); ++i )
+    {
+      const string key = "/" + acceptable_paths[i] + "/";
+      const auto it = std::search( begin(uri), end(uri), begin(key), end(key),
+                                   char_iequal<char>(std::locale()) );
+      found_uri = (it != end(uri));
+      if( found_uri )
+        app_uri = "interspec:/" + string(it, end(uri));
+    }//for( loop over acceptable_paths )
+
     viewer->handleAppUrlClosed();
 
     if( undoRedo && undoRedo->canAddUndoRedoNow() )
@@ -176,14 +190,14 @@ SimpleDialog *createEntryWindow( InterSpec *viewer )
           t->setText( WString::fromUTF8(uri) );
       };
 
-      auto redo = [viewer,uri](){
+      auto redo = [viewer,app_uri](){
         SimpleDialog *window = viewer->makeEnterAppUrlWindow();
         if( window )
           window->accept();
 
         try
         {
-          viewer->handleAppUrl( uri );
+          viewer->handleAppUrl( app_uri );
         }catch( std::exception &e )
         {
           passMessage( "Error handling URL: " + string(e.what()), WarningWidget::WarningMsgHigh );
@@ -195,32 +209,10 @@ SimpleDialog *createEntryWindow( InterSpec *viewer )
 
     try
     {
-      if( SpecUtils::istarts_with(uri, "interspec://") )
-      {
-        viewer->handleAppUrl( uri );
-      }else if( SpecUtils::istarts_with(uri, "raddata://") )
-      {
-        viewer->handleAppUrl( uri );
-      }else
-      {
-        bool found_sub = false;
-        for( const string &path : acceptable_paths )
-        {
-          const string key = "/" + path + "/";
-          const auto it = std::search( begin(uri), end(uri), begin(key), end(key),
-                                       char_iequal<char>(std::locale()) );
-          if( it != end(uri) )
-          {
-            const string sub_uri = "interspec:/" + string(it, end(uri));
-            viewer->handleAppUrl( sub_uri );
-            found_sub = true;
-            break;
-          }//if( it != end(uri) )
-        }//for( const string &path : acceptable_paths )
+      if( !found_uri )
+        throw runtime_error( "URL must start with 'interspec://', 'raddata://', or have a /G0/ component." );
 
-        if( !found_sub )
-          throw runtime_error( "URL must start with 'interspec://', 'raddata://', or have a /G0/ component." );
-      }//
+      viewer->handleAppUrl( app_uri );
     }catch( std::exception &e )
     {
       // Wt4_TODO: see note above about SimpleDialog ownership

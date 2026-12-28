@@ -2412,6 +2412,7 @@ bool is_near_strong_norm_gamma( double energy_kev, double tolerance_kev );
  - Existing ROIs containing both a source being fit, as well as other-source peaks (mixed ROIs) use the existing ROI bounds; other-source peaks are included as bystander floating peaks in the combined fit.  These bystander peaks will be included in the results (with the original bystander peak being in the collection of peaks that should be removed before adding the result peaks), and have the same sources associated with them.  It is possible the bystander peak will become insignificant in the fit, so it may just be in the collection of peaks to remove without a replacement, but the ROI will maintain the original bounds (even if the bystander peak disappears).
  - ROIs added for the sources being fit, will not overlap with each other - they will have at least one channel between them.
  - All peaks sharing a PeakContinuum with a removed peak are also removed and replaced together.
+ - An existing ROI that has a region peak (one without a shape) is left as it is with all of its peaks, whatever their sources, and whichever options are specified; photopeaks inside of it will be ignored.
  
  When the DoNotUseExistingRois option is specified:
  - Any existing ROI will not be used, and any gammas from the current source(s) that fall within the ROI will not be considered, even if that ROI has a peak with a source being fitted (i.e., existing peaks/ROIs of the sources being fit will not be altered in any way).  Existing ROIs will not be combined with new ROIS. Like default, a new ROI may slightly overlap with an existing ROI, but not any closer than `0.5*PeakFitForNuclideConfig::auto_rel_eff_sol_min_fwhm_roi` to any peak mean in the existing ROI.
@@ -2419,6 +2420,8 @@ bool is_near_strong_norm_gamma( double energy_kev, double tolerance_kev );
  When the ExistingPeaksAsFreePeak option is specified:
  - Potential peaks for the sources being fit, that are adjacent to, or within an existing ROI may be combined with the existing ROI (potentially, and likely altering its energy extent); the existing peaks will be treated as freely-floating peaks, and included in the results (and the set of peaks to delete).  If a new peak for a source being fit is not added to (or combined with) an existing ROI, the existing ROI will not be altered (either its energy range, or the peaks in it).
  
+ The single and double escape peaks of the lines being fit are treated like the lines themselves.  With ExistingPeaksAsFreePeak, an existing peak at the energy of an escape peak is not joined by a second one, an existing peak near an escape peak, or whose ROI is closer to it than `PeakFitForNuclideConfig::auto_roi_core_num_fwhm`, shares one ROI with it even if the fit finds no signal for the existing peak, and an existing escape peak that the fit does not find is kept.
+
  DoNotUseExistingRois can not be used in combination with ExistingPeaksAsFreePeak.
  */
 enum FitSrcPeaksOptions

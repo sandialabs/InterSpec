@@ -2503,3 +2503,50 @@ BOOST_AUTO_TEST_CASE( ProfileRelativeActivityStructuralFloor )
                          "Na24's lower end came back a limit with no warning saying why" );
   }//if( widest.lower_at_bound )
 }//BOOST_AUTO_TEST_CASE( ProfileRelativeActivityStructuralFloor )
+
+
+// Peaks of an InterSpec CSV that are not assigned to a nuclide's gamma are read, without a source
+BOOST_AUTO_TEST_CASE( PeakCsvWithoutNuclides )
+{
+  set_data_dir();
+
+  stringstream csv( "\xEF\xBB\xBF" "Centroid,  Net_Area,   Net_Area,      Peak, FWHM,   FWHM,Reduced, ROI_Total,ROI, File,         ,     ,     ,"
+    " Nuclide, Photopeak_Energy\r\n"
+    "     keV,    Counts,Uncertainty,       CPS,  keV,Percent,Chi_Sqr,    Counts,ID#, Name, LiveTime, Date, Time,        ,              keV\r\n"
+    "  661.66,    1000.0,  40.0     ,3.3e+00, 1.50,  0.23%,   1.00,    1100.0,  1,a.n42,300.000,,,Cs137,661.66\r\n"
+    "   74.97,     500.0,  30.0     ,1.6e+00, 1.00,  1.33%,   1.00,     600.0,  2,a.n42,300.000,,,Pb-xray,74.97\r\n"
+    " 7631.14,     400.0,  25.0     ,1.3e+00, 5.00,  0.07%,   1.00,     450.0,  3,a.n42,300.000,,,Fe(n g),7631.14\r\n"
+    "\xC3\xA9 a note\r\n" );
+  vector<RelActCalcManual::GenericPeakInfo> peaks;
+  BOOST_CHECK_NO_THROW( peaks = RelActCalcManual::PeakCsvInput::peak_csv_to_peaks( csv ) );
+  BOOST_REQUIRE_EQUAL( peaks.size(), size_t(3) );
+  BOOST_REQUIRE_EQUAL( peaks[0].m_source_gammas.size(), size_t(1) );
+  BOOST_CHECK_EQUAL( peaks[0].m_source_gammas[0].m_isotope, "Cs137" );
+  BOOST_CHECK( peaks[1].m_source_gammas.empty() );
+  BOOST_CHECK( peaks[2].m_source_gammas.empty() );
+}//BOOST_AUTO_TEST_CASE( PeakCsvWithoutNuclides )
+
+
+// Escape peaks, and the x-rays of a nuclide, are not a gamma of the nuclide, so are left without a source
+BOOST_AUTO_TEST_CASE( PeakCsvEscapeAndXrayPeaks )
+{
+  set_data_dir();
+
+  stringstream csv( "Centroid,  Net_Area,   Net_Area,      Peak, FWHM,   FWHM,Reduced, ROI_Total,ROI, File,         ,     ,     ,"
+    " Nuclide, Photopeak_Energy\r\n"
+    "     keV,    Counts,Uncertainty,       CPS,  keV,Percent,Chi_Sqr,    Counts,ID#, Name, LiveTime, Date, Time,        ,              keV\r\n"
+    " 2614.53,    1000.0,  40.0     ,3.3e+00, 2.50,  0.10%,   1.00,    1100.0,  1,a.n42,300.000,,,Th232,2614.53\r\n"
+    " 2103.53,     300.0,  30.0     ,1.0e+00, 2.30,  0.11%,   1.00,     600.0,  2,a.n42,300.000,,,Th232 (S.E.),2103.53\r\n"
+    " 1592.53,     200.0,  25.0     ,6.7e-01, 2.10,  0.13%,   1.00,     450.0,  3,a.n42,300.000,,,Th232 (D.E.),1592.53\r\n"
+    "   77.11,     500.0,  30.0     ,1.7e+00, 1.00,  1.30%,   1.00,     600.0,  4,a.n42,300.000,,,Th232 (x-ray),77.11\r\n" );
+  vector<RelActCalcManual::GenericPeakInfo> peaks;
+  BOOST_CHECK_NO_THROW( peaks = RelActCalcManual::PeakCsvInput::peak_csv_to_peaks( csv ) );
+  BOOST_REQUIRE_EQUAL( peaks.size(), size_t(4) );
+  BOOST_REQUIRE_EQUAL( peaks[0].m_source_gammas.size(), size_t(1) );
+  BOOST_CHECK_EQUAL( peaks[0].m_source_gammas[0].m_isotope, "Th232" );
+  for( size_t i = 1; i < peaks.size(); ++i )
+  {
+    BOOST_CHECK_MESSAGE( peaks[i].m_source_gammas.empty(), "The peak at " << peaks[i].m_mean << " keV was given a gamma of "
+                         << (peaks[i].m_source_gammas.empty() ? string() : peaks[i].m_source_gammas[0].m_isotope) );
+  }
+}//BOOST_AUTO_TEST_CASE( PeakCsvEscapeAndXrayPeaks )

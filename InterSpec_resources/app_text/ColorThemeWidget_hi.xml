@@ -76,7 +76,7 @@
   <message id="ctwidget-time-background">समय चार्ट पृष्ठभूमि</message>
   <message id="ctwidget-time-background-desc">समय चार्ट के लिए पृष्ठभूमि रंग</message>
   <message id="ctwidget-time-margins">समय चार्ट मार्जिन</message>
-  <message id="ctwidget-time-margins-desc">स्पेक्ट्रम चार्ट मार्जिन के लिए रंग</message>
+  <message id="ctwidget-time-margins-desc">समय चार्ट मार्जिन के लिए रंग</message>
   <message id="ctwidget-same-as-background">पृष्ठभूमि के समान</message>
   <message id="ctwidget-time-text">समय चार्ट टेक्स्ट</message>
   <message id="ctwidget-time-text-desc">समय चार्ट के लिए टेक्स्ट रंग (x और y-अक्ष लेबल)</message>

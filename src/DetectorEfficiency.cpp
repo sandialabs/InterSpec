@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 #include <cstddef>
+#include <iomanip>
 #include <sstream>
 #include <iostream>
 #include <algorithm>
@@ -43,6 +44,7 @@
 
 #include "io/ContentHasher.h"
 
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -58,7 +60,8 @@ namespace
 {
   // Mirrors of file-local helpers in DetectorPeakResponse.cpp, for encoding
   //  float arrays into app-url query values.
-  string to_url_flt_array( const std::vector<float> &vals, const size_t num_sig_fig )
+  template<typename T>
+  string to_url_flt_array( const std::vector<T> &vals, const size_t num_sig_fig )
   {
     string answer;
     for( size_t i = 0; i < vals.size(); ++i )
@@ -81,6 +84,136 @@ namespace
 
     return answer;
   }//from_url_flt_array(...)
+
+
+  /** To make a coefficient covariance that only just is not positive definite factor, earlier versions
+   added the first of these that is enough, times its largest element, to its diagonal.  URLs they made
+   are checked for these exact values.
+   */
+  const double ns_factor_jitters[] = { 0.0, 1.0E-12, 1.0E-9, 1.0E-6, 1.0E-4 };
+
+
+  /** Whether the Cholesky factor of a coefficient covariance still has the uncertainty of the
+   efficiency in it when its values are rounded to `num_digits` digits, as in a URL.
+
+   For an equation in keV, or at low energies, the terms of the uncertainty nearly cancel each other,
+   and what was rounded off them can be more than their sum.  Up to four digits means that an earlier
+   version made the URL.  It kept the covariance as floats, and had to add much more than the
+   uncertainty to the diagonal (see #ns_factor_jitters) if those did not factor.
+
+   @param L The n by n lower triangular factor, row-major.
+   @param energyUnits The energy units the covariance is for.
+   @param max_rounding The largest acceptable ratio of the rounding to the variance of the efficiency.
+   @param negligible_rounding A rounding of the variance that is acceptable whatever the variance is.
+   @param energy_step The ratio of the energies to check at; with as many terms as there are different
+          energies, the variance can be a hundred times less at a line than a few percent away from it.
+   */
+  bool cov_factor_is_precise( const vector<double> &L, const size_t n, const double energyUnits,
+                              const size_t num_digits, const double max_rounding,
+                              const double negligible_rounding, const double energy_step )
+  {
+    const bool earlier_version = (num_digits <= 4);
+
+    double max_diag = 0.0;
+    vector<double> cov( n*n, 0.0 ), rounding_var( n*n, 0.0 ), powers( n, 0.0 );
+    for( size_t i = 0; i < n; ++i )
+    {
+      for( size_t j = 0; j < n; ++j )
+      {
+        for( size_t k = 0; k <= std::min(i,j); ++k )
+          cov[i*n + j] += L[i*n + k] * L[j*n + k];
+
+        if( L[i*n + j] != 0.0 )
+        {
+          const double exponent = std::floor( std::log10( fabs(L[i*n + j]) ) );
+          const double last_digit = std::pow( 10.0, exponent + 1.0 - static_cast<double>(num_digits) );
+          rounding_var[i*n + j] = last_digit * last_digit / 12.0;
+        }
+      }//for( size_t j = 0; j < n; ++j )
+      max_diag = std::max( max_diag, cov[i*n + i] );
+    }//for( size_t i = 0; i < n; ++i )
+
+    for( const double jitter : ns_factor_jitters )
+    {
+      if( (jitter > 0.0) && !earlier_version )
+        break;
+
+      // `possible`: this could have been added to the diagonal, i.e. what is left without it is not
+      //  negative.  `lost`: if so, what is left can not be told from rounding.
+      bool possible = true, lost = false;
+      for( double energy = 5.0*PhysicalUnits::keV; energy < 3.0*PhysicalUnits::MeV; energy *= energy_step )
+      {
+        const double lnx = std::log( energy / energyUnits );
+        for( size_t i = 0; i < n; ++i )
+          powers[i] = std::pow( lnx, static_cast<double>(i) );
+
+        double variance = 0.0, factor_rounding = 0.0, sum_sq_terms = 0.0, added = 0.0;
+        for( size_t i = 0; i < n; ++i )
+        {
+          double component = 0.0;
+          for( size_t j = 0; j < n; ++j )
+          {
+            component += L[j*n + i] * powers[j];
+            factor_rounding += rounding_var[j*n + i] * powers[j] * powers[j];
+
+            const double term = cov[i*n + j] * powers[i] * powers[j];
+            sum_sq_terms += term * term;
+          }//for( size_t j = 0; j < n; ++j )
+
+          variance += component * component;
+          added += jitter * max_diag * powers[i] * powers[i];
+        }//for( size_t i = 0; i < n; ++i )
+
+        double rounding_sq = 4.0*variance*factor_rounding/n;
+        if( earlier_version )  //twice the expected size, since it factoring selects for larger ones
+          rounding_sq += std::pow( 0.5*std::numeric_limits<float>::epsilon(), 2.0 ) * sum_sq_terms;
+
+        double rounding = factor_rounding + std::sqrt( rounding_sq );
+        if( earlier_version )  //the largest element, and so what was added, is only known to four digits
+          rounding += 1.0E-3*added;
+
+        const double left = variance - added;
+        possible = possible && (left > -2.0*rounding);
+
+        // That it is the same as what could have been added may be a coincidence, so an uncertainty of
+        //  less than 5% is not worth losing the covariance for
+        lost = lost || ((rounding > max_rounding*fabs(left))
+                        && ((jitter > 0.0) ? (added > 0.05*0.05) : (rounding > negligible_rounding)));
+      }//for( loop over energies )
+
+      if( possible && lost )
+        return false;
+    }//for( const double jitter : ns_factor_jitters )
+
+    return true;
+  }//cov_factor_is_precise(...)
+
+
+  /** Same, for the factor of an equation's covariance in a URL that is read, so a rounding that matters less is accepted. */
+  bool url_factor_is_precise( const vector<double> &L, const size_t n, const double energyUnits, const size_t num_digits )
+  {
+    return cov_factor_is_precise( L, n, energyUnits, num_digits, 0.5, 0.02*0.02, 1.05 );
+  }//url_factor_is_precise(...)
+
+
+  /** Whether a coefficient covariance that was saved as floats was made from a factor with four digits, i.e., an earlier
+   version read the detector from a URL, before it was saved.  The first column of the factor, C_i0/sqrt(C_00), can always
+   be told from the matrix, even if the others were lost to rounding. */
+  bool is_from_url_factor( const vector<double> &cov, const size_t n )
+  {
+    if( !n || !(cov[0] > 0.0) )
+      return false;
+
+    for( size_t i = 0; i < n; ++i )
+    {
+      const double value = cov[i*n] / std::sqrt( cov[0] );
+      const double exponent = std::floor( std::log10( std::max( fabs(value), 1.0E-300 ) ) );
+      const double last_digit = std::pow( 10.0, std::min( exponent - 3.0, 0.0 ) );  //all digits before the point were written
+      if( fabs( value - last_digit*std::round( value/last_digit ) ) > 3.0E-7*fabs(value) )
+        return false;
+    }
+    return true;
+  }//is_from_url_factor(...)
 
 
   /** Appends a node containing the floats, printed with enough digits to
@@ -117,11 +250,53 @@ namespace
     const ::rapidxml::xml_node<char> *node = parent->first_node( name );
     if( node && node->value_size() )
     {
-      if( !SpecUtils::split_to_floats( node->value(), node->value_size(), answer ) )
+      if( !XmlUtils::parse_exact_floats( node->value(), node->value_size(), answer ) )
         throw runtime_error( string("Invalid float list in <") + name + ">" );
     }
     return answer;
   }//parse_float_list_node(...)
+
+
+  /** Same as #append_float_list_node, but for doubles. */
+  void append_double_list_node( ::rapidxml::xml_node<char> *parent,
+                                ::rapidxml::xml_document<char> *doc,
+                                const char *name,
+                                const vector<double> &values )
+  {
+    stringstream valstrm;
+    valstrm << std::setprecision( std::numeric_limits<double>::max_digits10 );
+    for( size_t i = 0; i < values.size(); ++i )
+      valstrm << (i ? " " : "") << values[i];
+
+    const char *val = doc->allocate_string( valstrm.str().c_str() );
+    parent->append_node( doc->allocate_node( ::rapidxml::node_element, doc->allocate_string(name), val ) );
+  }//append_double_list_node(...)
+
+
+  vector<double> parse_double_list_node( const ::rapidxml::xml_node<char> *parent,
+                                         const char *name )
+  {
+    vector<double> answer;
+    const ::rapidxml::xml_node<char> *node = parent->first_node( name );
+    if( !node )
+      return answer;
+
+    string text( node->value(), node->value_size() );
+    std::replace( begin(text), end(text), ',', ' ' );
+    stringstream valstrm( text );
+    for( double val; valstrm >> val; )
+      answer.push_back( val );
+    if( !valstrm.eof() )
+      throw runtime_error( string("Invalid number list in <") + name + ">" );
+
+    return answer;
+  }//parse_double_list_node(...)
+
+
+  bool same_energy_units( const double lhs, const double rhs )
+  {
+    return (fabs(lhs - rhs) <= 1.0E-6*fabs(rhs));
+  }
 
 
   /** Build the (n_req x n_node) interpolation operator L: linear in
@@ -177,6 +352,7 @@ DetectorEfficiencyUncert::DetectorEfficiencyUncert()
   : m_covEnergies{},
     m_covMatrix{},
     m_coefCovMatrix{},
+    m_coefCovUnits( PhysicalUnits::MeV ),
     m_corrLength( -1.0 )
 {
 }//DetectorEfficiencyUncert()
@@ -261,73 +437,7 @@ shared_ptr<DetectorEfficiencyUncert> DetectorEfficiencyUncert::fromPointUncerts(
                                             const vector<float> &fracUncerts,
                                             const double corrLength )
 {
-  if( energies.size() != fracUncerts.size() )
-    throw runtime_error( "DetectorEfficiencyUncert::fromPointUncerts: number of"
-                         " energies and uncertainties must match" );
-
-  if( energies.empty() )
-    throw runtime_error( "DetectorEfficiencyUncert::fromPointUncerts: no input points" );
-
-  // Sort by energy, removing exact-duplicate energies (keeping the first).
-  vector<pair<float,float>> pts;
-  pts.reserve( energies.size() );
-  for( size_t i = 0; i < energies.size(); ++i )
-  {
-    if( (energies[i] <= 0.0f) || IsNan(energies[i]) || IsInf(energies[i]) )
-      throw runtime_error( "DetectorEfficiencyUncert::fromPointUncerts: energies must be > 0" );
-    if( (fracUncerts[i] < 0.0f) || IsNan(fracUncerts[i]) || IsInf(fracUncerts[i]) )
-      throw runtime_error( "DetectorEfficiencyUncert::fromPointUncerts: uncertainties must be >= 0" );
-    pts.emplace_back( energies[i], fracUncerts[i] );
-  }
-
-  std::stable_sort( begin(pts), end(pts),
-    []( const pair<float,float> &lhs, const pair<float,float> &rhs ) -> bool {
-      return lhs.first < rhs.first;
-  } );
-
-  pts.erase( std::unique( begin(pts), end(pts),
-    []( const pair<float,float> &lhs, const pair<float,float> &rhs ) -> bool {
-      return lhs.first == rhs.first;
-  } ), end(pts) );
-
-  if( pts.size() > sm_maxCovarianceNodes )
-    throw runtime_error( "DetectorEfficiencyUncert::fromPointUncerts: too many points" );
-
-  const size_t nnode = pts.size();
-  vector<float> node_energies( nnode ), cov( nnode * nnode, 0.0f );
-  for( size_t i = 0; i < nnode; ++i )
-    node_energies[i] = pts[i].first;
-
-  for( size_t j = 0; j < nnode; ++j )
-  {
-    for( size_t k = j; k < nnode; ++k )
-    {
-      double rho = (j == k) ? 1.0 : 0.0;
-      if( (j != k) && (corrLength > 0.0) )
-      {
-        const double dlne = std::log( static_cast<double>(pts[j].first) )
-                            - std::log( static_cast<double>(pts[k].first) );
-        rho = std::exp( -0.5 * std::pow( dlne / corrLength, 2.0 ) );
-      }
-
-      const double c_jk = rho * pts[j].second * pts[k].second;
-      cov[j*nnode + k] = static_cast<float>( c_jk );
-      cov[k*nnode + j] = static_cast<float>( c_jk );
-    }//for( size_t k = j; k < nnode; ++k )
-  }//for( size_t j = 0; j < nnode; ++j )
-
-  auto answer = make_shared<DetectorEfficiencyUncert>();
-  answer->setNodeCovariance( node_energies, cov );
-  answer->m_corrLength = (corrLength > 0.0) ? corrLength : -1.0;
-
-  // Provenance, taken from the sorted/de-duplicated nodes so it stays index-aligned with them.
-  //  This model is purely correlated, so there is no uncorrelated component.
-  vector<float> corr_frac( nnode );
-  for( size_t i = 0; i < nnode; ++i )
-    corr_frac[i] = pts[i].second;
-  answer->setComponentSplit( corr_frac, {} );
-
-  return answer;
+  return fromCorrelatedPlusDiagonal( energies, fracUncerts, {}, corrLength );
 }//fromPointUncerts(...)
 
 
@@ -379,8 +489,41 @@ shared_ptr<DetectorEfficiencyUncert> DetectorEfficiencyUncert::fromCorrelatedPlu
       return lhs.energy == rhs.energy;
   } ), end(pts) );
 
+  // With more points than the covariance may have nodes, neighboring ones are merged: besides the first and last, there is
+  //  then one node for each of a number of energy ranges that are equally wide in log-energy.  These are much narrower than
+  //  the distance the uncertainties are correlated over, so practically nothing is lost.
   if( pts.size() > sm_maxCovarianceNodes )
-    throw runtime_error( "DetectorEfficiencyUncert::fromCorrelatedPlusDiagonal: too many points" );
+  {
+    const size_t num_ranges = sm_maxCovarianceNodes - 2;
+    const double log_lower = std::log( static_cast<double>(pts.front().energy) );
+    const double log_width = std::log( static_cast<double>(pts.back().energy) ) - log_lower;
+
+    vector<Node> merged( 1, pts.front() );
+    size_t current_range = num_ranges, num_in_range = 0;
+    for( size_t i = 1; (i + 1) < pts.size(); ++i )
+    {
+      const Node &pt = pts[i];
+      const double frac = (std::log( static_cast<double>(pt.energy) ) - log_lower) / log_width;
+      const size_t range = std::min( static_cast<size_t>( frac*num_ranges ), num_ranges - 1 );
+      if( range != current_range )
+      {
+        merged.push_back( pt );
+        current_range = range;
+        num_in_range = 1;
+        continue;
+      }
+
+      // The average energy, and the root-mean-square of the uncertainties
+      const float weight = 1.0f / (++num_in_range);
+      Node &node = merged.back();
+      node.energy += weight * (pt.energy - node.energy);
+      node.corr = std::sqrt( (1.0f - weight)*node.corr*node.corr + weight*pt.corr*pt.corr );
+      node.uncorr = std::sqrt( (1.0f - weight)*node.uncorr*node.uncorr + weight*pt.uncorr*pt.uncorr );
+    }//for( loop over points between the first and last )
+
+    merged.push_back( pts.back() );
+    pts = std::move( merged );
+  }//if( pts.size() > sm_maxCovarianceNodes )
 
   const size_t nnode = pts.size();
   vector<float> node_energies( nnode ), cov( nnode * nnode, 0.0f );
@@ -558,9 +701,9 @@ bool DetectorEfficiencyUncert::covarianceIsUsable( const vector<double> &covRowM
     return fail( "matrix eigenvalues could not be computed" );
 
   // The tolerance is what separates float rounding from an impossible entry.  A fitted covariance can
-  //  be badly conditioned (a log-power-series fit routinely is), and storing it as float perturbs its
-  //  smallest eigenvalue by of order 1e-7 of the matrix scale; a hand-entered impossible set of
-  //  correlations is negative by of order 0.1 to 1 of it.
+  //  be badly conditioned (a log-power-series fit routinely is), and an earlier version saving it as
+  //  floats perturbs its smallest eigenvalue by of order 1e-7 of the matrix scale; a hand-entered
+  //  impossible set of correlations is negative by of order 0.1 to 1 of it.
   if( solver.eigenvalues().minCoeff() < (-1.0E-6 * max_diag) )
     return fail( "matrix is not positive semi-definite - these uncertainties and correlations"
                  " cannot describe any real set of errors" );
@@ -569,13 +712,115 @@ bool DetectorEfficiencyUncert::covarianceIsUsable( const vector<double> &covRowM
 }//covarianceIsUsable(...)
 
 
-void DetectorEfficiencyUncert::setCoefficientCovariance( const vector<float> &covRowMajor )
+vector<double> DetectorEfficiencyUncert::coefCovarianceInUnits( const vector<double> &covRowMajor,
+                                                                const double fromUnits, const double toUnits )
+{
+  const size_t n = static_cast<size_t>( std::lround( std::sqrt( static_cast<double>(covRowMajor.size()) ) ) );
+  assert( (n * n) == covRowMajor.size() );
+
+  if( ((n * n) != covRowMajor.size()) || same_energy_units( fromUnits, toUnits ) )
+    return covRowMajor;
+
+  // With ln(E/from) = ln(E/to) + shift, the new coefficients are c'_j = sum_k binomial(k,j)*shift^(k-j)*c_k
+  const double shift = std::log( toUnits / fromUnits );
+  Eigen::MatrixXd trans = Eigen::MatrixXd::Zero( n, n ), cov( n, n );
+  for( size_t j = 0; j < n; ++j )
+  {
+    double term = 1.0;
+    for( size_t k = j; k < n; ++k )
+    {
+      trans(j,k) = term;
+      term *= shift * static_cast<double>( k + 1 ) / static_cast<double>( k + 1 - j );
+    }
+
+    for( size_t k = 0; k < n; ++k )
+      cov(j,k) = covRowMajor[j*n + k];
+  }//for( size_t j = 0; j < n; ++j )
+
+  const Eigen::MatrixXd restated = trans * cov * trans.transpose();
+
+  vector<double> answer( n * n );
+  for( size_t i = 0; i < n; ++i )
+    for( size_t j = 0; j < n; ++j )
+      answer[i*n + j] = 0.5*(restated(i,j) + restated(j,i));
+  return answer;
+}//coefCovarianceInUnits(...)
+
+
+bool DetectorEfficiencyUncert::checkCoefCovarianceRounding( vector<double> &covRowMajor, const double energyUnits )
+{
+  const auto is_float = []( const double val ) -> bool {
+    return (fabs(val - static_cast<float>(val)) <= 1.0E-8*fabs(val));  //to nine digits
+  };
+
+  const size_t n = static_cast<size_t>( std::lround( std::sqrt( static_cast<double>(covRowMajor.size()) ) ) );
+  if( (n * n) != covRowMajor.size() )
+    return true;  //not for us to say
+
+  double epsilon = std::numeric_limits<double>::epsilon();
+  if( std::all_of( begin(covRowMajor), end(covRowMajor), is_float ) )
+  {
+    epsilon = std::numeric_limits<float>::epsilon();
+    for( double &val : covRowMajor )
+      val = static_cast<float>( val );
+
+    // What was rounded off the factor in a URL, which is much more, has to be looked at as well
+    if( is_from_url_factor( covRowMajor, n ) )
+    {
+      Eigen::MatrixXd m( n, n );
+      for( size_t i = 0; i < n; ++i )
+        for( size_t j = 0; j < n; ++j )
+          m(i,j) = covRowMajor[i*n + j];
+
+      const Eigen::LLT<Eigen::MatrixXd> llt( m );
+      if( llt.info() != Eigen::Success )
+        return false;
+
+      const Eigen::MatrixXd factor = llt.matrixL();
+      vector<double> L( n*n, 0.0 );
+      for( size_t i = 0; i < n; ++i )
+        for( size_t j = 0; j <= i; ++j )
+          L[i*n + j] = factor(i,j);
+
+      if( !url_factor_is_precise( L, n, energyUnits, 4 ) )
+        return false;
+    }//if( the detector was once in a URL )
+  }//if( saved by an earlier version )
+
+  // Compare the variance of the efficiency, sum_ij C_ij*ln(E)^(i+j), to what was rounded off its terms, from about 5 keV
+  for( double energy = 60.0*PhysicalUnits::keV/std::pow(1.2, 14.0); energy < 3.0*PhysicalUnits::MeV; energy *= 1.2 )
+  {
+    const double lnx = std::log( energy / energyUnits );
+    double variance = 0.0, sum_sq_terms = 0.0;
+    for( size_t i = 0; i < n; ++i )
+    {
+      for( size_t j = 0; j < n; ++j )
+      {
+        const double term = covRowMajor[i*n + j] * std::pow( lnx, static_cast<double>(i + j) );
+        variance += term;
+        sum_sq_terms += term * term;
+      }
+    }//for( size_t i = 0; i < n; ++i )
+
+    const double rounding = 0.25 * epsilon * std::sqrt( sum_sq_terms );
+    if( rounding > 0.25*fabs(variance) )
+      return false;
+  }//for( loop over energies )
+
+  return true;
+}//checkCoefCovarianceRounding(...)
+
+
+void DetectorEfficiencyUncert::setCoefficientCovariance( const vector<double> &covRowMajor, const double energyUnits )
 {
   if( covRowMajor.empty() )
   {
     m_coefCovMatrix.clear();
     return;
   }
+
+  if( !(energyUnits > 0.0) || IsInf(energyUnits) )
+    throw runtime_error( "DetectorEfficiencyUncert::setCoefficientCovariance: invalid energy units" );
 
   const size_t n = static_cast<size_t>( std::lround( std::sqrt( static_cast<double>(covRowMajor.size()) ) ) );
   if( (n * n) != covRowMajor.size() )
@@ -585,12 +830,12 @@ void DetectorEfficiencyUncert::setCoefficientCovariance( const vector<float> &co
   // Refused rather than stored: for an equation curve this matrix takes precedence over the node
   //  covariance, so an impossible one would both hide a usable covariance and (through a failed
   //  Cholesky in the fit) reduce the apparent uncertainty.
-  const vector<double> as_dbl( begin(covRowMajor), end(covRowMajor) );
   std::string why;
-  if( !covarianceIsUsable( as_dbl, &why ) )
+  if( !covarianceIsUsable( covRowMajor, &why ) )
     throw runtime_error( "DetectorEfficiencyUncert::setCoefficientCovariance: " + why );
 
   m_coefCovMatrix = covRowMajor;
+  m_coefCovUnits = energyUnits;
 }//setCoefficientCovariance(...)
 
 
@@ -645,9 +890,15 @@ const vector<float> &DetectorEfficiencyUncert::covarianceMatrix() const
 }
 
 
-const vector<float> &DetectorEfficiencyUncert::coefficientCovariance() const
+const vector<double> &DetectorEfficiencyUncert::coefficientCovariance() const
 {
   return m_coefCovMatrix;
+}
+
+
+double DetectorEfficiencyUncert::coefficientCovarianceUnits() const
+{
+  return m_coefCovUnits;
 }
 
 
@@ -670,7 +921,8 @@ double DetectorEfficiencyUncert::correlationLength() const
 
 
 void DetectorEfficiencyUncert::toXml( ::rapidxml::xml_node<char> *parent,
-                                 ::rapidxml::xml_document<char> *doc ) const
+                                 ::rapidxml::xml_document<char> *doc,
+                                 const double energyUnits ) const
 {
   using namespace rapidxml;
 
@@ -691,7 +943,13 @@ void DetectorEfficiencyUncert::toXml( ::rapidxml::xml_node<char> *parent,
   }
 
   if( !m_coefCovMatrix.empty() )
-    append_float_list_node( base_node, doc, "CoefCovMatrix", m_coefCovMatrix );
+  {
+    if( same_energy_units( m_coefCovUnits, energyUnits ) )
+      append_double_list_node( base_node, doc, "CoefCovMatrix", m_coefCovMatrix );
+    else
+      append_double_list_node( base_node, doc, "CoefCovMatrixMeV",
+                               coefCovarianceInUnits( m_coefCovMatrix, m_coefCovUnits, PhysicalUnits::MeV ) );
+  }
 
   if( m_corrLength > 0.0 )
   {
@@ -704,7 +962,7 @@ void DetectorEfficiencyUncert::toXml( ::rapidxml::xml_node<char> *parent,
 }//DetectorEfficiencyUncert::toXml(...)
 
 
-void DetectorEfficiencyUncert::fromXml( const ::rapidxml::xml_node<char> *node )
+void DetectorEfficiencyUncert::fromXml( const ::rapidxml::xml_node<char> *node, const double energyUnits )
 {
   using ::rapidxml::internal::compare;
 
@@ -739,12 +997,19 @@ void DetectorEfficiencyUncert::fromXml( const ::rapidxml::xml_node<char> *node )
   //  over one unusable matrix would be a worse answer than losing the matrix.  It is dropped rather
   //  than kept because for an equation curve it would take precedence over the node covariance while
   //  contributing nothing but a failed Cholesky downstream.
-  const vector<float> coef_cov = parse_float_list_node( node, "CoefCovMatrix" );
-  if( !coef_cov.empty() )
+  vector<double> coef_cov = parse_double_list_node( node, "CoefCovMatrixMeV" );
+  const double coef_cov_units = coef_cov.empty() ? energyUnits : PhysicalUnits::MeV;
+  if( coef_cov.empty() )
+    coef_cov = parse_double_list_node( node, "CoefCovMatrix" );
+
+  if( !checkCoefCovarianceRounding( coef_cov, coef_cov_units ) )
+  {
+    cerr << "DetectorEfficiencyUncert::fromXml: dropping the stored coefficient covariance: it was rounded too much" << endl;
+  }else if( !coef_cov.empty() )
   {
     try
     {
-      setCoefficientCovariance( coef_cov );
+      setCoefficientCovariance( coef_cov, coef_cov_units );
     }catch( std::exception &e )
     {
       m_coefCovMatrix.clear();
@@ -755,7 +1020,7 @@ void DetectorEfficiencyUncert::fromXml( const ::rapidxml::xml_node<char> *node )
                                       + string(e.what())).c_str() );
 #endif
     }
-  }//if( !coef_cov.empty() )
+  }//if( the matrix was rounded too much ) / else
 
   const ::rapidxml::xml_node<char> *corr_node = node->first_node( "CorrelationLength" );
   if( corr_node && corr_node->value_size() )
@@ -768,13 +1033,15 @@ void DetectorEfficiencyUncert::fromXml( const ::rapidxml::xml_node<char> *node )
 }//DetectorEfficiencyUncert::fromXml(...)
 
 
-void DetectorEfficiencyUncert::toUrlParts( map<string,string> &parts, const string &prefix ) const
+void DetectorEfficiencyUncert::toUrlParts( map<string,string> &parts, const string &prefix,
+                                           const double energyUnits ) const
 {
   if( !m_covEnergies.empty() )
   {
     const size_t nnode = m_covEnergies.size();
 
-    parts[prefix + "EFUE"] = to_url_flt_array( m_covEnergies, 4 );
+    // Lines of two sources can be a few hundredths of a keV apart, and must stay different energies
+    parts[prefix + "EFUE"] = to_url_flt_array( m_covEnergies, std::numeric_limits<float>::max_digits10 );
 
     // Upper triangle (including diagonal), N*(N+1)/2 values
     vector<float> upper;
@@ -800,51 +1067,63 @@ void DetectorEfficiencyUncert::toUrlParts( map<string,string> &parts, const stri
     const size_t n = static_cast<size_t>( std::lround( std::sqrt( static_cast<double>(m_coefCovMatrix.size()) ) ) );
     if( (n*n) == m_coefCovMatrix.size() )
     {
+      const vector<double> cov = coefCovarianceInUnits( m_coefCovMatrix, m_coefCovUnits, PhysicalUnits::MeV );
       Eigen::MatrixXd m( n, n );
-      double max_diag = 0.0;
       for( size_t i = 0; i < n; ++i )
-      {
-        max_diag = std::max( max_diag, static_cast<double>(m_coefCovMatrix[i*n + i]) );
         for( size_t j = 0; j < n; ++j )
-          m(i,j) = 0.5*(m_coefCovMatrix[i*n + j] + m_coefCovMatrix[j*n + i]);
-      }
+          m(i,j) = 0.5*(cov[i*n + j] + cov[j*n + i]);
 
-      // A fit covariance is positive definite, but a rank-deficient one (a coefficient the data did
-      //  not constrain) needs a nudge before it will factor; the nudge is far below the 4
-      //  significant figures written out.
-      //  The last rung is above `covarianceIsUsable`'s tolerance, so a matrix that only just passed
-      //  that check still factors rather than being dropped from the URL without a word.
+      // A fit covariance is positive definite, but with coefficients the data did not determine, some of its
+      //  eigenvalues are zero, or due to rounding even negative, and it may not factor.  Then the factor is
+      //  made from the eigenvectors, without the negative eigenvalues.  The coefficients are scaled to an
+      //  uncertainty of one for this, since only then nothing gets lost to rounding.
       Eigen::MatrixXd factor;
-      bool have_factor = false;
-      for( const double rel_jitter : { 0.0, 1.0E-12, 1.0E-9, 1.0E-6, 1.0E-4 } )
+      const Eigen::LLT<Eigen::MatrixXd> llt( m );
+      if( llt.info() == Eigen::Success )
       {
-        Eigen::MatrixXd trial = m;
-        if( rel_jitter > 0.0 )
-          trial += (rel_jitter * std::max(max_diag, 1.0E-300)) * Eigen::MatrixXd::Identity( n, n );
+        factor = llt.matrixL();
+      }else
+      {
+        Eigen::VectorXd sigmas( n );
+        for( size_t i = 0; i < n; ++i )
+          sigmas(i) = (m(i,i) > 0.0) ? std::sqrt( m(i,i) ) : 1.0;
 
-        const Eigen::LLT<Eigen::MatrixXd> llt( trial );
-        if( llt.info() == Eigen::Success )
+        const Eigen::MatrixXd scaled = sigmas.cwiseInverse().asDiagonal() * m * sigmas.cwiseInverse().asDiagonal();
+        const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver( scaled );
+        if( solver.info() == Eigen::Success )
         {
-          factor = llt.matrixL();
-          have_factor = true;
-          break;
+          const Eigen::VectorXd roots = solver.eigenvalues().cwiseMax( 0.0 ).cwiseSqrt();
+          const Eigen::MatrixXd any_factor = sigmas.asDiagonal() * solver.eigenvectors() * roots.asDiagonal();
+          const Eigen::HouseholderQR<Eigen::MatrixXd> qr( any_factor.transpose() );
+          factor = Eigen::MatrixXd( qr.matrixQR().triangularView<Eigen::Upper>() ).transpose();
         }
-      }//for( const double rel_jitter : ... )
+      }//if( it factors ) / else
 
-      if( have_factor )
+      if( factor.size() != 0 )
       {
-        vector<float> lower;
+        vector<double> lower, L( n*n, 0.0 );
         lower.reserve( (n * (n + 1)) / 2 );
         for( size_t j = 0; j < n; ++j )        //column by column, so a row of L is contiguous on read
+        {
           for( size_t i = j; i < n; ++i )
-            lower.push_back( static_cast<float>( factor(i,j) ) );
+          {
+            L[i*n + j] = factor(i,j);
+            lower.push_back( factor(i,j) );
+          }
+        }
 
-        parts[prefix + "EFCC"] = to_url_flt_array( lower, 4 );
+        // Only an equation with many terms, at low energies, needs more than five digits
+        size_t num_digits = 5;
+        while( (num_digits < 12) && !cov_factor_is_precise( L, n, PhysicalUnits::MeV, num_digits, 0.1, 0.0, 1.01 ) )
+          ++num_digits;
+
+        const bool in_MeV = same_energy_units( energyUnits, PhysicalUnits::MeV );
+        parts[prefix + (in_MeV ? "EFCC" : "EFCM")] = to_url_flt_array( lower, num_digits );
       }else
       {
         cerr << "DetectorEfficiencyUncert::toUrlParts: the coefficient covariance would not factor,"
                 " so it is not in this URL." << endl;
-      }//if( have_factor ) / else
+      }//if( there is a factor ) / else
     }//if( the matrix is square )
   }//if( !m_coefCovMatrix.empty() )
 }//DetectorEfficiencyUncert::toUrlParts(...)
@@ -852,12 +1131,16 @@ void DetectorEfficiencyUncert::toUrlParts( map<string,string> &parts, const stri
 
 shared_ptr<DetectorEfficiencyUncert> DetectorEfficiencyUncert::fromUrlParts(
                                             const map<string,string> &parts,
-                                            const string &prefix )
+                                            const string &prefix,
+                                            const double energyUnits )
 {
   const auto energies_pos = parts.find( prefix + "EFUE" );
   const auto cov_pos = parts.find( prefix + "EFUC" );
   const auto corr_pos = parts.find( prefix + "EFUL" );
-  const auto coef_pos = parts.find( prefix + "EFCC" );
+
+  const auto coef_mev_pos = parts.find( prefix + "EFCM" );
+  const bool coef_is_mev = (coef_mev_pos != end(parts));
+  const auto coef_pos = coef_is_mev ? coef_mev_pos : parts.find( prefix + "EFCC" );
 
   if( (energies_pos == end(parts)) && (coef_pos == end(parts)) )
     return nullptr;
@@ -869,8 +1152,17 @@ shared_ptr<DetectorEfficiencyUncert> DetectorEfficiencyUncert::fromUrlParts(
     if( cov_pos == end(parts) )
       throw runtime_error( "DetectorEfficiencyUncert::fromUrlParts: EFUE without EFUC" );
 
-    const vector<float> energies = from_url_flt_array( energies_pos->second );
+    const vector<float> given_energies = from_url_flt_array( energies_pos->second );
     const vector<float> upper = from_url_flt_array( cov_pos->second );
+
+    // Earlier versions rounded the energies to four digits, which can make neighbors equal
+    vector<float> energies = given_energies;
+    for( size_t i = 1; i < energies.size(); ++i )
+    {
+      if( given_energies[i] == given_energies[i-1] )
+        energies[i] = std::nextafter( energies[i-1], std::numeric_limits<float>::max() );
+    }
+
     const size_t nnode = energies.size();
 
     if( upper.size() != ((nnode * (nnode + 1)) / 2) )
@@ -904,7 +1196,29 @@ shared_ptr<DetectorEfficiencyUncert> DetectorEfficiencyUncert::fromUrlParts(
   //  column), so rebuilding it as L*L^T is positive semi-definite however the values were rounded.
   if( coef_pos != end(parts) )
   {
-    const vector<float> lower = from_url_flt_array( coef_pos->second );
+    // Trailing zeros are not written, and integers have all their digits, so the number of digits is
+    //  the one of the longest value that is not an integer
+    size_t num_digits = 4;
+    vector<double> lower;
+    vector<string> values;
+    SpecUtils::split( values, coef_pos->second, "*" );
+    for( const string &value : values )
+    {
+      double val;
+      if( !(stringstream(value) >> val) )
+        throw runtime_error( "DetectorEfficiencyUncert::fromUrlParts: invalid EFCC entry '" + value + "'" );
+      lower.push_back( val );
+
+      if( value.find_first_of(".eE") == string::npos )
+        continue;
+
+      string digits = value.substr( 0, value.find_first_of("eE") );
+      digits.erase( std::remove_if( begin(digits), end(digits),
+                                    []( const char c ){ return (c < '0') || (c > '9'); } ), end(digits) );
+      const size_t first = digits.find_first_not_of( '0' );
+      if( first != string::npos )
+        num_digits = std::max( num_digits, digits.find_last_not_of('0') + 1 - first );
+    }//for( const string &value : values )
 
     // n from n*(n+1)/2 entries
     size_t n = 0;
@@ -919,7 +1233,7 @@ shared_ptr<DetectorEfficiencyUncert> DetectorEfficiencyUncert::fromUrlParts(
       for( size_t i = j; i < n; ++i )
         L[i*n + j] = lower[pos++];
 
-    vector<float> cov( n * n, 0.0f );
+    vector<double> cov( n * n, 0.0 );
     for( size_t i = 0; i < n; ++i )
     {
       for( size_t j = 0; j <= i; ++j )
@@ -927,15 +1241,18 @@ shared_ptr<DetectorEfficiencyUncert> DetectorEfficiencyUncert::fromUrlParts(
         double sum = 0.0;
         for( size_t k = 0; k <= j; ++k )   //L is lower triangular
           sum += L[i*n + k] * L[j*n + k];
-        cov[i*n + j] = cov[j*n + i] = static_cast<float>( sum );
+        cov[i*n + j] = cov[j*n + i] = sum;
       }
     }//for( size_t i = 0; i < n; ++i )
 
     // A malformed factor must not abandon the whole DRF the URL carries - that is a deep-link or QR
     //  load, where the rest of the detector is still perfectly good.  Dropped, like on the XML path.
+    const double coef_units = coef_is_mev ? PhysicalUnits::MeV : energyUnits;
     try
     {
-      answer->setCoefficientCovariance( cov );
+      if( !url_factor_is_precise( L, n, coef_units, num_digits ) )
+        throw runtime_error( "it was rounded too much" );
+      answer->setCoefficientCovariance( cov, coef_units );
     }catch( std::exception &e )
     {
       cerr << "DetectorEfficiencyUncert::fromUrlParts: dropping the coefficient covariance: "
@@ -958,8 +1275,8 @@ void DetectorEfficiencyUncert::appendToHash( ceelo::ContentHasher &hasher ) cons
     hasher.number( val );
 
   hasher.integer( static_cast<int64_t>(m_coefCovMatrix.size()) );
-  for( const float val : m_coefCovMatrix )
-    hasher.number( val );
+  for( const double val : m_coefCovMatrix )
+    hasher.number( val );  //without m_coefCovUnits, so detectors made before it existed keep their hash
 
   hasher.flag( m_corrLength > 0.0 );  //only as saved
   if( m_corrLength > 0.0 )
@@ -976,6 +1293,7 @@ bool DetectorEfficiencyUncert::operator==( const DetectorEfficiencyUncert &rhs )
   return (m_covEnergies == rhs.m_covEnergies)
          && (m_covMatrix == rhs.m_covMatrix)
          && (m_coefCovMatrix == rhs.m_coefCovMatrix)
+         && (m_coefCovMatrix.empty() || (m_coefCovUnits == rhs.m_coefCovUnits))
          && (m_corrComponent == rhs.m_corrComponent)
          && (m_uncorrComponent == rhs.m_uncorrComponent)
          && (m_corrLength == rhs.m_corrLength);
@@ -988,7 +1306,8 @@ namespace
   /** Throws if the two float vectors differ by more than small numerical
    rounding (serialization round-trips may be off in the last ULP).
    */
-  void check_float_vectors_close( const vector<float> &lhs, const vector<float> &rhs,
+  template<typename T = float>
+  void check_float_vectors_close( const vector<T> &lhs, const vector<T> &rhs,
                                   const char *what )
   {
     if( lhs.size() != rhs.size() )
@@ -998,8 +1317,8 @@ namespace
 
     for( size_t i = 0; i < lhs.size(); ++i )
     {
-      const float a = lhs[i], b = rhs[i];
-      const float scale = std::max( fabs(a), fabs(b) );
+      const T a = lhs[i], b = rhs[i];
+      const T scale = std::max( fabs(a), fabs(b) );
       if( (fabs(a - b) > (1.0E-5f * scale)) && (fabs(a - b) > 1.0E-9f) )
         throw runtime_error( string(what) + ": element " + std::to_string(i)
                              + " of LHS (" + std::to_string(a) + ") doesnt match RHS ("
@@ -1018,6 +1337,9 @@ void DetectorEfficiencyUncert::equalEnough( const DetectorEfficiencyUncert &lhs,
                              "DetectorEfficiencyUncert covariance matrix" );
   check_float_vectors_close( lhs.m_coefCovMatrix, rhs.m_coefCovMatrix,
                              "DetectorEfficiencyUncert coefficient covariance" );
+  if( !lhs.m_coefCovMatrix.empty() )
+    check_float_vectors_close<double>( { lhs.m_coefCovUnits }, { rhs.m_coefCovUnits },
+                                       "DetectorEfficiencyUncert coefficient covariance units" );
   check_float_vectors_close( lhs.m_corrComponent, rhs.m_corrComponent,
                              "DetectorEfficiencyUncert correlated component" );
   check_float_vectors_close( lhs.m_uncorrComponent, rhs.m_uncorrComponent,
@@ -1386,7 +1708,7 @@ void MeasuredDrfPoints::fromXml( const ::rapidxml::xml_node<char> *node )
                                + name + "' attribute" );
         return;
       }
-      if( !SpecUtils::parse_float( att->value(), att->value_size(), value ) )
+      if( !XmlUtils::parse_exact_float( att->value(), att->value_size(), value ) )
         throw runtime_error( string("MeasuredDrfPoints::fromXml: invalid '")
                              + name + "' attribute" );
     };
@@ -1708,11 +2030,8 @@ void DetectorEfficiencyCurve::setFromFormula( const string &formula, const float
   if( (energyUnits <= 0.0f) || IsNan(energyUnits) || IsInf(energyUnits) )
     throw runtime_error( "DetectorEfficiencyCurve::setFromFormula: invalid energy units" );
 
-  const bool isMeV = (energyUnits > 10.0f);
-
   // Throws if the formula is invalid
-  std::function<float(float)> fcn
-            = DetectorPeakResponse::makeEfficiencyFunctionFromFormula( formula, isMeV );
+  const std::function<float(float)> fcn = DetectorPeakResponse::makeEfficiencyFunctionFromFormula( formula );
 
   m_form = DetectorPeakResponse::kFunctialEfficienyForm;
   m_energyUnits = energyUnits;
@@ -1835,7 +2154,7 @@ vector<double> DetectorEfficiencyCurve::fracCovariance( const vector<double> &en
 
   const size_t ne = energies.size();
   const size_t ncoef = m_expOfLogCoeffs.size();
-  const vector<float> &coef_cov = m_uncert->coefficientCovariance();
+  const vector<double> &coef_cov = m_uncert->coefficientCovariance();
 
   // An equation's uncertainty is the uncertainty of its coefficients.  Only trust the matrix while
   //  its rank still matches the coefficient count - a term added or removed since it was stored
@@ -1845,11 +2164,12 @@ vector<double> DetectorEfficiencyCurve::fracCovariance( const vector<double> &en
 
   if( use_coefs )
   {
-    // J[i][k] = L_i^k, L_i = ln(E_i / energyUnits); fractional covariance = J * Sigma * J^T.
+    // J[i][k] = L_i^k, L_i = ln(E_i / units); fractional covariance = J * Sigma * J^T.  The units are the
+    //  ones the covariance is for; the curve, and so its uncertainty, does not depend on them.
     vector<double> jac( ne * ncoef, 0.0 );
     for( size_t i = 0; i < ne; ++i )
     {
-      const double x = energies[i] / static_cast<double>( m_energyUnits );
+      const double x = energies[i] / m_uncert->coefficientCovarianceUnits();
       if( x <= 0.0 )
         continue;  //no information at or below zero energy; leave the row zero
 
@@ -1872,7 +2192,7 @@ vector<double> DetectorEfficiencyCurve::fracCovariance( const vector<double> &en
         if( j_ik == 0.0 )
           continue;
         for( size_t l = 0; l < ncoef; ++l )
-          tmp[i*ncoef + l] += j_ik * static_cast<double>( coef_cov[k*ncoef + l] );
+          tmp[i*ncoef + l] += j_ik * coef_cov[k*ncoef + l];
       }
     }//for( size_t i = 0; i < ne; ++i )
 
@@ -1955,12 +2275,9 @@ DetectorEfficiencyCurve DetectorEfficiencyCurve::scaledByConstant( const double 
 
     case DetectorPeakResponse::kFunctialEfficienyForm:
     {
-      // Wrap the parsed function; leave the stored formula string unchanged
-      //  (matches the legacy DetectorPeakResponse::convertFixedGeometryType).
-      const std::function<float(float)> old_fcn = m_fcn;
-      answer.m_fcn = [old_fcn, factor]( float energy ) -> float {
-        return static_cast<float>( factor * old_fcn(energy) );
-      };
+      char factor_str[64];
+      snprintf( factor_str, sizeof(factor_str), "%.9g", factor );
+      answer.setFromFormula( string(factor_str) + "*(" + m_formula + ")", m_energyUnits );
       break;
     }
 
@@ -2030,7 +2347,7 @@ void DetectorEfficiencyCurve::toXml( ::rapidxml::xml_node<char> *parent,
     append_float_list_node( base_node, doc, "ExpOfLogPowerSeriesUncerts", m_expOfLogCoeffUncerts );
 
   if( m_uncert && !m_uncert->isEmpty() )
-    m_uncert->toXml( base_node, doc );
+    m_uncert->toXml( base_node, doc, m_energyUnits );
 }//DetectorEfficiencyCurve::toXml(...)
 
 
@@ -2068,7 +2385,7 @@ void DetectorEfficiencyCurve::fromXml( const ::rapidxml::xml_node<char> *node )
   const ::rapidxml::xml_node<char> *units_node = node->first_node( "EfficiencyEnergyUnits" );
   if( units_node && units_node->value_size() )
   {
-    if( !SpecUtils::parse_float( units_node->value(), units_node->value_size(), energy_units ) )
+    if( !XmlUtils::parse_exact_float( units_node->value(), units_node->value_size(), energy_units ) )
       throw runtime_error( "DetectorEfficiencyCurve::fromXml: invalid EfficiencyEnergyUnits" );
   }
 
@@ -2125,7 +2442,7 @@ void DetectorEfficiencyCurve::fromXml( const ::rapidxml::xml_node<char> *node )
   if( uncert_node )
   {
     auto uncert = make_shared<DetectorEfficiencyUncert>();
-    uncert->fromXml( uncert_node );
+    uncert->fromXml( uncert_node, m_energyUnits );
     m_uncert = uncert;
   }
 }//DetectorEfficiencyCurve::fromXml(...)
@@ -2159,7 +2476,7 @@ void DetectorEfficiencyCurve::toUrlParts( map<string,string> &parts, const strin
 
     case DetectorPeakResponse::kExpOfLogPowerSeries:
       parts[prefix + "EFT"] = "E";
-      parts[prefix + "EFC"] = to_url_flt_array( m_expOfLogCoeffs, 7 );
+      parts[prefix + "EFC"] = to_url_flt_array( m_expOfLogCoeffs, std::numeric_limits<float>::max_digits10 );
       if( !m_expOfLogCoeffUncerts.empty() )
         parts[prefix + "EFU"] = to_url_flt_array( m_expOfLogCoeffUncerts, 7 );
       break;
@@ -2173,7 +2490,7 @@ void DetectorEfficiencyCurve::toUrlParts( map<string,string> &parts, const strin
     parts[prefix + "EUNIT"] = SpecUtils::printCompact( m_energyUnits, 4 );
 
   if( m_uncert && !m_uncert->isEmpty() )
-    m_uncert->toUrlParts( parts, prefix );
+    m_uncert->toUrlParts( parts, prefix, m_energyUnits );
 }//DetectorEfficiencyCurve::toUrlParts(...)
 
 
@@ -2256,7 +2573,7 @@ shared_ptr<DetectorEfficiencyCurve> DetectorEfficiencyCurve::fromUrlParts(
                          + prefix + "EFT value '" + form_pos->second + "'" );
   }
 
-  answer->m_uncert = DetectorEfficiencyUncert::fromUrlParts( parts, prefix );
+  answer->m_uncert = DetectorEfficiencyUncert::fromUrlParts( parts, prefix, energy_units );
 
   return answer;
 }//DetectorEfficiencyCurve::fromUrlParts(...)

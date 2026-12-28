@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -80,7 +81,10 @@ namespace ceelo {
 // v5 = efficiency_scale != 1.  A pre-v5 reader skips the unknown element and would report the one
 // modeled element's efficiency for the whole detector (a factor of 4 for a 2x2 array), so only
 // scaled responses are stamped v5.
-const int DetectorResponse::sm_xmlSerializationVersion = 5;
+//
+// v6 = aperture plates.  A pre-v6 reader skips the unknown elements and would model the detector
+// without its plates, so only responses with plates are stamped v6.
+const int DetectorResponse::sm_xmlSerializationVersion = 6;
 
 namespace {
 
@@ -104,6 +108,7 @@ std::string join_doubles(const std::vector<double>& v) {
     return out;
 }
 
+// Throws at text that is not a number, rather than returning only the numbers before it.
 std::vector<double> parse_doubles(const char* txt) {
     std::vector<double> out;
     if (!txt) return out;
@@ -111,11 +116,33 @@ std::vector<double> parse_doubles(const char* txt) {
     char* end = nullptr;
     while (*p) {
         const double v = std::strtod(p, &end);
-        if (end == p) break;
+        if (end == p) {
+            while (std::isspace(static_cast<unsigned char>(*p))) ++p;
+            if (*p)
+                throw std::runtime_error("CeeLoResponse: '" + std::string(p).substr(0, 20)
+                                         + "' is not a number");
+            break;
+        }
         out.push_back(v);
         p = end;
     }
     return out;
+}
+
+double parse_double(const char* txt, const char* name) {
+    const std::vector<double> vals = parse_doubles(txt);
+    if (vals.size() != 1)
+        throw std::runtime_error(std::string("CeeLoResponse: ") + name + " is not one number");
+    return vals.front();
+}
+
+// Every table is looked up by searching its axes, which needs them sorted (and free of NaN).
+void check_axis(const std::vector<double>& x, const char* what, bool positive) {
+    for (size_t i = 0; i < x.size(); ++i)
+        if (!std::isfinite(x[i]) || (positive && !(x[i] > 0.0)) || (i && !(x[i] > x[i - 1])))
+            throw std::runtime_error(std::string("DetectorResponse: the ") + what
+                                     + (positive ? " must be positive and ascending"
+                                                 : " must be ascending"));
 }
 
 double clamp(double v, double lo, double hi) {
@@ -123,12 +150,13 @@ double clamp(double v, double lo, double hi) {
 }
 
 // Linear interpolation helper on ascending grid; clamps outside.
-// Returns interpolation weight/bracket via out params.
+// Returns interpolation weight/bracket via out params.  The last node is left out of the search, so
+// that NaN, which nothing is above, gives the last interval (and a NaN weight).
 void bracket(const std::vector<double>& x, double q, size_t& i0, size_t& i1,
              double& w) {
     if (x.size() < 2 || q <= x.front()) { i0 = i1 = 0; w = 0.0; return; }
     if (q >= x.back()) { i0 = i1 = x.size() - 1; w = 0.0; return; }
-    i1 = static_cast<size_t>(std::upper_bound(x.begin(), x.end(), q) - x.begin());
+    i1 = static_cast<size_t>(std::upper_bound(x.begin(), x.end() - 1, q) - x.begin());
     i0 = i1 - 1;
     w = (q - x[i0]) / (x[i1] - x[i0]);
 }
@@ -172,7 +200,23 @@ const char* attrib_value(const XmlNode* node, const char* name) {
 
 double attrib_double(const XmlNode* node, const char* name, double fallback) {
     const char* v = attrib_value(node, name);
-    return v ? std::strtod(v, nullptr) : fallback;
+    return v ? parse_double(v, name) : fallback;
+}
+
+// Converting a double to an integer type that can not hold it is undefined, so the range is checked.
+int to_int(double v, const char* name, int lo, int hi) {
+    if (!(v >= lo) || !(v <= hi))
+        throw std::runtime_error(std::string("CeeLoResponse: ") + name + " is out of range");
+    return static_cast<int>(v);
+}
+
+int attrib_int(const XmlNode* node, const char* name, int fallback, int lo, int hi) {
+    return to_int(attrib_double(node, name, fallback), name, lo, hi);
+}
+
+// The index of a material; -1 when not given.
+int attrib_material(const XmlNode* node, const char* name = "material") {
+    return attrib_int(node, name, -1, -1, std::numeric_limits<int>::max());
 }
 
 bool attrib_bool(const XmlNode* node, const char* name, bool fallback) {
@@ -185,6 +229,15 @@ bool attrib_bool(const XmlNode* node, const char* name, bool fallback) {
 const char* child_value(const XmlNode* node, const char* name) {
     const XmlNode* c = node->first_node(name);
     return c ? c->value() : nullptr;
+}
+
+// The K-edges of a table, which finalize() sorts: NaN can not be.
+std::vector<double> parse_edges(const XmlNode* node) {
+    const std::vector<double> edges = parse_doubles(child_value(node, "Edges"));
+    for (const double e : edges)
+        if (!std::isfinite(e))
+            throw std::runtime_error("CeeLoResponse: the Edges must be finite");
+    return edges;
 }
 
 }  // namespace
@@ -384,6 +437,9 @@ void EtaTable::finalize() {
         throw std::runtime_error("EtaTable: ln_eta size mismatch");
     if (frac_sigma.size() != ln_eta.size())
         throw std::runtime_error("EtaTable: frac_sigma size mismatch");
+    check_axis(energies_keV, "efficiency table energies", true);
+    check_axis(cos_thetas, "efficiency table cos thetas", false);
+    check_axis(phis_deg, "efficiency table phis", false);
 
     // Normalize the edge list before anything reads it positionally.  `edges_keV`
     //  is a public member and the deserializer takes it verbatim from the XML, so
@@ -650,6 +706,10 @@ void NearFieldModel::finalize() {
         throw std::runtime_error("NearFieldModel: ln_n size mismatch");
     if (frac_sigma.size() != ln_n.size())
         throw std::runtime_error("NearFieldModel: frac_sigma size mismatch");
+    check_axis(energies_keV, "near-field table energies", true);
+    check_axis(cos_thetas, "near-field table cos thetas", false);
+    check_axis(dists_cm, "near-field table distances", true);
+    check_axis(break_cos_thetas, "near-field breakpoint cos thetas", false);
 
     std::vector<double> ln_d(nd);
     for (size_t i = 0; i < nd; ++i) ln_d[i] = std::log(dists_cm[i]);
@@ -789,6 +849,7 @@ void TotEffPayload::finalize() {
     if (tier == TotEffTier::BCurve) {
         if (b_energies_keV.size() < 2)
             throw std::runtime_error("TotEffPayload: BCurve needs >= 2 nodes");
+        check_axis(b_energies_keV, "total efficiency energies", true);
         std::vector<double> x(b_energies_keV.size());
         for (size_t i = 0; i < x.size(); ++i) x[i] = std::log(b_energies_keV[i]);
         b_curve_ = Pchip(std::move(x), ln_b);
@@ -896,6 +957,21 @@ double GroundingBlock::var_ln_k(double energy_keV) const {
 void DetectorResponse::finalize() {
     if (!(efficiency_scale > 0.0) || !std::isfinite(efficiency_scale))
         throw std::runtime_error("DetectorResponse: efficiency_scale must be finite and > 0");
+
+    for (const MuTable& t : mu_tables) {
+        const size_t n = t.energy_keV.size();
+        if (n == 0 || t.mu_pe.size() != n || t.mu_cs.size() != n || t.mu_rs.size() != n
+            || t.mu_pp.size() != n)
+            throw std::runtime_error("DetectorResponse: mu table size mismatch");
+        check_axis(t.energy_keV, "mu table energies", true);
+    }
+
+    const size_t nknot = grounding.knot_ln_energies.size();
+    if (grounding.ln_k.size() != nknot)
+        throw std::runtime_error("DetectorResponse: grounding ln k size mismatch");
+    if (!grounding.cov.empty() && grounding.cov.size() != nknot * nknot)
+        throw std::runtime_error("DetectorResponse: grounding covariance size mismatch");
+    check_axis(grounding.knot_ln_energies, "grounding energies", false);
 
     geometry_ = descriptor.build_geometry(owned_materials_);
     geometry_built_ = true;
@@ -1738,14 +1814,21 @@ void near_field_from_xml(const XmlNode* nf, NearFieldModel& m) {
         throw std::runtime_error("CeeLoResponse: NearField FracSigma size");
     m.break_cos_thetas = parse_doubles(child_value(nf, "BreakCosThetas"));
     m.break_d_cm = parse_doubles(child_value(nf, "BreakDistCm"));
-    m.edges_keV = parse_doubles(child_value(nf, "Edges"));   // absent before it existed
+    // breakpoint_d_cm() gives 0 for an incomplete table, which would skip the correction.
+    if (!m.empty() && (m.break_cos_thetas.empty()
+                       || m.break_d_cm.size() != m.energies_keV.size() * m.break_cos_thetas.size()))
+        throw std::runtime_error("CeeLoResponse: NearField BreakDistCm size");
+    for (const double d : m.break_d_cm)   // 0 where no correction is needed
+        if (!std::isfinite(d) || (d < 0.0))
+            throw std::runtime_error("CeeLoResponse: the BreakDistCm can not be negative");
+    m.edges_keV = parse_edges(nf);   // absent before it existed
 }
 
 void eta_from_xml(const XmlNode* n, EtaTable& t) {
     t.energies_keV = parse_doubles(child_value(n, "Energies"));
     t.cos_thetas = parse_doubles(child_value(n, "CosThetas"));
     t.phis_deg = parse_doubles(child_value(n, "Phis"));
-    t.edges_keV = parse_doubles(child_value(n, "Edges"));
+    t.edges_keV = parse_edges(n);
     t.ln_eta = parse_doubles(child_value(n, "LnEta"));
     t.frac_sigma = parse_doubles(child_value(n, "FracSigma"));
 }
@@ -1840,8 +1923,7 @@ GeometryDescriptor read_detector_node(const XmlNode* d) {
     const char* shape = attrib_value(d, "shape");
     gd.shape = (shape && std::strcmp(shape, "box") == 0)
                    ? DetectorShape::Box : DetectorShape::Cylinder;
-    gd.crystal_material_index =
-        static_cast<int>(attrib_double(d, "crystalMaterial", -1));
+    gd.crystal_material_index = attrib_material(d, "crystalMaterial");
     const char* rp = attrib_value(d, "referencePoint");
     gd.reference_point = (rp && std::strcmp(rp, "endcap_front") == 0)
                              ? ReferencePoint::EndcapFront
@@ -1870,7 +1952,7 @@ GeometryDescriptor read_detector_node(const XmlNode* d) {
     for (const XmlNode* ln = d->first_node("Layer"); ln;
          ln = ln->next_sibling("Layer")) {
         LayerSpec l;
-        l.material_index = static_cast<int>(attrib_double(ln, "material", -1));
+        l.material_index = attrib_material(ln);
         l.front_thickness_cm = attrib_double(ln, "frontThickness", 0.0);
         l.side_thickness_cm = attrib_double(ln, "sideThickness", 0.0);
         l.z_start_cm = attrib_double(ln, "zStart", 0.0);
@@ -1879,7 +1961,7 @@ GeometryDescriptor read_detector_node(const XmlNode* d) {
     }
     if (const XmlNode* c = d->first_node("Collimator")) {
         CollimatorSpec cs;
-        cs.material_index = static_cast<int>(attrib_double(c, "material", -1));
+        cs.material_index = attrib_material(c);
         cs.side_thickness_cm = attrib_double(c, "sideThickness", 0.0);
         cs.z_start_cm = attrib_double(c, "zStart", 0.0);
         cs.z_end_cm = attrib_double(c, "zEnd", 0.0);
@@ -1888,7 +1970,7 @@ GeometryDescriptor read_detector_node(const XmlNode* d) {
     for (const XmlNode* a = d->first_node("AperturePlate"); a;
          a = a->next_sibling("AperturePlate")) {
         AperturePlateSpec p;
-        p.material_index = static_cast<int>(attrib_double(a, "material", -1));
+        p.material_index = attrib_material(a);
         p.hole_radius_cm = attrib_double(a, "holeRadius", 0.0);
         p.outer_radius_cm = attrib_double(a, "outerRadius", 0.0);
         p.z_start_cm = attrib_double(a, "zStart", 0.0);
@@ -1904,7 +1986,7 @@ GeometryDescriptor read_detector_node(const XmlNode* d) {
             for (const XmlNode* el = mn->first_node("El"); el;
                  el = el->next_sibling("El")) {
                 MaterialComponent c;
-                c.Z = static_cast<uint8_t>(attrib_double(el, "Z", 0));
+                c.Z = static_cast<uint8_t>(attrib_int(el, "Z", 0, 0, 255));
                 c.mass_fraction = attrib_double(el, "frac", 0.0);
                 m.composition.push_back(c);
             }
@@ -2068,9 +2150,12 @@ std::string DetectorResponse::serialize_xml(bool include_certificate) const {
                                   && (tot_eff.eta_tot.cos_thetas.front() < 0.0));
         // v5 = an efficiency scale (see sm_xmlSerializationVersion).
         const bool needs_v5 = (efficiency_scale != 1.0);
+        // v6 = aperture plates (see sm_xmlSerializationVersion).
+        const bool needs_v6 = !descriptor.aperture_plates.empty();
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%i",
-                      needs_v5 ? 5 : (needs_v4 ? 4 : (needs_v3 ? 3 : (needs_v2 ? 2 : 1))));
+                      needs_v6 ? 6 : (needs_v5 ? 5 : (needs_v4 ? 4 : (needs_v3 ? 3
+                                                                  : (needs_v2 ? 2 : 1)))));
         append_attrib(doc, root, "version", buf);
     }
 
@@ -2306,15 +2391,16 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
             attrib_double(p, "fepWindowKeV", kDefaultFepWindowKeV);
         if (const char* v = attrib_value(p, "generationSeed"))
             pr.generation_seed = std::strtoull(v, nullptr, 10);
-        pr.kernel_n_rays =
-            static_cast<int>(attrib_double(p, "kernelNRays", 2048));
+        // Every efficiency is an average over this many rays: 0 would make them all zero, and a
+        // huge number would never finish.
+        pr.kernel_n_rays = attrib_int(p, "kernelNRays", 2048, 1, 1000000);
         if (const char* v = attrib_value(p, "detectorName")) pr.detector_name = v;
         if (const XmlNode* ve = p->first_node("ValidEnergy")) {
             pr.valid_e_min_keV = attrib_double(ve, "minKeV", 0.0);
             pr.valid_e_max_keV = attrib_double(ve, "maxKeV", 0.0);
         }
         if (const char* v = child_value(p, "MinDistanceCm"))
-            pr.min_distance_cm = std::strtod(v, nullptr);
+            pr.min_distance_cm = parse_double(v, "MinDistanceCm");
         if (const char* v = attrib_value(p, "method")) {
             if (std::strcmp(v, "quick_mc_transfer") == 0)
                 pr.method = ProductionMethod::QuickMcTransfer;
@@ -2325,12 +2411,8 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
         }
     }
 
-    if (const char* v = child_value(root, "EfficiencyScale")) {
-        char* end = nullptr;
-        resp->efficiency_scale = std::strtod(v, &end);
-        if ((end == v) || !(resp->efficiency_scale > 0.0) || !std::isfinite(resp->efficiency_scale))
-            throw std::runtime_error("CeeLoResponse: invalid EfficiencyScale");
-    }
+    if (const char* v = child_value(root, "EfficiencyScale"))
+        resp->efficiency_scale = parse_double(v, "EfficiencyScale");   // finalize() checks its value
 
     const XmlNode* d = root->first_node("Detector");
     if (!d) throw std::runtime_error("CeeLoResponse: missing Detector node");
@@ -2340,7 +2422,7 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
         for (const XmlNode* mn = ms->first_node("MuTable"); mn;
              mn = mn->next_sibling("MuTable")) {
             MuTable t;
-            t.material_index = static_cast<int>(attrib_double(mn, "material", -1));
+            t.material_index = attrib_material(mn);
             t.energy_keV = parse_doubles(child_value(mn, "Energies"));
             t.mu_pe = parse_doubles(child_value(mn, "MuPE"));
             t.mu_cs = parse_doubles(child_value(mn, "MuCS"));
@@ -2352,6 +2434,8 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
 
     if (const XmlNode* n = root->first_node("EtaFep"))
         eta_from_xml(n, resp->eta_fep);
+    if (resp->eta_fep.empty())
+        throw std::runtime_error("CeeLoResponse: missing EtaFep table");
 
     if (const XmlNode* nf = root->first_node("NearField"))
         near_field_from_xml(nf, resp->near_field);
@@ -2373,6 +2457,8 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
         resp->tot_eff.ln_b = parse_doubles(child_value(te, "LnB"));
         if (const XmlNode* et = te->first_node("EtaTot"))
             eta_from_xml(et, resp->tot_eff.eta_tot);
+        if (resp->tot_eff.tier == TotEffTier::EtaTotTable && resp->tot_eff.eta_tot.empty())
+            throw std::runtime_error("CeeLoResponse: missing EtaTot table");
         if (const XmlNode* nf = te->first_node("NearField"))
             near_field_from_xml(nf, resp->tot_eff.near_field);
         if (const XmlNode* nf = te->first_node("BackNearField"))
@@ -2447,7 +2533,7 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
         AccuracyCertificate& c = resp->certificate;
         const char* cv = attrib_value(cn, "converged");
         c.converged = cv && std::strcmp(cv, "1") == 0;
-        c.iterations = static_cast<int>(attrib_double(cn, "iterations", 0.0));
+        c.iterations = attrib_int(cn, "iterations", 0, 0, std::numeric_limits<int>::max());
         c.cpu_seconds = attrib_double(cn, "cpuSeconds", 0.0);
         if (const char* v = attrib_value(cn, "probeSeed"))
             c.probe_seed_base = std::strtoull(v, nullptr, 10);
@@ -2465,7 +2551,7 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
             r.cos_theta = flat[i + 2]; r.phi_deg = flat[i + 3];
             r.mc = flat[i + 4];     r.mc_sig = flat[i + 5];
             r.model = flat[i + 6];  r.model_sig = flat[i + 7];
-            r.tag = static_cast<uint8_t>(flat[i + 8]);
+            r.tag = static_cast<uint8_t>(to_int(flat[i + 8], "Certificate row tag", 0, 255));
             r.pass = flat[i + 9] != 0.0;
             c.rows.push_back(r);
         }

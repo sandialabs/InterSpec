@@ -61,6 +61,10 @@ public:
   /** The type `typeName` gives (ignoring case); throws for any other name. */
   static SpecType typeFromName( const std::string &name );
 
+  /** The response, as the text the page gets.  Any bytes that are not valid UTF-8, as text from files
+   (e.g., the instrument model, or a detector name) may have, are replaced; dump() would throw. */
+  static std::string toText( const nlohmann::json &response );
+
   Session();
   ~Session();
 

@@ -16,11 +16,11 @@
   <message id="dcw-source-label">Sumber:</message>
   <message id="dcw-neutron">Neutron</message>
   <message id="dcw-tt-neut-not-imp">Kalkulasi dosis neutron belum diimplementasikan.</message>
-  <message id="dcw-tt-distance">Jarak dari pusat sumber ke muka detektor. Angka harus"
-    " diikuti dengan satuan; satuan yang valid adalah: meters, m, cm, mm, km, feet,"
-    " ft, ', in, inches, atau \".  Anda juga dapat menambahkan beberapa jarak,"
-    " seperti '3ft 4in', atau '3.6E-2 m 12 cm' yang setara dengan "
-    " 40inches dan 15.6cm.</message>
+  <message id="dcw-tt-distance">Jarak dari pusat sumber ke muka detektor. Angka harus
+    diikuti dengan satuan; satuan yang valid adalah: meters, m, cm, mm, km, feet,
+    ft, ', in, inches, atau ".  Anda juga dapat menambahkan beberapa jarak,
+    seperti '3ft 4in', atau '3.6E-2 m 12 cm' yang setara dengan 
+    40inches dan 15.6cm.</message>
   <message id="dcw-shield-empty-text">Material Perisai</message>
   <message id="dcw-runtime-checks-failed">Pemeriksaan kewarasan runtime gagal!</message>
   <message id="dcw-runtime-check-msg">

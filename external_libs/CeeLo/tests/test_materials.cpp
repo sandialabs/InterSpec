@@ -29,6 +29,7 @@
 #include "cross_sections/CrossSectionData.h"
 
 #include <cmath>
+#include <limits>
 
 using namespace ceelo;
 
@@ -72,11 +73,16 @@ BOOST_AUTO_TEST_CASE(compound_material) {
 BOOST_AUTO_TEST_CASE(invalid_density_throws) {
     BOOST_CHECK_THROW(Material("bad", -1.0, {{32, 1.0}}), std::invalid_argument);
     BOOST_CHECK_THROW(Material("bad", 0.0, {{32, 1.0}}), std::invalid_argument);
+    for (const double v : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()})
+        BOOST_CHECK_THROW(Material("bad", v, {{32, 1.0}}), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(invalid_mass_fractions_throw) {
     // Mass fractions don't sum to 1
     BOOST_CHECK_THROW(Material("bad", 5.0, {{32, 0.5}}), std::invalid_argument);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    BOOST_CHECK_THROW(Material("bad", 5.0, {{32, 1.0}, {13, nan}}), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(all_builtin_materials_construct) {

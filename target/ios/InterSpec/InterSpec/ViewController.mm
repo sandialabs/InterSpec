@@ -63,6 +63,13 @@
 @implementation ViewController
 
 
+/** Where files we are asked to open are copied to. */
+static NSString *openedFilesDirectory()
+{
+  return [NSTemporaryDirectory() stringByAppendingPathComponent: @"OpenedFiles"];
+}
+
+
 std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
 {
   return std::make_unique<InterSpecApp>( env );
@@ -148,6 +155,30 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
   
   return YES;
 }//-(BOOL)startServer
+
+
+-(BOOL)prepareDatabase
+{
+  try
+  {
+    DataBaseVersionUpgrade::checkAndUpgradeVersion();
+    _databaseReady = YES;
+  }catch( std::exception &e )
+  {
+    NSLog( @"Failed to open or update the database: %s", e.what() );
+    _databaseReady = NO;
+    
+    const std::string msg = "<html><head><meta name='viewport' content='width=device-width, initial-scale=1'></head>"
+                            "<body style='font-family:sans-serif;margin:4em 2em;line-height:1.5'>"
+                            "<h2>InterSpec could not start</h2>"
+                            "<p>" + InterSpecServer::start_server_error( -6 ) + "</p>"
+                            "<p>Please close InterSpec, and start it again.</p>"
+                            "</body></html>";
+    [_webView loadHTMLString: [NSString stringWithUTF8String: msg.c_str()] baseURL: nil];
+  }//try / catch
+  
+  return _databaseReady;
+}//-(BOOL)prepareDatabase
 
 
 -(BOOL)enteredBackground
@@ -248,36 +279,41 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
       return YES;
 
     NSLog( @"We should open up a file though" );
-    InterSpecApp *app = InterSpecApp::instanceFromExtenalToken( [_UrlUniqueId UTF8String] );
+    const std::string session_id = InterSpecApp::sessionIdFromExternalToken( [_UrlUniqueId UTF8String] );
 
-    if( app )
+    if( [_fileNeedsOpening isFileURL] )
     {
-      Wt::WApplication::UpdateLock applock( app );
-        
-      if( applock )
+      bool success = false;
+      const std::string filepath = [_fileNeedsOpening fileSystemRepresentation];
+      if( InterSpecApp::runInSession( session_id, [&success,&filepath]( InterSpecApp *app ){
+            success = app->userOpenFromFileSystem( filepath );
+          } ) )
       {
-        if( [_fileNeedsOpening isFileURL] )
-        {
-          const bool success = app->userOpenFromFileSystem( [_fileNeedsOpening fileSystemRepresentation] );
-          _fileNeedsOpening = nil;
-          app->triggerUpdate();
-          NSLog( @"wakeupFromBackground: Success opening file = %i", int(success) );
-          return YES;
-        }else
-        {
-          const std::string urlcontent = [[_fileNeedsOpening absoluteString] UTF8String];
-          NSLog( @"wakeupFromBackground: Will pass '%s' in InterSpec!", urlcontent.c_str() );
-          app->handleAppUrl( urlcontent );
-          app->triggerUpdate();
-          NSLog( @"wakeupFromBackground: finished passing URL to application" );
-        }
-      }//if( applock && wtapp )
-    }//if( app )
+        _fileNeedsOpening = nil;
+        NSLog( @"wakeupFromBackground: Success opening file = %i", int(success) );
+        return YES;
+      }
+    }else
+    {
+      const std::string urlcontent = [[_fileNeedsOpening absoluteString] UTF8String];
+      NSLog( @"wakeupFromBackground: Will pass '%s' in InterSpec!", urlcontent.c_str() );
+      if( InterSpecApp::runInSession( session_id, [&urlcontent]( InterSpecApp *app ){
+            app->handleAppUrl( urlcontent );
+          } ) )
+      {
+        _fileNeedsOpening = nil;
+        NSLog( @"wakeupFromBackground: finished passing URL to application" );
+        return YES;
+      }
+    }//if( [_fileNeedsOpening isFileURL] ) / else
     
     //If were here, we failed to get the WApplication or something, so lets kill
     //  off the server (to save any active sessions), and then restore the state
     [self enteredBackground];
   }//if( !_appComminFromBackground )
+  
+  if( !_databaseReady && ![self prepareDatabase] )
+    return NO;
   
   if( !_isServing )
     [self startServer];
@@ -450,25 +486,17 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
     std::string urlstr = [[url path] UTF8String];
     //std::string urlstr = [url fileSystemRepresentation];
     
-    std::string path_json = "[\"" + urlstr + "\"]";
-    int status = InterSpecServer::open_file_in_session( [_UrlUniqueId UTF8String], path_json.c_str() );
-    if( status > 0 ){
-      NSLog( @"Opened file at '%@' via InterSpecServer.", [url path] );
-      return YES;
-    }
-    
-    NSLog( @"Will try to open file via DbToFilesystemLink from '%@'.", [url path] );
-  
     // We will copy the file to a temporary location, since by the time we try to read it into
-    //  InterSpec, we may not have permissions to access the file an further.
-    
-    NSString *tempDir = NSTemporaryDirectory();
+    //  InterSpec, or the user has answered a dialog about it, we may not have permissions to access
+    //  the file an further.
+    //  Each copy gets its own directory, so there wont be a filename clash.
+    NSString *tempDir = [openedFilesDirectory() stringByAppendingPathComponent: [[NSUUID UUID] UUIDString]];
     NSString *fname = [url lastPathComponent];
-    // TODO: should create unique directory so there wont be a filename clash
     NSString *tmpfile = [tempDir stringByAppendingPathComponent:fname];
     
-    NSError *error;
-    BOOL copied = [filemgr copyItemAtPath: [url path] toPath: tmpfile error:&error];
+    NSError *error = nil;
+    BOOL copied = [filemgr createDirectoryAtPath: tempDir withIntermediateDirectories: YES attributes: nil error: &error]
+                  && [filemgr copyItemAtPath: [url path] toPath: tmpfile error:&error];
     if( copied ){
       NSLog( @"Copied file from '%@' t0 '%@'.", [url path], tmpfile );
       urlstr = [tmpfile UTF8String];
@@ -476,8 +504,20 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
       NSLog( @"Failed to copy file from '%@' t0 '%@', with error %@.", [url path], tmpfile, error );
     }
     
+    // If there is a running session, it opens the file, whatever type of file it is, or tells the user it
+    //  can not; either way, we are then done with the file.
+    const std::string session_id = InterSpecApp::sessionIdFromExternalToken( [_UrlUniqueId UTF8String] );
+    if( InterSpecApp::runInSession( session_id, [&urlstr]( InterSpecApp *app ){
+          app->userOpenFromFileSystem( urlstr );
+        } ) )
+    {
+      NSLog( @"Passed file at '%@' to the running session.", [url path] );
+      return YES;
+    }
+    
+    NSLog( @"Will open '%@' once the session has loaded.", [url path] );
+    
     // TODO: Try parsing the file here, and see if it is a valid spectrum file, so this way we can return a proper YES/NO.  Also, we could just hold it in memorry and pass it off to the InterSpec session once it starts (but would need to implement this in InterSpec class)
-    // TODO: cleanup temporary file if we copied it over
     // TODO: skip this whole database thing, and just have a member variable to hold the URL, and open it once the app loads
     //TODO - could try to see if file is a background file to the current spectrum, and if so load it as the background spectrum
 
@@ -501,6 +541,7 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
   NSLog( @"Starting viewDidLoad" );
   
   _isServing = NO;
+  _databaseReady = NO;
   _UrlUniqueId = @"";
   _UrlServingOn = @"";
   _fileNeedsOpening = nil;
@@ -571,13 +612,16 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
 
   [self fixPermissions: writableDBPath];
   
-  DataBaseVersionUpgrade::checkAndUpgradeVersion();
+  [self prepareDatabase];
 
   [self fixPermissions: writableDBPath];
 
   // Unfinished user library package installs from an earlier run (e.g. the app was killed mid-install);
   //  the other platforms do this in InterSpecServer::start_server.
   UserLibrary::cleanupStaleFolders();
+  
+  // Copies of files that were opened during an earlier run
+  [[NSFileManager defaultManager] removeItemAtPath: openedFilesDirectory() error: nil];
   
    NSLog( @"Done in viewDidLoad" );
 }
@@ -953,23 +997,20 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
   
   NSLog( @"openURLs: After making UTF-8, url is len %i.", int(urlcontent.size())  );
   
-  InterSpecApp *specapp = nullptr;
-  
+  std::string session_id;
   if( _UrlUniqueId )
-    specapp = InterSpecApp::instanceFromExtenalToken( [_UrlUniqueId UTF8String] );
+    session_id = InterSpecApp::sessionIdFromExternalToken( [_UrlUniqueId UTF8String] );
   
-  std::unique_ptr<Wt::WApplication::UpdateLock> lock = specapp ? std::make_unique<Wt::WApplication::UpdateLock>(specapp) : nullptr;
-  
-  if( !lock || !(*lock) )
+  if( !InterSpecApp::runInSession( session_id, [&urlcontent]( InterSpecApp *app ){
+        app->handleAppUrl( urlcontent );
+      } ) )
   {
     _fileNeedsOpening = url;
-    NSLog( @"\thandleURL: unable to get app or lock for apptoken='%@' - not handling URL! ", _UrlUniqueId );
+    NSLog( @"\thandleURL: unable to get session for apptoken='%@' - not handling URL! ", _UrlUniqueId );
     return YES;
   }
   
-  NSLog( @"openURLs: Passing URL to active session." );
-  specapp->handleAppUrl( urlcontent );
-  specapp->triggerUpdate();
+  NSLog( @"openURLs: Passed URL to active session." );
   
   return YES;
 }//handleURL

@@ -58,6 +58,7 @@
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/SpectrumChart.h"
 #include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/SpectrumDataModel.h"
@@ -759,14 +760,14 @@ void add_dashed_vline( WPainterPath &path, const double x, const double y0, cons
 /** Returns if two colors have the same RGBA values. */
 bool same_color( const WColor &lhs, const WColor &rhs )
 {
-  return (lhs.red() == rhs.red()) && (lhs.green() == rhs.green())
-         && (lhs.blue() == rhs.blue()) && (lhs.alpha() == rhs.alpha());
+  return ColorTheme::sameRgb( lhs, rhs ) && (lhs.alpha() == rhs.alpha());
 }
 
 
-/** Returns `color` with its alpha multiplied by `frac`. */
-WColor with_alpha( const WColor &color, const double frac )
+/** Returns `orig_color` with its alpha multiplied by `frac`. */
+WColor with_alpha( const WColor &orig_color, const double frac )
 {
+  const WColor color = ColorTheme::forPainting( orig_color );
   const int alpha = static_cast<int>( std::round( frac * color.alpha() ) );
   return WColor( color.red(), color.green(), color.blue(), std::clamp( alpha, 0, 255 ) );
 }
@@ -2931,7 +2932,7 @@ void SpectrumChart::paintPeaks( Wt::WPainter& painter ) const
       const PeakDef &peak = *roi[j];
       const vector<double> &p = curve.counts;
       const size_t d0 = curve.first, d1 = curve.last;
-      const WColor color = peak.lineColor().isDefault() ? m_defaultPeakColor : peak.lineColor();
+      const WColor color = peak.lineColor().isDefault() ? m_defaultPeakColor : ColorTheme::forPainting( peak.lineColor() );
 
       for( size_t i = d0; i <= d1; ++i )
         top_px[i] = ypx( stack[i] + p[i] );
@@ -3464,7 +3465,7 @@ int SpectrumChart::setLeftYAxisPadding( double width, double height, Wt::WPaintD
 
 void SpectrumChart::setDefaultPeakColor( const Wt::WColor &color )
 {
-  m_defaultPeakColor = color.isDefault() ? ns_default_peakFillColor : color;
+  m_defaultPeakColor = color.isDefault() ? ns_default_peakFillColor : ColorTheme::forPainting( color );
 }
 
 void SpectrumChart::setOccupiedTimeSamplesColor( const Wt::WColor &color )
@@ -3496,7 +3497,7 @@ void SpectrumChart::setSecondaryHighlightColor( const Wt::WColor &color )
 
 void SpectrumChart::setAxisLineColor( const Wt::WColor &color )
 {
-  WPen pen( color);
+  WPen pen( ColorTheme::forPainting( color ) );
   axis(Chart::Axis::X).setPen( pen);
   axis(Chart::Axis::Y1).setPen( pen);
   axis(Chart::Axis::Y2).setPen( pen);
@@ -3504,7 +3505,7 @@ void SpectrumChart::setAxisLineColor( const Wt::WColor &color )
 
 void SpectrumChart::setChartMarginColor( const Wt::WColor &color )
 {
-  if( color.isDefault() )
+  if( !ColorTheme::isVisible( color ) )
     m_chartMarginBrush = WBrush();
   else
     m_chartMarginBrush = WBrush( color);
@@ -3512,7 +3513,7 @@ void SpectrumChart::setChartMarginColor( const Wt::WColor &color )
 
 void SpectrumChart::setChartBackgroundColor( const Wt::WColor &color )
 {
-  if( color.isDefault() )
+  if( !ColorTheme::isVisible( color ) )
     setBackground( WBrush());
   else
     setBackground( WBrush(color));
@@ -3523,7 +3524,7 @@ void SpectrumChart::setTextColor( const Wt::WColor &color )
   if( color.isDefault() )
     m_textPen = WPen( WColor(StandardColor::Black));
   else
-    m_textPen = WPen( color);
+    m_textPen = WPen( ColorTheme::forPainting( color ) );
   setTextPen( m_textPen);
 }//void setTextColor( const Wt::WColor &color )
 
@@ -3699,7 +3700,7 @@ void SpectrumChart::renderReferncePhotoPeakLines( Wt::WPainter &painter,
   const double threshold = 1.0E-4 * max_amp;
   for( const DrawnLine &line : lines )
   {
-    const WColor color = line.color.isDefault() ? source_color : line.color;
+    const WColor color = ColorTheme::forPainting( line.color.isDefault() ? source_color : line.color );
     const double x = mapToDevice( line.energy, miny ).x();
     
     if( line.unknown_amp )

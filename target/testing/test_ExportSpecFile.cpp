@@ -1450,3 +1450,75 @@ BOOST_AUTO_TEST_CASE( toolStateFollowsDisplayedSamples )
     reloaded_keys.push_back( entry.samples );
   BOOST_CHECK( reloaded_keys == vector<set<int>>( { {2}, {1} } ) );
 }//BOOST_AUTO_TEST_CASE( toolStateFollowsDisplayedSamples )
+
+
+/** Text that isnt understood must not select just the samples given before it. */
+BOOST_AUTO_TEST_CASE( sampleNumberText )
+{
+  const auto with_samples = []( const set<int> &samples ) -> shared_ptr<const SpecMeas> {
+    auto meas = make_shared<SpecMeas>();
+    for( const int sample : samples )
+    {
+      auto m = make_shared<SpecUtils::Measurement>();
+      m->set_sample_number( sample );
+      m->set_gamma_counts( make_shared<vector<float>>( 128, 1.0f ), 1.0f, 1.0f );
+      meas->add_measurement( m, false );
+    }
+    meas->cleanup_after_load( SpecUtils::SpecFile::CleanupAfterLoadFlags::DontChangeOrReorderSamples );
+    BOOST_REQUIRE( meas->sample_numbers() == samples );
+    return meas;
+  };
+
+  const shared_ptr<const SpecMeas> meas = with_samples( {1, 2, 3, 4, 5, 6, 8, 9, 12} );
+  const auto samples = [&meas]( const string &txt ) -> set<int> {
+    return ExportSpecFileTool::sampleNumbersFromTxtRange( txt, meas, true ).first;
+  };
+
+  BOOST_CHECK( samples( "3" ) == set<int>({3}) );
+  BOOST_CHECK( samples( "1-5,8,12" ) == set<int>({1, 2, 3, 4, 5, 8, 12}) );
+  BOOST_CHECK( samples( " 1 - 3 , 8 9 , " ) == set<int>({1, 2, 3, 8, 9}) );
+  BOOST_CHECK( samples( "2 to 4" ) == set<int>({2, 3, 4}) );
+  BOOST_CHECK( samples( "4 Through 2,12" ) == set<int>({2, 3, 4, 12}) );
+  BOOST_CHECK( samples( "" ).empty() );
+  BOOST_CHECK( samples( "7" ).empty() );
+
+  for( const string txt : { "1-5;8;12", "1;5;8", "1-5 & 8", "2 thru 6", "2\xE2\x80\x93""6", "3 - 5 to 9", "1.5", "1-5,8x" } )
+    BOOST_CHECK_MESSAGE( samples( txt ).empty(), "'" << txt << "' selected " << samples( txt ).size() << " samples" );
+
+  // The tool itself writes a range of negative sample numbers as "-3--1"
+  const shared_ptr<const SpecMeas> negative = with_samples( {-3, -2, -1, 1} );
+  for( const set<int> &wanted : { set<int>{-3, -2, -1}, set<int>{-3, -2, -1, 1}, set<int>{-2} } )
+  {
+    string txt;
+    for( const int sample : wanted )
+      txt += (txt.empty() ? "" : ",") + to_string( sample );
+    const pair<set<int>,string> result = ExportSpecFileTool::sampleNumbersFromTxtRange( txt, negative, true );
+    BOOST_CHECK( result.first == wanted );
+    BOOST_CHECK_MESSAGE( ExportSpecFileTool::sampleNumbersFromTxtRange( result.second, negative, true ).first == wanted,
+                         "'" << txt << "' was re-written as '" << result.second << "'" );
+  }
+}//BOOST_AUTO_TEST_CASE( sampleNumberText )
+
+
+/** The user is told if the sample numbers of an app-url cant be used. */
+BOOST_FIXTURE_TEST_CASE( sampleNumbersOfAppUrl, InterSpecTestFixture )
+{
+  loadForeground( "gapped_samples_peaks_on_9.n42" );  // samples 2, 3, 7, 9, 15
+  ExportSpecFileTool *tool = m_app->root()->addNew<ExportSpecFileTool>( m_interspec );
+
+  string messages;
+  Wt::Signals::connection conn = m_interspec->messageLogged().connect( [&messages]( Wt::WString msg, int ){
+    messages += msg.toUTF8() + "\n";
+  } );
+
+  tool->handleAppUrl( "V=1&FORE=1&FORMAT=N42-2012&SAMPLES=2-7,15" );
+  BOOST_CHECK_EQUAL( messages, "" );
+  shared_ptr<const SpecMeas> result = tool->generateFileToSave();
+  BOOST_REQUIRE( result );
+  BOOST_CHECK_EQUAL( result->num_measurements(), 4 );
+
+  tool->handleAppUrl( "V=1&FORE=1&FORMAT=N42-2012&SAMPLES=2-7;15" );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( messages, "2-7;15" ), "Message was: '" << messages << "'" );
+
+  conn.disconnect();
+}//BOOST_FIXTURE_TEST_CASE( sampleNumbersOfAppUrl, ... )

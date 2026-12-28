@@ -17,7 +17,7 @@
   <message id="dcw-neutron">न्यूट्रॉन</message>
   <message id="dcw-tt-neut-not-imp">न्यूट्रॉन खुराक गणना अभी तक लागू नहीं की गई है।</message>
   <message id="dcw-tt-distance">स्रोत के केंद्र से डिटेक्टर के फलक तक की दूरी। संख्या के बाद इकाइयां होनी चाहिए; मान्य इकाइयां हैं: meters, m, cm, mm, km, feet,
-    ft, ', in, inches, या \"। आप कई दूरियां भी जोड़ सकते हैं,
+    ft, ', in, inches, या "। आप कई दूरियां भी जोड़ सकते हैं,
     जैसे '3ft 4in', या '3.6E-2 m 12 cm' जो क्रमशः
     40inches और 15.6cm के बराबर हैं।</message>
   <message id="dcw-shield-empty-text">परिरक्षण सामग्री</message>

@@ -38,6 +38,8 @@
 #define BOOST_TEST_MODULE LlmRelActManualTool_suite
 #include <boost/test/included/unit_test.hpp>
 
+#include "rapidxml/rapidxml.hpp"
+
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
@@ -48,10 +50,18 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/MaterialDB.h"
+#include "InterSpec/RelActCalc.h"
 #include "InterSpec/LlmToolGui.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmInterface.h"
+#include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/ReactionGamma.h"
 #include "InterSpec/LlmToolRegistry.h"
+#include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/RelActManualGui.h"
+#include "InterSpec/RelEffShieldWidget.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
@@ -793,3 +803,408 @@ BOOST_AUTO_TEST_CASE( test_residual_sigma_interpretation )
                        "Should have at least one peak with residual_sigma" );
 }
 
+
+/** Runs the tool, and returns its result; or, if it throws, {"thrown": "<message>"}. */
+static json run_rel_eff( RelActManualTestFixture &fixture, const json &params )
+{
+  try
+  {
+    return fixture.llmToolRegistry().executeTool( "peak_based_relative_efficiency", params, fixture.m_interspec );
+  }catch( const std::exception &e )
+  {
+    BOOST_TEST_MESSAGE( params.dump() << " threw: " << e.what() );
+    return { {"thrown", e.what()} };
+  }
+}//run_rel_eff(...)
+
+
+static bool has_warning( const json &result, const string &text )
+{
+  const json warnings = result.value( "warnings", json::array() );
+  return std::any_of( begin(warnings), end(warnings), [&text]( const json &w ){
+    return SpecUtils::icontains( w.get<string>(), text );
+  } );
+}//has_warning(...)
+
+
+/** The default order leaves a degree of freedom, if it can, for the number of peaks and of sources; and if there is none, that is said. */
+BOOST_AUTO_TEST_CASE( test_default_equation_order )
+{
+  RelActManualTestFixture fixture;
+  BOOST_REQUIRE( fixture.peaksAreSetup() );
+
+  vector<PeakDef> u238_peaks;
+  for( const pair<string,double> &line : { pair<string,double>{ "U238 766.4 keV", 766.4 }, { "U238 1001 keV", 1001.03 } } )
+  {
+    PeakDef peak( line.second, 1.0, 2000.0 );
+    PeakModel::setNuclideXrayReaction( peak, line.first, -1.0 );
+    BOOST_REQUIRE( peak.parentNuclide() );
+    peak.setAmplitudeUncert( sqrt(2000.0) );
+    peak.useForManualRelEff( true );
+    u238_peaks.push_back( peak );
+  }
+  fixture.m_interspec->peakModel()->addPeaks( u238_peaks );
+
+  // Four and five peaks of two nuclides
+  for( const json &peaks : { json{ 143.76, 185.72, 766.4, 1001.03 }, json{ 143.76, 185.72, 205.31, 766.4, 1001.03 } } )
+  {
+    const json result = run_rel_eff( fixture, {{"peak_energies", peaks}} );
+    BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+    BOOST_CHECK_MESSAGE( result["fit_quality"]["dof"].get<int>() >= 1, peaks.dump() << ": " << result["fit_quality"].dump() );
+    BOOST_CHECK( !result.contains( "no_degrees_of_freedom" ) );
+  }
+
+  const json exact = run_rel_eff( fixture, {{"peak_energies", {143.76, 185.72, 766.4, 1001.03}}, {"eqn_order", 2}} );
+  BOOST_REQUIRE_MESSAGE( exact.value( "success", false ), exact.dump() );
+  BOOST_CHECK_EQUAL( exact["fit_quality"]["dof"].get<int>(), 0 );
+  BOOST_CHECK( exact.contains( "no_degrees_of_freedom" ) );
+
+  const json one_peak = run_rel_eff( fixture, {{"peak_energies", {185.72}}} );
+  BOOST_REQUIRE( one_peak.contains( "thrown" ) );
+  BOOST_CHECK( SpecUtils::contains( one_peak["thrown"].get<string>(), "at least two peaks" ) );
+}//test_default_equation_order
+
+
+/** An energy that names a peak already used, or no peak, must not change the answer, or not go unmentioned. */
+BOOST_AUTO_TEST_CASE( test_peak_energies_repeated_or_unmatched )
+{
+  RelActManualTestFixture fixture;
+  BOOST_REQUIRE( fixture.peaksAreSetup() );
+
+  json params;
+  params["peak_energies"] = { 143.76, 163.33, 185.72, 205.31 };
+  params["eqn_order"] = 1;
+  const json once = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( once.value( "success", false ), once.dump() );
+  BOOST_CHECK_EQUAL( once["peaks"].size(), 4 );
+  BOOST_CHECK( !has_warning( once, "No peak" ) );
+
+  params["peak_energies"] = { 143.76, 163.33, 185.72, 205.31, 185.9, 185.5, 1500.0 };
+  const json repeated = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( repeated.value( "success", false ), repeated.dump() );
+  BOOST_CHECK_EQUAL( repeated["peaks"].size(), 4 );
+  BOOST_CHECK_EQUAL( repeated["fit_quality"]["dof"].get<int>(), once["fit_quality"]["dof"].get<int>() );
+  BOOST_CHECK_CLOSE( repeated["fit_quality"]["chi2"].get<double>(), once["fit_quality"]["chi2"].get<double>(), 0.01 );
+  BOOST_CHECK( has_warning( repeated, "1500" ) );
+
+  params["peak_energies"] = { 143.76, "163.33", 185.72, 205.31 };
+  BOOST_CHECK_EQUAL( run_rel_eff( fixture, params ).value( "peaks", json::array() ).size(), 4 );
+  params["peak_energies"] = { 143.76, "the 163 keV peak", 185.72, 205.31 };
+  BOOST_CHECK( run_rel_eff( fixture, params ).contains( "thrown" ) );
+}//test_peak_energies_repeated_or_unmatched
+
+
+/** Values that can not be used must be refused, rather than ignored; other ways to write a nuclide are fine. */
+BOOST_AUTO_TEST_CASE( test_sources_ages_and_value_types )
+{
+  RelActManualTestFixture fixture;
+  BOOST_REQUIRE( fixture.peaksAreSetup() );
+
+  const auto with = []( const json &fields ) -> json {
+    json params = { {"sources", {"U235"}}, {"eqn_order", 1} };
+    params.update( fields );
+    return params;
+  };
+
+  const json base = run_rel_eff( fixture, with( json::object() ) );
+  BOOST_REQUIRE_MESSAGE( base.value( "success", false ), base.dump() );
+  const int base_dof = base["fit_quality"]["dof"].get<int>();
+  BOOST_CHECK( base["warnings"].is_array() );
+
+  // The same thing, written differently
+  for( const json &fields : vector<json>{ {{"sources", {"U-235"}}}, {{"sources", {"235U", "U235"}}}, {{"eqn_order", "1"}}, {{"eqn_order", 1.0}},
+          {{"match_tolerance", "1.5"}}, {{"background_subtract", "false"}, {"save_to_state", "false"}, {"profile_uncertainty", "false"}},
+          {{"eqn_form", ""}, {"match_tolerance", nullptr}, {"background_subtract", ""}, {"nuclide_ages", nullptr}, {"energy_ranges", ""},
+           {"additional_uncertainty", nullptr}} } )
+  {
+    const json result = run_rel_eff( fixture, with( fields ) );
+    BOOST_REQUIRE_MESSAGE( result.value( "success", false ), fields.dump() << " gave " << result.dump() );
+    BOOST_CHECK_EQUAL( result["fit_quality"]["dof"].get<int>(), base_dof );
+    BOOST_CHECK_CLOSE( result["fit_quality"]["chi2"].get<double>(), base["fit_quality"]["chi2"].get<double>(), 0.01 );
+    BOOST_CHECK_EQUAL( result["sources"].size(), 1 );
+  }
+
+  // A known source without peaks is mentioned
+  const json ba133 = run_rel_eff( fixture, with( {{"sources", {"U235", "Ba-133"}}} ) );
+  BOOST_REQUIRE( ba133.value( "success", false ) );
+  BOOST_CHECK( has_warning( ba133, "Ba-133" ) );
+  BOOST_CHECK( !has_warning( ba133, "U235" ) );
+
+  // What can not be used (there is no background loaded)
+  for( const json &fields : vector<json>{ {{"sources", {"U235", "Zz99"}}}, {{"sources", {"U235", "U"}}}, {{"sources", {"U235", 238}}},
+          {{"eqn_order", "two"}}, {{"eqn_order", 1.5}}, {{"eqn_order", -1}}, {{"eqn_order", 50}}, {{"eqn_form", 2}},
+          {{"match_tolerance", "wide"}}, {{"match_tolerance", -1}}, {{"save_to_state", "maybe"}}, {{"additional_uncertainty", 5}},
+          {{"background_subtract", true}}, {{"background_subtract", "true"}},
+          {{"nuclide_ages", {{"Zz99", "20 y"}}}}, {{"nuclide_ages", {{"U235", true}}}}, {{"nuclide_ages", {{"U235", "-20 y"}}}}, {{"nuclide_ages", "20 y"}},
+          {{"energy_ranges", 5}}, {{"energy_ranges", {5, 10}}}, {{"energy_ranges", {{{"lower_energy", "low"}, {"upper_energy", 200}}}}},
+          {{"exclude_peak_energies", {"the first"}}} } )
+  {
+    BOOST_CHECK_MESSAGE( run_rel_eff( fixture, with( fields ) ).contains( "thrown" ), "Not refused: " << fields.dump() );
+  }
+
+  // A lone value is taken as a list of one
+  const json without_one = run_rel_eff( fixture, with( {{"exclude_peak_energies", 143.76}} ) );
+  BOOST_REQUIRE_MESSAGE( without_one.value( "success", false ), without_one.dump() );
+  BOOST_CHECK_EQUAL( without_one["peaks"].size() + 1, base["peaks"].size() );
+
+  const json in_range = run_rel_eff( fixture, with( {{"energy_ranges", {{{"lower_energy", "150"}, {"upper_energy", 1200}}}}} ) );
+  BOOST_REQUIRE( in_range.value( "success", false ) );
+  BOOST_CHECK_EQUAL( in_range["peaks"].size(), 3 );
+
+  // The age is used no matter how the nuclide is written, and one for a nuclide that is not used does no harm
+  BOOST_REQUIRE( run_rel_eff( fixture, with( {{"save_to_state", "true"},
+                              {"nuclide_ages", {{"U-235", "40 y"}, {"U238", "4.5e9 years"}}}} ) ).value( "saved_to_state", false ) );
+  const json state = fixture.llmToolRegistry().executeTool( "get_rel_act_manual_state", json::object(), fixture.m_interspec )["state"];
+  const string age = state["nuclide_ages"]["U235"].get<string>();
+  BOOST_CHECK_CLOSE( std::stod( age ), 40.0*PhysicalUnits::year/PhysicalUnits::second, 0.1 );
+}//test_sources_ages_and_value_types
+
+
+/** Peaks of reactions: Doppler-broadened gammas make for a warning, and gammas with an estimated yield are not used. */
+BOOST_AUTO_TEST_CASE( test_reaction_peaks )
+{
+  RelActManualTestFixture fixture;
+
+  const auto add_peak = [&fixture]( const string &reaction, const double energy, const double area ){
+    PeakDef peak( energy, 1.0, area );
+    peak.setAmplitudeUncert( sqrt(area) );
+    peak.setReaction( ReactionGammaServer::database()->reaction( reaction ), static_cast<float>(energy), PeakDef::NormalGamma );
+    peak.useForManualRelEff( true );
+    fixture.m_interspec->peakModel()->addNewPeak( peak );
+  };//add_peak
+
+  const auto set_det_type = [&fixture]( const PeakFitUtils::CoarseResolutionType type ){
+    const shared_ptr<SpecMeas> meas = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+    BOOST_REQUIRE( meas );
+    const auto prefs = make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = type;
+    meas->setPeakFitDetPrefs( prefs );
+  };//set_det_type
+
+  const auto broad_warnings = []( const json &result ) -> vector<string> {
+    vector<string> answer;
+    for( const json &w : result.value( "warnings", json::array() ) )
+    {
+      if( SpecUtils::icontains( w.get<string>(), "Doppler" ) )
+        answer.push_back( w.get<string>() );
+    }
+    return answer;
+  };//broad_warnings
+
+  set_det_type( PeakFitUtils::CoarseResolutionType::High );
+  add_peak( "O(a,n)", 350.725, 1.0E5 );
+  add_peak( "O(a,n)", 2437.84, 5950.0 );
+
+  json params = { {"sources", {"O(a,n)"}}, {"eqn_form", "LnX"}, {"eqn_order", 0} };
+  json result = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+  BOOST_CHECK_EQUAL( result["peaks"].size(), 2 );
+  BOOST_CHECK( broad_warnings( result ).empty() );
+
+  add_peak( "O(a,n)", 1395.131, 10000.0 );
+  add_peak( "O(a,n)", 1633.602, 8000.0 );
+  result = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+  BOOST_CHECK_EQUAL( result["peaks"].size(), 4 );
+  const vector<string> warnings = broad_warnings( result );
+  BOOST_REQUIRE_EQUAL( warnings.size(), 1 );
+  for( const char * const txt : { "O(a,n)", "1395.1 keV (ROI ", "1633.6 keV (ROI " } )
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( warnings[0], txt ), "No '" << txt << "' in: " << warnings[0] );
+  BOOST_CHECK( !SpecUtils::contains( warnings[0], "350.7" ) && !SpecUtils::contains( warnings[0], "2437.8" ) );
+
+  for( const PeakFitUtils::CoarseResolutionType type : { PeakFitUtils::CoarseResolutionType::Low,
+                                      PeakFitUtils::CoarseResolutionType::CZT, PeakFitUtils::CoarseResolutionType::LaBr } )
+  {
+    set_det_type( type );
+    result = run_rel_eff( fixture, params );
+    BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+    BOOST_CHECK( broad_warnings( result ).empty() );
+  }
+
+  // The yield of the 78.07 keV line of Si(a,p) is an estimate
+  add_peak( "Si(a,p)", 1266.1, 20000.0 );
+  add_peak( "Si(a,p)", 78.07, 20000.0 );
+  params["sources"] = { "O(a,n)", "Si(a,p)" };
+  result = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+  BOOST_CHECK_EQUAL( result["peaks"].size(), 5 );
+  BOOST_CHECK( has_warning( result, "78.07 keV was not used" ) );
+
+  // Peaks saved before the reaction data was corrected: the energy of the 122 keV line is now 122.64 keV, and there is no yield
+  //  for the 874.84 keV line, so it must not be warned of as broad either
+  set_det_type( PeakFitUtils::CoarseResolutionType::High );
+  add_peak( "W(a,a)", 111.0, 98800.0 );
+  add_peak( "W(a,a)", 122.0, 1.0E5 );
+  add_peak( "O(a,n)", 874.84, 20000.0 );
+  params["sources"] = { "O(a,n)", "W(a,a)" };
+  result = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+  BOOST_CHECK_EQUAL( result["peaks"].size(), 6 );
+  BOOST_CHECK( has_warning( result, "874.84 keV was not used" ) );
+  BOOST_REQUIRE_EQUAL( broad_warnings( result ).size(), 1 );
+  BOOST_CHECK( !SpecUtils::contains( broad_warnings( result )[0], "874.8" ) );
+}//test_reaction_peaks
+
+
+/** The match tolerance is in sigma of the peak, while the app keeps it in FWHM. */
+BOOST_AUTO_TEST_CASE( test_match_tolerance_is_in_sigma )
+{
+  RelActManualTestFixture fixture;
+  BOOST_REQUIRE( fixture.peaksAreSetup() );
+
+  // Counts per yield of the 205.31 keV peak, relative to the 185.72 keV peak.  U235 also has a line at 202.12 keV, which is 2.45
+  //  sigma from the 205.31 keV peak.
+  const auto rel_efficiency = [&]( const json &tolerance ) -> double {
+    const json result = run_rel_eff( fixture, { {"sources", {"U235"}}, {"eqn_order", 1}, {"match_tolerance", tolerance} } );
+    BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+    double eff_185 = 0.0, eff_205 = 0.0;
+    for( const json &peak : result["peaks"] )
+    {
+      if( fabs(peak["energy"].get<double>() - 185.72) < 0.1 )
+        eff_185 = peak["observed_efficiency"].get<double>();
+      if( fabs(peak["energy"].get<double>() - 205.31) < 0.1 )
+        eff_205 = peak["observed_efficiency"].get<double>();
+    }
+    BOOST_REQUIRE( (eff_185 > 0.0) && (eff_205 > 0.0) );
+    return eff_205 / eff_185;
+  };
+
+  const double one_line = rel_efficiency( 0.1 );
+  BOOST_CHECK_CLOSE( rel_efficiency( nullptr ), one_line, 1.0 );  //the default of 1.5 sigma
+  BOOST_CHECK_CLOSE( rel_efficiency( 1.5 ), one_line, 1.0 );
+  BOOST_CHECK_LT( rel_efficiency( 2.6 ), 0.9*one_line );
+
+  BOOST_REQUIRE( run_rel_eff( fixture, { {"sources", {"U235"}}, {"match_tolerance", 2.0}, {"save_to_state", true} } ).value( "saved_to_state", false ) );
+  const shared_ptr<SpecMeas> spec = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  const auto xml = spec->toolState( SpecMeas::ToolState::RelActManual, fixture.m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ) );
+  BOOST_REQUIRE( xml && xml->first_node() );
+  RelActManualGui::GuiState gui_state;
+  BOOST_REQUIRE_NO_THROW( gui_state.deSerialize( xml->first_node() ) );
+  BOOST_CHECK_CLOSE( gui_state.m_matchToleranceValue, 2.0/2.35482, 0.01 );
+}//test_match_tolerance_is_in_sigma
+
+
+/** The physical model takes no equation order, so one that is given, or the default, must not make it fail. */
+BOOST_AUTO_TEST_CASE( test_fram_physical_model )
+{
+  RelActManualTestFixture fixture;
+  BOOST_REQUIRE( fixture.peaksAreSetup() );
+
+  json params = { {"sources", {"U235", "U238"}}, {"eqn_form", "FramPhysicalModel"} };
+  BOOST_CHECK( SpecUtils::icontains( run_rel_eff( fixture, params ).value( "thrown", string() ), "detector" ) );  //none is loaded
+
+  const json drf = fixture.llmToolRegistry().executeTool( "load_detector_efficiency_function",
+                                                  {{"identifier", "ORTEC Detective-X_LANL_100cm (59%)"}}, fixture.m_interspec );
+  BOOST_REQUIRE_MESSAGE( drf.value( "success", false ), drf.dump() );
+
+  for( const json &order : vector<json>{ nullptr, 1, 3, 0 } )
+  {
+    params["eqn_order"] = order;
+    const json result = run_rel_eff( fixture, params );
+    BOOST_CHECK_MESSAGE( result.value( "success", false ), "Order " << order.dump() << " gave " << result.dump() );
+  }
+
+  // Shieldings; one object is the same as an array of one
+  const json iron = { {"material", "Iron"}, {"thickness", "1 mm"}, {"fit_areal_density", "false"} };
+  params["self_atten_shielding"] = { {"material", "Uranium"}, {"areal_density", 5.0}, {"fit_areal_density", false} };
+  params["save_to_state"] = true;
+  double chi2 = -1.0;
+  for( const json &external : vector<json>{ json::array( {iron} ), iron } )
+  {
+    params["external_shieldings"] = external;
+    const json result = run_rel_eff( fixture, params );
+    BOOST_REQUIRE_MESSAGE( result.value( "success", false ) && result.value( "saved_to_state", false ), result.dump() );
+    if( chi2 >= 0.0 )
+      BOOST_CHECK_CLOSE( result["fit_quality"]["chi2"].get<double>(), chi2, 0.01 );
+    chi2 = result["fit_quality"]["chi2"].get<double>();
+  }
+
+  // The app is given the same model
+  const shared_ptr<SpecMeas> spec = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  const auto xml = spec->toolState( SpecMeas::ToolState::RelActManual, fixture.m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ) );
+  BOOST_REQUIRE( xml && xml->first_node() );
+  RelActManualGui::GuiState gui_state;
+  BOOST_REQUIRE_NO_THROW( gui_state.deSerialize( xml->first_node() ) );
+  BOOST_CHECK( gui_state.m_relEffEqnFormIndex == RelActCalc::RelEffEqnForm::FramPhysicalModel );
+  BOOST_CHECK_EQUAL( gui_state.m_relEffEqnOrderIndex, 0 );
+  BOOST_REQUIRE( gui_state.m_selfAttenShield && (gui_state.m_externalShields.size() == 1) && gui_state.m_externalShields[0] );
+  const auto external = gui_state.m_externalShields[0]->fitInput();
+  BOOST_REQUIRE( external && external->material );
+  BOOST_CHECK( !external->fit_areal_density );
+  BOOST_CHECK_CLOSE( external->areal_density / external->material->density, 1.0*PhysicalUnits::mm, 0.01 );
+
+  for( const json &shield : vector<json>{ "Iron", 5, json::array( {"Iron"} ), {{"material", "Iron"}, {"thickness", "1 mm"}, {"fit_areal_density", "maybe"}} } )
+  {
+    params["external_shieldings"] = shield;
+    BOOST_CHECK_MESSAGE( run_rel_eff( fixture, params ).contains( "thrown" ), "Not refused: " << shield.dump() );
+  }
+  params.erase( "external_shieldings" );
+  params["self_atten_shielding"] = "Uranium";
+  BOOST_CHECK( run_rel_eff( fixture, params ).contains( "thrown" ) );
+}//test_fram_physical_model
+
+
+/** The thickness of a shielding needs a unit; true and false, and the values from a fixed list, may be written in any way that is clear. */
+BOOST_AUTO_TEST_CASE( test_units_and_spellings )
+{
+  RelActManualTestFixture fixture;
+  BOOST_REQUIRE( fixture.peaksAreSetup() );
+  const json drf = fixture.llmToolRegistry().executeTool( "load_detector_efficiency_function",
+                                                  {{"identifier", "ORTEC Detective-X_LANL_100cm (59%)"}}, fixture.m_interspec );
+  BOOST_REQUIRE_MESSAGE( drf.value( "success", false ), drf.dump() );
+
+  const json base = { {"sources", {"U235", "U238"}}, {"eqn_form", "FramPhysicalModel"}, {"eqn_order", 0} };
+  const auto with_iron = [&]( const json &fields ) -> json {
+    json params = base, iron = { {"material", "Iron"}, {"thickness", "1 mm"}, {"fit_areal_density", false} };
+    iron.update( fields );
+    params["external_shieldings"] = json::array( {iron} );
+    return run_rel_eff( fixture, params );
+  };
+  const auto same = []( const json &lhs, const json &rhs ) -> bool {
+    return lhs.value( "success", false ) && rhs.value( "success", false ) && (lhs["fit_quality"] == rhs["fit_quality"]) && (lhs["sources"] == rhs["sources"]);
+  };
+
+  // Lengths
+  const json one_mm = with_iron( json::object() );
+  BOOST_REQUIRE_MESSAGE( one_mm.value( "success", false ), one_mm.dump() );
+  BOOST_CHECK( with_iron( {{"thickness", "0.1 cm"}} ).value( "success", false ) );
+  for( const json &value : { json(1), json(0.1), json("1"), json(" 0.1 ") } )
+  {
+    const string error = with_iron( {{"thickness", value}} ).value( "thrown", string() );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "unit" ) && SpecUtils::contains( error, "thickness" ), value.dump() << " gives '" << error << "'" );
+  }
+  {
+    json params = base;
+    params["self_atten_shielding"] = {{"material", "Uranium"}, {"thickness", 1}, {"fit_areal_density", false}};
+    const string error = run_rel_eff( fixture, params ).value( "thrown", string() );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "unit" ) && SpecUtils::contains( error, "thickness" ), "'" << error << "'" );
+  }
+
+  // True and false
+  const json fitted = with_iron( {{"fit_areal_density", true}} );
+  BOOST_REQUIRE( fitted.value( "success", false ) && !same( fitted, one_mm ) );
+  for( const json &value : vector<json>{ "True", " yes ", "Y", "on", "enabled", "1", 1, "\"true\"" } )
+    BOOST_CHECK_MESSAGE( same( with_iron( {{"fit_areal_density", value}} ), fitted ), value.dump() );
+  for( const json &value : vector<json>{ "False", "no ", "n", "OFF", "disabled", "0", 0, "'false'" } )
+    BOOST_CHECK_MESSAGE( same( with_iron( {{"fit_areal_density", value}} ), one_mm ), value.dump() );
+  for( const json &value : vector<json>{ "maybe", 2, "2", 0.5 } )
+  {
+    const string error = with_iron( {{"fit_areal_density", value}} ).value( "thrown", string() );
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( error, "fit_areal_density" ), value.dump() << " gives '" << error << "'" );
+  }
+
+  // Values from a list
+  const auto simple = [&]( const json &fields ) -> json {
+    json params = { {"sources", {"U235"}}, {"eqn_order", 1} };
+    params.update( fields );
+    return run_rel_eff( fixture, params );
+  };
+  const json lnx = simple( {{"eqn_form", "LnX"}} ), unweighted = simple( {{"additional_uncertainty", "Unweighted"}} );
+  BOOST_REQUIRE( lnx.value( "success", false ) && unweighted.value( "success", false ) );
+  for( const string value : { "lnx", " LNX " } )
+    BOOST_CHECK_MESSAGE( same( simple( {{"eqn_form", value}} ), lnx ), value );
+  for( const string value : { "unweighted", " UNWEIGHTED" } )
+    BOOST_CHECK_MESSAGE( same( simple( {{"additional_uncertainty", value}} ), unweighted ), value );
+  for( const json &fields : vector<json>{ {{"eqn_form", "Ln"}}, {{"eqn_form", "Fram"}}, {{"additional_uncertainty", "Percent"}}, {{"additional_uncertainty", "Stat"}} } )
+    BOOST_CHECK_MESSAGE( simple( fields ).contains( "thrown" ), "Not refused: " << fields.dump() );
+}//test_units_and_spellings

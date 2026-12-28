@@ -121,6 +121,10 @@ protected:
   /** Removes a node, and its descendants, from the tree and from every lookup. */
   void removeTreeNode( Wt::WTreeNode *node );
 
+  /** Reads the states and files that are not in memory after a change to them failed (see `DataBaseUtils::forgetChanges`)
+   from the database, as this widget uses them without a transaction. */
+  void readFromDbAgain();
+
   /** The database ids of the spectrum files open in this session now (they can not be deleted). */
   std::set<long long> openFileIds() const;
 

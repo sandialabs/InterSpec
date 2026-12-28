@@ -387,7 +387,7 @@ UseInfoWindow::UseInfoWindow( std::function<void(bool)> showAgainCallback,
       } );
 
       upload->uploaded().connect( this, [this,upload](){
-        const string filename = upload->spoolFileName();
+        const string filename = AppUtils::utf8_spool_path( upload->spoolFileName() );
         const string displayFileName = upload->clientFileName().toUTF8();
         m_viewer->userOpenFileFromFilesystem( filename, displayFileName );
       } );

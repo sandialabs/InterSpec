@@ -32,6 +32,7 @@
 
 #include <string>
 #include <memory>
+#include <functional>
 
 #include <Wt/WServer.h>
 #include <Wt/WIOService.h>
@@ -130,9 +131,11 @@ void send_nodejs_message( const std::string msg_name, const std::string msg_data
 bool handle_message_from_nodejs( const std::string &session_token,
                                 const std::string &msg_name, const std::string &msg_data )
 {
-  InterSpecApp *app = InterSpecApp::instanceFromExtenalToken( session_token );
+  // Electron calls this on its main thread, so just post to the session, rather than wait for it - it may be busy.
+  Wt::WServer * const server = Wt::WServer::instance();
+  const string session_id = InterSpecApp::sessionIdFromExternalToken( session_token );
   
-  if( !app )
+  if( !server || session_id.empty() )
   {
     // We will get here if the app-instance with this token hasnt yet loaded
     cerr << "Failed to find app instance for token='" << session_token << "'" << endl;
@@ -140,14 +143,12 @@ bool handle_message_from_nodejs( const std::string &session_token,
     //assert( 0 );
     
     return false;
-  }//if( !app )
+  }//if( !server || session_id.empty() )
   
-  Wt::WApplication::UpdateLock lock( app );
-  if( !lock )
-  {
-    cerr << "Failed to get WApplication::UpdateLock lock token='" << session_token << "'" << endl;
-    return false;
-  }
+  std::function<void(InterSpecApp *)> action;
+  const auto run_js = [&action]( const char * const js ){
+    action = [js]( InterSpecApp *app ){ app->doJavaScript( js ); };
+  };
   
 // TODO: maybe we should make a own function for each of the cases below; maybe make things both
 //       clearer here, as well as in main.js
@@ -155,32 +156,41 @@ bool handle_message_from_nodejs( const std::string &session_token,
   //  has a native frame (macOS, or any build using the native menus), so the JS may not be loaded.
   if( msg_name == "OnMaximize" )
   {
-    app->doJavaScript( "if(Wt.WT.TitleBarChangeMaximized)Wt.WT.TitleBarChangeMaximized(true);" );
+    run_js( "if(Wt.WT.TitleBarChangeMaximized)Wt.WT.TitleBarChangeMaximized(true);" );
   }else if( msg_name == "OnUnMaximize" )
   {
-    app->doJavaScript( "if(Wt.WT.TitleBarChangeMaximized)Wt.WT.TitleBarChangeMaximized(false);" );
+    run_js( "if(Wt.WT.TitleBarChangeMaximized)Wt.WT.TitleBarChangeMaximized(false);" );
   }else if( msg_name == "OnBlur" )
   {
-    app->doJavaScript( "var _tb=document.querySelector('.app-titlebar');if(_tb)_tb.classList.add('inactive');" );
+    run_js( "var _tb=document.querySelector('.app-titlebar');if(_tb)_tb.classList.add('inactive');" );
   }else if( msg_name == "OnFocus" )
   {
-    app->doJavaScript( "var _tb=document.querySelector('.app-titlebar');if(_tb)_tb.classList.remove('inactive');" );
+    run_js( "var _tb=document.querySelector('.app-titlebar');if(_tb)_tb.classList.remove('inactive');" );
 #if( USING_ELECTRON_NATIVE_MENU )
   }else if( msg_name == "MenuItemClicked" )
   {
-    handleElectronMenuActivation( app, msg_data );
+    action = [msg_data]( InterSpecApp *app ){ handleElectronMenuActivation( app, msg_data ); };
 #endif
   }else if( (msg_name == "OnEnterFullScreen") || (msg_name == "OnLeaveFullScreen") )
   {
     // main.js sends these, but the HTML titlebar does not currently do anything differently in
     //  full-screen; accepted so they do not log as unrecognized.
+    return true;
   }else
   {
     cerr << "Unrecognized msg_name from nodejs: '" << msg_name << "'" << endl;
     return false;
   }
   
-  app->triggerUpdate();
+  server->post( session_id, [action](){
+    InterSpecApp * const app = dynamic_cast<InterSpecApp *>( wApp );
+    if( !app )
+      return;
+    
+    action( app );
+    app->triggerUpdate();
+  } );
+  
   return true;
 }//handle_message_from_nodejs(...)
 

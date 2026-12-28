@@ -128,18 +128,21 @@ double EnergyToNuclideServer::sm_halfLife = 6000.0*SandiaDecay::second;
 double EnergyToNuclideServer::sm_minRelativeBranchRatio = 0.0;
 
 const std::shared_ptr< const EnergyToNuclideServer::EnergyNuclidePairVec > 
-                                        EnergyToNuclideServer::energyToNuclide()
+                                        EnergyToNuclideServer::energyToNuclide( const double halfLife,
+                                                                 const double minRelativeBranchRatio )
 {
   std::lock_guard<std::mutex> lock( sm_mutex );
 
-  if( !sm_energyToNuclide )
+  if( !sm_energyToNuclide || (sm_halfLife != halfLife) || (sm_minRelativeBranchRatio != minRelativeBranchRatio) )
   {
     auto result = make_shared<EnergyNuclidePairVec>();
     result->reserve( 79264 );
     const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-    EnergyToNuclideServer::initGammaToNuclideMatches( db, *result, sm_halfLife, sm_minRelativeBranchRatio );
+    EnergyToNuclideServer::initGammaToNuclideMatches( db, *result, halfLife, minRelativeBranchRatio );
     sm_energyToNuclide = result;
-  }//if( sm_energyToNuclide.empty() )
+    sm_halfLife = halfLife;
+    sm_minRelativeBranchRatio = minRelativeBranchRatio;
+  }//if( we dont have the list for these limits )
 
   return sm_energyToNuclide;
 }//const EnergyNuclidePairVec &energyToNuclide()

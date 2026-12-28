@@ -74,9 +74,9 @@ public:
   /** */
   virtual void setDisabled( bool disabled );
 
-  /** Signal emmitted whenever the user selects a new color.  Argument should
-      always be a valid css string that has seven characters, and analogous to
-      '#000000', where the zeroes could be any valid hexadecimal digit.
+  /** Signal emmitted whenever the user selects a new color.  The argument has
+      its red, green and blue filled in, and its text is like '#ff9900', or
+      'rgb(255, 153, 0)'; or it is the default color, if the user cleared it.
    */
   Wt::Signal<Wt::WColor> &cssColorChanged();
 

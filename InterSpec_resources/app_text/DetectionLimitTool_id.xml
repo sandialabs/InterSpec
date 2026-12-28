@@ -67,6 +67,7 @@
   <message id="dlt-err-distance-invalid">Jarak tidak valid</message>
   <message id="dlt-err-min-rel-intensity">Intensitas relatif minimum untuk ditampilkan tidak valid.</message>
   <message id="dlt-err-shielding">Kesalahan Menghitung efek perisai</message>
+  <message id="dlt-err-state-shielding">Perisai dari status yang dimuat tidak dapat digunakan, sehingga batas dihitung tanpa perisai apa pun: {1}</message>
   <message id="dlt-err-gamma-yields">Kesalahan hasil gamma - semua intensitas adalah nol.</message>
   <message id="dlt-err-no-peaks-selected">Tidak ada puncak yang dipilih</message>
   <message id="dlt-err-calculating-chi2">Kesalahan menghitung Chi2: {1}</message>

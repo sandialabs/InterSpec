@@ -425,6 +425,9 @@ protected:
   void covSigmaChanged( const std::size_t i, const std::string &text );
   void covRhoChanged( const std::size_t i, const std::size_t j, const std::string &text );
 
+  /** Tells the user that a cell of the σ/ρ table can not be `text`, and puts its value back. */
+  void refuseCovCell( const std::string &text );
+
   /** Validates the formula text with a trial `setIntrinsicEfficiencyFormula`, flagging the field
    `Wt-invalid` when it will not parse.  Returns whether it is usable. */
   bool validateFormula();
@@ -640,6 +643,11 @@ protected:
     int seedIndex = -1;
   };//struct AnchorRow
   std::vector<AnchorRow> m_anchors;
+
+  /** The values the rows of #m_seedState were made from, which can have more digits than their text;
+   likewise the reference distance (PhysicalUnits; negative if none). */
+  std::vector<DrfModifyCalc::PointRow> m_seedRows;
+  double m_seedRefDistance = -1.0;
 
   /** How the correlated column is correlated across energy; null when the rows are measured points,
    whose certificate uncertainty is blocked per source instead. */

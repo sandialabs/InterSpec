@@ -106,7 +106,8 @@ struct DrfAppearance
 
   /** Checks a glTF 2.0 model (`.gltf` JSON, or a binary `.glb`, which is converted) and returns
    compact JSON with its buffers embedded.  Throws std::exception, with a message for the user, if
-   it needs external files or an extension, has no triangle mesh, is over 2 MB, or is inconsistent.
+   it needs external files or an extension, has no triangle mesh, is over 2 MB (3 MB as JSON, in which
+   the same data takes a third more), or is inconsistent.
    */
   static std::string validated_gltf( const std::string &gltf_or_glb );
 
@@ -114,7 +115,7 @@ struct DrfAppearance
   void toXml( ::rapidxml::xml_node<char> *parent, ::rapidxml::xml_document<char> *doc ) const;
 
   /** Reads an `<Appearance>` element; returns nullptr if it holds nothing usable.  The icon is
-   re-checked with #validated_svg (an icon that fails is dropped); the model is taken as is.
+   re-checked with #validated_svg, and the model with #validated_gltf; one that fails is dropped.
    */
   static std::shared_ptr<const DrfAppearance> fromXml( const ::rapidxml::xml_node<char> *node );
 };//struct DrfAppearance

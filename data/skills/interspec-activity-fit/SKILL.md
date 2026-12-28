@@ -78,7 +78,8 @@ Fully specified fit, does not modify GUI state. Best for:
 |---|---|
 | Point source, nothing specific | Spherical |
 | Pipe, cylinder, rod | CylinderSideOn or CylinderEndOn |
-| Box, plate, rectangular | Rectangular |
+| Plate between a point source and the detector | Spherical, with a layer of the plate's thickness (a point source in a cylinder is at its center, with only half of the innermost layer's length in front of it) |
+| Source that is itself a box or plate | CylinderEndOn, with the same thickness and face area (these tools can not add layers to Rectangular; the user can, in the app) |
 | Ground/surface contamination | CylinderEndOn (~1 cm Air shielding with trace source, large radius ~100m) |
 
 ### Shielding Configuration
@@ -96,6 +97,7 @@ Shielding layers are ordered from innermost (closest to source) to outermost:
 
 - If `radial_thickness` is specified, it's fixed. If omitted, thickness is fit.
 - Use `fit_thickness: true` to explicitly fit even when a starting value is provided.
+- For the cylinder geometries give `radius` and `length` instead: the radius and full length of the innermost layer, but for the layers around it the thickness on the side, and at each end.
 - Add `density_g_per_cm3` when the real object's density differs from the material's default (compacted powder, an alloy variant); the composition is unchanged.
 - Material can be an element symbol (Fe, Pb) or a material name from `get_materials`.
 
@@ -117,7 +119,7 @@ For volumetric contamination distributed within a shielding layer:
 }
 ```
 
-Activity types auto-detected from units: `Bq/cm3` -> per_cm3, `Bq/g` -> per_gram, `uCi` -> total_activity.
+Activity types auto-detected from units: `Bq/cm3` -> per_cm3, `Bq/g` -> per_gram, `uCi` -> total_activity. For `exponential`, give `activity_type` and an activity per area (`20 Bq/m2`).
 
 ### Surface Contamination
 
@@ -149,7 +151,7 @@ The thin length (1 cm) makes it effectively a surface source. The large radius (
 Specify peak energies directly via `peak_energies`; they are used whether or not they are marked for fitting. Only include peaks of the isotopes of interest.
 
 ### For `activity_fit` (app state)
-Takes no arguments (it does not accept `peak_energies`), and uses the peaks with the `useForShieldingSourceFit` flag. To manage:
+Needs no arguments (it does not accept `peak_energies`; `detail: "full"` gives more of the result), and uses the peaks with the `useForShieldingSourceFit` flag. To manage:
 - `mark_peaks_for_activity_fit` - Batch mark/unmark by energy
 - `edit_analysis_peak` with `useForShieldingSourceFit` - Individual peaks
 
@@ -200,7 +202,7 @@ For sources close to the detector, or at high dead time, peak counts are affecte
 | Chi2/DOF | ~1.0 | 0.5 - 2.0 | > 3.0 |
 | Activity uncertainty | < 50% of value | < 100% | > 100% (weak constraint) |
 
-Check per-peak observed vs expected counts. If low-energy peaks are under-predicted, shielding may be needed.
+Check per-peak observed over predicted (`solution_to_peak_comparison`; `"detail": "full"` adds the gamma lines and shield attenuations behind each peak). If low-energy peaks are over-predicted (observed over predicted below 1), the model needs more shielding; if they are under-predicted, less.
 
 ### Shielding Atomic-Number Check (`pull_trend_diagnostic`)
 
@@ -219,10 +221,15 @@ Key distinction: `consistent` vs `not_determinable` is about whether the data ev
 judge AN. Only `consistent` supports the AN; `not_determinable` says nothing either way.
 
 Other fields: `conclusion` (also flags `shielding_amount_too_low`/`shielding_amount_too_high` when
-the *amount* rather than AN looks wrong, or `other_model_inconsistency`), `conclusion_message`
-(plain-English summary), `conclusion_confidence`, `data_can_resolve_atomic_number`, and supporting
-stats (`slope_t`, `curvature_t`, `reduced_chi2`). When `available` is `false` the diagnostic could
-not run and `atomic_number_status` is `not_determinable`.
+the *amount* rather than AN looks wrong, `model_lacks_shielding` when the model has no shielding but
+the peaks want some, or `other_model_inconsistency`), `conclusion_message` (plain-English summary),
+`conclusion_confidence`, `data_can_resolve_atomic_number`, `suggested_areal_density_g_cm2` (best-fit
+total areal density behind an amount or lacks-shielding call), `suggested_atomic_number` (when the
+data pin it), `possible_cascade_summing` (close source, summing correction off), and supporting stats
+(`amount_sigma`, `atomic_number_sigma`, `other_trend_sigma`, `residual_scale`). When the conclusion
+is about the amount (or lacking shielding), fix that first - e.g. fit the thickness - then re-check the
+AN. When `available` is `false` the diagnostic could not run and `atomic_number_status` is
+`not_determinable`.
 
 ## Report to User
 

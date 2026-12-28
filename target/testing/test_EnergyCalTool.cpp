@@ -30,7 +30,11 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <sstream>
+#include <functional>
 
+#include <Wt/WResource.h>
+#include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/Test/WTestEnvironment.h>
 
@@ -564,6 +568,16 @@ public:
     m_app = nullptr;
   }
 };//class EnergyCalSessionFixture
+
+
+/** Lets the tests update the tool, which is otherwise done when it is rendered. */
+struct ToolRefresh : public EnergyCalTool
+{
+  static void refresh( EnergyCalTool * const tool )
+  {
+    (tool->*(&ToolRefresh::doRefreshFromFiles))();
+  }
+};//struct ToolRefresh
 }//namespace
 
 
@@ -886,6 +900,226 @@ BOOST_AUTO_TEST_CASE( calpPerDetectorTranslatesPeaksOnce )
   //  the summed calibration (Aa1: +1 keV); with the detectors now differing, there is no exact answer
   BOOST_CHECK_CLOSE( peak_mean( f, {1,2} ), sm_peak_energy + 1.0, 0.01 );
 }//BOOST_AUTO_TEST_CASE( calpPerDetectorTranslatesPeaksOnce )
+
+
+/** A CALp file with one calibration, with exact energies that are not on a straight line, for detectors that have different
+ calibrations: a peak that is at the same energy in the detectors before, still is so after.
+ */
+BOOST_AUTO_TEST_CASE( calpExactEnergiesForDifferentCals )
+{
+  EnergyCalSessionFixture session;
+
+  const shared_ptr<SpecMeas> f = make_file( {1}, {"Aa1","Aa2"}, true );
+  session.show( f, {1}, SpecUtils::SpectrumType::Foreground );
+
+  const vector<double> energies = { 100.0, sm_peak_energy, 1500.0, 2900.0 };
+  map<string,vector<double>> channels;
+  for( const string det : { "Aa1", "Aa2" } )
+  {
+    for( const double energy : energies )
+      channels[det].push_back( cal_of( f, 1, det )->channel_for_energy( energy ) );
+  }
+
+  vector<float> exact( 1025 );
+  for( size_t i = 0; i < exact.size(); ++i )
+    exact[i] = static_cast<float>( 1.0 + 2.9*i + 2.0E-4*i*i );
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_lower_channel_energy( 1024, std::move(exact) );
+
+  BOOST_REQUIRE_NO_THROW( session.m_tool->applyCALpEnergyCal( { {"", cal} },
+                                              SpecUtils::SpectrumType::Foreground, true, true ) );
+
+  BOOST_CHECK( (cal_of( f, 1, "Aa1" ) == cal) != (cal_of( f, 1, "Aa2" ) == cal) );
+  for( size_t i = 0; i < energies.size(); ++i )
+  {
+    const double e1 = cal_of( f, 1, "Aa1" )->energy_for_channel( channels["Aa1"][i] );
+    const double e2 = cal_of( f, 1, "Aa2" )->energy_for_channel( channels["Aa2"][i] );
+    BOOST_CHECK_MESSAGE( fabs(e1 - e2) < 0.05, "What was at " << energies[i] << " keV is now at " << e1 << " and " << e2 );
+  }
+}//BOOST_AUTO_TEST_CASE( calpExactEnergiesForDifferentCals )
+
+
+/** The same, but the displayed detector already has exact energies, and the other one has deviation pairs. */
+BOOST_AUTO_TEST_CASE( calpExactEnergiesWhenAlreadyExact )
+{
+  EnergyCalSessionFixture session;
+
+  const auto make_exact = []( const double offset, const double gain, const double quad ){
+    vector<float> energies( 1025 );
+    for( size_t i = 0; i < energies.size(); ++i )
+      energies[i] = static_cast<float>( offset + gain*i + quad*i*i );
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_lower_channel_energy( 1024, std::move(energies) );
+    return cal;
+  };//make_exact
+
+  const shared_ptr<SpecMeas> f = make_file( {1}, {"Aa1","Aa2"}, true );
+  auto other = make_shared<SpecUtils::EnergyCalibration>();
+  other->set_polynomial( 1024, {0.0f, 3.05f}, {{0.0f,0.0f}, {661.0f,-10.0f}, {2614.0f,0.0f}} );
+  f->set_energy_calibration( make_exact( 0.0, 3.1, 0.0 ), f->measurement( 1, "Aa1" ) );
+  f->set_energy_calibration( other, f->measurement( 1, "Aa2" ) );
+  session.show( f, {1}, SpecUtils::SpectrumType::Foreground );
+
+  const vector<double> energies = { 100.0, sm_peak_energy, 1460.0, 2900.0 };
+  vector<double> channels1, channels2;
+  for( const double energy : energies )
+  {
+    channels1.push_back( cal_of( f, 1, "Aa1" )->channel_for_energy( energy ) );
+    channels2.push_back( cal_of( f, 1, "Aa2" )->channel_for_energy( energy ) );
+  }
+
+  const shared_ptr<const SpecUtils::EnergyCalibration> cal = make_exact( 1.0, 3.0, 1.0E-4 );
+  BOOST_REQUIRE_NO_THROW( session.m_tool->applyCALpEnergyCal( { {"", cal} },
+                                              SpecUtils::SpectrumType::Foreground, true, true ) );
+
+  BOOST_CHECK( cal_of( f, 1, "Aa1" ) == cal );
+  for( size_t i = 0; i < energies.size(); ++i )
+  {
+    const double e1 = cal_of( f, 1, "Aa1" )->energy_for_channel( channels1[i] );
+    const double e2 = cal_of( f, 1, "Aa2" )->energy_for_channel( channels2[i] );
+    BOOST_CHECK_MESSAGE( fabs(e1 - e2) < 0.05, "What was at " << energies[i] << " keV is now at " << e1 << " and " << e2 );
+  }
+}//BOOST_AUTO_TEST_CASE( calpExactEnergiesWhenAlreadyExact )
+
+
+/** The CALp file that is downloaded has the calibrations of the detectors that arent displayed too, so it can be used for all
+ of the detectors again.
+ */
+BOOST_AUTO_TEST_CASE( calpDownloadHasAllDetectors )
+{
+  EnergyCalSessionFixture session;
+
+  // In the displayed sample, one of the detectors only has neutron data
+  const vector<string> names = { "Aa1", "Aa2", "Aa3", "Aa4" };
+  const shared_ptr<SpecMeas> f = make_file( {1,2}, names, true, { {2, "Aa2"} } );
+  auto neutron = make_shared<SpecUtils::Measurement>();
+  neutron->set_neutron_counts( {5.0f}, 300.0f );
+  neutron->set_sample_number( 2 );
+  neutron->set_detector_name( "Aa2" );
+  f->add_measurement( neutron, false );
+  f->cleanup_after_load( SpecUtils::SpecFile::DontChangeOrReorderSamples );
+  BOOST_REQUIRE( f->measurement( 2, "Aa2" ) );
+  session.show( f, {2}, SpecUtils::SpectrumType::Foreground );
+
+  shared_ptr<Wt::WResource> resource;
+  const std::function<void(Wt::WWidget *)> find_resource = [&]( Wt::WWidget * const w ){
+    const Wt::WPushButton * const btn = dynamic_cast<Wt::WPushButton *>( w );
+    if( btn && btn->link().resource() )
+      resource = btn->link().resource();
+    for( Wt::WWidget * const child : w->children() )
+      find_resource( child );
+  };
+  find_resource( session.m_tool );
+  BOOST_REQUIRE( resource );
+
+  for( const vector<string> &displayed : { names, vector<string>{"Aa1","Aa2","Aa3"}, vector<string>{"Aa3"} } )
+  {
+    session.m_interspec->setDetectorsToDisplay( displayed );
+    BOOST_REQUIRE( session.m_interspec->detectorsToDisplay( SpecUtils::SpectrumType::Foreground ) == displayed );
+    ToolRefresh::refresh( session.m_tool );
+
+    stringstream file;
+    resource->write( file );
+
+    map<string,shared_ptr<const SpecUtils::EnergyCalibration>> det_to_cal;
+    for( size_t i = 0; i < names.size(); ++i )
+    {
+      string name;
+      shared_ptr<const SpecUtils::EnergyCalibration> cal;
+      BOOST_REQUIRE_NO_THROW( cal = SpecUtils::energy_cal_from_CALp_file( file, 1024, name ) );
+      BOOST_REQUIRE( cal );
+      BOOST_CHECK( det_to_cal.insert( {name, cal} ).second );
+    }
+    string extra;
+    BOOST_CHECK( !(file >> extra) );
+
+    for( const string &name : names )
+    {
+      BOOST_REQUIRE( det_to_cal.count( name ) );
+      BOOST_CHECK( det_to_cal[name]->coefficients() == cal_of( f, 1, name )->coefficients() );
+    }
+
+    BOOST_CHECK_NO_THROW( session.m_tool->applyCALpEnergyCal( det_to_cal,
+                                                SpecUtils::SpectrumType::Foreground, true, true ) );
+  }//for( loop over which detectors are displayed )
+}//BOOST_AUTO_TEST_CASE( calpDownloadHasAllDetectors )
+
+
+/** The CALp file of a file that also has a detector with only a gross count, such as a GM tube, can be applied again. */
+BOOST_AUTO_TEST_CASE( calpWithGrossCountDetector )
+{
+  for( const vector<string> &names : { vector<string>{ "Aa1" }, vector<string>{ "Aa1", "Ba1" } } )
+  {
+    EnergyCalSessionFixture session;
+
+    const shared_ptr<SpecMeas> f = make_file( {1,2}, names, true );
+    for( const int sample : { 1, 2 } )
+    {
+      auto gm = make_shared<SpecUtils::Measurement>();
+      gm->set_gamma_counts( make_shared<vector<float>>( 1, 123.0f ), 300.0f, 300.0f );
+      gm->set_sample_number( sample );
+      gm->set_detector_name( "GMTube" );
+      f->add_measurement( gm, false );
+    }
+    f->cleanup_after_load( SpecUtils::SpecFile::DontChangeOrReorderSamples );
+    BOOST_REQUIRE_EQUAL( f->gamma_detector_names().size(), names.size() + 1 );
+    session.show( f, {1}, SpecUtils::SpectrumType::Foreground );
+    ToolRefresh::refresh( session.m_tool );
+
+    shared_ptr<Wt::WResource> resource;
+    const std::function<void(Wt::WWidget *)> find_resource = [&]( Wt::WWidget * const w ){
+      const Wt::WPushButton * const btn = dynamic_cast<Wt::WPushButton *>( w );
+      if( btn && btn->link().resource() )
+        resource = btn->link().resource();
+      for( Wt::WWidget * const child : w->children() )
+        find_resource( child );
+    };
+    find_resource( session.m_tool );
+    BOOST_REQUIRE( resource );
+    stringstream file;
+    resource->write( file );
+
+    map<string,shared_ptr<const SpecUtils::EnergyCalibration>> det_to_cal;
+    for( size_t i = 0; i < names.size(); ++i )
+    {
+      string name;
+      shared_ptr<const SpecUtils::EnergyCalibration> cal;
+      BOOST_REQUIRE_NO_THROW( cal = SpecUtils::energy_cal_from_CALp_file( file, 1024, name ) );
+      BOOST_REQUIRE( cal );
+      det_to_cal[name] = scaled_gain( cal, 1.01f );
+    }
+    string extra;
+    BOOST_CHECK_MESSAGE( !(file >> extra), "More in file, starting with " << extra );
+    BOOST_REQUIRE_EQUAL( det_to_cal.size(), names.size() );
+
+    string error;
+    try
+    {
+      session.m_tool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::Foreground, true, true );
+    }catch( std::exception &e )
+    {
+      error = e.what();
+    }
+    BOOST_CHECK_MESSAGE( error.empty(), names.size() << " spectroscopic detectors: " << error );
+    for( const string &name : names )
+      BOOST_CHECK( cal_of( f, 1, name )->coefficients() == det_to_cal[name]->coefficients() );
+
+    if( names.size() < 2 )
+      continue;
+
+    // If the detector has a spectrum in only one of the samples, its calibration is needed, as it is for the others
+    auto gm = make_shared<SpecUtils::Measurement>( *f->measurement( 1, "Aa1" ) );
+    gm->set_detector_name( "GMTube" );
+    gm->set_sample_number( 3 );
+    f->add_measurement( gm, true );
+    BOOST_CHECK_THROW( session.m_tool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::Foreground, true, true ),
+                       std::exception );
+
+    det_to_cal["GMTube"] = scaled_gain( det_to_cal["Aa1"], 1.01f );
+    BOOST_CHECK_NO_THROW( session.m_tool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::Foreground, true, true ) );
+    BOOST_CHECK( cal_of( f, 3, "GMTube" )->coefficients() == det_to_cal["GMTube"]->coefficients() );
+  }//for( loop over the spectroscopic detectors )
+}//BOOST_AUTO_TEST_CASE( calpWithGrossCountDetector )
 
 
 /** A change that would change nothing throws, and leaves everything alone. */

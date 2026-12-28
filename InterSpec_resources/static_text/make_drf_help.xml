@@ -465,13 +465,14 @@ Where the source name (first field of each line) <em>must</em> be a nuclide, fol
 (no spaces between), followed by source serial/tracking number or similar (with no spaces in it).
 <br />
 The source activity (second field) is the activity in becquerel, on the date given (third field).
+It can also have units, with no space before them, like <code>10uCi</code>.
 <br />
 The fourth field (i.e., the remaining portion of the line) is an optional comment that can describe
 the source location, owner, etc.  It can also contain expressions, like seen above, that give
-activity uncertainty (again, in becquerel), and distance.  If you include this optional information
-in the comment  portion of the line, the information will be auto-filled out into the GUI when the
+activity uncertainty (again, in becquerel, or like <code>ActivityUncert=3%</code>), and distance.
+If you include this optional information in the comment  portion of the line, the information will be auto-filled out into the GUI when the
 source is selected.
-<br />Spaces or tabs can be used to delimit fields on each line.
+<br />Spaces or tabs can be used to delimit fields on each line.  Lines that start with a <code>#</code> are skipped.
 </p>
 
 

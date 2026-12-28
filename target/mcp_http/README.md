@@ -61,8 +61,8 @@ secrets.  The example config uses:
 | `INTERSPEC_LLM_REASONING`, `_MAX_TOKENS`, `_CONTEXT_LENGTH` | `medium`, 32000, 200000 | |
 | `INTERSPEC_LLM_LOG_CONVERSATIONS` | `false` | Writes each conversation to the session's `logs/` directory. |
 | `INTERSPEC_MAX_SESSIONS` | 8 | Concurrent sessions.  Measured: ~400 MB idle, plus ~100 MB per session (mostly its browser tab). |
-| `INTERSPEC_SESSION_IDLE_TIMEOUT` | 1800 | Seconds without a client call before a session is ended. |
-| `INTERSPEC_SESSION_MAX_LIFETIME` | 14400 | Seconds. |
+| `INTERSPEC_SESSION_IDLE_TIMEOUT` | 1800 | Seconds without a client call before a session is ended; 0 for no limit. |
+| `INTERSPEC_SESSION_MAX_LIFETIME` | 14400 | Seconds; 0 for no limit. |
 | `INTERSPEC_KEEP_SESSION_FILES` | `false` | If false, a session's directory is deleted when it ends. |
 | `INTERSPEC_MAX_UPLOAD_BYTES`, `_MAX_SESSION_BYTES`, `_MAX_IMAGE_BYTES` | 256 MiB, 1 GiB, 5 MiB | |
 | `INTERSPEC_PUBLIC_BASE_URL` | (from the `Host` header) | Base of the upload/download URLs, if clients reach the server through a proxy. |

@@ -36,6 +36,7 @@
 
 #include <boost/math/distributions/chi_squared.hpp>
 
+#include <Wt/Utils.h>
 #include <Wt/WApplication.h>
 
 #ifdef _MSC_VER
@@ -2729,7 +2730,8 @@ vector<GenericPeakInfo> add_nuclides_to_peaks( const std::vector<GenericPeakInfo
         const double upper_x = p.first + cluster_sigma*p.second;
         for( const ReactionGamma::Reaction::EnergyYield &rxctn : n.reaction->gammas )
         {
-          if( (rxctn.energy >= lower_x) && (rxctn.energy <= upper_x) )
+          if( (rxctn.energy >= lower_x) && (rxctn.energy <= upper_x)
+             && !n.reaction->yield_is_rough( rxctn ) )
             src_yield += rxctn.abundance;
         }
         
@@ -4220,7 +4222,7 @@ void RelEffSolution::get_phys_model_shield_text( std::ostream &strm ) const
   const auto print_shield = [&strm]( const PhysModelShieldFit &shield, const std::string &label ){
     strm << "<div class=\"shieldfit\">" << label << ": ";
     if( shield.m_material )
-      strm << shield.m_material->name;
+      strm << Wt::Utils::htmlEncode( shield.m_material->name );
     else
     {
       strm << "AN=" << SpecUtils::printCompact( shield.m_atomic_number, 4 );
@@ -7400,13 +7402,7 @@ NucMatchResults fill_in_nuclide_info( const vector<RelActCalcManual::GenericPeak
       
       try
       {
-        vector<ReactionGamma::ReactionPhotopeak> reactions;
-        reactiondb->gammas( iso, reactions );
-        if( reactions.empty() )
-          throw runtime_error( "unknown reaction" );
-        
-        // TODO: currently just using first possible reaction; need to implement retrieving reactions by name from ReactionGamma.
-        rctn = reactions[0].reaction;
+        rctn = reactiondb->reaction( iso );
       }catch( std::exception &e )
       {
         cerr << "Invalid reaction ("<< iso << "): " << e.what() << endl;
@@ -7526,7 +7522,7 @@ NucMatchResults fill_in_nuclide_info( const vector<RelActCalcManual::GenericPeak
         {
           for( const auto &g : rctn->gammas )
           {
-            if( g.abundance > std::numeric_limits<float>::min() )
+            if( (g.abundance > std::numeric_limits<float>::min()) && !rctn->yield_is_rough( g ) )
               initial_nucs_info.emplace_back( rctn->name().c_str(), "", true, g.energy, g.abundance );
           }
         }else if( nuc )
@@ -7828,6 +7824,10 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
   string line;
   while( std::getline( csv, line ) )
   {
+    // Spreadsheet "CSV UTF-8" exports start with a byte-order mark
+    if( SpecUtils::starts_with( line, "\xEF\xBB\xBF" ) )
+      line.erase( 0, 3 );
+    
     SpecUtils::trim( line );
     if( line.empty() || line[0] == '#' )
       continue;
@@ -7914,7 +7914,8 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
   while( std::getline(csv, line) )
   {
     SpecUtils::trim(line);
-    if( line.empty() || line[0]=='#' || (!isdigit(line[0]) && line[0]!='+' && line[0]!='-') )
+    if( line.empty() || line[0]=='#'
+       || (!isdigit( static_cast<unsigned char>(line[0]) ) && line[0]!='+' && line[0]!='-') )
       continue;
     
     vector<string> fields;
@@ -7947,19 +7948,23 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
       //     << ", with Amp=" << info.m_counts << " +- " << info.m_counts_uncert
       //     << endl;
       
+      // The source may also be an element ("Pb-xray"), a reaction ("Fe(n g)"), or an escape peak ("Th232 (S.E.)"), or
+      //  x-ray ("Th232 (x-ray)"), of a nuclide; those peaks are left without a source.
+      const SandiaDecay::Nuclide *nuc = nullptr;
       if( nuclide_index
          && nuclide_energy_index
          && (fields.size() > nuclide_energy_index)
          && !fields[nuclide_index].empty()
+         && (fields[nuclide_index].find( '(' ) == string::npos) //the database would ignore the text in parentheses
          && !fields[nuclide_energy_index].empty() )
       {
-        contained_nuc_ids = true;
-        
         const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-        
-        const SandiaDecay::Nuclide *nuc = db->nuclide( fields[nuclide_index] );
-        if( !nuc )
-          throw runtime_error( "Invalid Nuclide ID: " + fields[nuclide_index] );
+        nuc = db->nuclide( fields[nuclide_index] );
+      }
+      
+      if( nuc )
+      {
+        contained_nuc_ids = true;
         
         double nuc_energy = 0.0;
         if( !SpecUtils::parse_double( fields[nuclide_energy_index].c_str(),

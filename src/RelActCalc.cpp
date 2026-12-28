@@ -25,6 +25,8 @@
 
 #include <cmath>
 #include <map>
+#include <set>
+#include <tuple>
 #include <limits>
 #include <string>
 #include <vector>
@@ -36,6 +38,8 @@
 #include <iostream> //for cout, only for debug
 #include <cstring>
 #include <stdexcept>
+
+#include <Wt/Utils.h>
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
@@ -866,12 +870,8 @@ void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent
       upper_fit_areal_density = XmlUtils::get_float_node_value( parent, "UpperFitArealDensity" );
       
       // Wont require AD if we are fitting it
-      try
-      {
+      if( XML_FIRST_NODE(parent, "ArealDensity") )
         areal_density = XmlUtils::get_float_node_value( parent, "ArealDensity" );
-      }catch( std::exception & )
-      {
-      }
     }else
     {
       // We wont really require AD limits if we are not fitting AD
@@ -957,14 +957,12 @@ void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent
           throw runtime_error( "lower atomic number is larger than upper atomic number." );
       }//if( fit_atomic_number )
       
+      // Zero is for a starting value not being given; see `check_valid()`
+      if( (atomic_number == 0.0) && fit_atomic_number )
+        atomic_number = 0.5*(lower_fit_atomic_number + upper_fit_atomic_number);
+      
       if( (atomic_number < 1.0) || (atomic_number > 98.0) )
-      {
-        assert( atomic_number == 0.0 );
-        if( fit_atomic_number )
-          atomic_number = 0.5*(lower_fit_atomic_number + upper_fit_atomic_number);
-        else
-          atomic_number = 26.0;
-      }//
+        throw runtime_error( "atomic number must be between 1 and 98 (or 0, to not give a starting value when it is fit)." );
     }// if( material_node ) / else
 
     // Optional areal-density regularization prior (absent -> off).  Mirrors the RelActCalcAuto biasing
@@ -981,13 +979,18 @@ void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent
       if( val_attr && val_attr->value_size() )
       {
         double v;
-        if( !SpecUtils::parse_double( val_attr->value(), val_attr->value_size(), v ) )
-          throw runtime_error( "Invalid 'value' attribute on 'ArealDensityBias'" );
+        const string val_str = SpecUtils::xml_value_str( val_attr );
+        if( !XmlUtils::parse_number( val_str, v ) )
+          throw runtime_error( "Invalid 'value' attribute, '" + val_str + "', on 'ArealDensityBias'" );
         ad_bias.value = v;
       }
       if( !ad_bias.use && ad_bias.value.has_value() && (*ad_bias.value != 0.0) )
         throw runtime_error( "Invalid config: 'ArealDensityBias' specifies a non-zero value but is disabled" );
     }//if( ad_bias_node )
+  }catch( XmlUtils::FormatTooNew &e )
+  {
+    // Kept as is, so a caller can tell "written by a newer InterSpec" from "unreadable".
+    throw XmlUtils::FormatTooNew( "PhysicalModelShieldInput::fromXml(): " + string(e.what()) );
   }catch( std::exception &e )
   {
     throw runtime_error( "PhysicalModelShieldInput::fromXml(): " + string(e.what()) );
@@ -1083,6 +1086,12 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
                                        const double corr_pivot_energy,
                                        const PhysModelCorrFcn corr_fcn )
 {
+  // The name of a material may be from someone else's file, or have an "&" in it, like "Steel & Pine"
+  const auto material_name = [html_format]( const shared_ptr<const Material> &material ) -> string {
+    const string name = cleanup_mat_name( material );
+    return html_format ? Wt::Utils::htmlEncode( name ) : name;
+  };
+
   string eqn;
   
   if( self_atten.has_value() && (self_atten->material || ((self_atten->atomic_number > 0.9) && (self_atten->atomic_number < 98.1))) )
@@ -1090,7 +1099,7 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
     const double sa_an = self_atten->atomic_number;
     const double sa_ad = self_atten->areal_density / PhysicalUnits::g_per_cm2;
     const string sa_ad_str = SpecUtils::printCompact(sa_ad, 3);
-    const string mu_name = self_atten->material ? cleanup_mat_name(self_atten->material) : SpecUtils::printCompact(sa_an, 3);
+    const string mu_name = self_atten->material ? material_name(self_atten->material) : SpecUtils::printCompact(sa_an, 3);
     if( html_format )
     {
       eqn +=
@@ -1118,7 +1127,7 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
 
     ext_atten_eqn += (ext_atten_eqn.empty() ? "" : " * ");
     const shared_ptr<const Material> &mat = atten.material;
-    const string mu_name = mat ? cleanup_mat_name(mat) : SpecUtils::printCompact(atten.atomic_number, 3);
+    const string mu_name = mat ? material_name(mat) : SpecUtils::printCompact(atten.atomic_number, 3);
     const string ad_str = SpecUtils::printCompact(atten.areal_density/PhysicalUnits::g_per_cm2, 3);
     if( html_format )
     {
@@ -1453,5 +1462,52 @@ std::optional<FluorescenceDepthModel> fluorescence_depth_model( const Material &
 
   return model;
 }//fluorescence_depth_model(...)
+
+
+void describe_broad_reaction_lines( const std::vector<BroadReactionLine> &lines,
+                                    std::string &reactions, std::string &descriptions )
+{
+  map<tuple<string,double,double>,set<double>> roi_energies;  //{reaction, ROI lower, ROI upper} to its lines
+  for( const BroadReactionLine &line : lines )
+    roi_energies[make_tuple(line.reaction, line.roi_lower, line.roi_upper)].insert( line.energy );
+
+  const auto energy_str = []( const double energy ) -> string {
+    char buffer[64];
+    snprintf( buffer, sizeof(buffer), "%.1f", energy );
+    return buffer;
+  };
+
+  reactions.clear();
+  descriptions.clear();
+  string prev_reaction;
+  for( const auto &roi_lines : roi_energies )
+  {
+    const string &reaction = get<0>( roi_lines.first );
+    if( reaction != prev_reaction )
+      reactions += (reactions.empty() ? "" : ", ") + reaction;
+    prev_reaction = reaction;
+
+    string energies;
+    for( const double energy : roi_lines.second )
+      energies += (energies.empty() ? "" : ", ") + energy_str( energy );
+
+    descriptions += (descriptions.empty() ? "" : "; ") + reaction + " " + energies + " keV (ROI "
+                    + energy_str( get<1>(roi_lines.first) ) + " to " + energy_str( get<2>(roi_lines.first) ) + " keV)";
+  }//for( const auto &roi_lines : roi_energies )
+}//describe_broad_reaction_lines(...)
+
+
+std::string broad_reaction_lines_warning( const std::vector<BroadReactionLine> &lines )
+{
+  assert( !lines.empty() );
+
+  string reactions, descriptions;
+  describe_broad_reaction_lines( lines, reactions, descriptions );
+
+  // Keep in step with "ramg-warn-broad-reaction-lines", in RelActManualGui.xml
+  return "The fit uses Doppler-broadened gammas, which are wider than the peaks of a germanium detector: "
+         + descriptions + ".  The activity of " + reactions + ", and of anything tied to it, is unreliable."
+         "  Leaving the ROI of a broadened gamma out of the fit avoids this.";
+}//broad_reaction_lines_warning(...)
 
 }//namespace RelActCalc

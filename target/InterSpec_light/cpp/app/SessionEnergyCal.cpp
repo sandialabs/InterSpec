@@ -30,6 +30,7 @@
 #include <stdexcept>
 
 #include "SpecUtils/SpecFile.h"
+#include "SpecUtils/ParseUtils.h"
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/EnergyCalibration.h"
 
@@ -91,6 +92,36 @@ namespace
       cal->set_polynomial( nchannel, coefs, dev_pairs );
     return cal;
   }//make_cal(...)
+
+
+  /** Gets the detector name, and the number of exact channel energies (zero if not used), the CALp calibration that `input`
+   is at says it has; leaves `input` where it is. */
+  void peek_calp_entry( istream &input, string &det_name, size_t &num_energies )
+  {
+    const std::streampos start = input.tellg();
+    string line;
+    while( SpecUtils::safe_get_line( input, line, 2*1024 ) )
+    {
+      SpecUtils::trim( line );
+      if( SpecUtils::istarts_with( line, "#END" ) )
+        break;
+
+      const size_t colon_pos = line.find( ':' );
+      if( colon_pos == string::npos )
+        continue;
+
+      int count = 0;
+      const string value = SpecUtils::trim_copy( line.substr( colon_pos + 1 ) );
+      if( SpecUtils::starts_with( line, "Detector Name" ) )
+        det_name = value;
+      else if( SpecUtils::starts_with( line, "Exact Energies" )
+              && SpecUtils::parse_int( value.c_str(), value.size(), count ) && (count > 0) )
+        num_energies = static_cast<size_t>( count );
+    }//while( more lines )
+
+    input.clear();
+    input.seekg( start, ios::beg );
+  }//peek_calp_entry(...)
 
 
   /** "foreground", "background", or "secondary", for messages. */
@@ -505,10 +536,32 @@ Session::CalChanges Session::calpChangesFor( const SpecType type, const string &
   {
     const std::streamoff entry_start = input.tellg();
     string name;
+    size_t num_energies = 0, num_cal_channel = nchannel;
+    peek_calp_entry( input, name, num_energies );
+
+    // A named detector may have a different number of channels than the displayed spectrum
+    if( std::find( begin(det_names), end(det_names), name ) != end(det_names) )
+    {
+      for( const int sample : slot.samples )
+      {
+        const shared_ptr<const SpecUtils::Measurement> m = spec.measurement( sample, name );
+        if( m && (m->num_gamma_channels() > 3) )
+        {
+          num_cal_channel = m->num_gamma_channels();
+          break;
+        }
+      }//for( loop over samples )
+    }//if( a named detector )
+
+    // SpecUtils would only use the first ones of too many exact energies (the upper energy of the last channel is
+    //  optional), so read them all, for the channel-count checks below.
+    if( (num_energies > 1) && (num_energies != (num_cal_channel + 1)) )
+      num_cal_channel = num_energies;
+
     CalPtr cal;
     try
     {
-      cal = SpecUtils::energy_cal_from_CALp_file( input, nchannel, name );
+      cal = SpecUtils::energy_cal_from_CALp_file( input, num_cal_channel, name );
     }catch( std::exception &e )
     {
       // Junk after the last calibration is ignored, but not a calibration that can not be read
@@ -521,28 +574,6 @@ Session::CalChanges Session::calpChangesFor( const SpecType type, const string &
 
     if( !cal )
       break;
-
-    // A named detector may have a different number of channels than the displayed spectrum
-    if( is_poly_or_frf( cal ) && (std::find( begin(det_names), end(det_names), name ) != end(det_names)) )
-    {
-      for( const int sample : slot.samples )
-      {
-        const shared_ptr<const SpecUtils::Measurement> m = spec.measurement( sample, name );
-        const size_t n = m ? m->num_gamma_channels() : size_t(0);
-        if( n <= 3 )
-          continue;
-
-        try
-        {
-          if( n != nchannel )
-            cal = make_cal( cal->type(), n, cal->coefficients(), cal->deviation_pairs() );
-        }catch( std::exception & )
-        {
-          // The channel-count checks below report this
-        }
-        break;
-      }//for( loop over samples )
-    }//if( a named detector )
 
     det_to_cal[name] = cal;
   }//while( input.good() )
@@ -560,9 +591,15 @@ Session::CalChanges Session::calpChangesFor( const SpecType type, const string &
     const string show_one = det_in_file ? ("; show only detector '" + det + "' to apply it.")
                                         : string("; show one detector at a time to apply it.");
     if( cal->num_channels() != nchannel )
-      throw runtime_error( "The CALp calibration for detector '" + det + "' is for "
+    {
+      const vector<shared_ptr<const SpecUtils::Measurement>> meass = spec.measurements();
+      const bool fits_other_det = std::any_of( begin(meass), end(meass),
+                [&cal]( const shared_ptr<const SpecUtils::Measurement> &m ){ return (m->num_gamma_channels() == cal->num_channels()); } );
+      throw runtime_error( "The CALp calibration" + (det.empty() ? string() : (" for detector '" + det + "'")) + " is for "
                            + std::to_string( cal->num_channels() ) + " channels, but the displayed "
-                           + type_label( type ) + " has " + std::to_string( nchannel ) + show_one );
+                           + type_label( type ) + " has " + std::to_string( nchannel )
+                           + (fits_other_det ? show_one : string(".")) );
+    }//if( cal->num_channels() != nchannel )
 
     const CalChanges changes = calChangesFor( type, disp_cal, cal );
     set<string> dets;

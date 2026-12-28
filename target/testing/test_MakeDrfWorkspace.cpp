@@ -769,6 +769,77 @@ BOOST_AUTO_TEST_CASE( fit_recovers_the_curve )
 }//BOOST_AUTO_TEST_CASE( fit_recovers_the_curve )
 
 
+/** The number of terms that is chosen by default must follow the number of different energies: more points at the same
+ energies, from the same source at other distances, do not say more about the shape of the curve between them. */
+BOOST_AUTO_TEST_CASE( default_terms_for_repeated_energies )
+{
+  set_data_dir();
+
+  struct Calibration{ vector<pair<const char *,double>> lines; vector<double> between; };
+  const vector<Calibration> calibrations = {
+    { { {"Ba133",80.998}, {"Ba133",276.40}, {"Ba133",302.85}, {"Ba133",356.01}, {"Ba133",383.85}, {"Cs137",661.66} }, { 100.0, 122.0, 186.0, 500.0 } },
+    { { {"Cs137",661.66}, {"Co60",1173.23}, {"Co60",1332.49} }, { 800.0, 900.0, 1000.0 } }
+  };
+
+  for( const Calibration &calib : calibrations )
+  {
+    BOOST_TEST_CONTEXT( calib.lines.size() << " lines, from " << calib.lines.front().first )
+    {
+      Workspace ws;
+      ws.setGeometry( disk_geometry() );
+
+      for( const double distance : { 15.0, 20.0, 25.0 } )
+      {
+        Workspace::Entry entry = make_entry( "at " + std::to_string(distance) + " cm", distance*PhysicalUnits::cm );
+        entry.sources.clear();
+        entry.peaks.clear();
+        for( const pair<const char *,double> &line : calib.lines )
+        {
+          if( entry.peaks.empty() || (line.first != string(calib.lines[entry.peaks.size()-1].first)) )
+            entry.sources.push_back( make_source( line.first, distance*PhysicalUnits::cm ) );
+          entry.peaks.push_back( make_peak( nuclide(line.first), line.second, 0.6 + 0.0003*line.second, 1000.0 ) );
+        }
+        const int id = ws.addOrReplaceEntry( entry );
+
+        // Areas from the truth, with a scatter of up to 3%, and an uncertainty of 2%
+        for( const Workspace::Point &point : ws.compute( false ).points )
+        {
+          if( point.entry != id )
+            continue;
+          BOOST_REQUIRE( point.point.status == MakeDrfCalc::PeakPoint::Status::Used );
+          const double solid_angle = DetectorPeakResponse::fractionalSolidAngle( sm_diameter, distance*PhysicalUnits::cm );
+          const double scatter = 0.01 * ((7*point.peak + 3*static_cast<int>(distance)) % 7 - 3.0);
+          const double area = truth_intrinsic_eff( point.point.energy ) * solid_angle * point.point.sourceRate
+                              * entry.liveTime * (1.0 + scatter * ((point.peak % 2) ? 1.0 : -1.0));
+          shared_ptr<PeakDef> peak = make_shared<PeakDef>( *entry.peaks.at( point.peak ) );
+          peak->setAmplitude( area );
+          peak->setAmplitudeUncert( 0.02 * area );
+          entry.peaks.at( point.peak ) = peak;
+        }//for( loop over points )
+        BOOST_CHECK_EQUAL( ws.addOrReplaceEntry( entry ), id );
+      }//for( const double distance : { 15.0, 20.0, 25.0 } )
+
+      Workspace::FitOptions options;
+      options.efficiencyTerms = 0;  //by default
+      options.airAttenuation = false;
+      const Workspace::Fit &fit = ws.fit( options );
+      BOOST_CHECK_EQUAL( fit.numFitPoints, 3*calib.lines.size() );
+      BOOST_CHECK_MESSAGE( fit.results.eff.coefs.size() < calib.lines.size(),
+                           "The efficiency has " << fit.results.eff.coefs.size() << " terms" );
+
+      for( const double energy : calib.between )
+      {
+        const double eff = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( static_cast<float>(energy/1000.0),
+                                                                                fit.results.eff.coefs );
+        const double truth = truth_intrinsic_eff( energy );
+        BOOST_CHECK_MESSAGE( (eff > 0.5*truth) && (eff < 2.0*truth),
+                             "The efficiency at " << energy << " keV is " << eff << ", but should be " << truth );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( const Calibration &calib : calibrations )
+}//BOOST_AUTO_TEST_CASE( default_terms_for_repeated_energies )
+
+
 BOOST_AUTO_TEST_CASE( points_left_out_are_still_compared )
 {
   set_data_dir();

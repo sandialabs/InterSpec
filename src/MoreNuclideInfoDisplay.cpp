@@ -96,28 +96,26 @@ namespace
       string line = more_info_lines[i];
       SpecUtils::trim( line );
 
+      // The iterators point into `line`, so it can not be changed while looping over the references
       std::regex ref_regex( "\\[(.+?)\\]" );
       auto ref_begin = std::sregex_iterator(begin(line), end(line), ref_regex);
       auto ref_end = std::sregex_iterator();
+      string::const_iterator text_begin = line.cbegin();
       for( std::sregex_iterator i = ref_begin; i != ref_end; ++i )
       {
         const string match_str = i->str();
         auto prev_pos = std::find( begin(references), end(references), match_str );
-        if( prev_pos != end(references) )
-        {
-          const auto index = 1 + (prev_pos - begin(references));
-          const string num_ref = "[" + std::to_string(index) + "]";
-          SpecUtils::ireplace_all( line, match_str.c_str(), num_ref.c_str() );
-        }else
-        {
+        const auto index = 1 + (prev_pos - begin(references));
+        if( prev_pos == end(references) )
           references.push_back( match_str );
-          const auto index = references.size();
-          const string num_ref = "[" + std::to_string(index) + "]";
-          SpecUtils::ireplace_all( line, match_str.c_str(), num_ref.c_str() );
-        }
+        
+        notes.append( text_begin, (*i)[0].first );
+        notes += "[" + std::to_string(index) + "]";
+        text_begin = (*i)[0].second;
       }//for( std::sregex_iterator i = ref_begin; i != ref_end; ++i )
       
-      notes += line;
+      notes.append( text_begin, line.cend() );
+      notes += "\n"; //So the last word of this line, and first word of the next, stay separate words
 
       if( line.empty() )
       {

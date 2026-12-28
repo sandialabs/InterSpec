@@ -55,6 +55,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "SpecUtils/RapidXmlUtils.hpp"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/LlmToolGui.h"
 #include "InterSpec/LlmInterface.h"
@@ -249,7 +250,12 @@ namespace
     " calls for; before comparing numeric values, convert both to the same unit, and state the"
     " conversion in your reason.  Do not reward content beyond what was asked, nor penalize extra correct detail;"
     " penalize statements that are wrong.  Apply each rubric criterion independently and"
-    " consistently; the score is the sum of the points earned.  If there is no rubric, give score 1"
+    " consistently; the score is the sum of the points earned.  A penalty for wrongly listed nuclides is"
+    " for ones the answer concludes are in the measured item, or a list of candidates it does not choose"
+    " between; not for ones it attributes to natural background or the detector, rules out, gives as the"
+    " progeny of a correctly identified source, or names as a less likely alternative to a correct first"
+    " answer.  A parent of the correct source is a wrong nuclide, unless the answer names the two as one"
+    " source because the lines can not tell them apart, and that is so.  If there is no rubric, give score 1"
     " (correct) or 0 (incorrect), with maxScore 1.\n\n"
     "Reply with only the JSON object the request asks for - no markdown code fences and no other text.";
 
@@ -427,8 +433,7 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
 {
   vector<BenchmarkProblem> problems;
 
-  if( grade )
-    *grade = true;  // Benchmarks are graded unless they say otherwise
+  bool graded = true;  // Benchmarks are graded unless they say otherwise
 
   const string xmlDir = SpecUtils::parent_path( xmlPath );
 
@@ -438,8 +443,7 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
   data.push_back( '\0' );
 
   rapidxml::xml_document<char> doc;
-  const int flags = rapidxml::parse_trim_whitespace;
-  doc.parse<flags>( data.data() );
+  doc.parse<0>( data.data() );  // Whitespace is not trimmed here, see XmlUtils::get_element_text(...)
 
   const rapidxml::xml_node<char> *root = XML_FIRST_NODE( &doc, "LlmBenchmark" );
   if( !root )
@@ -447,11 +451,13 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
 
   // Optional grade="false" for problem sets with no answer key - see LlmBenchmarkRunner::m_grade
   const rapidxml::xml_attribute<char> *gradeAttr = XML_FIRST_ATTRIB( root, "grade" );
-  if( grade && gradeAttr )
+  if( gradeAttr )
   {
     const string gradeStr = SpecUtils::xml_value_str( gradeAttr );
-    *grade = !(SpecUtils::iequals_ascii( gradeStr, "false" ) || (gradeStr == "0"));
+    graded = !(SpecUtils::iequals_ascii( gradeStr, "false" ) || (gradeStr == "0"));
   }
+  if( grade )
+    *grade = graded;
 
   for( const rapidxml::xml_node<char> *problemNode = XML_FIRST_NODE( root, "Problem" );
        problemNode;
@@ -478,15 +484,15 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
 
     const rapidxml::xml_node<char> *catNode = XML_FIRST_NODE( problemNode, "Category" );
     if( catNode )
-      problem.category = SpecUtils::xml_value_str( catNode );
+      problem.category = XmlUtils::get_element_text( catNode );
 
     const rapidxml::xml_node<char> *diffNode = XML_FIRST_NODE( problemNode, "Difficulty" );
     if( diffNode )
-      problem.difficulty = SpecUtils::xml_value_str( diffNode );
+      problem.difficulty = XmlUtils::get_element_text( diffNode );
 
     const rapidxml::xml_node<char> *ctxNode = XML_FIRST_NODE( problemNode, "Context" );
     if( ctxNode )
-      problem.context = SpecUtils::xml_value_str( ctxNode );
+      problem.context = XmlUtils::get_element_text( ctxNode );
 
     // Parse SpectrumFile elements (simple case)
     for( const rapidxml::xml_node<char> *sfNode = XML_FIRST_NODE( problemNode, "SpectrumFile" );
@@ -494,8 +500,7 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
          sfNode = XML_NEXT_TWIN( sfNode ) )
     {
       BenchmarkSpectrumFile sf;
-      sf.filePath = SpecUtils::xml_value_str( sfNode );
-      SpecUtils::trim( sf.filePath );
+      sf.filePath = XmlUtils::get_element_text( sfNode );
 
       const rapidxml::xml_attribute<char> *typeAttr = XML_FIRST_ATTRIB( sfNode, "type" );
       const string typeStr = typeAttr ? SpecUtils::xml_value_str( typeAttr ) : string( "Foreground" );
@@ -526,8 +531,7 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
              sfNode = XML_NEXT_TWIN( sfNode ) )
         {
           BenchmarkSpectrumFile sf;
-          sf.filePath = SpecUtils::xml_value_str( sfNode );
-          SpecUtils::trim( sf.filePath );
+          sf.filePath = XmlUtils::get_element_text( sfNode );
 
           const rapidxml::xml_attribute<char> *typeAttr = XML_FIRST_ATTRIB( sfNode, "type" );
           const string typeStr = typeAttr ? SpecUtils::xml_value_str( typeAttr ) : string( "Foreground" );
@@ -543,7 +547,7 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
 
         const rapidxml::xml_node<char> *promptNode = XML_FIRST_NODE( stepNode, "Prompt" );
         if( promptNode )
-          step.prompt = SpecUtils::xml_value_str( promptNode );
+          step.prompt = XmlUtils::get_element_text( promptNode );
 
         problem.sequenceSteps.push_back( step );
       }//for each Step
@@ -556,12 +560,8 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
     {
       BenchmarkQuestion question;
 
-      const rapidxml::xml_attribute<char> *partAttr = XML_FIRST_ATTRIB( qNode, "part" );
-      if( partAttr )
-      {
-        const string partStr = SpecUtils::xml_value_str( partAttr );
-        question.part = std::stoi( partStr );
-      }
+      if( XML_FIRST_ATTRIB( qNode, "part" ) )
+        question.part = XmlUtils::get_int_attribute( qNode, "part" );
 
       const rapidxml::xml_attribute<char> *skipAttr = XML_FIRST_ATTRIB( qNode, "skipQuestion" );
       if( skipAttr )
@@ -576,7 +576,7 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
 
       const rapidxml::xml_node<char> *promptNode = XML_FIRST_NODE( qNode, "Prompt" );
       if( promptNode )
-        question.prompt = SpecUtils::xml_value_str( promptNode );
+        question.prompt = XmlUtils::get_element_text( promptNode );
 
       // Parse any <Image> elements to send along with the prompt.  The data is either inline
       //  base64 (encoding="base64", or a data: URL - keeps a benchmark self-contained), or a
@@ -602,7 +602,7 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
           SpecUtils::trim( image.filePath );
         }else
         {
-          string value = SpecUtils::xml_value_str( imageNode );
+          string value = XmlUtils::get_element_text( imageNode );
 
           const rapidxml::xml_attribute<char> *encAttr = XML_FIRST_ATTRIB( imageNode, "encoding" );
           const string encoding = encAttr ? SpecUtils::xml_value_str( encAttr ) : string();
@@ -625,14 +625,13 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
 
           if( isBase64 )
           {
-            // rapidxml only trims the ends of a text node, so a pretty-printed blob still has its
+            // Only the ends of the text are trimmed, so a pretty-printed blob still has its
             //  newlines and indentation - and the data goes onto the wire verbatim.
             image.base64Data = std::move( value );
             SpecUtils::erase_any_character( image.base64Data, " \t\r\n" );
           }else
           {
             image.filePath = std::move( value );
-            SpecUtils::trim( image.filePath );
           }
         }//if( src attribute ) / else
 
@@ -662,7 +661,7 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
 
         const rapidxml::xml_node<char> *expNode = XML_FIRST_NODE( judgNode, "ExpectedAnswer" );
         if( expNode )
-          judgement.expectedAnswer = SpecUtils::xml_value_str( expNode );
+          judgement.expectedAnswer = XmlUtils::get_element_text( expNode );
 
         const rapidxml::xml_node<char> *rubricNode = XML_FIRST_NODE( judgNode, "Rubric" );
         if( rubricNode )
@@ -672,11 +671,10 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
                critNode = XML_NEXT_TWIN( critNode ) )
           {
             BenchmarkCriterion criterion;
-            criterion.description = SpecUtils::xml_value_str( critNode );
+            criterion.description = XmlUtils::get_element_text( critNode );
 
-            const rapidxml::xml_attribute<char> *ptsAttr = XML_FIRST_ATTRIB( critNode, "points" );
-            if( ptsAttr )
-              criterion.points = std::stoi( SpecUtils::xml_value_str( ptsAttr ) );
+            if( XML_FIRST_ATTRIB( critNode, "points" ) )
+              criterion.points = XmlUtils::get_int_attribute( critNode, "points" );
 
             judgement.rubric.push_back( criterion );
           }//for each Criterion
@@ -692,6 +690,21 @@ vector<BenchmarkProblem> LlmBenchmarkRunner::parseXml( const string &xmlPath, bo
         if( question.skipReason.empty() )
           question.skipReason = problemSkipReason;
       }
+
+      if( !question.skip )
+      {
+        const string where = "question part " + to_string( question.part ) + " of problem '" + problem.id + "'";
+
+        // The first question is also sent the problem's context, see sendCurrentQuestion()
+        const bool sendsContext = (problem.questions.empty() && problem.sequenceSteps.empty() && !problem.context.empty());
+        if( question.prompt.empty() && question.images.empty() && !sendsContext )
+          throw runtime_error( "There is no <Prompt> text for " + where );
+
+        // Every answer contains an empty string, so would be correct
+        if( graded && question.judgement && question.judgement->expectedAnswer.empty()
+            && (question.judgement->type == BenchmarkJudgement::Type::ContainsString) )
+          throw runtime_error( "There is no <ExpectedAnswer> text for " + where );
+      }//if( !question.skip )
 
       problem.questions.push_back( question );
     }//for each Question
@@ -808,7 +821,7 @@ std::string LlmBenchmarkRunner::computeBenchmarkHash( const string &xmlPath )
     return string();
   }
 
-  // Trailing '\0' from load_file_data is not appended here, so hash raw bytes.
+  // Includes the '\0' load_file_data(...) adds; leave it, as the hash identifies runs that can be resumed.
   const string contents( data.begin(), data.end() );
   const size_t h = std::hash<string>{}( contents );
 
@@ -874,7 +887,9 @@ LlmBenchmarkRunner::JudgeVerdict LlmBenchmarkRunner::parseJudgeResponse( const s
 
   const nlohmann::json &j = *verdict;
   JudgeVerdict result;
-  result.correct = j.value( "correct", false );
+
+  // Accept a judge's "correct": "true", "Yes", or 1 as well as true
+  const std::optional<bool> correct = LlmConfig::boolFromText( j.value( "correct", nlohmann::json() ).dump() );
 
   // Accept a judge's "score": 3.5 or "4" as well as 4
   const auto as_int = []( const nlohmann::json &v, const int fallback ) -> int {
@@ -882,18 +897,23 @@ LlmBenchmarkRunner::JudgeVerdict LlmBenchmarkRunner::parseJudgeResponse( const s
       return static_cast<int>( std::lround( v.get<double>() ) );
     if( v.is_string() )
     {
-      int val = 0;
-      if( SpecUtils::parse_int( v.get<string>().c_str(), v.get<string>().size(), val ) )
-        return val;
+      double val = 0.0;
+      if( SpecUtils::parse_double( v.get<string>().c_str(), v.get<string>().size(), val ) )
+        return static_cast<int>( std::lround( val ) );
     }
     return fallback;
   };
 
   const int judgeMax = j.contains( "maxScore" ) ? as_int( j["maxScore"], 0 ) : 0;
   result.maxScore = (rubricMax > 0) ? rubricMax : std::max( judgeMax, 1 );
-  const int score = j.contains( "score" ) ? as_int( j["score"], 0 ) : (result.correct ? result.maxScore : 0);
+  const int score = j.contains( "score" ) ? as_int( j["score"], 0 ) : (correct.value_or( false ) ? result.maxScore : 0);
   result.score = std::clamp( score, 0, result.maxScore );
-  result.reason = j.value( "reason", string() );
+
+  // If the judge did not say (e.g., gave null), then only full marks are correct
+  result.correct = correct.value_or( result.score == result.maxScore );
+
+  if( j.contains( "reason" ) && j["reason"].is_string() )
+    result.reason = j["reason"].get<string>();
 
   return result;
 }//parseJudgeResponse(...)
@@ -1028,7 +1048,7 @@ void LlmBenchmarkRunner::runFresh( const string &xmlFilePath )
     {
       const rapidxml::xml_node<char> *nameNode = XML_FIRST_NODE( root, "Name" );
       if( nameNode )
-        m_results.benchmarkName = SpecUtils::xml_value_str( nameNode );
+        m_results.benchmarkName = XmlUtils::get_element_text( nameNode );
     }
   }
 
@@ -1340,11 +1360,7 @@ string LlmBenchmarkRunner::judgeSystemPrompt()
     if( !promptNode )
       throw runtime_error( "no <LlmJudgePrompt><SystemPrompt> element" );
 
-    // The text is normally in a CDATA section, which is a child node of its own.
-    const rapidxml::xml_node<char> * const cdataNode = promptNode->first_node();
-    string prompt = (cdataNode && (cdataNode->type() == rapidxml::node_cdata))
-                      ? SpecUtils::xml_value_str( cdataNode ) : SpecUtils::xml_value_str( promptNode );
-    SpecUtils::trim( prompt );
+    const string prompt = XmlUtils::get_element_text( promptNode );
     if( prompt.empty() )
       throw runtime_error( "empty <SystemPrompt>" );
 
@@ -1737,6 +1753,7 @@ bool LlmBenchmarkRunner::stageQuestionImages( const BenchmarkQuestion &question 
       try
       {
         SpecUtils::load_file_data( fullPath.c_str(), data );
+        data.pop_back();  // The '\0' that load_file_data(...) adds is not part of the image
       }catch( const std::exception &e )
       {
         logError( "Failed to read question image '" + fullPath + "': " + string( e.what() ) );
@@ -2902,7 +2919,11 @@ void LlmBenchmarkRunner::writeInProgressCheckpoint()
   //  partial results are discarded on resume).
   const string jsonStr = resultsToJsonStr( m_results, m_currentProblem, m_totalExpectedQuestions );
 
+#ifdef _WIN32
+  std::ofstream out( SpecUtils::convert_from_utf8_to_utf16(m_inProgressPath).c_str(), ios::binary | ios::out | ios::trunc );
+#else
   std::ofstream out( m_inProgressPath.c_str(), ios::binary | ios::out | ios::trunc );
+#endif
   if( !out )
   {
     logError( "Failed to write checkpoint file: " + m_inProgressPath );
@@ -2929,7 +2950,11 @@ void LlmBenchmarkRunner::finalizeResults()
   const string jsonStr = resultsToJsonStr( m_results, m_problems.size(), m_totalExpectedQuestions );
 
   {
+#ifdef _WIN32
+    std::ofstream out( SpecUtils::convert_from_utf8_to_utf16(resultsPath).c_str(), ios::binary | ios::out | ios::trunc );
+#else
     std::ofstream out( resultsPath.c_str(), ios::binary | ios::out | ios::trunc );
+#endif
     if( out )
       out << jsonStr;
     else

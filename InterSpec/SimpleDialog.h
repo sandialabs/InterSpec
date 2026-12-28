@@ -148,8 +148,9 @@ public:
 
    Called on construction and from InterSpec whenever the browser window changes size.  AuxWindow
    needs no equivalent; it re-fits itself in JavaScript (`AuxWindowOnDomResize` in AuxWindow.cpp).
+   A dialog whose contents are given a size from the window size should override this.
    */
-  void updateBodySizeForWindow();
+  virtual void updateBodySizeForWindow();
 
   /** Force a dialog to be destroyed *now*, without emitting `finished()`.
 

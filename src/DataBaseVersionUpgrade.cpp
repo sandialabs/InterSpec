@@ -74,6 +74,15 @@ namespace DataBaseVersionUpgrade
   bool tableHasColumn( const std::string &table, const std::string &column,
                        std::shared_ptr<Wt::Dbo::Session> sqlSession );
 
+  /** The query for the number (zero or one) of columns named `column` in `table`; see #tableHasColumn. */
+  std::string columnCountQuery( const std::string &table, const std::string &column );
+
+  /** Adds a column to a table, if it does not already have it - e.g., if InterSpec was closed after a previous
+   upgrade added it, but before that upgrade was recorded in the InterSpecRegistry table.
+   */
+  void addColumnIfMissing( const std::string &table, const std::string &column, const std::string &definition,
+                           std::shared_ptr<Wt::Dbo::Session> sqlSession );
+
   /** Adds the `DetectorPeakResponse.m_drfExtra` column, if it is not already present.
 
    Used by both the version 13 and version 14 upgrade steps, so that neither aborts start-up
@@ -135,12 +144,17 @@ namespace DataBaseVersionUpgrade
         
         std::shared_ptr<Wt::Dbo::Session> sqlSession = getSession( database );
         Wt::Dbo::Transaction transaction( *sqlSession );
-        version = sqlSession->query<int>("select schema_version from InterSpecRegistry");
+        // If the registry, or its row, is missing (e.g., InterSpec was closed while writing it), start from
+        //  version 0; the upgrade steps leave alone what a database already has.
+        const int has_registry = sqlSession->query<int>( columnCountQuery("InterSpecRegistry", "schema_version") );
+        if( has_registry > 0 )
+          version = sqlSession->query<int>("select coalesce(max(schema_version), 0) from InterSpecRegistry");
         transaction.commit();
-      }catch( std::exception & )
+      }catch( std::exception &e )
       {
-        //Does not exist, start from scratch version 0
-        version = 0;
+        // E.g., another program has the database locked.  This says nothing about how old the database is, so
+        //  dont go on to upgrade it.
+        throw std::runtime_error( "Could not read the version of InterSpec's database: " + std::string(e.what()) );
       } //catch
     } //get version
     
@@ -242,10 +256,8 @@ namespace DataBaseVersionUpgrade
     {
       std::shared_ptr<Wt::Dbo::Session> sqlSession = getSession( database );
         
-      executeSQL("DROP TABLE IF EXISTS ColorThemeInfo;",sqlSession);
-        
       //The following has only been checked for SQLite3
-      const char *sql_statement = R"sql(create table "ColorThemeInfo" (
+      const char *sql_statement = R"sql(create table if not exists "ColorThemeInfo" (
       "id" integer primary key autoincrement,
       "version" integer not null,
       "InterSpecUser_id" bigint,
@@ -270,8 +282,7 @@ namespace DataBaseVersionUpgrade
       
       //The following has only been checked for SQLite3.  Positions 'ColorThemeJson'
       //  after the previous last column, witch I think Dbo needs.
-      const char *sql_statement = "ALTER TABLE UserState ADD COLUMN ColorThemeJson text;";
-      executeSQL( sql_statement, sqlSession );
+      addColumnIfMissing( "UserState", "ColorThemeJson", "text", sqlSession );
       
       version = 9;
       setDBVersion( version, sqlSession );
@@ -298,9 +309,7 @@ namespace DataBaseVersionUpgrade
       
       std::shared_ptr<Wt::Dbo::Session> sqlSession = getSession( database );
       
-      const char *sql_statement = nullptr;
-      
-      sql_statement = R"Delim(create table "UseDrfPref" (
+      const char *sql_statement = R"Delim(create table if not exists "UseDrfPref" (
       "id" integer primary key autoincrement,
       "version" integer not null,
       "InterSpecUser_id" bigint,
@@ -313,20 +322,13 @@ namespace DataBaseVersionUpgrade
       executeSQL( sql_statement, sqlSession );
       
 
-      sql_statement = "ALTER TABLE DetectorPeakResponse ADD COLUMN m_flags bigint default 0 not null;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE DetectorPeakResponse ADD COLUMN m_expOfLogPowerSeriesUncerts text default \"\" not null;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE DetectorPeakResponse ADD COLUMN m_resolutionUncerts text default \"\" not null;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE DetectorPeakResponse ADD COLUMN m_lowerEnergy double precision default 0 not null;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE DetectorPeakResponse ADD COLUMN m_upperEnergy double precision default 0 not null;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE DetectorPeakResponse ADD COLUMN m_createdUtc bigint default 0 not null;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE DetectorPeakResponse ADD COLUMN m_lastUsedUtc bigint default 0 not null;";
-      executeSQL( sql_statement, sqlSession );
+      addColumnIfMissing( "DetectorPeakResponse", "m_flags", "bigint default 0 not null", sqlSession );
+      addColumnIfMissing( "DetectorPeakResponse", "m_expOfLogPowerSeriesUncerts", "text default \"\" not null", sqlSession );
+      addColumnIfMissing( "DetectorPeakResponse", "m_resolutionUncerts", "text default \"\" not null", sqlSession );
+      addColumnIfMissing( "DetectorPeakResponse", "m_lowerEnergy", "double precision default 0 not null", sqlSession );
+      addColumnIfMissing( "DetectorPeakResponse", "m_upperEnergy", "double precision default 0 not null", sqlSession );
+      addColumnIfMissing( "DetectorPeakResponse", "m_createdUtc", "bigint default 0 not null", sqlSession );
+      addColumnIfMissing( "DetectorPeakResponse", "m_lastUsedUtc", "bigint default 0 not null", sqlSession );
       
       version = 10;
       setDBVersion( version, sqlSession );
@@ -339,20 +341,13 @@ namespace DataBaseVersionUpgrade
       
       //The following has only been checked for SQLite3.  Positions 'ColorThemeJson'
       //  after the previous last column, witch I think Dbo needs.
-      const char *sql_statement = "ALTER TABLE UserState ADD COLUMN GammaXsToolUri text;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE UserState ADD COLUMN DoseCalcToolUri text;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE UserState ADD COLUMN OneOverR2ToolUri text;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE UserState ADD COLUMN UnitsConverterToolUri text;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE UserState ADD COLUMN NucDecayInfoUri text;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE UserState ADD COLUMN EnergyRangeSumUri text;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE UserState ADD COLUMN FluxToolUri text;";
-      executeSQL( sql_statement, sqlSession );
+      addColumnIfMissing( "UserState", "GammaXsToolUri", "text", sqlSession );
+      addColumnIfMissing( "UserState", "DoseCalcToolUri", "text", sqlSession );
+      addColumnIfMissing( "UserState", "OneOverR2ToolUri", "text", sqlSession );
+      addColumnIfMissing( "UserState", "UnitsConverterToolUri", "text", sqlSession );
+      addColumnIfMissing( "UserState", "NucDecayInfoUri", "text", sqlSession );
+      addColumnIfMissing( "UserState", "EnergyRangeSumUri", "text", sqlSession );
+      addColumnIfMissing( "UserState", "FluxToolUri", "text", sqlSession );
       
       version = 11;
       setDBVersion( version, sqlSession );
@@ -364,10 +359,8 @@ namespace DataBaseVersionUpgrade
       
       //The following has only been checked for SQLite3.  Positions 'ColorThemeJson'
       //  after the previous last column, witch I think Dbo needs.
-      const char *sql_statement = "ALTER TABLE UserState ADD COLUMN DetectionSensitivityToolUri text;";
-      executeSQL( sql_statement, sqlSession );
-      sql_statement = "ALTER TABLE UserState ADD COLUMN SimpleMdaUri text;";
-      executeSQL( sql_statement, sqlSession );
+      addColumnIfMissing( "UserState", "DetectionSensitivityToolUri", "text", sqlSession );
+      addColumnIfMissing( "UserState", "SimpleMdaUri", "text", sqlSession );
       
       version = 12;
       setDBVersion( version, sqlSession );
@@ -408,8 +401,7 @@ namespace DataBaseVersionUpgrade
       // Holds the Batch Decay tool's URI-encoded state so it can be saved/restored with app state.
       //  The following has only been checked for SQLite3.  (Column order doesnt matter to Dbo, which
       //  names the columns in every statement.)
-      const char *sql_statement = "ALTER TABLE UserState ADD COLUMN DecayBatchUri text;";
-      executeSQL( sql_statement, sqlSession );
+      addColumnIfMissing( "UserState", "DecayBatchUri", "text", sqlSession );
 
       version = 15;
       setDBVersion( version, sqlSession );
@@ -513,28 +505,32 @@ namespace DataBaseVersionUpgrade
   } //executeSQL(std::string sql, std::shared_ptr<Wt::Dbo::Session> m_sqlSession)
 
 
-  bool tableHasColumn( const std::string &table, const std::string &column,
-                       std::shared_ptr<Wt::Dbo::Session> sqlSession )
+  std::string columnCountQuery( const std::string &table, const std::string &column )
   {
     // Note: dont be tempted to probe this with something like
     //   `select count("column") from "table"`
     //  - SQLite treats a double-quoted identifier that doesnt resolve as a string literal, so
     //  that query happily succeeds for a column that isnt there.  Ask the catalog instead.
 #if( USE_MYSQL_DB && !USE_SQLITE3_DB )
-    const std::string sql = "select count(*) from information_schema.columns"
-                            " where table_schema=database() and table_name='" + table + "'"
-                            " and column_name='" + column + "'";
+    return "select count(*) from information_schema.columns"
+           " where table_schema=database() and table_name='" + table + "'"
+           " and column_name='" + column + "'";
 #elif( USE_SQLITE3_DB )
-    const std::string sql = "select count(*) from pragma_table_info('" + table + "')"
-                            " where name='" + column + "'";
+    return "select count(*) from pragma_table_info('" + table + "')"
+           " where name='" + column + "'";
 #else
 #error "Either a SQLITE3 or MySQL database must be selected"
 #endif
+  }//std::string columnCountQuery( const string &table, const string &column )
 
+
+  bool tableHasColumn( const std::string &table, const std::string &column,
+                       std::shared_ptr<Wt::Dbo::Session> sqlSession )
+  {
     try
     {
       Wt::Dbo::Transaction transaction( *sqlSession );
-      const int num_matching = sqlSession->query<int>( sql );
+      const int num_matching = sqlSession->query<int>( columnCountQuery(table, column) );
       transaction.commit();
 
       return (num_matching > 0);
@@ -545,6 +541,14 @@ namespace DataBaseVersionUpgrade
       return false;
     }
   }//bool tableHasColumn( const string &table, const string &column, shared_ptr<Session> )
+
+
+  void addColumnIfMissing( const std::string &table, const std::string &column, const std::string &definition,
+                           std::shared_ptr<Wt::Dbo::Session> sqlSession )
+  {
+    if( !tableHasColumn( table, column, sqlSession ) )
+      executeSQL( "ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition + ";", sqlSession );
+  }//void addColumnIfMissing(...)
 
 
   /** The changes of DB_SCHEMA_VERSION 16 (other than the per-device user merge, see #mergeDeviceSplitUsers).
@@ -1233,19 +1237,12 @@ namespace DataBaseVersionUpgrade
   //Sets the DB registry with the schema version
   void setDBVersion(int version, std::shared_ptr<Wt::Dbo::Session> sqlSession)
   {
-    //clear
-    std::cerr<<"Clear registry table"<<std::endl;
-    try
-    {
-      executeSQL("DELETE FROM InterSpecRegistry",sqlSession);
-    }catch( std::exception & )
-    {
-    }
-    
     {//add version to registry
+      // All in one transaction, so the registry is never left without a version (e.g., if InterSpec is killed)
       Wt::Dbo::Transaction transaction( *sqlSession );
       std::cerr<<"Initializing registry to set DB version: "<<version<<std::endl;
       executeSQL("CREATE TABLE IF NOT EXISTS InterSpecRegistry(schema_version INTEGER);", sqlSession);
+      executeSQL("DELETE FROM InterSpecRegistry",sqlSession);
       sqlSession->execute("INSERT INTO InterSpecRegistry(schema_version) VALUES (?)").bind(version);
       transaction.commit();
     }//add version to registry

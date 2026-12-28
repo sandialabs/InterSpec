@@ -42,6 +42,9 @@
 #include <Wt/WContainerWidget.h>
 
 
+#include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/D3SpectrumExport.h"
+
 #include "SandiaDecay/SandiaDecay.h"
 
 
@@ -114,6 +117,17 @@ WString exclusion_reason_text( const RelActCalcAuto::RelActAutoSolution::ObsEff:
 
   return wApp ? WString::tr(key) : WString::fromUTF8(fallback);
 }//exclusion_reason_text(...)
+
+
+/** The text as a JavaScript string.  The HTML reports have it within a <script>, which a "</script>" in the text would end, so "<" is
+ written as an escape sequence.
+ */
+string js_string_literal( const WString &text )
+{
+  string answer = text.jsStringLiteral();
+  SpecUtils::ireplace_all( answer, "<", "\\u003c" );
+  return answer;
+}//js_string_literal(...)
 }//namespace
 
 
@@ -442,28 +456,25 @@ std::string RelEffChart::jsonForDataset(const RelEffChartDataset &dataset, bool 
     double src_counts = 0.0;
     for(const RelActCalcManual::GenericLineInfo &line : peak.m_source_gammas)
     {
+      // The source names and colors may have come from a file, so are escaped
+      isotopes_json += (isotopes_json.empty() ? "" : ", ");
+      isotopes_json += "{\"nuc\": \"" + D3SpectrumExport::escape_json_text( line.m_isotope ) + "\"";
+      snprintf( buffer, sizeof(buffer), ", \"br\": %1.6G", finite_or(line.m_yield, 0.0) );
+      isotopes_json += buffer;
+
       const auto pos = dataset.relActsColors.find(line.m_isotope);
-      if(pos == end(dataset.relActsColors))
-      {
-        snprintf(buffer, sizeof(buffer), "%s{\"nuc\": \"%s\", \"br\": %1.6G}",
-                (isotopes_json.empty() ? "" : ", "), line.m_isotope.c_str(),
-                finite_or(line.m_yield, 0.0));
-      }else
+      if(pos != end(dataset.relActsColors))
       {
         const double rel_act = finite_or( pos->second.first, 0.0 );
         const string &color = pos->second.second;
         src_counts += rel_act * finite_or( line.m_yield, 0.0 );
-        if( color.empty() ) //no color assigned to this source; the chart will use the curves own color
-          snprintf(buffer, sizeof(buffer), "%s{\"nuc\": \"%s\", \"br\": %1.6G, \"rel_act\": %1.6G}",
-                   (isotopes_json.empty() ? "" : ", "), line.m_isotope.c_str(),
-                   finite_or(line.m_yield, 0.0), rel_act );
-        else
-          snprintf(buffer, sizeof(buffer), "%s{\"nuc\": \"%s\", \"br\": %1.6G, \"rel_act\": %1.6G, \"color\": \"%s\"}",
-                   (isotopes_json.empty() ? "" : ", "), line.m_isotope.c_str(),
-                   finite_or(line.m_yield, 0.0), rel_act, color.c_str() );
+        snprintf( buffer, sizeof(buffer), ", \"rel_act\": %1.6G", rel_act );
+        isotopes_json += buffer;
+        if( !color.empty() ) //if no color is assigned to this source, the chart will use the curves own color
+          isotopes_json += ", \"color\": \"" + D3SpectrumExport::escape_json_text( color ) + "\"";
       }
 
-      isotopes_json += buffer;
+      isotopes_json += "}";
     }//for(const RelEff::GammaLineInfo &line : peak.m_source_gammas)
 
     const double eff = peak.m_counts / src_counts;
@@ -516,10 +527,10 @@ std::string RelEffChart::jsonForDataset(const RelEffChartDataset &dataset, bool 
   datasetJson << ", \"fit_eqn\": " << (dataset.relEffEqn.empty() ? "null" : dataset.relEffEqn);
   
   // Add chi2_txt to the dataset
-  datasetJson << ", \"chi2_txt\": " << (dataset.chi2_title_str.empty() ? "null" : dataset.chi2_title_str.jsStringLiteral());
+  datasetJson << ", \"chi2_txt\": " << (dataset.chi2_title_str.empty() ? "null" : js_string_literal( dataset.chi2_title_str ));
 
   // The curves name; labels its section of the omitted-points panel when there is more than one curve
-  datasetJson << ", \"curve_name\": " << (dataset.curveName.empty() ? "null" : dataset.curveName.jsStringLiteral());
+  datasetJson << ", \"curve_name\": " << (dataset.curveName.empty() ? "null" : js_string_literal( dataset.curveName ));
   
   // Add fit_uncert_fcn to the dataset
   datasetJson << ", \"fit_uncert_fcn\": " << (dataset.relEffEqnUncert.empty() ? "null" : dataset.relEffEqnUncert);
@@ -547,8 +558,8 @@ std::string RelEffChart::jsonForDataset(const RelEffChartDataset &dataset, bool 
                "%s{\"energy\": %.2f, \"fit_counts\": %1.7g, \"expected_counts\": %1.7g, \"srcs\": ",
                (i ? ", " : ""), finite_or(pt.energy, 0.0), finite_or(pt.fit_counts, 0.0),
                finite_or(pt.expected_counts, 0.0) );
-      datasetJson << buffer << pt.sources.jsStringLiteral()
-                  << ", \"reason\": " << pt.reason.jsStringLiteral() << "}";
+      datasetJson << buffer << js_string_literal( pt.sources )
+                  << ", \"reason\": " << js_string_literal( pt.reason ) << "}";
     }
     datasetJson << "]";
   }//if( no omitted points ) / else

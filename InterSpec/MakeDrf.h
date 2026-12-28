@@ -556,8 +556,10 @@ protected:
   float m_effUpperEnergy; ///< The highest energy peak used for eff calculation
   std::vector<float> m_effEqnCoefs, m_effEqnCoefUncerts;
 
-  /** Row-major coefficient covariance of the efficiency fit (Birge-inflated), and the inflation. */
-  std::vector<float> m_effEqnCov;
+  /** Row-major coefficient covariance of the efficiency fit (Birge-inflated), the energy it is for (see
+   MakeDrfFit::EffFitResult::covEnergy), and the inflation. */
+  std::vector<double> m_effEqnCov;
+  double m_effEqnCovEnergy;
   double m_effBirgeScale;
 
   /** The per-peak data behind the chart, CSV summary and reference sheet, and the (flat-disk)

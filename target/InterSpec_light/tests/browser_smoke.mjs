@@ -129,6 +129,26 @@ await page.waitForFunction( (g) => Math.abs( App.ecal.cal.coefs[1] - g ) < 1e-5*
 check( await page.evaluate( () => App.files.slots.FOREGROUND.name ) === 'Ba133_Cs137_RandomSummingOnly.n42',
        'CALp file applied (not loaded as a spectrum)' );
 
+// A typed coefficient with a decimal comma is refused, instead of read up to the comma
+const typeOffset = async ( txt, button ) => {
+  await page.evaluate( () => { document.getElementById( 'toast' ).textContent = ''; } );
+  await page.locator( '#ecal input[type=text]' ).first().fill( txt );
+  await page.click( `#ecal button:text-is("${button}")` );
+  await page.waitForTimeout( 300 );
+  return page.evaluate( () => ({ offset: App.ecal.cal.coefs[0], shown: document.querySelector( '#ecal input[type=text]' ).value,
+                                 toast: document.getElementById( 'toast' ).textContent }) );
+};
+for( const button of [ 'Apply', '+ coef' ] )
+{
+  const r = await typeOffset( '-1,5', button );
+  check( (Math.abs( r.offset - fitted.coefs[0] ) < 1e-5) && (r.shown === '-1,5') && /Invalid coefficient "-1,5"/.test( r.toast ),
+         `offset "-1,5" is refused by "${button}": ${JSON.stringify( r )}` );
+}
+check( Math.abs( (await typeOffset( '-1.5', 'Apply' )).offset + 1.5 ) < 1e-5, 'offset "-1.5" is applied' );
+await page.click( '#ecal button:text-is("Revert")' );
+await page.setInputFiles( '#file-input', calpPath );
+await page.waitForFunction( (g) => Math.abs( App.ecal.cal.coefs[1] - g ) < 1e-5*g, fitted.coefs[1], { timeout: 10000 } );
+
 // Export N42 and check the new gain is in it
 const exported = await page.evaluate( () => {
   const r = App.call( 'exportFile', { format: 'N42-2012', path: '/tmp/x.n42' } );
@@ -197,6 +217,60 @@ const back = await page.evaluate( () => App.files.slots.BACKGROUND );
 check( back && back.name === 'passthrough.n42' && back.samples.length > 1, 'time-chart "b"-drag set background samples: '
        + (back ? back.samples.length : 0) );
 await page.screenshot( { path: path.join( outDir, 'light_5_passthrough.png' ) } );
+
+// A typed sample range is only read up to the samples of the file
+const rangeMs = await page.evaluate( () => {
+  const start = performance.now(), info = App.files.slots.FOREGROUND;
+  const samples = App.files.parseSamples( '1-3, 5, 50-2000000000, 9' + '0'.repeat( 400 ), info.firstSample, info.lastSample );
+  return (App.files.formatSamples( samples ) === `1-3,5,50-${info.lastSample}`) ? (performance.now() - start) : Infinity;
+} );
+check( rangeMs < 1000, `samples "50-2000000000" are read in ${rangeMs.toFixed( 1 )} ms` );
+
+// Only neutron data, as when only neutron detectors are shown: the gamma line and axis go away
+const timeLines = await page.evaluate( () => {
+  const data = App.call( 'getState' ).timeChart;
+  delete data.gammaCounts;
+  data.neutronCounts = [ { detName: '', color: 'green', counts: data.sampleNumbers.map( (n) => n % 5 ), liveTimes: data.realTimes } ];
+  App.timeChart.setData( data );
+  return [ 'path.det__g', '#th_label_y1', 'path.det__n', '#th_label_y2' ].map( (s) => !!document.querySelector( '#time-chart ' + s ) );
+} );
+check( timeLines.join() === 'false,false,true,true', 'time chart shows only neutrons, if there are no gammas: ' + timeLines );
+await page.screenshot( { path: path.join( outDir, 'light_6_neutrons.png' ) } );
+
+// Zoomed, but with more samples than pixels, and not rebinned: the y-range is up to the highest sample, and the
+//  chart gives the sample numbers shown
+const zoomed = await page.evaluate( () => {
+  const chart = App.timeChart, fill = (v) => new Array( 20000 ).fill( v );
+  const counts = fill( 1 );
+  counts[10000] = 50;
+  let shown = null;
+  App.chartHandlers['time-chart'].timerangechange = ( first, last ) => { shown = [ first, last ]; };
+  chart.setDontRebin( true );
+  chart.setData( { isCountsRatio: false, sampleNumbers: counts.map( (c, i) => i + 1 ), realTimes: fill( 0.1 ),
+                   gammaCounts: [ { detName: '', color: 'black', counts: counts, liveTimes: fill( 0.1 ) } ] } );
+  chart.setXAxisZoomSamples( 5001, 15000 );
+  const view = chart.state.selection;
+  return { shown: shown, compression: view.compressionIndex, y: chart.getYDomainsInRange( view.domain, view.compressionIndex ).yGammaDomain };
+} );
+check( (zoomed.compression > 0) && (zoomed.y[1] === 500) && (Math.abs( zoomed.shown[0] - 5001 ) <= 1) && (Math.abs( zoomed.shown[1] - 15000 ) <= 1),
+       'zoomed time chart: ' + JSON.stringify( zoomed ) );
+
+// ... and the text at the mouse gives the lowest and highest rate of the samples there: 10 to 500 for the samples combined
+//  with the spike (10001 to 10016, from 1000 to 1001.6 seconds), and 10 to 10 for the ones after them.  (The browser
+//  rounds the position of the mouse down to a pixel, which is 0.75 seconds.)
+const mouseText = async ( time ) => {
+  const at = await page.evaluate( (t) => {
+    const chart = App.timeChart, r = chart.rect.node().getBoundingClientRect(), view = chart.state.selection;
+    const x0 = view.domain[0], x1 = view.domain[1];
+    return { x: r.left + r.width*(t - x0)/(x1 - x0), y: r.top + 0.5*r.height };
+  }, time );
+  await page.mouse.move( at.x - 40, at.y );
+  await page.mouse.move( at.x, at.y );
+  return page.evaluate( () => [...document.querySelectorAll( '#time-chart .mouseInfo tspan' )].map( (t) => t.textContent ).join( '; ' ) );
+};
+const atSpike = await mouseText( 1001.3 ), afterSpike = await mouseText( 1002.9 );
+check( /G CPS: 10\.0+ - 500\.0+/.test( atSpike ), 'time chart mouse text at the spike: ' + atSpike );
+check( /G CPS: 10\.0+ - 10\.0+/.test( afterSpike ), 'time chart mouse text after the spike: ' + afterSpike );
 
 check( errors.length === 0, 'no console errors' + (errors.length ? (': ' + errors.join( ' | ' )) : '') );
 

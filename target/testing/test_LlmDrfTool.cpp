@@ -255,6 +255,20 @@ vector<json> table_rows( const json &table )
 }//namespace
 
 
+// The default DRF that load_spectrum_file puts in place is not a change by the user, so it does not mark the file as modified.
+BOOST_AUTO_TEST_CASE( default_drf_does_not_modify_file )
+{
+  SessionFixture session;
+  session.load( example_spectrum( "ba133_source_640s_20100317.n42" ), "Foreground" );
+
+  const shared_ptr<const SpecMeas> meas = session.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( meas );
+  BOOST_REQUIRE_MESSAGE( meas->detector() && meas->detector()->isValid(), "No default DRF was loaded, so there is nothing to test" );
+  BOOST_CHECK( !meas->modified() );
+  BOOST_CHECK( !meas->modified_since_decode() );
+}//BOOST_AUTO_TEST_CASE( default_drf_does_not_modify_file )
+
+
 BOOST_AUTO_TEST_CASE( tools_are_offered_to_mcp_clients )
 {
   SessionFixture session;
@@ -342,14 +356,16 @@ BOOST_AUTO_TEST_CASE( detector_geometry )
   BOOST_CHECK_EQUAL( result.at( "derived" ).at( "face_to_crystal_distance" ), "5 mm" );
 
   // A name that is not a field's is said to be, not quietly left unused - at any depth
-  BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "63.5 mm"}, {"set_back", "5 mm"} } )
-                 .find( "'set_back'" ) != string::npos );
+  BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "63.5 mm"}, {"set_behind", "5 mm"} } )
+                 .find( "'set_behind'" ) != string::npos );
   BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"seed_from", { {"source", "workspace"}, {"what", 1} }} } )
                  .find( "'what'" ) != string::npos );
   BOOST_CHECK_EQUAL( session.call( "drf_list" ).at( "detector" ).at( "fields" )[1].at( "value" ), "5 mm" );  //nothing changed
 
   // A diameter with no units, or both ways of describing the detector at once
   BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "63.5"} } ).find( "units" ) != string::npos );
+  BOOST_CHECK( session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "63.5 mm"}, {"efficiency_multiple", "1,5"} } )
+                 .find( "'efficiency_multiple' must be a number" ) != string::npos );
   BOOST_CHECK( !session.error_of( "drf_set_detector_geometry", { {"detector_diameter", "6 cm"}, {"shape", "cylinder"} } ).empty() );
   // The diameter-only image
   BOOST_CHECK( session.error_of( "drf_geometry_image", json::object() ).find( "diameter only" ) != string::npos );
@@ -447,6 +463,18 @@ BOOST_AUTO_TEST_CASE( detector_geometry )
   BOOST_CHECK_EQUAL( field_origin( result, "front_edge_radius" ), "assumed_default" );
   BOOST_CHECK_EQUAL( field_origin( result, "efficiency_multiple" ), "assumed_default" );
   BOOST_CHECK( !result.contains( "seeded_from" ) );  //none of it is from anywhere else
+
+  // A dead layer on the back is said only when there is one, and is not lost when something else is changed
+  BOOST_CHECK( !ws->geometry().descriptor->dead_layer || (ws->geometry().descriptor->dead_layer->back == 0.0) );
+  for( const json &dead : { json{ {"back", "0.6 mm"} }, json{ {"side", "0.9 mm"} } } )
+  {
+    result = session.call( "drf_set_detector_geometry", { {"seed_from", { {"source", "workspace"} }}, {"dead_layer", dead} } );
+    BOOST_REQUIRE_MESSAGE( result.at( "applied" ).get<bool>(), result.dump() );
+    BOOST_CHECK_EQUAL( field_origin( result, "dead_layer.back" ), "given" );
+    BOOST_CHECK_CLOSE( length_of( result, "dead_layer.back" ), 0.6*PhysicalUnits::mm, 1.0E-4 );
+    BOOST_REQUIRE( ws->geometry().descriptor && ws->geometry().descriptor->dead_layer );
+    BOOST_CHECK_CLOSE( ws->geometry().descriptor->dead_layer->back, 0.06, 1.0E-4 );
+  }
 
   // The same of the bore, and a collimator
   result = session.call( "drf_set_detector_geometry", { {"seed_from", { {"source", "workspace"} }},
@@ -600,6 +628,14 @@ BOOST_AUTO_TEST_CASE( add_update_fit_remove )
     src = ba133_source();
     src["reference_date"] = "3/17/2009";  //which is the month?
     BOOST_CHECK( session.error_of( "drf_add_foreground", { {"sources", json::array( { src } )} } ).find( "ISO" ) != string::npos );
+
+    // A time of day that does not exist is not taken to be midnight
+    for( const char * const time : { "24:00:00", "25:20:30", "24:30", "10:60:00", "10:75", "10:20:60" } )
+    {
+      src["reference_date"] = string("2009-01-01T") + time;
+      BOOST_CHECK_MESSAGE( session.error_of( "drf_add_foreground", { {"sources", json::array( { src } )} } ).find( "ISO" ) != string::npos,
+                           "No error for the time " << time );
+    }
 
     // When the activity is of has to be said: a date, or that it is as of the measurement
     src = ba133_source();
@@ -777,6 +813,8 @@ BOOST_AUTO_TEST_CASE( add_update_fit_remove )
   BOOST_CHECK( !session.error_of( "drf_update_source", { {"entry", 99}, {"activity", "1 uCi"} } ).empty() );
   BOOST_CHECK( !session.error_of( "drf_update_source", { {"activity", "1 uCi"} } ).empty() );  //which entry?
   BOOST_CHECK( !session.error_of( "drf_update_source", { {"entry", ba_entry}, {"nuclide", "Co60"}, {"activity", "1 uCi"} } ).empty() );
+  BOOST_CHECK( session.error_of( "drf_update_source", { {"entry", ba_entry}, {"activity", "20.4 uCi"}, {"activity_uncertainty", "1,5 %"} } )
+                 .find( "is not a percentage" ) != string::npos );
 
   json updated = session.call( "drf_update_source", { {"entry", ba_entry}, {"activity", "20.4 uCi"},
                                                       {"activity_uncertainty", "3 %"}, {"coverage_factor", 2} } );
@@ -831,6 +869,12 @@ BOOST_AUTO_TEST_CASE( add_update_fit_remove )
     const double elapsed_days = std::chrono::duration<double>( start - SpecUtils::time_from_string( "2009-01-01T12:00:00" ) ).count() / 86400.0;
     BOOST_CHECK_CLOSE( updated.at( "sources" )[0].at( "at_measurement" ).at( "decayed_for_days" ).get<double>(), elapsed_days, 1.0E-4 );
     BOOST_CHECK_NE( elapsed_days, num_days );
+  }
+  for( const char * const time : { "23:59:59", "00:00:01", "19:05:00" } )
+  {
+    const string date = string("2009-01-01T") + time;
+    updated = session.call( "drf_update_source", { {"entry", ba_entry}, {"reference_date", date + "Z"} } );
+    BOOST_CHECK_EQUAL( given_of( updated ).at( "reference_date" ), date );
   }
   updated = session.call( "drf_update_source", { {"entry", ba_entry}, {"reference_date", "2009-01-01"} } );
   BOOST_CHECK_EQUAL( updated.at( "sources" )[0].at( "at_measurement" ).at( "decayed_for_days" ).get<double>(), num_days );
@@ -1497,3 +1541,157 @@ BOOST_AUTO_TEST_CASE( monte_carlo_response )
   }
   SpecUtils::remove_file( summing_n42_path );
 }//BOOST_AUTO_TEST_CASE( monte_carlo_response )
+
+
+namespace
+{
+/** What is wrong with a detector geometry: the error, or the list of problems, of the call; empty if it is applied. */
+string geometry_refusal( SessionFixture &session, const json &params )
+{
+  try
+  {
+    const json result = session.call( "drf_set_detector_geometry", params );
+    return result.value( "applied", false ) ? string() : result.dump();
+  }catch( std::exception &e )
+  {
+    return e.what();
+  }
+}//geometry_refusal(...)
+
+
+json coaxial_geometry()
+{
+  return { {"crystal_material", "HPGe"}, {"shape", "coaxial"}, {"diameter", "63.5 mm"}, {"length", "64.5 mm"}, {"front_edge_radius", "5 mm"},
+           {"bore", { {"diameter", "14 mm"}, {"depth", "40 mm"} }}, {"dead_layer", { {"front", "0.8 mm"}, {"side", "0.8 mm"}, {"back", "0.5 mm"} }},
+           {"layers", json::array( { { {"material", "vacuum"}, {"front", "5 mm"}, {"side", "9.25 mm"} },
+                                     { {"material", "Al"}, {"front", "1 mm"}, {"side", "1 mm"}, {"back", "1 mm"} } } )},
+           {"collimator", { {"material", "Pb"}, {"thickness", "2 cm"}, {"extension", "3 cm"} }} };
+}//coaxial_geometry()
+}//namespace
+
+
+// A length without a unit is refused, with a message that says that the unit is missing.
+BOOST_AUTO_TEST_CASE( lengths_need_unit )
+{
+  SessionFixture session;
+
+  vector<pair<json,string>> places = { { {{"detector_diameter", "6 cm"}}, "/detector_diameter" }, { {{"detector_diameter", "6 cm"}}, "/setback" } };
+  for( const char * const pointer : { "/diameter", "/length", "/front_edge_radius", "/bore/diameter", "/bore/depth", "/dead_layer/front",
+                                      "/dead_layer/side", "/dead_layer/back", "/layers/0/front", "/layers/1/side", "/layers/1/back",
+                                      "/collimator/thickness", "/collimator/extension" } )
+    places.push_back( { coaxial_geometry(), pointer } );
+  for( const char * const pointer : { "/width", "/height" } )
+    places.push_back( { {{"crystal_material", "NaI"}, {"shape", "box"}, {"width", "5 cm"}, {"height", "10 cm"}, {"length", "40 cm"}}, pointer } );
+
+  for( const pair<json,string> &place : places )
+  {
+    const string name = place.second.substr( place.second.rfind( '/' ) + 1 );
+    BOOST_TEST_CONTEXT( place.second )
+    {
+      BOOST_CHECK( geometry_refusal( session, place.first ).empty() );
+      for( const json &value : { json(1), json("1"), json(" 1.5 "), json(1.5) } )
+      {
+        json params = place.first;
+        params[json::json_pointer( place.second )] = value;
+        const string error = geometry_refusal( session, params );
+        BOOST_TEST_MESSAGE( place.second << " " << value.dump() << " -> " << error.substr( 0, 400 ) );
+        BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "unit" ) && SpecUtils::contains( error, name.c_str() ), value.dump() << " gives '" << error.substr( 0, 400 ) << "'" );
+      }
+    }
+  }//for( const pair<json,string> &place : places )
+
+  // Sources
+  session.load( example_spectrum( "ba133_source_640s_20100317.n42" ), "Foreground" );
+  for( const string name : { "distance", "distance_uncertainty", "thickness" } )
+  {
+    for( const json &value : { json(25), json("25"), json(2.5) } )
+    {
+      json source = ba133_source();
+      if( name == "thickness" )
+        source["shielding"] = { {"material", "Al"}, {"thickness", value} };
+      else
+        source[name] = value;
+      const string error = session.error_of( "drf_add_foreground", { {"sources", json::array( {source} )} } );
+      BOOST_TEST_MESSAGE( name << " " << value.dump() << " -> " << error );
+      BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "unit" ) && SpecUtils::contains( error, name.c_str() ), name << " " << value.dump() << " gives '" << error << "'" );
+      BOOST_CHECK_MESSAGE( SpecUtils::contains( error, ((value.is_string() ? value.get<string>() : value.dump()) + " cm").c_str() ), "'" << error << "' has no example" );
+    }
+  }
+}//BOOST_AUTO_TEST_CASE( lengths_need_unit )
+
+
+// Zero is the same in all units, also if it is written as 0.0.
+BOOST_AUTO_TEST_CASE( zero_lengths )
+{
+  SessionFixture session;
+  for( const json &zero : { json("0 cm"), json("0"), json(0), json(0.0), json("0.0") } )
+  {
+    BOOST_TEST_CONTEXT( zero.dump() )
+    {
+      BOOST_CHECK_EQUAL( geometry_refusal( session, { {"detector_diameter", "6 cm"}, {"setback", zero} } ), "" );
+      for( const char * const pointer : { "/dead_layer/front", "/layers/0/front", "/front_edge_radius" } )
+      {
+        json params = coaxial_geometry();
+        params[json::json_pointer( pointer )] = zero;
+        BOOST_CHECK_EQUAL( geometry_refusal( session, params ), "" );
+      }
+      json params = coaxial_geometry();
+      params["diameter"] = zero;
+      BOOST_CHECK( !geometry_refusal( session, params ).empty() );
+    }
+  }
+}//BOOST_AUTO_TEST_CASE( zero_lengths )
+
+
+// True and false, and the values from a fixed list, may be written in any way that is clear.
+BOOST_AUTO_TEST_CASE( boolean_and_listed_value_spellings )
+{
+  SessionFixture session;
+
+  const auto rounded = [&session]( const json &value ) -> string {
+    json params = coaxial_geometry();
+    params["bore"]["rounded_tip"] = value;
+    const string error = geometry_refusal( session, params );
+    BOOST_TEST_MESSAGE( value.dump() << " -> " << (error.empty() ? string("taken") : error) );
+    return error.empty() ? field_value( session.call( "drf_list" ).at( "detector" ), "bore.rounded_tip" ) : ("refused: " + error);
+  };
+  for( const json &value : vector<json>{ true, "True", " yes ", "Y", "on", "enabled", "1", 1, "\"true\"" } )
+    BOOST_CHECK_MESSAGE( rounded( value ) == "true", value.dump() );
+  for( const json &value : vector<json>{ false, "FalSe", "no ", "n", "OFF", "disabled", "0", 0, "'false'" } )
+    BOOST_CHECK_MESSAGE( rounded( value ) == "false", value.dump() );
+  for( const json &value : vector<json>{ "maybe", 2, "2", 0.5 } )
+  {
+    const string answer = rounded( value );
+    BOOST_CHECK_MESSAGE( SpecUtils::starts_with( answer, "refused" ) && SpecUtils::contains( answer, "rounded_tip" ), value.dump() << " gives " << answer );
+  }
+
+  for( const string shape : { "coaxial", "Coaxial", " COAXIAL ", "coax" } )
+  {
+    json params = coaxial_geometry();
+    params["shape"] = shape;
+    BOOST_CHECK_EQUAL( geometry_refusal( session, params ), "" );
+  }
+  for( const string source : { "workspace", "Workspace", " workspace " } )
+    BOOST_CHECK_EQUAL( geometry_refusal( session, { {"seed_from", {{"source", source}}}, {"diameter", "60 mm"} } ), "" );
+  // There is no detector response, so these get as far as saying so
+  for( const string source : { "current_drf", "Current DRF", "current-drf" } )
+  {
+    const string error = geometry_refusal( session, { {"seed_from", {{"source", source}}} } );
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( error, "loaded" ), source << " gives '" << error << "'" );
+  }
+  BOOST_CHECK( SpecUtils::contains( geometry_refusal( session, { {"seed_from", {{"source", "current"}}} } ), "must be" ) );
+
+  // A client that is given the progress starts a Monte Carlo run in another way; this gets past the coverage, but does not start one
+  const LlmTools::SharedTool * const tool = session.m_registry->getTool( "drf_generate_mc_response" );
+  BOOST_REQUIRE( tool && tool->isStreaming() );
+  string error;
+  try
+  {
+    tool->asyncStreamingExecutor( { {"method", " Full"}, {"coverage", "Far-Field"}, {"back_coverage", "some"} }, session.m_interspec, nullptr, nullptr,
+                                  [&error]( std::variant<json,string> answer ){ error = std::get<string>( answer ); }, []( const json & ){}, nullptr );
+  }catch( std::exception &e )
+  {
+    error = e.what();
+  }
+  BOOST_CHECK_MESSAGE( SpecUtils::starts_with( error, "back_coverage must be" ), error );
+}//BOOST_AUTO_TEST_CASE( boolean_and_listed_value_spellings )

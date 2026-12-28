@@ -1690,6 +1690,61 @@ BOOST_AUTO_TEST_CASE( InterruptedAndEarlyVersion16Upgrades )
 }//InterruptedAndEarlyVersion16Upgrades
 
 
+// Starting InterSpec on a current database whose version is missing, or is an older one (it was closed before the
+//  upgrade it had done was recorded), only corrects the version: nothing the user has is lost.
+BOOST_AUTO_TEST_CASE( WrongRecordedVersionKeepsData )
+{
+  for( const string damage : { "DELETE FROM InterSpecRegistry",
+                               "DROP TABLE InterSpecRegistry",
+                               "INSERT INTO InterSpecRegistry(schema_version) VALUES (8)",
+                               "UPDATE InterSpecRegistry SET schema_version = 5",
+                               "UPDATE InterSpecRegistry SET schema_version = 8",
+                               "UPDATE InterSpecRegistry SET schema_version = 14" } )
+  {
+    BOOST_TEST_CONTEXT( damage )
+    {
+      TempDb db( "v15_single_user.sqlite" );
+      DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+      execute( db.path, "INSERT INTO ColorThemeInfo(version,ThemeName,ThemeDescription,JsonData) VALUES (0,'mine','d','{}')" );
+      Dump before = dump_db( db.path );
+      BOOST_REQUIRE( !before.at( "ColorThemeInfo" ).rows.empty() );
+
+      execute( db.path, damage );
+
+      BOOST_CHECK_NO_THROW( DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path ) );
+      Dump after = dump_db( db.path );
+      BOOST_CHECK( after.at( "InterSpecRegistry" ).has( "16" ) );
+      before.erase( "InterSpecRegistry" );
+      after.erase( "InterSpecRegistry" );
+      BOOST_CHECK( equal_dumps( before, after ) );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over kinds of damage )
+}//WrongRecordedVersionKeepsData
+
+
+// If the version can not be read (e.g., another program had the database locked at that moment), the database is
+//  not taken for an old one, and changed.
+BOOST_AUTO_TEST_CASE( UnreadableVersionChangesNothing )
+{
+  TempDb db( "v15_single_user.sqlite" );
+  DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+  execute( db.path, "INSERT INTO ColorThemeInfo(version,ThemeName,ThemeDescription,JsonData) VALUES (0,'mine','d','{}')" );
+
+  // A registry that has the expected column, and can be written to, but gives an error (integer overflow) when read.
+  execute( db.path, "DROP TABLE InterSpecRegistry" );
+  execute( db.path, "CREATE VIEW InterSpecRegistry AS SELECT abs(-9223372036854775808) AS schema_version" );
+  for( const char * const event : { "INSERT", "DELETE" } )
+    execute( db.path, "CREATE TRIGGER on_" + string(event) + " INSTEAD OF " + event + " ON InterSpecRegistry BEGIN SELECT 1; END" );
+
+  BOOST_CHECK_THROW( DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path ), std::exception );
+
+  const auto session = open_db( db.path );
+  Wt::Dbo::Transaction transaction( *session );
+  BOOST_CHECK_EQUAL( session->query<int>( "SELECT count(*) FROM ColorThemeInfo WHERE ThemeName = 'mine'" ).resultValue(), 1 );
+  transaction.commit();
+}//UnreadableVersionChangesNothing
+
+
 namespace
 {
   /** A 16-channel, single-record spectrum file (as the fixture generators make). */

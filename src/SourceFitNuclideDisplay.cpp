@@ -52,6 +52,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/DecayWindow.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/NuclideAgeSensitivity.h"
@@ -226,6 +227,7 @@ public:
     actLbl->addStyleClass( "NucRowLbl" );
     m_activityEdit = actRow->addNew<WLineEdit>();
     m_activityEdit->addStyleClass( "NucField" );
+    WidgetUtils::acceptThousandsCommas( m_activityEdit );
     m_activityEdit->changed().connect( this, &NuclideCard::onActivityChanged );
     m_activityEdit->enterPressed().connect( this, &NuclideCard::onActivityChanged );
     m_fitActivityCB = actRow->addNew<WCheckBox>( WString::tr("sfn-fit") );
@@ -248,6 +250,7 @@ public:
     ageLbl->addStyleClass( "NucRowLbl" );
     m_ageEdit = m_ageRow->addNew<WLineEdit>();
     m_ageEdit->addStyleClass( "NucField" );
+    WidgetUtils::acceptThousandsCommas( m_ageEdit );
     m_ageEdit->changed().connect( this, &NuclideCard::onAgeChanged );
     m_ageEdit->enterPressed().connect( this, &NuclideCard::onAgeChanged );
     m_fitAgeCB = m_ageRow->addNew<WCheckBox>( WString::tr("sfn-fit") );

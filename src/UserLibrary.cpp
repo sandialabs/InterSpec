@@ -561,14 +561,15 @@ namespace
     {
       map<string,ReferenceLinePredef::NucMix> mixes;
       map<string,ReferenceLinePredef::CustomSrcLines> lines;
-      ReferenceLinePredef::load_ref_line_file( item.path, mixes, lines, nullptr );
+      for( const string &problem : ReferenceLinePredef::load_ref_line_file( item.path, mixes, lines, nullptr ) )
+        answer.message += (answer.message.empty() ? "" : "\n") + problem;
       // The loader keys sources by a normalized name; list them as they are written.
       for( const auto &m : mixes )
         answer.names.push_back( m.second.m_name.empty() ? m.first : m.second.m_name );
       for( const auto &l : lines )
         answer.names.push_back( l.second.m_name.empty() ? l.first : l.second.m_name );
       if( answer.names.empty() )
-        throw runtime_error( "No reference-line sources in the file." );
+        throw runtime_error( answer.message.empty() ? string("No reference-line sources in the file.") : answer.message );
       answer.status = UserLibrary::Status::Ok;
     }catch( std::exception &e )
     {
@@ -726,11 +727,124 @@ namespace
   }
 
 
+  /** Where an Inja statement or expression ends: just after the first `close` that is not in a string, or at the end of
+   `contents` if there is none.  `pos` is where its body starts.
+   */
+  size_t end_of_inja_body( const string &contents, size_t pos, const string &close )
+  {
+    bool in_string = false;
+    for( ; pos < contents.size(); ++pos )
+    {
+      if( in_string && (contents[pos] == '\\') )
+        ++pos;
+      else if( contents[pos] == '"' )
+        in_string = !in_string;
+      else if( !in_string && (contents.compare( pos, close.size(), close ) == 0) )
+        return pos + close.size();
+    }
+    return contents.size();
+  }//end_of_inja_body(...)
+
+
+  /** The files named in the include, extends, and import statements of a template, as written there.
+
+   Like Inja, takes statements to start with "{%", "{%-", "{%+", or a "##" at the start of a line, and passes over
+   comments ("{# ... #}") and strings.  (Not done with a std::regex, as some implementations recurse for each character
+   matched, so a large file could exhaust the stack.)
+
+   If `positions` is given, it is filled with where in `contents` each name starts.
+   */
+  vector<string> template_include_targets( const string &contents, vector<size_t> *positions = nullptr )
+  {
+    vector<string> answer;
+    const size_t start = SpecUtils::starts_with( contents, "\xEF\xBB\xBF" ) ? 3 : 0;
+    for( size_t pos = start; (pos + 1) < contents.size(); )
+    {
+      if( contents.compare( pos, 2, "{#" ) == 0 )
+      {
+        const size_t comment_end = contents.find( "#}", pos + 2 );
+        if( comment_end == string::npos )
+          break;
+        pos = comment_end + 2;
+        continue;
+      }
+
+      const bool expression = (contents.compare( pos, 2, "{{" ) == 0);
+      const bool block = (contents.compare( pos, 2, "{%" ) == 0);
+      const bool line = (contents.compare( pos, 2, "##" ) == 0) && ((pos == start) || (contents[pos - 1] == '\n'));
+      if( !expression && !block && !line )
+      {
+        ++pos;
+        continue;
+      }
+
+      size_t i = pos + 2;
+      pos = end_of_inja_body( contents, i, expression ? "}}" : (block ? "%}" : "\n") );
+      if( expression )
+        continue;
+
+      const char * const spaces = block ? " \t\r\n" : " \t";
+      if( block && (i < contents.size()) && ((contents[i] == '-') || (contents[i] == '+')) )
+        ++i;
+
+      i = contents.find_first_not_of( spaces, i );
+      if( i == string::npos )
+        break;
+
+      size_t keyword_len = 0;
+      for( const string keyword : { "include", "extends", "import" } )
+      {
+        if( contents.compare( i, keyword.size(), keyword ) == 0 )
+          keyword_len = keyword.size();
+      }
+      if( !keyword_len )
+        continue;
+
+      i = contents.find_first_not_of( spaces, i + keyword_len );
+      if( i == string::npos )
+        break;
+      if( contents[i] != '"' )  //a single quote does not start a string in Inja
+        continue;
+
+      const size_t end_quote = contents.find( '"', i + 1 );
+      if( end_quote == string::npos )
+        break;
+      if( end_quote == (i + 1) )
+        continue;
+
+      answer.push_back( contents.substr( i + 1, end_quote - i - 1 ) );
+      if( positions )
+        positions->push_back( i + 1 );
+    }//for( loop over characters )
+
+    return answer;
+  }//template_include_targets(...)
+
+
+  /** An included file's name as `UserLibrary::relativePath` would give it: e.g. "part.html" for "./part.html". */
+  string normalized_include( const string &target )
+  {
+    string answer = normalize( target );
+    SpecUtils::ireplace_all( answer, "\\", "/" );
+    return answer;
+  }//normalized_include(...)
+
+
+  /** The file that an include statement in the file `including` names, relative to `dir`, as
+   `UserLibrary::relativePath` gives it; empty if that is not in `dir`.  Like Inja, takes the name to be relative
+   to the file with the statement.
+   */
+  string resolved_include( const string &dir, const string &including, const string &target )
+  {
+    if( SpecUtils::is_absolute_path( target ) )
+      return "";
+    return UserLibrary::relativePath( dir, SpecUtils::append_path( SpecUtils::parent_path( including ), target ) );
+  }//resolved_include(...)
+
+
   /** The files a template includes, extends, or imports (recursively), resolved in its folder. */
   vector<string> template_dependencies( const UserLibrary::FoundItem &item )
   {
-    static const std::regex include_re( "\\{%-?\\s*(?:include|extends|import)\\s+[\"']([^\"']+)[\"']" );
-
     vector<string> answer;
     set<string> seen{ normalize( item.path ) };
     vector<string> to_check{ item.path };
@@ -744,10 +858,9 @@ namespace
         continue;
 
       const string dir = SpecUtils::parent_path( path );
-      for( std::sregex_iterator it( begin(contents), end(contents), include_re ), it_end; it != it_end; ++it )
+      for( const string &target : template_include_targets( contents ) )
       {
-        const string target = (*it)[1].str();
-        if( target.empty() || SpecUtils::is_absolute_path( target ) )
+        if( SpecUtils::is_absolute_path( target ) )
           continue;
         const string full = normalize( SpecUtils::append_path( dir, target ) );
         if( !SpecUtils::is_file( full ) || !seen.insert( full ).second )
@@ -1807,9 +1920,14 @@ Validation validateItem( const std::string &typeId, const FoundItem &item )
     return v;
   }
 
-  // A folder's own time changes when files are added or removed, and package folders are replaced
-  //  as a whole rather than edited, so it stands in for the files in it.
+  // A folder's own time changes when files are added or removed, but not when a file in it is edited in
+  //  place (as the user may do in their own folders), so its files are checked too.
   vector<Stamp> stamps{ stamp_of( item.path ) };
+  if( item.isFolder )
+  {
+    for( const string &f : list_files( item.path, {}, true ) )
+      stamps.push_back( stamp_of( f ) );
+  }
   for( const string &s : item.support )
     stamps.push_back( stamp_of( s ) );
 
@@ -3047,8 +3165,6 @@ bool isSecretPath( const std::string &relPath )
 
 std::vector<std::string> templateIncludesOutsideFolder( const std::string &templatePath )
 {
-  static const std::regex include_re( "\\{%-?\\s*(?:include|extends|import)\\s+[\"']([^\"']+)[\"']" );
-
   UserLibrary::FoundItem item;
   item.path = templatePath;
   const string dir = SpecUtils::parent_path( templatePath );
@@ -3066,11 +3182,11 @@ std::vector<std::string> templateIncludesOutsideFolder( const std::string &templ
     string contents;
     if( !read_file( f, contents, 16*1024*1024 ) )
       continue;
-    for( std::sregex_iterator it( begin(contents), end(contents), include_re ), it_end; it != it_end; ++it )
+    for( const string &target : template_include_targets( contents ) )
     {
-      const string target = (*it)[1].str();
       // InterSpec's built-in partials are registered by name, not read from files.
-      if( !SpecUtils::starts_with( target, "default-" ) && !allowed.count( target )
+      if( !SpecUtils::starts_with( target, "default-" ) && !allowed.count( normalized_include( target ) )
+          && !allowed.count( resolved_include( dir, f, target ) )
           && (std::find( begin(answer), end(answer), target ) == end(answer)) )
         answer.push_back( target );
     }
@@ -3087,12 +3203,47 @@ void confineTemplateIncludes( inja::Environment &env, const std::string &templat
   UserLibrary::FoundItem item;
   item.path = templatePath;
   const string dir = SpecUtils::parent_path( templatePath );
-  for( const string &dep : template_dependencies( item ) )
+  const vector<string> deps = template_dependencies( item );
+
+  // Inja looks up a file by its name just as the statement has it, so a file is registered by every way its
+  //  name is written, e.g. "./part.html".
+  map<string,set<string>> spellings;  //by the normalized name
+  vector<string> to_check{ templatePath };
+  to_check.insert( end(to_check), begin(deps), end(deps) );
+  for( const string &f : to_check )
+  {
+    string text;
+    if( !read_file( f, text, 16*1024*1024 ) )
+      throw runtime_error( "Could not read '" + f + "'" );
+    for( const string &target : template_include_targets( text ) )
+      spellings[normalized_include( target )].insert( target );
+  }
+
+  set<string> dep_names;
+  for( const string &dep : deps )
+    dep_names.insert( relativePath( dir, dep ) );
+
+  for( const string &dep : deps )
   {
     string text;
     if( !read_file( dep, text, 16*1024*1024 ) )
       throw runtime_error( "Could not read '" + dep + "'" );
-    env.include_template( relativePath( dir, dep ), env.parse( text ) );
+
+    // The same name can mean another file in a sub-folder, so use the names the files are registered by.
+    vector<size_t> positions;
+    const vector<string> targets = template_include_targets( text, &positions );
+    for( size_t i = targets.size(); i > 0; --i )
+    {
+      const string included = resolved_include( dir, dep, targets[i-1] );
+      if( dep_names.count( included ) )
+        text.replace( positions[i-1], targets[i-1].size(), included );
+    }
+
+    const inja::Template tmplt = env.parse( text );
+    const string name = relativePath( dir, dep );
+    env.include_template( name, tmplt );
+    for( const string &spelling : spellings[name] )
+      env.include_template( spelling, tmplt );
   }
 }//confineTemplateIncludes(...)
 

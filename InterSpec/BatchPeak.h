@@ -431,8 +431,9 @@ namespace BatchPeak
           must be exactly the same length as `files`.
    @param options The options to use for fitting peaks.
    @param results If non-null, then the results will be stored in this object.
+   @returns The number of analyses that succeeded; files that can not be used are skipped, with a warning.
    */
-  InterSpec_API void fit_peaks_in_files( const std::string &exemplar_filename,
+  InterSpec_API size_t fit_peaks_in_files( const std::string &exemplar_filename,
                           std::shared_ptr<const SpecMeas> optional_parsed_exemplar_n42,
                           const std::set<int> &exemplar_sample_nums,
                           const std::vector<std::string> &files,

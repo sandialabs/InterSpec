@@ -198,7 +198,7 @@ namespace InterSpecAddOn
     std::string basedir = info[2].ToString();
     std::string xml_config_path = info[3].ToString();
     int32_t server_port_num = info[4].ToNumber().Int32Value();
-    if( server_port_num < 0 || server_port_num > std::numeric_limits<short int>::max() )
+    if( server_port_num < 0 || server_port_num > std::numeric_limits<unsigned short int>::max() )
     {
       Napi::TypeError::New(env, "startServingInterSpec: port number out of range.").ThrowAsJavaScriptException();
       return Napi::Number();
@@ -579,8 +579,11 @@ namespace InterSpecAddOn
       if( str_args[i].empty() )
         str_args[i] = " ";
       str_args_ptrs[i] = &(str_args[i][0]);
+    }//for( uint32_t i = 0; i < numargs; i++ )
 
-
+    // The value of an option may be the argument after it, so all arguments must be copied before this.
+    for( uint32_t i = 0; i < numargs; i++ )
+    {
       auto checkarg = [&str_args,i,numargs]( const std::string &teststr ) -> std::string {
 
         if( !SpecUtils::istarts_with(str_args[i], teststr) )

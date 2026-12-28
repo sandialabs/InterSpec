@@ -24,7 +24,7 @@ If the server is `InterSpec-mcp-stdio` (launched by your MCP client, rather than
 
 1. **Tool-first**: Always use tools to access spectrum data and nuclear information. Tool calls are cheap; assumptions are expensive.
 2. **Expert audience**: Assume the user is a knowledgeable spectroscopist. Focus on data-driven conclusions.
-3. **Step-by-step reasoning**: Articulate your analytical process. Explain why you take certain steps.
+3. **Show what conclusions rest on**: Give the evidence for each conclusion (key lines and their significance, fit quality), and say what is uncertain. Do not narrate routine tool calls.
 4. **Terminology precision**: Distinguish between **detected peaks** (from automated search) and **analysis peaks** (in the internal state used for fitting). Distinguish **CPS** (counts per second, for comparing spectra) from raw counts.
 
 ## Key Concepts
@@ -35,7 +35,7 @@ If the server is `InterSpec-mcp-stdio` (launched by your MCP client, rather than
 - **CPS**: Counts per second. Use CPS (not amplitude) when comparing peak intensities between spectra with different live times.
 - **FWHM**: Full width at half maximum (~2.355 * sigma for a Gaussian). Use `get_expected_fwhm` to determine expected width.
 - **Source types**: Nuclides (e.g., Co60, Cs137), fluorescence x-ray elements (e.g., Pb, U), nuclear reactions (e.g., H(n,g)).
-- **Ultimate Parent rule**: Assign peaks to the long-lived parent, not short-lived daughters. E.g., assign Pb-214/Bi-214 peaks to Ra-226, not to the daughter directly. See the [interspec-nuclide-id](../interspec-nuclide-id/SKILL.md) sub-skill.
+- **Ultimate Parent rule**: Assign peaks to the long-lived parent, not short-lived progeny. E.g., assign Pb-214/Bi-214 peaks to Ra-226, not to the progeny directly. See the [interspec-nuclide-id](../interspec-nuclide-id/SKILL.md) sub-skill.
 - **NORM**: Naturally Occurring Radioactive Material (K-40, Ra-226/U-238 chain, Th-232 chain). Common background in most spectra.
 - **DRF**: Detector Response Function. Describes detector efficiency as a function of energy. Required for activity fitting and MDA calculations.
 
@@ -45,19 +45,19 @@ If the server is `InterSpec-mcp-stdio` (launched by your MCP client, rather than
 - `get_loaded_spectra` - List currently loaded spectrum types (Foreground, Background, Secondary)
 - `get_spectrum_info` - Detailed metadata: live time, energy range, calibration, detector type. Pass `fileInfo: true` for full file details.
 - `load_spectrum_file` - Load a spectrum file from the filesystem (on a multi-session server, a path like `input/<file>` in the session directory), the way the GUI opens it: for a file with several samples it picks one (and may also load the file's background sample as the background); the result's `summary` and `displayed` say which samples and detectors are shown, and `samplesNotDisplayed` lists the others. Choose with `sampleNumbers` (and `detectors` for a foreground). Load foreground first if loading a pair (background may be cleared when foreground changes). `conversation` (`keep`/`resume`/`new`) controls what happens to the assistant conversation on a foreground load. To start a new assistant conversation, use `conversation: "new"` with `specType: "Foreground"` and the current foreground's path (keeping it and its analysis), or with no path (unloading any foreground; this also works when none is loaded).
-- `get_counts_in_energy_range` - Photon counts in an energy range with statistical foreground/background comparison.
+- `get_counts_in_energy_range` - Gross counts in one or more energy ranges (`ranges: [[640, 680], [2640, 3000]]`), compared to the background by number of sigma; or the counts of each channel of a single range.
 
 ### Peak Detection and Management
 - `get_peaks` - Peaks in a spectrum, grouped by ROI. `filter` selects the subset: `all` (default, automated search + analysis peaks), `analysis` (internal analysis state - user-selected or agent-added), `unidentified` (foreground peaks without source assignments, elevated over background, sorted by amplitude), or `elevated_above_background`.
 - `get_identified_sources` - Unique sources currently assigned to analysis peaks.
 - `add_analysis_peak` - Fit and add a peak near a specified energy, optionally assigning a source. Give `energy` as an array to fit several peaks together in one ROI (optionally with the ROI range and continuum type); nearby existing peaks are refit with them or replaced, so check `removedPeaks` and `warnings` in the result.
-- `add_analysis_peaks_for_source` - Fit all detectable peaks for one or more sources at once. Much better than fitting individually for multi-line sources. Use `options: ["FitNormPeaks"]` with `source: null` for NORM background. By default, existing peaks for the same source are replaced and new ROIs are trimmed to avoid other sources' ROIs. Use `options: ["RefitInterferingAnalysisPeaks"]` when a source gamma overlaps an existing ROI from a different source (e.g., U-235/Ra-226 at 186 keV). Use `options: ["DoNotUseExistingRois"]` to skip source gammas that overlap any existing ROI.
+- `add_analysis_peaks_for_source` - Fit all detectable peaks for one or more sources at once. Much better than fitting individually for multi-line sources. For NORM background, name the nuclides (`source: ["K40", "Ra226", "Th232"]`); the `FitNormPeaks` option can take many minutes. By default, existing peaks for the same source are replaced and new ROIs are trimmed to avoid other sources' ROIs. Use `options: ["RefitInterferingAnalysisPeaks"]` when a source gamma overlaps an existing ROI from a different source (e.g., U-235/Ra-226 at 186 keV). Use `options: ["DoNotUseExistingRois"]` to skip source gammas that overlap any existing ROI.
 - `edit_analysis_peak` - Everyday peak edits in one call (centroid, fwhm, amplitude, fit-for flags, ROI bounds, source, color, label, usage flags), with automatic refit. Also supports structural actions (delete, split, merge).
 - `set_peak_shape` - Expert peak-shape surgery: skew type/params, continuum type/coefficients, uncertainty overrides.
 - `get_expected_fwhm` - Expected peak width at a given energy.
 
 ### Source Identification
-- `search_sources_by_energy` - Search for nuclides/x-rays/reactions matching specified energies, ranked against the loaded spectrum. `profile_score` (higher = better) is the best match indicator. Prefer single-energy searches.
+- `search_sources_by_energy` - Search for nuclides/x-rays/reactions matching specified energies, ranked against the loaded spectrum. `profile_score` (higher = better) is the best match indicator. Several `energies` find only sources with a line at every one of them, so search for unrelated peaks one at a time.
 - `sources_with_gammas_near_energy` - Catalog lookup: common field sources with a characteristic gamma near an energy (optional `window`); does not consider the loaded spectrum.
 
 ### Nuclear Data
@@ -75,13 +75,13 @@ If the server is `InterSpec-mcp-stdio` (launched by your MCP client, rather than
 - `peak_based_relative_efficiency` - Validate source ID by checking if peak areas are consistent with a smooth relative efficiency curve. Run on one nuclide at a time. See [interspec-nuclide-id](../interspec-nuclide-id/SKILL.md).
 
 ### Detection and Dose
-- `currie_mda_calc` - Minimum Detectable Activity using Currie/ISO 11929 methodology. Also checks if a peak appears present; a `continuumWarning` means that check is unreliable there (curved continuum, Compton edge).
+- `currie_mda_calc` - Minimum Detectable Activity using Currie/ISO 11929 methodology. Gives the limits as activities (with units) when a nuclide, distance, and loaded DRF are given, else in counts. Also checks if a peak appears present; a `continuumWarning` means that check is unreliable there (curved continuum, Compton edge).
 - `photopeak_detection_efficiency` - Fraction of photons that contribute to a peak, accounting for shielding, distance, and detector efficiency.
 - `calculate_dose` - Gamma dose rate from a nuclide at a distance (ANSI/ANS-6.1.1-1991, AP orientation).
 
 ### Detector Efficiency
 - `available_detector_efficiency_functions` - List available DRFs.
-- `load_detector_efficiency_function` - Load a DRF by name, path, formula, or energy/efficiency pairs.
+- `load_detector_efficiency_function` - Load a DRF by name (part of it is enough, if that fits only one), path, formula, or energy/efficiency pairs.
 - `detector_efficiency_function_info` - Info about the currently loaded or a named DRF.
 
 ### Materials and Shielding
@@ -89,7 +89,7 @@ If the server is `InterSpec-mcp-stdio` (launched by your MCP client, rather than
 - `get_material_info` - Material properties (density, atomic number, composition).
 
 ### Activity and Shielding Fitting
-- `activity_fit` - Fit activities using the current GUI configuration, and the peaks marked for fitting (no arguments).
+- `activity_fit` - Fit activities using the current GUI configuration, and the peaks marked for fitting (no arguments needed; `detail: "full"` gives more of the result).
 - `activity_fit_one_off` - Custom fit with full specification (distance, geometry, shielding, peaks). Does not modify GUI state.
 - `get_shielding_source_config` - Current fit configuration from app state.
 - `modify_shielding_source_config` - Modify fit configuration (add/remove shielding, set distance/geometry, source ages).
@@ -126,7 +126,7 @@ See the [interspec-energy-cal](../interspec-energy-cal/SKILL.md) sub-skill for d
 ### Identify Sources in a Spectrum
 1. Check what's loaded (`get_loaded_spectra`, `get_spectrum_info`).
 2. If background is present, use `get_peaks` with `{"filter": "unidentified"}` to find elevated foreground peaks.
-3. If no background, fit NORM first: `add_analysis_peaks_for_source({source: null, options: ["FitNormPeaks"]})`.
+3. If no background, fit NORM first: `add_analysis_peaks_for_source({source: ["K40", "Ra226", "Th232"]})`.
 4. For each unidentified peak, use `search_sources_by_energy`, validate with `source_info` and corroborating peaks, then `add_analysis_peaks_for_source`.
 5. See the [interspec-nuclide-id](../interspec-nuclide-id/SKILL.md) sub-skill for the full workflow.
 
@@ -153,7 +153,7 @@ See the [interspec-energy-cal](../interspec-energy-cal/SKILL.md) sub-skill for d
 4. See the [interspec-energy-cal](../interspec-energy-cal/SKILL.md) sub-skill.
 
 ### Calculate Decay
-Use `decay_calculator` with nuclide, activity, and time duration or date range. Use `include_progeny: true` to see daughter activities.
+Use `decay_calculator` with nuclide, activity, and time duration or dates (a date left out is today). Use `include_progeny: true` to see the progeny's activities.
 
 ### Determine Detection Limits
 Use `currie_mda_calc` with the energy of interest. Add nuclide and distance for activity-based MDA.
@@ -162,7 +162,7 @@ Use `currie_mda_calc` with the energy of interest. Add nuclide and distance for 
 
 - **Comparing spectra**: Always compare CPS, not raw counts or amplitude, between foreground and background.
 - **Multi-line sources**: Use `add_analysis_peaks_for_source` instead of fitting peaks individually - it produces much better fits for sources with multiple gamma lines.
-- **Short-lived daughters**: Do not assign peaks to short-lived daughters (Pb-214, Bi-214, Ac-228). Assign to the ultimate parent (Ra-226, Th-232) unless chemical separation is known.
+- **Short-lived progeny**: Do not assign peaks to short-lived progeny (Pb-214, Bi-214, Ac-228). Assign to the ultimate parent (Ra-226, Th-232) unless chemical separation is known.
 - **Background peaks**: You can add background peaks to analysis state, but do not fit their activity as if they were source peaks.
 - **Detector efficiency**: Activity fitting and MDA calculations require a loaded DRF. Check with `detector_efficiency_function_info` first.
 - **Energy calibration**: If peaks appear systematically shifted from expected energies, calibrate first before nuclide ID.

@@ -27,10 +27,12 @@
 #include <cmath>
 #include <chrono>
 #include <ctime>
+#include <cstring>
 #include <random>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <filesystem>
 
 #include "Wt/WDateTime.h"
 #include "Wt/WApplication.h"
@@ -70,6 +72,18 @@ namespace
 #else
   const char ns_path_sep = '/';
 #endif
+
+
+  /** Inja, and `std::filesystem::path`, would take a UTF-8 string to be in the code page of the computer on Windows. */
+  std::filesystem::path to_fs_path( const string &utf8 )
+  {
+#ifdef _WIN32
+    return std::filesystem::path( SpecUtils::convert_from_utf8_to_utf16( utf8 ) );
+#else
+    return std::filesystem::path( utf8 );
+#endif
+  }//to_fs_path(...)
+
 
   /** Resolve `InterSpec_resources/` whether or not we are running inside a Wt app. */
   string interspec_resources_dir()
@@ -201,6 +215,73 @@ string format_duration( int64_t microseconds )
   return PhysicalUnits::printToBestTimeUnits( seconds );
 }
 
+/** Formats a number like `snprintf`; `fmt` may be written by the user, so is checked to be for a single number. */
+static string format_number( const string &fmt, const nlohmann::json &value )
+{
+  const auto refuse = [&fmt]( const string &reason ){
+    throw runtime_error( "format(\"" + fmt + "\", ...): " + reason );
+  };
+
+  string answer;
+  bool have_number = false;
+  for( size_t pos = 0; pos < fmt.size(); ++pos )
+  {
+    if( fmt[pos] != '%' )
+    {
+      answer += fmt[pos];
+      continue;
+    }
+
+    if( ((pos + 1) < fmt.size()) && (fmt[pos + 1] == '%') )
+    {
+      answer += '%';
+      ++pos;
+      continue;
+    }
+
+    if( have_number )
+      refuse( "only one number can be formatted" );
+    have_number = true;
+
+    // The flags, width, and precision, like "%-10.4"
+    const char * const digits = "0123456789";
+    const size_t width_start = std::min( fmt.find_first_not_of( "-+ #0", pos + 1 ), fmt.size() );
+    size_t end = std::min( fmt.find_first_not_of( digits, width_start ), fmt.size() );
+    size_t num_digits = end - width_start;
+    if( (end < fmt.size()) && (fmt[end] == '.') )
+    {
+      const size_t precision_start = end + 1;
+      end = std::min( fmt.find_first_not_of( digits, precision_start ), fmt.size() );
+      num_digits = std::max( num_digits, end - precision_start );
+    }
+    if( num_digits > 3 )
+      refuse( "the width and precision can have at most three digits" );
+    string spec = fmt.substr( pos, end - pos );
+
+    pos = std::min( fmt.find_first_not_of( 'l', end ), fmt.size() );  //"%lf" and "%ld" are the same as "%f" and "%d"
+    const char type = (pos < fmt.size()) ? fmt[pos] : '\0';
+
+    char buffer[2048] = { '\0' };
+    if( type && strchr( "aAeEfFgG", type ) )
+    {
+      spec += type;
+      snprintf( buffer, sizeof(buffer), spec.c_str(), value.get<double>() );
+    }else if( type && strchr( "diu", type ) )
+    {
+      if( !value.is_number_integer() && !(fabs( value.get<double>() ) < 9.2E18) )
+        refuse( "the number is too large for a whole number" );
+      spec += "lld";
+      snprintf( buffer, sizeof(buffer), spec.c_str(), value.get<long long>() );
+    }else
+    {
+      refuse( "use a format for a number, like \"%.4f\", \"%.3e\", \"%.5g\", or \"%d\" (and \"%%\" for a percent sign)" );
+    }
+    answer += buffer;
+  }//for( loop over fmt )
+
+  return answer;
+}
+
 string pct_callback( vector<const nlohmann::json *> &args )
 {
   try
@@ -327,7 +408,7 @@ inja::Environment get_default_inja_env( const string &tmplt_dir )
     throw runtime_error( string("Template include directory, '") + tmplt_dir
                          + "', does not exist." );
 
-  inja::Environment env{ tmplt_dir };
+  inja::Environment env{ to_fs_path( tmplt_dir ) };
   env.set_trim_blocks( true );
 
 #if( BUILD_FOR_WEB_DEPLOYMENT )
@@ -354,17 +435,11 @@ inja::Environment get_default_inja_env( const string &tmplt_dir )
   env.add_callback( "format", 2, []( vector<const nlohmann::json *> &args ) -> string {
     if( args.size() < 2 || !args[0]->is_string() || !args[1]->is_number() )
       return "";
-    char buffer[256] = { '\0' };
-    snprintf( buffer, sizeof(buffer), args[0]->get<string>().c_str(), args[1]->get<double>() );
-    return string(buffer);
+    return format_number( args[0]->get<string>(), *args[1] );
   } );
 
-  env.add_callback( "default", 2, []( vector<const nlohmann::json *> &args ) -> string {
-    if( args.size() < 2 ) return "";
-    if( args[0]->is_null() || args[0]->empty() )
-      return args[1]->is_string() ? args[1]->get<string>() : args[1]->dump();
-    return args[0]->is_string() ? args[0]->get<string>() : args[0]->dump();
-  } );
+  // `default(value, fallback)` is a function of Inja, which a callback can not replace
+  env.set_default_replaces_empty( true );
 
   // Pre-register the default templates as named includes.
   // Mirrors BatchInfoLog::get_default_inja_env's pattern.
@@ -383,17 +458,17 @@ inja::Environment get_default_inja_env( const string &tmplt_dir )
 
     if( SpecUtils::is_file(html_path) )
     {
-      inja::Template html_tmplt = sub_env.parse_template( html_path );
+      inja::Template html_tmplt = sub_env.parse_template( to_fs_path( html_path ) );
       env.include_template( "default-rel-act-auto-html-results", html_tmplt );
     }
     if( SpecUtils::is_file(txt_path) )
     {
-      inja::Template txt_tmplt = sub_env.parse_template( txt_path );
+      inja::Template txt_tmplt = sub_env.parse_template( to_fs_path( txt_path ) );
       env.include_template( "default-rel-act-auto-txt-results", txt_tmplt );
     }
     if( SpecUtils::is_file(multi_html_path) )
     {
-      inja::Template multi_tmplt = sub_env.parse_template( multi_html_path );
+      inja::Template multi_tmplt = sub_env.parse_template( to_fs_path( multi_html_path ) );
       env.include_template( "default-rel-act-auto-html-multi-file-summary", multi_tmplt );
     }
   }catch( const std::exception &e )
@@ -1428,7 +1503,7 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
       if( peak.continuum() )
       {
         p["continuum"] = {
-          { "type",         PeakContinuum::offset_type_label_tr( peak.continuum()->type() ) },
+          { "type",         PeakContinuum::offset_type_name( peak.continuum()->type() ) },
           { "lower_energy", peak.continuum()->lowerEnergy() },
           { "upper_energy", peak.continuum()->upperEnergy() }
         };
@@ -1447,8 +1522,8 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
   ene_cal["was_fit"] = ene_cal_fit;
   ene_cal["energy_cal_type"] = RelActCalcAuto::to_str( sol.m_options.energy_cal_type );
   ene_cal["adjustments"] = json::array();
-  static const char * const ene_cal_label_long[3]  = { "offset adjustment", "gain adjustment", "cubic adjust" };
-  static const char * const ene_cal_label_short[3] = { "offset", "gain", "cubic" };
+  static const char * const ene_cal_label_long[3]  = { "offset adjustment", "gain adjustment", "quadratic adjustment" };
+  static const char * const ene_cal_label_short[3] = { "offset", "gain", "quadratic" };
   static const char * const ene_cal_units[3]       = { "keV", "keV/chnl", "keV/chnl2" };
   static const char * const ene_cal_units_long[3]  = { "keV", "keV/channel", "keV/channel\xc2\xb2" };
   for( size_t i = 0; i < sol.m_fit_energy_cal.size() && i < 3; ++i )
@@ -1537,7 +1612,7 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
   {
     data["foreground"] = {
       { "filename",          sol.m_options.foreground_filename },
-      { "title",             sol.m_foreground->title() },
+      { "title",             SpecUtils::cp1252_to_utf8( sol.m_foreground->title() ) },
       { "sample_numbers",    samples_to_json_array(sol.m_options.foreground_sample_numbers) },
       { "display_filename",  build_display_filename( sol.m_options.foreground_filename,
                                                      sol.m_options.foreground_sample_numbers ) },
@@ -1550,7 +1625,7 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
   {
     data["background"] = {
       { "filename",          sol.m_options.background_filename },
-      { "title",             sol.m_background->title() },
+      { "title",             SpecUtils::cp1252_to_utf8( sol.m_background->title() ) },
       { "sample_numbers",    samples_to_json_array(sol.m_options.background_sample_numbers) },
       { "display_filename",  build_display_filename( sol.m_options.background_filename,
                                                      sol.m_options.background_sample_numbers ) },
@@ -1762,7 +1837,7 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
     data["rois"].push_back( {
       { "lower_energy",     r.lower_energy },
       { "upper_energy",     r.upper_energy },
-      { "continuum_type",   PeakContinuum::offset_type_label_tr( r.continuum_type ) },
+      { "continuum_type",   PeakContinuum::offset_type_name( r.continuum_type ) },
       { "range_limits_type", RelActCalcAuto::RoiRange::to_str( r.range_limits_type ) }
     } );
   }
@@ -1773,7 +1848,7 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
     json input_roi = {
       { "lower_energy",     r.lower_energy },
       { "upper_energy",     r.upper_energy },
-      { "continuum_type",   PeakContinuum::offset_type_label_tr( r.continuum_type ) },
+      { "continuum_type",   PeakContinuum::offset_type_name( r.continuum_type ) },
       { "auto_continuum",   r.auto_continuum },
       { "range_limits_type", RelActCalcAuto::RoiRange::to_str( r.range_limits_type ) }
     };
@@ -1861,7 +1936,7 @@ string render_template( inja::Environment &env,
 
   // JSON dump: skip Inja entirely.
   if( tmplt.first == "json" )
-    return data.dump( 2 );
+    return data.dump( 2, ' ', false, nlohmann::json::error_handler_t::replace );
 
   if( tmplt.first == "html" )
     return env.render( "{% include \"default-rel-act-auto-html-results\" %}", data );
@@ -1926,7 +2001,7 @@ string render_template( inja::Environment &env,
                             " directory, or omit --report-template-include-dir to let it be"
                             " inferred from the template's parent directory." );
       const string relative_name = full_path.substr( include_canon.size() );
-      inja::Template parsed = env.parse_template( relative_name );
+      inja::Template parsed = env.parse_template( to_fs_path( relative_name ) );
       return env.render( parsed, data );
     }//if( explicit_include_dir )
 

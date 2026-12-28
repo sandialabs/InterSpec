@@ -24,6 +24,7 @@
 #include "InterSpec_config.h"
 
 #include <cmath>
+#include <regex>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -55,16 +56,11 @@ namespace
     if( !attrib )
       return std::nullopt;
 
-    string value = SpecUtils::xml_value_str( attrib );
-    SpecUtils::trim( value );
-    SpecUtils::to_lower_ascii( value );
-    if( (value == "true") || (value == "1") || (value == "yes") )
-      return true;
-    if( (value == "false") || (value == "0") || (value == "no") )
-      return false;
-
-    cerr << "llm_model_presets.xml: invalid boolean '" << value << "' for " << name << "; ignoring." << endl;
-    return std::nullopt;
+    const string value = SpecUtils::xml_value_str( attrib );
+    const std::optional<bool> answer = LlmConfig::boolFromText( value );
+    if( !answer )
+      cerr << "llm_model_presets.xml: invalid boolean '" << value << "' for " << name << "; ignoring." << endl;
+    return answer;
   }//bool_attrib(...)
 
 
@@ -78,7 +74,7 @@ namespace
     string value = SpecUtils::xml_value_str( attrib );
     SpecUtils::trim( value );
     int result = 0;
-    if( SpecUtils::parse_int( value.c_str(), value.size(), result ) && (result > 0) )
+    if( XmlUtils::parse_number( value, result ) && (result > 0) )
       return result;
 
     cerr << "llm_model_presets.xml: invalid integer '" << value << "' for " << name << "; ignoring." << endl;
@@ -107,7 +103,7 @@ namespace
     }else if( v.is_string() )
     {
       const string str = v.get<string>();
-      if( !SpecUtils::parse_int( str.c_str(), str.size(), value ) )
+      if( !XmlUtils::parse_number( str, value ) )
         return std::nullopt;
     }
 
@@ -393,8 +389,37 @@ LlmModelPresets::ModelTier LlmModelPresets::tierFor( const LlmConfig::LlmApi::Mo
   if( defaults && defaults->modelTier.has_value() )
     return defaults->modelTier.value();
 
-  return ModelTier::Medium;
+  return guessTier( model.name, endpoint );
 }//LlmModelPresets::tierFor(...)
+
+
+LlmModelPresets::ModelTier LlmModelPresets::guessTier( const std::string &modelId, const std::string &endpoint )
+{
+  const string name = SpecUtils::to_lower_ascii_copy( modelId );
+
+  // The number of parameters, e.g. "some-model-31b-it", "model:20b", or "model-1.7b"; of the total and
+  //  active parameters mixture-of-experts names give ("35b-a3b"), the total is first.
+  const std::regex size_expr( "(^|[^a-z0-9.])([0-9]+(\\.[0-9]+)?)b($|[^a-z0-9])" );
+  std::smatch size_match;
+  if( std::regex_search( name, size_match, size_expr ) )
+  {
+    const double billion_parameters = std::stod( size_match[2].str() );
+    return (billion_parameters <= sm_maxSmallModelBillionParameters) ? ModelTier::Small : ModelTier::Medium;
+  }
+
+  // What vendors call the smallest of a family
+  const std::regex small_expr( "(^|[^a-z0-9])(nano|micro|mini|lite|light|small|tiny|edge)($|[^a-z0-9])" );
+  if( std::regex_search( name, small_expr ) )
+    return ModelTier::Small;
+
+  // Models run on the user's own computer, or their local network, are most likely small ones
+  const std::regex local_expr( "^https?://(localhost|0\\.0\\.0\\.0|\\[::1\\]|host\\.docker\\.internal|[a-z0-9-]+\\.local"
+                               "|(127\\.[0-9]+|10\\.[0-9]+|192\\.168|172\\.(1[6-9]|2[0-9]|3[01]))\\.[0-9]+\\.[0-9]+)([:/]|$)" );
+  if( !name.empty() && std::regex_search( SpecUtils::to_lower_ascii_copy( endpoint ), local_expr ) )
+    return ModelTier::Small;
+
+  return ModelTier::Medium;
+}//LlmModelPresets::guessTier(...)
 
 
 bool LlmModelPresets::globMatch( const std::string &pattern, const std::string &str )

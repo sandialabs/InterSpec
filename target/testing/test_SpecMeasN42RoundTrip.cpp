@@ -25,15 +25,19 @@
 
 #include <map>
 #include <set>
-#include <deque>
+#include <array>
 #include <cmath>
+#include <deque>
+#include <tuple>
 #include <chrono>
-#include <string>
+#include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <algorithm>
 
 #define BOOST_TEST_MODULE SpecMeasN42RoundTrip_suite
 #include <boost/test/included/unit_test.hpp>
@@ -51,6 +55,7 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecUser.h"
+#include "InterSpec/ReactionGamma.h"
 #include "InterSpec/DecayDataBaseServer.h"
 
 #if( USE_LLM_INTERFACE )
@@ -1182,3 +1187,522 @@ BOOST_AUTO_TEST_CASE( ExternalContinuumRoundTrip )
   BOOST_REQUIRE_NO_THROW( from_db = db_data.decodeSpectrum() );
   check_reloaded( *from_db, "Database" );
 }//BOOST_AUTO_TEST_CASE( ExternalContinuumRoundTrip )
+
+
+namespace
+{
+/** Replaces what is in the first `<tag>` element after `after` (which must be in `xml`). */
+string replace_element( const string &xml, const string &after, const string &tag, const string &value )
+{
+  const size_t start = xml.find( "<" + tag, xml.find( after ) );
+  BOOST_REQUIRE_MESSAGE( start != string::npos, "No <" << tag << "> after '" << after << "'" );
+  const size_t begin = xml.find( '>', start ) + 1, end = xml.find( "</" + tag + ">", begin );
+  BOOST_REQUIRE( (begin != string::npos + 1) && (end != string::npos) );
+  return xml.substr( 0, begin ) + value + xml.substr( end );
+}//replace_element(...)
+
+
+size_t num_peak_warnings( const SpecMeas &meas, const string &txt )
+{
+  const vector<string> &warnings = meas.parse_warnings();
+  return std::count_if( begin(warnings), end(warnings), [&txt]( const string &w ){ return w.find( txt ) != string::npos; } );
+}
+}//namespace
+
+
+/* A peak that can not be read - it is damaged, or was written by a newer InterSpec - used to take all the other
+ peaks with it; and numbers that are not finite were accepted, and then broke the drawing of the spectrum.
+ */
+BOOST_AUTO_TEST_CASE( UnreadablePeakLeavesOthers )
+{
+  set_data_dir();
+
+  const set<int> samples{ 6 };
+  const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 11 ) ) );
+
+  // The first peak is the one that will be damaged; it also is an auto-search peak
+  deque<shared_ptr<const PeakDef>> peaks;
+  for( const double mean : { 300.0, 661.7, 1173.2 } )
+  {
+    auto cont = make_shared<PeakContinuum>();
+    cont->setType( PeakContinuum::OffsetType::Linear );
+    cont->setRange( mean - 30.0, mean + 30.0 );
+    cont->setParameters( mean, { 5.0, 0.01 }, { 1.0, 0.1 } );
+    auto peak = make_shared<PeakDef>( mean, 6.0, 500.0 );
+    peak->setContinuum( cont );
+    peak->setSkewType( PeakDef::SkewType::Bortel );
+    peak->set_coefficient( 0.5, PeakDef::SkewPar0 );
+    peaks.push_back( peak );
+  }//for( const double mean : ... )
+  meas->setPeaks( peaks, samples );
+  auto auto_peaks = make_shared<deque<shared_ptr<const PeakDef>>>( peaks );
+  meas->setAutomatedSearchPeaks( samples, auto_peaks );
+
+  const string xml = write_n42( *meas );
+
+  // {element, value, if the peak can still be used}
+  const vector<tuple<string,string,string>> bad_values{
+    { "<PeakContinuum", "Values", "nan 0.01" }, { "<PeakContinuum", "Values", "5.0 inf" }, { "<PeakContinuum", "Values", "1.0e39 0.01" },
+    { "<PeakContinuum", "LowerEnergy", "nan" }, { "<PeakContinuum", "UpperEnergy", "inf" },
+    { "<PeakContinuum", "ReferenceEnergy", "nan" }, { "<PeakContinuum", "Type", "FutureStep" },
+    { "<Peak ", "Centroid", "nan 0.1" }, { "<Peak ", "Width", "nan 0.1" }, { "<Peak ", "Width", "0 0.1" }, { "<Peak ", "Width", "-5 0.1" },
+    { "<Peak ", "Amplitude", "inf 1" }, { "<Peak ", "Skew0", "nan 1" }, { "<Peak ", "Skew", "FutureSkew" }
+  };
+
+  for( const tuple<string,string,string> &bad : bad_values )
+  {
+    BOOST_TEST_CONTEXT( get<1>(bad) << "=" << get<2>(bad) )
+    {
+      const shared_ptr<const SpecMeas> reloaded = load_n42( replace_element( xml, get<0>(bad), get<1>(bad), get<2>(bad) ) );
+      const shared_ptr<const deque<shared_ptr<const PeakDef>>> read = reloaded->peaks( samples );
+      BOOST_REQUIRE( read );
+      BOOST_REQUIRE_EQUAL( read->size(), 2 );
+      BOOST_CHECK_CLOSE( (*read)[0]->mean(), 661.7, 1.0E-4 );
+      BOOST_CHECK_CLOSE( (*read)[1]->mean(), 1173.2, 1.0E-4 );
+      BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, "1 of the InterSpec peaks" ), 1 );
+      BOOST_CHECK_MESSAGE( !reloaded->automatedSearchPeaks( samples ), "An incomplete search result was kept" );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over bad_values )
+
+  // The spectrum of a global continuum, which is written for each ROI; the first with one has a single peak
+  meas->setPeaks( make_external_continuum_peaks( make_external_continuum( make_external_cal( {} ) ) ), samples );
+  const string external_xml = write_n42( *meas );
+  for( const string value : { "nan", "inf", "1.0e39" } )
+  {
+    string counts;
+    for( size_t i = 0; i < sm_num_external_channels; ++i )
+      counts += value + " ";
+    const shared_ptr<const SpecMeas> reloaded = load_n42( replace_element( external_xml, "<ExternalContinuum", "ChannelData", counts ) );
+    BOOST_REQUIRE( reloaded->peaks( samples ) );
+    BOOST_CHECK_EQUAL( reloaded->peaks( samples )->size(), 3 );
+    BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, "1 of the InterSpec peaks" ), 1 );
+  }//for( const string value : ... )
+
+  // Uncertainties, and the chi2, of a usable peak may not be finite
+  for( const pair<string,string> &ok : vector<pair<string,string>>{ {"Amplitude", "500.0 inf"}, {"Centroid", "300 nan"}, {"Chi2", "inf"} } )
+  {
+    BOOST_TEST_CONTEXT( ok.first << "=" << ok.second )
+    {
+      const shared_ptr<const SpecMeas> reloaded = load_n42( replace_element( xml, "<Peak ", ok.first, ok.second ) );
+      BOOST_REQUIRE( reloaded->peaks( samples ) );
+      BOOST_CHECK_EQUAL( reloaded->peaks( samples )->size(), 3 );
+      BOOST_CHECK( reloaded->automatedSearchPeaks( samples ) );
+      BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, "InterSpec peaks" ), 0 );
+    }
+  }//for( loop over values that are fine )
+
+  // The oldest form of the XML has the peaks in the <PeakSet>
+  string old_xml = xml;
+  const size_t peaks_pos = old_xml.find( "<Peaks version=\"2\"" );
+  BOOST_REQUIRE( peaks_pos != string::npos );
+  old_xml.replace( peaks_pos, 18, "<Peaks version=\"1\"" );
+  string peak_xml;
+  for( size_t pos = old_xml.find( "<Peak " ); pos != string::npos; pos = old_xml.find( "<Peak " ) )
+  {
+    const size_t end_pos = old_xml.find( "</Peak>", pos ) + 7;
+    peak_xml += old_xml.substr( pos, end_pos - pos );
+    old_xml.erase( pos, end_pos - pos );
+  }
+  old_xml.insert( old_xml.find( "</PeakSet>" ), peak_xml );
+  old_xml.erase( old_xml.rfind( "<PeakSet" ), old_xml.rfind( "</PeakSet>" ) + 10 - old_xml.rfind( "<PeakSet" ) );
+  for( const string width : { "6.0 0.1", "0 0.1" } )
+  {
+    const bool is_ok = (width == "6.0 0.1");
+    string this_xml = replace_element( old_xml, "<Peak ", "Width", width );
+    this_xml = replace_element( this_xml, "<PeakSet", "SampleNumbers", "20240115" );
+    const shared_ptr<const SpecMeas> reloaded = load_n42( this_xml );
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> read = reloaded->peaks( {20240115} );
+    BOOST_REQUIRE( read );
+    BOOST_CHECK_EQUAL( read->size(), (is_ok ? 3 : 2) );
+    BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, "1 of the InterSpec peaks" ), (is_ok ? 0 : 1) );
+  }
+}//BOOST_AUTO_TEST_CASE( UnreadablePeakLeavesOthers )
+
+
+// A region with its upper energy below its lower one can not be drawn, and with a step in its continuum ended the program
+BOOST_AUTO_TEST_CASE( PeakWithReversedRoi )
+{
+  set_data_dir();
+
+  const set<int> samples{ 6 };
+  for( const PeakContinuum::OffsetType type : { PeakContinuum::OffsetType::Linear, PeakContinuum::OffsetType::FlatStep } )
+  {
+    const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 11 ) ) );
+    deque<shared_ptr<const PeakDef>> peaks;
+    for( const double mean : { 661.7, 1173.2 } )
+    {
+      auto cont = make_shared<PeakContinuum>();
+      cont->setType( type );
+      cont->setRange( mean - 30.0, mean + 30.0 );
+      cont->setParameters( mean, vector<double>( PeakContinuum::num_parameters(type), 0.01 ), {} );
+      auto peak = make_shared<PeakDef>( mean, 6.0, 500.0 );
+      peak->setContinuum( cont );
+      peaks.push_back( peak );
+    }//for( const double mean : ... )
+    meas->setPeaks( peaks, samples );
+
+    const string xml = write_n42( *meas );
+    for( const string upper : { "631.6", "625.0", "500.0", "-10.0" } )
+    {
+      BOOST_TEST_CONTEXT( PeakContinuum::offset_type_str(type) << ", ROI from 631.7 to " << upper << " keV" )
+      {
+        const shared_ptr<const SpecMeas> reloaded = load_n42( replace_element( xml, "<PeakContinuum", "UpperEnergy", upper ) );
+        const shared_ptr<const deque<shared_ptr<const PeakDef>>> read = reloaded->peaks( samples );
+        BOOST_REQUIRE( read );
+        BOOST_CHECK_EQUAL( read->size(), 1 );
+        BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, "1 of the InterSpec peaks" ), 1 );
+        for( const shared_ptr<const PeakDef> &p : *read )
+          BOOST_CHECK_MESSAGE( p->lowerX() <= p->upperX(), "The ROI is from " << p->lowerX() << " to " << p->upperX() << " keV" );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over upper energies )
+  }//for( loop over continuum types )
+}//BOOST_AUTO_TEST_CASE( PeakWithReversedRoi )
+
+
+// A skew value for which the shape of the peak is not defined (a developer build stops, others give a negative or undefined
+//  area) does not get into a peak; one at the limits of a fit does, also when it was rounded
+BOOST_AUTO_TEST_CASE( PeakSkewOutOfRange )
+{
+  set_data_dir();
+
+  const set<int> samples{ 6 };
+  for( PeakDef::SkewType type = PeakDef::SkewType::Bortel; type < PeakDef::SkewType::NumSkewType; type = PeakDef::SkewType(type + 1) )
+  {
+    const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 11 ) ) );
+    const size_t num_pars = PeakDef::num_skew_parameters( type );
+    vector<std::array<double,2>> ranges( num_pars );
+    deque<shared_ptr<const PeakDef>> peaks;
+    for( const double mean : { 661.7, 1173.2 } )
+    {
+      auto peak = make_shared<PeakDef>( mean, 6.0, 500.0 );
+      peak->continuum()->setType( PeakContinuum::OffsetType::Linear );
+      peak->continuum()->setRange( mean - 30.0, mean + 30.0 );
+      peak->setSkewType( type );
+      for( size_t i = 0; i < num_pars; ++i )
+      {
+        const PeakDef::CoefficientType coef = PeakDef::CoefficientType( PeakDef::SkewPar0 + i );
+        double starting = 0.0, step = 0.0;
+        BOOST_REQUIRE( PeakDef::skew_parameter_range( type, coef, ranges[i][0], ranges[i][1], starting, step ) );
+        peak->set_coefficient( starting, coef );
+      }
+      peaks.push_back( peak );
+    }//for( const double mean : ... )
+    meas->setPeaks( peaks, samples );
+    const string xml = write_n42( *meas );
+
+    for( size_t i = 0; i < num_pars; ++i )
+    {
+      const PeakDef::CoefficientType coef = PeakDef::CoefficientType( PeakDef::SkewPar0 + i );
+      const double lower = ranges[i][0], upper = ranges[i][1], tolerance = 1.0E-6*std::max( fabs(lower), fabs(upper) );
+      for( const double value : { lower, upper, lower - 1.0, lower - 1.0E6, upper + 1.0E6 } )
+      {
+        BOOST_TEST_CONTEXT( PeakDef::to_string(type) << ", " << PeakDef::to_string(coef) << "=" << value )
+        {
+          char text[64];
+          snprintf( text, sizeof(text), "%.7g 0.1", value );
+          const shared_ptr<const SpecMeas> reloaded = load_n42( replace_element( xml, "<Peak ", PeakDef::to_string(coef), text ) );
+          const shared_ptr<const deque<shared_ptr<const PeakDef>>> read = reloaded->peaks( samples );
+          BOOST_REQUIRE( read );
+          const bool is_ok = (value >= lower) && (value <= upper);
+          BOOST_CHECK( (read->size() == 2) || (!is_ok && (read->size() == 1)) );
+          BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, "1 of the InterSpec peaks" ), 2 - read->size() );
+          for( const shared_ptr<const PeakDef> &p : *read )
+          {
+            const double val = p->coefficient( coef );
+            BOOST_CHECK_MESSAGE( (val >= (lower - tolerance)) && (val <= (upper + tolerance)), "The peak at " << p->mean() << " keV has " << val );
+          }
+        }//BOOST_TEST_CONTEXT
+      }//for( loop over values )
+    }//for( loop over skew parameters )
+  }//for( loop over skew types )
+}//BOOST_AUTO_TEST_CASE( PeakSkewOutOfRange )
+
+
+// InterSpec gives x-rays with a Lorentzian width the tail of the other peaks of the spectrum: none, which is a tau of 0, or
+//  the one of a Bortel skew, which has a larger range.  These have to be read back.
+BOOST_AUTO_TEST_CASE( LorentzianXrayPeakSkew )
+{
+  set_data_dir();
+
+  const set<int> samples{ 6 };
+  for( const std::array<double,3> &pars : { std::array<double,3>{0.05, 0.0, 0.0}, std::array<double,3>{0.05, 0.4, 14.0} } )
+  {
+    const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 11 ) ) );
+    const auto peak = make_shared<PeakDef>( 98.4, 0.5, 500.0 );
+    peak->continuum()->setType( PeakContinuum::OffsetType::Linear );
+    peak->continuum()->setRange( 95.0, 102.0 );
+    peak->setSkewType( PeakDef::SkewType::VoigtPlusBortel );
+    for( size_t i = 0; i < pars.size(); ++i )
+      peak->set_coefficient( pars[i], PeakDef::CoefficientType( PeakDef::SkewPar0 + i ) );
+    meas->setPeaks( { peak }, samples );
+
+    const shared_ptr<const SpecMeas> reloaded = load_n42( write_n42( *meas ) );
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> read = reloaded->peaks( samples );
+    BOOST_REQUIRE( read );
+    BOOST_REQUIRE_EQUAL( read->size(), 1 );
+    for( size_t i = 0; i < pars.size(); ++i )
+      BOOST_CHECK_SMALL( read->front()->coefficient( PeakDef::CoefficientType( PeakDef::SkewPar0 + i ) ) - pars[i], 1.0E-5 );
+  }//for( loop over skew parameters )
+}//BOOST_AUTO_TEST_CASE( LorentzianXrayPeakSkew )
+
+
+// A ROI that can not be drawn is left out, and does not keep the others from being drawn
+BOOST_AUTO_TEST_CASE( PeakJsonWithInvalidRoi )
+{
+  set_data_dir();
+
+  vector<shared_ptr<const PeakDef>> peaks;
+  for( const double mean : { 300.0, 661.7, 1173.2 } )
+    peaks.push_back( make_peaks( mean, 500.0 ).front() );
+  const shared_ptr<PeakContinuum> bad = std::const_pointer_cast<PeakContinuum>( peaks[1]->continuum() );
+  bad->setParameters( 661.7, { std::numeric_limits<double>::quiet_NaN(), 0.0 }, {} );
+
+  const shared_ptr<const SpecUtils::Measurement> data
+                                          = create_file( search_mode_layout( range_inclusive( 1, 2 ) ) )->measurements().front();
+  string json;
+  BOOST_REQUIRE_NO_THROW( json = PeakDef::peak_json( peaks, data, Wt::WColor(), 255 ) );
+  BOOST_CHECK( json.find( "nan" ) == string::npos );
+  BOOST_CHECK( json.find( "[300," ) != string::npos );
+  BOOST_CHECK( json.find( "[1173.2," ) != string::npos );
+  BOOST_CHECK( json.find( "[661.7," ) == string::npos );
+  BOOST_CHECK( json.find( ",," ) == string::npos );
+}//BOOST_AUTO_TEST_CASE( PeakJsonWithInvalidRoi )
+
+
+// Sample numbers can be, e.g., a date, that a `float` can not hold
+BOOST_AUTO_TEST_CASE( PeaksOfLargeSampleNumbers )
+{
+  set_data_dir();
+
+  const shared_ptr<SpecMeas> meas = create_file( { {20240115, sm_fore, 60.0f}, {20240116, sm_fore, 60.0f} } );
+  meas->setPeaks( make_peaks( 661.7, 500.0 ), {20240115} );
+  meas->setPeaks( make_peaks( 300.0, 200.0 ), {20240116} );
+
+  const shared_ptr<const SpecMeas> reloaded = load_n42( write_n42( *meas ) );
+  for( const pair<int,double> &expected : vector<pair<int,double>>{ {20240115, 661.7}, {20240116, 300.0} } )
+  {
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = reloaded->peaks( {expected.first} );
+    BOOST_REQUIRE_MESSAGE( peaks && (peaks->size() == 1), "Peak of sample " << expected.first << " is missing" );
+    BOOST_CHECK_CLOSE( peaks->front()->mean(), expected.second, 1.0E-4 );
+  }
+}//BOOST_AUTO_TEST_CASE( PeaksOfLargeSampleNumbers )
+
+
+// An unknown <DecayParent> used to be a null pointer dereference
+BOOST_AUTO_TEST_CASE( PeakSourceNotInDecayDatabase )
+{
+  set_data_dir();
+
+  const SandiaDecay::Nuclide * const cs137 = DecayDataBaseServer::database()->nuclide( "Cs137" );
+  BOOST_REQUIRE( cs137 );
+  auto peak = make_shared<PeakDef>( *make_peaks( 661.7, 500.0 ).front() );
+  size_t transition_index = 0;
+  const SandiaDecay::Transition *transition = nullptr;
+  PeakDef::SourceGammaType gamma_type;
+  PeakDef::findNearestPhotopeak( cs137, 661.7, 1.0, false, -1.0, transition, transition_index, gamma_type );
+  BOOST_REQUIRE( transition );
+  peak->setNuclearTransition( cs137, transition, static_cast<int>(transition_index), gamma_type );
+
+  const set<int> samples{ 2 };
+  const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 3 ) ) );
+  meas->setPeaks( { peak }, samples );
+  const string xml = write_n42( *meas );
+
+  for( const string parent : { "Ba137m", "", "Xx99" } )
+  {
+    BOOST_TEST_CONTEXT( "DecayParent '" << parent << "'" )
+    {
+      const shared_ptr<const SpecMeas> reloaded = load_n42( replace_element( xml, "<Peak ", "DecayParent", parent ) );
+      BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+      const PeakDef &read = *reloaded->peaks( samples )->front();
+      BOOST_CHECK_CLOSE( read.mean(), 661.7, 1.0E-4 );
+      BOOST_CHECK_EQUAL( read.hasSourceGammaAssigned(), (parent == "Ba137m") );
+      BOOST_CHECK( read.parentNuclide() == ((parent == "Ba137m") ? cs137 : nullptr) );
+    }
+  }//for( const string parent : ... )
+}//BOOST_AUTO_TEST_CASE( PeakSourceNotInDecayDatabase )
+
+
+// Peaks saved with a line that was removed from the reaction data (December 2026) are given the line that is now
+//  thought to be behind them, and the user is told.
+BOOST_AUTO_TEST_CASE( PeakOfRemovedReactionLine )
+{
+  set_data_dir();
+
+  const ReactionGamma * const reactions = ReactionGammaServer::database();
+  BOOST_REQUIRE( reactions );
+  const ReactionGamma::Reaction * const hydrogen = reactions->reaction( "H(n,g)" );
+
+  const set<int> samples{ 2 }, other_samples{ 3 };
+  const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 3 ) ) );
+  auto peak = make_shared<PeakDef>( *make_peaks( 661.7, 500.0 ).front() );
+  peak->setReaction( hydrogen, 2223.25f, PeakDef::NormalGamma );
+  meas->setPeaks( { peak }, samples );
+  const string xml = write_n42( *meas );
+
+  // Loads `file_xml` with its first peak saved as the given line
+  const auto load_as = []( const string &file_xml, const string &name, const double energy, const string &type ){
+    string this_xml = replace_element( file_xml, "<Reaction>", "Name", name );
+    this_xml = replace_element( this_xml, "<Reaction>", "Energy", std::to_string(energy) );
+    return load_n42( replace_element( this_xml, "<Reaction>", "Type", type ) );
+  };//load_as
+
+  struct Reassigned
+  {
+    const char *old_name;
+    double old_energy;
+    const char *new_name;  //nullptr if the peak is to lose its source
+    double new_energy;
+    PeakDef::SourceGammaType new_type;
+  };//struct Reassigned
+
+  const PeakDef::SourceGammaType normal = PeakDef::NormalGamma, single = PeakDef::SingleEscapeGamma,
+                                 dbl = PeakDef::DoubleEscapeGamma;
+  const vector<Reassigned> lines = {
+    { "O(a,n)", 870.7, "N(a,p)", 870.73, normal },     { "O(a,n)", 2789.5, "O(a,n)", 2787.87, normal },
+    { "F(a,n)", 109.9, "F(a,a)", 109.9, normal },      { "F(a,n)", 197.1, "F(a,a)", 197.1, normal },
+    { "F(a,n)", 1235.8, "F(a,a)", 1235.8, normal },    { "F(a,n)", 1261.6, "F(a,a)", 1261.6, normal },
+    { "F(a,n)", 1348.8, "F(a,a)", 1348.8, normal },    { "F(a,n)", 1356.9, "F(a,a)", 1356.9, normal },
+    { "F(a,n)", 1458.7, "F(a,a)", 1458.7, normal },    { "F(a,n)", 1274.5, "F(a,p)", 1274.357, normal },
+    { "F(a,n)", 1274.51, "F(a,p)", 1274.357, normal }, { "F(a,n)", 2081.7, "F(a,p)", 2082.6, normal },
+    { "F(a,n)", 3181.8, "F(a,p)", 3181.4, normal },    { "F(a,n)", 511.0, "Annihilation", 510.9989, normal },
+    { "F(a,n)", 87.3, nullptr, 0.0, normal },
+    { "B(a,n)", 1291.0, "B(a,n)", 2312.59, dbl },      { "B(a,n)", 1802.0, "B(a,n)", 2312.59, single },
+    { "Mg(a,n)", 2328.0, "Mg(a,n)", 2838.7, single },
+    { "Si(a,p)", 1213.0, "Si(a,a)", 2235.23, dbl },    { "Si(a,p)", 1724.0, "Si(a,a)", 2235.23, single },
+    { "B(a,p)", 2662.0, "B(a,p)", 3683.92, dbl },      { "B(a,p)", 3173.0, "B(a,p)", 3683.92, single },
+    { "B(a,p)", 2832.0, "B(a,p)", 3853.17, dbl },      { "B(a,p)", 3343.0, "B(a,p)", 3853.17, single },
+    { "B(a,p)", 768.0, "B(a,p)", 764.316, normal },    { "B(a,p)", 3086.0, "B(a,p)", 3089.05, normal },
+    { "B(a,p)", 2313.0, "B(a,n)", 2312.59, normal },
+    { "Cl(a,p)", 1146.0, "Cl(a,p)", 2167.405, dbl },   { "Cl(a,p)", 1657.0, "Cl(a,p)", 2167.405, single },
+    { "F(a,p)", 1570.0, "F(a,p)", 2082.6, single },    { "F(a,p)", 2160.0, "F(a,p)", 3181.4, dbl },
+    { "F(a,p)", 2671.0, "F(a,p)", 3181.4, single },
+    { "Na(a,p)", 787.0, "Na(a,p)", 1808.68, dbl },     { "Na(a,p)", 1298.0, "Na(a,p)", 1808.68, single },
+    { "Na(a,p)", 1916.0, "Na(a,p)", 2938.16, dbl },    { "Na(a,p)", 2427.0, "Na(a,p)", 2938.16, single },
+    { "Mo(a,a)", 786.0, "Mo(a,a)", 787.37, normal },   { "Re(a,a)", 167.0, "Re(a,a)", 168.5, normal },
+    { "Re(a,a)", 301.0, "Re(a,a)", 303.0, normal },
+    { "Fe(a,a)", 1238.0, nullptr, 0.0, normal },       { "Fe(a,a)", 1811.0, nullptr, 0.0, normal },
+    { "Fe(a,a)", 2658.0, nullptr, 0.0, normal },       { "Pd(a,a)", 440.0, nullptr, 0.0, normal },
+    { "Zr(a,a)", 1594.0, nullptr, 0.0, normal },
+    // Not a line there ever was, but within 2 keV of one
+    { "N(a,p)", 872.2, "N(a,p)", 870.73, normal },     { "N(a,p)", 873.5, nullptr, 0.0, normal }
+  };
+
+  for( const Reassigned &line : lines )
+  {
+    BOOST_TEST_CONTEXT( line.old_name << " " << line.old_energy )
+    {
+      const shared_ptr<const SpecMeas> reloaded = load_as( xml, line.old_name, line.old_energy, "NormalGamma" );
+      BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+      const PeakDef &read = *reloaded->peaks( samples )->front();
+      BOOST_CHECK_CLOSE( read.mean(), 661.7, 1.0E-4 );
+      BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, " keV is now " ), (line.new_name ? 1 : 0) );
+      BOOST_CHECK_EQUAL( read.hasSourceGammaAssigned(), (line.new_name != nullptr) );
+      if( line.new_name )
+      {
+        BOOST_REQUIRE( read.reaction() );
+        BOOST_CHECK_EQUAL( read.reaction()->name(), line.new_name );
+        BOOST_CHECK_CLOSE( read.reactionEnergy(), line.new_energy, 1.0E-3 );
+        BOOST_CHECK( read.sourceGammaType() == line.new_type );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( const Reassigned &line : lines )
+
+  // A line that is still there, within 1 keV, is left as it was saved
+  for( const pair<const char *,double> &line : { make_pair("O(a,n)",350.272), make_pair("O(a,n)",1633.8),
+                                                 make_pair("Mg(a,n)",1273.0), make_pair("F(a,n)",890.5) } )
+  {
+    const shared_ptr<const SpecMeas> reloaded = load_as( xml, line.first, line.second, "NormalGamma" );
+    BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+    const PeakDef &read = *reloaded->peaks( samples )->front();
+    BOOST_REQUIRE( read.reaction() );
+    BOOST_CHECK_EQUAL( read.reaction()->name(), line.first );
+    BOOST_CHECK_CLOSE( read.reactionEnergy(), line.second, 1.0E-4 );
+    BOOST_CHECK( reloaded->parse_warnings() == load_n42( xml )->parse_warnings() );
+  }//for( loop over lines that are still there )
+
+  // An escape peak stays one, but is not made an escape peak of an escape peak
+  shared_ptr<const SpecMeas> reloaded = load_as( xml, "O(a,n)", 870.7, "SingleEscapeGamma" );
+  BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+  BOOST_REQUIRE( reloaded->peaks( samples )->front()->reaction() );
+  BOOST_CHECK_EQUAL( reloaded->peaks( samples )->front()->reaction()->name(), "N(a,p)" );
+  BOOST_CHECK( reloaded->peaks( samples )->front()->sourceGammaType() == PeakDef::SingleEscapeGamma );
+  reloaded = load_as( xml, "B(a,n)", 1802.0, "SingleEscapeGamma" );
+  BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+  BOOST_CHECK( !reloaded->peaks( samples )->front()->hasSourceGammaAssigned() );
+
+  // Two peaks with the same change are one message, that says each change once
+  const SpecMeas::PeakDeque two_peaks{ make_shared<PeakDef>( *peak ), make_shared<PeakDef>( *peak ) };
+  meas->setPeaks( two_peaks, other_samples );
+  meas->setPeaks( {}, samples );
+  string two_xml = write_n42( *meas );
+  for( size_t pos = two_xml.find( "H(n,g)" ); pos != string::npos; pos = two_xml.find( "H(n,g)" ) )
+    two_xml.replace( pos, 6, "O(a,n)" );
+  for( size_t pos = two_xml.find( "2.22325" ); pos != string::npos; pos = two_xml.find( "2.22325" ) )
+    two_xml.replace( two_xml.rfind( '>', pos ) + 1, two_xml.find( '<', pos ) - two_xml.rfind( '>', pos ) - 1, "870.7" );
+  reloaded = load_n42( two_xml );
+  BOOST_REQUIRE( reloaded->peaks( other_samples ) && (reloaded->peaks( other_samples )->size() == 2) );
+  for( const shared_ptr<const PeakDef> &p : *reloaded->peaks( other_samples ) )
+    BOOST_CHECK( p->reaction() && (p->reaction()->name() == "N(a,p)") );
+  BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, " updated: O(a,n) 870.7 keV is now N(a,p) 870.73 keV." ), 1 );
+
+  // Once the file was saved with the new sources, there is nothing to tell any more
+  reloaded = load_n42( write_n42( *reloaded ) );
+  BOOST_REQUIRE( reloaded->peaks( other_samples ) && (reloaded->peaks( other_samples )->size() == 2) );
+  BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, " updated: " ), 0 );
+}//BOOST_AUTO_TEST_CASE( PeakOfRemovedReactionLine )
+
+
+BOOST_AUTO_TEST_CASE( PeakColorRoundTrip )
+{
+  set_data_dir();
+
+  const set<int> samples{ 2 };
+  for( const string color : { "red", "#f00", "#ff0000", "darkred", "rgb(1,2,3)" } )
+  {
+    auto peak = make_shared<PeakDef>( *make_peaks( 661.7, 500.0 ).front() );
+    peak->setLineColor( Wt::WColor(color) );
+    const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 3 ) ) );
+    meas->setPeaks( { peak }, samples );
+    const shared_ptr<const SpecMeas> reloaded = load_n42( write_n42( *meas ) );
+    BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+    BOOST_CHECK_EQUAL( reloaded->peaks( samples )->front()->lineColor().cssText(), color );
+  }
+}//BOOST_AUTO_TEST_CASE( PeakColorRoundTrip )
+
+
+/* When the continuum type in the peak CSV of a SPE file is not known, the continuum is left as a line that is
+ estimated from the data; writing this to N42 used to read past the end of its (missing) uncertainties.
+ */
+BOOST_AUTO_TEST_CASE( SpeWithUnknownContinuumType )
+{
+  set_data_dir();
+
+  const shared_ptr<SpecMeas> meas = create_file( { {1, sm_fore, 60.0f} } );
+  meas->setPeaks( make_peaks( 661.7, 500.0 ), {1} );
+  stringstream spe_strm;
+  BOOST_REQUIRE( meas->write_iaea_spe( spe_strm, {1}, set<int>{} ) );
+  const string spe = spe_strm.str();
+  const size_t type_pos = spe.find( "Linear", spe.find( "$PEAK_INFO_CSV" ) );
+  BOOST_REQUIRE( type_pos != string::npos );
+
+  for( const string type : { "Linear", "FutureStep(v4)", "" } )
+  {
+    BOOST_TEST_CONTEXT( "Continuum type '" << type << "'" )
+    {
+      stringstream input( spe.substr( 0, type_pos ) + type + spe.substr( type_pos + 6 ) );
+      SpecMeas read;
+      BOOST_REQUIRE( read.load_from_iaea( input ) );
+      const auto peaks = static_cast<const SpecMeas &>(read).peaks( read.sample_numbers() );
+      BOOST_REQUIRE( peaks && (peaks->size() == 1) );
+      const PeakContinuum &cont = *peaks->front()->continuum();
+      BOOST_CHECK( cont.type() == PeakContinuum::OffsetType::Linear );
+      BOOST_REQUIRE_EQUAL( cont.parameters().size(), 2 );
+      BOOST_REQUIRE_EQUAL( cont.uncertainties().size(), 2 );
+
+      const shared_ptr<const SpecMeas> reloaded = load_n42( write_n42( read ) );
+      BOOST_REQUIRE( reloaded->peaks( {1} ) );
+      BOOST_CHECK_EQUAL( reloaded->peaks( {1} )->size(), 1 );
+    }
+  }//for( const string type : ... )
+}//BOOST_AUTO_TEST_CASE( SpeWithUnknownContinuumType )

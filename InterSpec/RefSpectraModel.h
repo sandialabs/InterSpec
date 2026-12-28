@@ -8,6 +8,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <utility>
 
 
 #include <Wt/WAny.h>
@@ -47,6 +48,11 @@ public:
   bool isDirectory( const Wt::WModelIndex &index ) const;
 
   Wt::WModelIndex indexForDisplayName( const std::string &displayName, const Wt::WModelIndex &parent ) const;
+
+  /** The full paths of the files and folders in a folder, each with whether it is a folder.
+   Paths are UTF-8, on Windows too.  Throws exception if the folder can not be read.
+   */
+  static std::vector<std::pair<std::string,bool>> folderContents( const std::string &path );
 private:
   struct Node {
     std::string name;

@@ -429,9 +429,9 @@ T sphere_exit_distance_scaled( const T source_over_rad[3], T exit_point[3],
  Makes `exit_point` the intersection of the sphere of radius `sphere_rad` (centered at origin) with
  the line from `source_point` toward {0,0,observation_dist}; returns the distance from source to exit
  point.  Validates that the source is inside the sphere (with a rounding tolerance for a source on the
- surface), then forwards to #sphere_exit_distance_scaled with the source pre-divided by the radius - so
- this is only ever reached with a real, non-vanishing shell radius (the single source-shell path, where
- the radius can vanish, calls sphere_exit_distance_scaled directly with a radius-free q).  Safe to pass
+ surface), then forwards to #sphere_exit_distance_scaled with the source pre-divided by the radius (the
+ single source-shell path calls sphere_exit_distance_scaled directly with a radius-free q, so that the
+ derivative stays right as the radius vanishes).  A radius of exactly zero is handled here.  Safe to pass
  the same array for source and exit point.
  */
 template<typename T>
@@ -471,7 +471,17 @@ T exit_point_of_sphere_z_imp( const T source_point[3],
                               + std::to_string( scalar_of(sphere_rad) ) + ")" );
   }//if( r > sphere_rad )
 
-  // Source is inside the sphere and the radius is bounded > 0 here, so forward to the radius-scaled
+  // The source, and all layers out to this one, have no size (a fit can step there), so q below would
+  //  be 0/0.  The source is at the center, where the distance is, to first order, S -/+ c.
+  if( scalar_of(sphere_rad) == 0.0 )
+  {
+    exit_point[0] = T(0.0);
+    exit_point[1] = T(0.0);
+    exit_point[2] = postiveSolution ? sphere_rad : -sphere_rad;
+    return postiveSolution ? (sphere_rad - c) : (sphere_rad + c);
+  }//if( sphere has no size )
+
+  // Source is inside the sphere and the radius is > 0 here, so forward to the radius-scaled
   //  solver with q = source/S.  q is a local copy, so writing exit_point is safe even when it aliases
   //  source_point.  (The single source-shell path, where S can vanish, calls the scaled solver
   //  directly with a radius-free q, keeping the ceres::Jet derivative finite through S -> 0.)
@@ -3181,6 +3191,11 @@ namespace QuadDetail
 }//namespace QuadDetail
 
 
+/** Where along each axis of the unit cube #adaptive_unit_cube_integrate cuts it to start with, in increasing order, and within (0,1);
+ empty for not at all.  See #optically_thick_cuts. */
+typedef std::array<std::vector<double>,3> UnitCubeCuts;
+
+
 /** Globally-adaptive tensor-product Gauss-Legendre integration of `f` over the
  unit cube [0,1]^ndim (ndim = 2 or 3).
 
@@ -3201,6 +3216,9 @@ namespace QuadDetail
  The error control is relative to the integral magnitude, so wildly
  near-cancelling integrands should not use this; the volumetric-source
  integrands are smooth-ish and positive.
+
+ A cell whose points all miss what is in it looks converged, whatever `epsrel` is.  So if `f` is only non-zero in a part that is
+ much smaller than the first cells, the caller has to say where that is, with `cuts`.
  */
 template<typename T, typename Fcn>
 T adaptive_unit_cube_integrate( const Fcn &f, const int ndim,
@@ -3208,7 +3226,8 @@ T adaptive_unit_cube_integrate( const Fcn &f, const int ndim,
                                 const size_t max_evals,
                                 double *est_error = nullptr,
                                 size_t *num_evals_out = nullptr,
-                                const double epsabs = 0.0 )
+                                const double epsabs = 0.0,
+                                const UnitCubeCuts &cuts = UnitCubeCuts() )
 {
   assert( (ndim == 2) || (ndim == 3) );
   if( (ndim != 2) && (ndim != 3) )
@@ -3225,17 +3244,37 @@ T adaptive_unit_cube_integrate( const Fcn &f, const int ndim,
 
   size_t num_evals = 0;
 
-  const double root_lower[3] = { 0.0, 0.0, 0.0 };
-  const double root_width[3] = { 1.0, 1.0, 1.0 };
   const int    root_nsplit[3] = { 0, 0, 0 };
 
   std::vector<QuadDetail::QuadCell<T>> heap;
-  heap.push_back( QuadDetail::make_quad_cell<T>( f, ndim, root_lower, root_width, root_nsplit, num_evals ) );
-
-  T total = heap.front().fine;
-  double active_err = heap.front().err;
+  T total( 0.0 );
+  double active_err = 0.0;
   double frozen_err = 0.0;  //error of cells at max_depth, that wont be refined further
-  size_t num_below_min_depth = 1;
+  size_t num_below_min_depth = 0;
+
+  // Usually a single cell, the unit cube
+  for( size_t i = 0; i <= cuts[0].size(); ++i )
+  {
+    for( size_t j = 0; j <= cuts[1].size(); ++j )
+    {
+      for( size_t k = 0; k <= ((ndim == 3) ? cuts[2].size() : size_t(0)); ++k )
+      {
+        const size_t index[3] = { i, j, k };
+        double root_lower[3] = { 0.0, 0.0, 0.0 }, root_width[3] = { 1.0, 1.0, 1.0 };
+        for( int d = 0; d < ndim; ++d )
+        {
+          root_lower[d] = (index[d] > 0) ? cuts[d][index[d] - 1] : 0.0;
+          root_width[d] = ((index[d] < cuts[d].size()) ? cuts[d][index[d]] : 1.0) - root_lower[d];
+        }
+
+        heap.push_back( QuadDetail::make_quad_cell<T>( f, ndim, root_lower, root_width, root_nsplit, num_evals ) );
+        total += heap.back().fine;
+        active_err += heap.back().err;
+        ++num_below_min_depth;
+      }//for( cells along axis 2 )
+    }//for( cells along axis 1 )
+  }//for( cells along axis 0 )
+  std::make_heap( heap.begin(), heap.end() );
 
   // Smallest per-axis subdivision count over the active dimensions; drives the min_depth priming
   //  (refine every axis at least that deep) and the max_depth freeze (stop once every axis is capped).
@@ -3486,6 +3525,95 @@ std::vector<DistributedSrcCalcT<T>> split_source_subdomains( const DistributedSr
 }//split_source_subdomains(...)
 
 
+/** Where to cut the integration of a source that is much thicker than the distance its gammas go in it, for
+ #adaptive_unit_cube_integrate.
+
+ The gammas that get out of such a source are from a thin layer under the part of its surface the detector sees.  Without cuts, the
+ outermost points of the first cells are 1.2% of the thickness below the surface.  Once that is several mean free paths, the
+ adaptive integration does not notice that there is anything in the cells where the surface is seen at an angle, as the way out is
+ longer there, and converges - to a tight tolerance - on what is left.  For a sphere of more than about 450 mean free paths in
+ radius it lost everything beyond 45 degrees from the point facing the detector, which is half of the counts from far away; and
+ still thicker ones, drums, and boxes, up to 96%.
+
+ So the layer the gammas come from gets cells of its own, along the surfaces that can be seen from the detector.
+
+ @param sub The source, or a part of it from #split_source_subdomains; #finalize_shell_coefficients must have been called.
+ @param ndim The number of dimensions it is integrated over
+ */
+template<typename T>
+UnitCubeCuts optically_thick_cuts( const DistributedSrcCalcT<T> &sub, const int ndim )
+{
+  // Up to this thickness, all the first cells have points where gammas get out
+  const double min_mean_free_paths = 100.0;
+
+  // Practically nothing gets out from deeper than this; and the first cells within it see all angles
+  const double layer_mean_free_paths = 20.0;
+
+  UnitCubeCuts cuts;
+
+  const typename DistributedSrcCalcT<T>::ShellInfo &shell = sub.m_shells[sub.m_materialIndex];
+  const double mu = scalar_of( shell.fep_trans_len_coef );
+  if( !(mu > 0.0) )
+    return cuts;
+
+  // The part of the source along dimension `dim` (of `dims`), which is integration axis `axis`, is from `lower` to `upper`
+  const auto add_cuts = [&]( const int axis, const size_t dim, double lower, const double detector, const bool radial ){
+    double upper = scalar_of( shell.dims[dim] );
+    const double outer = upper;
+    if( sub.m_has_subdomain )
+    {
+      lower = scalar_of( sub.m_subdomain_lo[dim] );
+      upper = scalar_of( sub.m_subdomain_hi[dim] );
+    }
+
+    const double mean_free_paths = mu * (upper - lower);
+    if( !(mean_free_paths > min_mean_free_paths) )
+      return;
+
+    // An outer surface can be seen if the detector is on the outer side of it.  A surface along the core of a drum or box might be
+    //  seen through a thin end or side.  (The wall of a sphere is equally thick everywhere.)
+    const double layer = layer_mean_free_paths / mean_free_paths, tolerance = 1.0E-9*outer;
+    const bool is_hollow = sub.m_has_subdomain && (sub.m_geometry != GeometryType::Spherical);
+    const bool lower_is_outer = !radial && (lower <= (-outer + tolerance)), upper_is_outer = (upper >= (outer - tolerance));
+    if( lower_is_outer ? (detector < -outer) : (is_hollow && (!radial || (lower > 0.0))) )
+      cuts[axis].push_back( layer );
+    if( upper_is_outer ? (detector > outer) : is_hollow )
+      cuts[axis].push_back( 1.0 - layer );
+  };//add_cuts
+
+  double det[3];
+  for( int i = 0; i < 3; ++i )
+    det[i] = scalar_of( sub.m_detector.position[i] );
+
+  switch( sub.m_geometry )
+  {
+    case GeometryType::Spherical:
+    {
+      const double inner = (sub.m_materialIndex > 0) ? scalar_of( sub.m_shells[sub.m_materialIndex - 1].dims[0] ) : 0.0;
+      add_cuts( 0, 0, inner, std::sqrt( det[0]*det[0] + det[1]*det[1] + det[2]*det[2] ), true );
+      break;
+    }
+
+    case GeometryType::CylinderEndOn:
+    case GeometryType::CylinderSideOn:
+      add_cuts( 0, 0, 0.0, std::hypot( det[0], det[1] ), true );
+      add_cuts( ((ndim == 3) ? 2 : 1), 1, -scalar_of( shell.dims[1] ), det[2], false );
+      break;
+
+    case GeometryType::Rectangular:
+      for( int i = 0; i < 3; ++i )
+        add_cuts( i, static_cast<size_t>(i), -scalar_of( shell.dims[i] ), det[i], false );
+      break;
+
+    case GeometryType::NumGeometryType:
+      assert( 0 );
+      break;
+  }//switch( sub.m_geometry )
+
+  return cuts;
+}//optically_thick_cuts(...)
+
+
 /** `N` quantities integrated together by #adaptive_unit_cube_integrate, whose refinement follows
  c[0] (#scalar_of).  See #CascadeLogComponents and #EffShieldComponents for what each holds. */
 template<size_t N>
@@ -3658,6 +3786,10 @@ R integrate_source_elements( DistributedSrcCalcT<T> &calculator, const ElementVa
                                      const double sub_epsrel, const double sub_epsabs,
                                      const size_t sub_max_evals,
                                      double &sub_error, size_t &sub_evals ) -> R {
+    // (With `rect_quarter` the detector is on the axis, so there are none along the folded axes.)
+    const UnitCubeCuts cuts = optically_thick_cuts( sub, ndim );
+    assert( !rect_quarter || (cuts[0].empty() && cuts[1].empty()) );
+
     switch( sub.m_geometry )
     {
       case GeometryType::Spherical:
@@ -3665,7 +3797,7 @@ R integrate_source_elements( DistributedSrcCalcT<T> &calculator, const ElementVa
         const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
           return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_spherical( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs, cuts );
       }//case GeometryType::Spherical:
 
       case GeometryType::CylinderEndOn:
@@ -3673,7 +3805,7 @@ R integrate_source_elements( DistributedSrcCalcT<T> &calculator, const ElementVa
         const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
           return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_cylinder( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs, cuts );
       }//case GeometryType::CylinderEndOn:
 
       case GeometryType::CylinderSideOn:
@@ -3681,7 +3813,7 @@ R integrate_source_elements( DistributedSrcCalcT<T> &calculator, const ElementVa
         const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
           return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_cylinder( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs, cuts );
       }//case GeometryType::CylinderSideOn:
 
       case GeometryType::Rectangular:
@@ -3696,7 +3828,7 @@ R integrate_source_elements( DistributedSrcCalcT<T> &calculator, const ElementVa
             return sub.eval_rect( folded, ndim );
           } );
         };
-        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs, cuts );
       }//case GeometryType::Rectangular:
 
       case GeometryType::NumGeometryType:
@@ -4034,7 +4166,8 @@ inline EffShieldComponents integrate_effective_shielding( DistributedSrcCalcT<do
     size_t sub_evals = 0;
     double sub_error = 0.0;
     result += adaptive_unit_cube_integrate<EffShieldComponents>(
-                          components_integrand, ndim, epsrel, max_evals, &sub_error, &sub_evals );
+                          components_integrand, ndim, epsrel, max_evals, &sub_error, &sub_evals, 0.0,
+                          optically_thick_cuts( sub, ndim ) );
     num_evals += sub_evals;
   }//for( loop over sub-domains )
 
@@ -4420,7 +4553,8 @@ T ShieldingSourceChi2Fcn::activityOfSelfAttenSource_imp( const SandiaDecay::Nucl
       massFrac = T( std::get<1>(*self_att_pos) );
 
     const T vol = volumeOfMaterial_imp( material_index, params );
-    const T mass_grams = massFrac * static_cast<double>(mat->density) * vol / PhysicalUnits::gram;
+    const double element_density = elementFractionOfShielding( material_index, nuclide ) * mat->density;
+    const T mass_grams = massFrac * element_density * vol / PhysicalUnits::gram;
     activity += mass_grams * nuclide->activityPerGram();
   }//for( loop over materials )
 
@@ -4920,7 +5054,8 @@ std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> ShieldingSourceChi2Fcn::bui
       {
         const double actPerMass = src->activityPerGram() / PhysicalUnits::gram;
         const T massFract = massFractionOfElement_imp( material_index, src, params );
-        actPerVol = actPerMass * massFract * static_cast<double>(material->density);
+        const double element_density = elementFractionOfShielding( material_index, src ) * material->density;
+        actPerVol = actPerMass * massFract * element_density;
       }//if( is_trace ) / else
 
       const T thisage = age_imp( src, params );

@@ -1276,29 +1276,92 @@ EnergyCal::propogate_energy_cal_change( const shared_ptr<const SpecUtils::Energy
   const vector<pair<float,float>> new_disp_devs;  // = new_cal->deviation_pairs();
   const vector<pair<float,float>> other_devs;     // = other_cal->deviation_pairs();
   
-  // Deal with the easy case of other_cal being lower channel energies.
-  if( other_cal->type() == EnergyCalType::LowerChannelEdge )
+  // If any of the calibrations is lower channel energies, get the new energy of each channel of other_cal.
+  vector<float> new_lower;
+  if( (orig_cal->type() == EnergyCalType::LowerChannelEdge)
+      || (new_cal->type() == EnergyCalType::LowerChannelEdge)
+      || (other_cal->type() == EnergyCalType::LowerChannelEdge) )
   {
-    const size_t nchannel = other_cal->num_channels();
     const shared_ptr<const vector<float>> &old_lower_ptr = other_cal->channel_energies();
     assert( old_lower_ptr && !old_lower_ptr->empty() );
     
     const vector<float> &old_lower = *old_lower_ptr;
-    assert( old_lower.size() >= (nchannel + 1) ); //actually should always be equal
-    if( nchannel >= old_lower.size() )
+    assert( old_lower.size() >= (other_num_channel + 1) ); //actually should always be equal
+    if( other_num_channel >= old_lower.size() )
       throw runtime_error( "EnergyCal::propogate_energy_cal_change: really unexpected programing error" );
     
-    vector<float> new_lower( nchannel + 1 );
-    for( size_t i = 0; i <= nchannel; ++i )
-    {
-      const double equiv_channel = orig_cal->channel_for_energy( old_lower[i] );
-      new_lower[i] = new_cal->energy_for_channel( equiv_channel );
-    }
+    // Lower channel energies are only defined within the spectrum, but other_cal may cover a larger range; so past
+    //  their ends, use the mean channel width of the nearest 16th of the spectrum.
+    const auto edge_width = []( const EnergyCalibration &cal, const bool upper ) -> double {
+      const size_t nchannel = cal.num_channels(), nmean = std::max( nchannel/16, size_t(1) );
+      const vector<float> &energies = *cal.channel_energies();
+      const size_t start = upper ? (nchannel - nmean) : size_t(0);
+      return (static_cast<double>(energies[start + nmean]) - energies[start]) / nmean;
+    };//edge_width
     
-    answer->set_lower_channel_energy( nchannel, std::move(new_lower) );
+    const auto channel_for_energy = [&edge_width]( const EnergyCalibration &cal, const float energy ) -> double {
+      if( (cal.type() == EnergyCalType::LowerChannelEdge) && (energy < cal.lower_energy()) )
+        return (static_cast<double>(energy) - cal.lower_energy()) / edge_width( cal, false );
+      if( (cal.type() == EnergyCalType::LowerChannelEdge) && (energy >= cal.upper_energy()) )
+        return cal.num_channels() + (static_cast<double>(energy) - cal.upper_energy()) / edge_width( cal, true );
+      return cal.channel_for_energy( energy );
+    };//channel_for_energy
+    
+    const auto energy_for_channel = [&edge_width]( const EnergyCalibration &cal, const double channel ) -> double {
+      const double nchannel = static_cast<double>( cal.num_channels() );
+      if( (cal.type() == EnergyCalType::LowerChannelEdge) && (channel < 0.0) )
+        return cal.lower_energy() + channel*edge_width( cal, false );
+      if( (cal.type() == EnergyCalType::LowerChannelEdge) && (channel > nchannel) )
+        return cal.upper_energy() + (channel - nchannel)*edge_width( cal, true );
+      return cal.energy_for_channel( channel );
+    };//energy_for_channel
+    
+    new_lower.resize( other_num_channel + 1 );
+    for( size_t i = 0; i <= other_num_channel; ++i )
+    {
+      const double equiv_channel = channel_for_energy( *orig_cal, old_lower[i] );
+      new_lower[i] = energy_for_channel( *new_cal, equiv_channel );
+    }
+  }//if( any calibration is lower channel energies )
+  
+  // Deal with the easy case of other_cal being lower channel energies.
+  if( other_cal->type() == EnergyCalType::LowerChannelEdge )
+  {
+    answer->set_lower_channel_energy( other_num_channel, std::move(new_lower) );
     return answer;
   }//if( other_cal->type() == EnergyCalType::LowerChannelEdge )
 
+  const vector<pair<float,float>> &dev_pairs = other_cal->deviation_pairs();
+  
+  // If the channel energies are only shifted and stretched, so is the equation of other_cal.  When lower channel energies
+  //  are adjusted, the deviation pairs of other_cal are kept as they are, as for the other calibration types.
+  if( !new_lower.empty() && (dev_pairs.empty() || (orig_cal->type() == new_cal->type())) )
+  {
+    const vector<float> &orig_energies = *orig_cal->channel_energies();
+    const vector<float> &new_energies = *new_cal->channel_energies();
+    const double new_range = static_cast<double>(new_energies.back()) - new_energies.front();
+    const double gain = new_range / (static_cast<double>(orig_energies.back()) - orig_energies.front());
+    const double offset = new_energies.front() - gain*orig_energies.front();
+    
+    // The energies are rounded to floats, so allow a difference of a few times that
+    bool only_stretched = (orig_energies.size() == new_energies.size());
+    for( size_t i = 0; only_stretched && (i < new_energies.size()); ++i )
+      only_stretched = (fabs( offset + gain*orig_energies[i] - new_energies[i] ) <= 1.0E-6*new_range);
+    
+    if( only_stretched )
+    {
+      vector<float> new_other_coefs = other_coeffs;
+      for( size_t i = 0; i < new_other_coefs.size(); ++i )
+        new_other_coefs[i] = static_cast<float>( ((i == 0) ? offset : 0.0) + gain*other_coeffs[i] );
+      
+      if( other_cal->type() == EnergyCalType::FullRangeFraction )
+        answer->set_full_range_fraction( other_num_channel, new_other_coefs, dev_pairs );
+      else
+        answer->set_polynomial( other_num_channel, new_other_coefs, dev_pairs );
+      
+      return answer;
+    }//if( only_stretched )
+  }//if( a change to, or from, lower channel energies )
   
   assert( (orig_cal->type() != EnergyCalType::InvalidEquationType) );
   assert( (new_cal->type() != EnergyCalType::InvalidEquationType) );
@@ -1309,8 +1372,8 @@ EnergyCal::propogate_energy_cal_change( const shared_ptr<const SpecUtils::Energy
   const double accuracy = 0.00001;
 
   // For a lower-channel-energy calibration coefficients() returns all the channel energies, so
-  //  dont let it drive the number of sampled points (its offset/gain style adjustments are
-  //  linear, so two points would do; other_cal's order still gets honored).
+  //  dont let it drive the number of sampled points (other_cal's order still gets honored); if
+  //  these points arent enough, the energies themselves are used, at the end.
   const size_t prev_order = (orig_cal->type() == EnergyCalType::LowerChannelEdge)
                             ? size_t(2) : prev_disp_coefs.size();
   const size_t new_order = (new_cal->type() == EnergyCalType::LowerChannelEdge)
@@ -1399,7 +1462,6 @@ EnergyCal::propogate_energy_cal_change( const shared_ptr<const SpecUtils::Energy
 #endif
   }//for( size_t i = 0; i < order; ++i )
   
-  const auto &dev_pairs = other_cal->deviation_pairs();
   switch( other_cal->type() )
   {
     case SpecUtils::EnergyCalType::Polynomial:
@@ -1423,6 +1485,22 @@ EnergyCal::propogate_energy_cal_change( const shared_ptr<const SpecUtils::Energy
       assert( 0 );
       break;
   }//switch( other_cal->type() )
+  
+  // A change to, or from, lower channel energies can have any shape; if the equation of other_cal can not follow it, to a
+  //  quarter of a channel, use the energies themselves.
+  if( !new_lower.empty() )
+  {
+    const vector<float> &energies = *answer->channel_energies();
+    bool follows = true;
+    for( size_t i = 0; follows && (i < other_num_channel); ++i )
+      follows = (fabs( energies[i] - new_lower[i] ) <= 0.25*(energies[i+1] - energies[i]));
+    
+    if( !follows )
+    {
+      answer = make_shared<EnergyCalibration>();
+      answer->set_lower_channel_energy( other_num_channel, std::move(new_lower) );
+    }
+  }//if( a change to, or from, lower channel energies )
   
   assert( answer->valid() );
   

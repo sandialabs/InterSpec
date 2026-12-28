@@ -480,9 +480,10 @@ LeafletRadMap.prototype.getSelectedSampleNumbers = function(){
     }
   }//for( const feature of shapeGJ.features )
 
-  let contained_samples = [];
+  // A marker may be for a number of samples, and a sample may belong to more than one marker
+  const contained_samples = new Set();
   if( !self.markerLayer )
-    return contained_samples;
+    return [];
 
   // Now loop over all the markers, and find the ones in the polygons we want
   self.markerLayer.eachLayer(layer => {
@@ -490,12 +491,12 @@ LeafletRadMap.prototype.getSelectedSampleNumbers = function(){
     const coords = [latLng.lng,latLng.lat];
 
     if( polygons.length < 1 ){
-      contained_samples.push( layer.sampleNumber );
+      layer.allSampleNumbers.forEach( sample => contained_samples.add(sample) );
       return;
     }
       
 
-    let isInAnyOutline = false, isInAnyExclude = false;
+    let isSelected = false;
     
     for( const coordinates of polygons ) {
       // I think 'feature' is an object the user has drawn.  Should be polygon, but may have excluded regions
@@ -508,10 +509,13 @@ LeafletRadMap.prototype.getSelectedSampleNumbers = function(){
       for( let i = 1; i < coordinates.length; ++i )
         exclude_polys.push( coordinates[i] );
 
+      // An area cut out of one polygon may have another polygon in it, so decide for each polygon separately
+      let isInOutline = false, isInExclude = false;
+
       for (const poly of outline_polys ) {
         const isIn = d3.polygonContains( poly, coords );
         if( isIn ){
-          isInAnyOutline = true;
+          isInOutline = true;
           //console.log( 'Is in outline, ', layer.sampleNumber );
         }
       }
@@ -519,17 +523,20 @@ LeafletRadMap.prototype.getSelectedSampleNumbers = function(){
       for (const poly of exclude_polys ) {
         const isIn = d3.polygonContains( poly, coords );
         if( isIn ){
-          isInAnyExclude = true;
+          isInExclude = true;
           //console.log( 'Is in exclude' );
         }
       }
+
+      if( isInOutline && !isInExclude )
+        isSelected = true;
     }//for( const coordinates of polygons )
 
-    if( isInAnyOutline && !isInAnyExclude )
-      contained_samples.push( layer.sampleNumber );
+    if( isSelected )
+      layer.allSampleNumbers.forEach( sample => contained_samples.add(sample) );
   } );//self.markerLayer.eachLayer(layer => {
 
-  return contained_samples;
+  return Array.from( contained_samples );
 };//LeafletRadMap.prototype.getSelectedSampleNumbers
 
 
@@ -675,7 +682,7 @@ LeafletRadMap.prototype.refresh = function( dont_update_zoom ){
     if( isNaN(lat_lon[0]) || isNaN(lat_lon[1]) )
       continue;
 
-    let gamma_cps = -1, neut_cps = -1, rel_gamma_cps = 0;
+    let gamma_cps = -1, neut_cps = -1, rel_gamma_rate = 0;
     if( sample.nGDet > 0 )
     {
       const gamma_counts =  sample.gSum;
@@ -711,11 +718,13 @@ LeafletRadMap.prototype.refresh = function( dont_update_zoom ){
       let html = "";
       
       html += "<table class=\"MapMousePopup\">";
-      html += `<tr><td>${self.options.gammaTxt} ${self.options.cpsText}</td><td>${m.gammaCps.toFixed(2)}</td></tr>`;
+      if( typeof m.gammaCps === "number" )
+        html += `<tr><td>${self.options.gammaTxt} ${self.options.cpsText}</td><td>${m.gammaCps.toFixed(2)}</td></tr>`;
       if( typeof m.neutronCps === "number" )
         html += `<tr><td>Neutron ${self.options.cpsText}</td><td>${m.neutronCps.toFixed(4)}</td></tr>`;
       html += `<tr><td>${self.options.realTimeTxt}</td><td>${m.realTime.toFixed(3)}</td></tr>`;
-      html += `<tr><td>${self.options.liveTimeTxt}</td><td>${m.gammaLiveTime.toFixed(3)}</td></tr>`;
+      if( typeof m.gammaLiveTime === "number" )
+        html += `<tr><td>${self.options.liveTimeTxt}</td><td>${m.gammaLiveTime.toFixed(3)}</td></tr>`;
       if( m.startTime )
       {
         const datetime = m.startTime.toISOString().slice(0, -1).split("T");
@@ -756,6 +765,7 @@ LeafletRadMap.prototype.refresh = function( dont_update_zoom ){
     marker.on('mouseover', function(){ onMarkerMouseover(marker); });
 
     marker.sampleNumber = sample.sample;
+    marker.allSampleNumbers = Array.isArray(sample.allSamples) ? sample.allSamples : [sample.sample];
     if( sample.samples && ((typeof sample.samples) === "string") )
       marker.sampleNumbers = sample.samples;
     marker.realTime = sample.rt;

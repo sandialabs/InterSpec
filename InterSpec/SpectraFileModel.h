@@ -29,6 +29,7 @@
 #include <set>
 #include <mutex>
 #include <deque>
+#include <atomic>
 #include <memory>
 #include <vector>
 #include <string>
@@ -187,6 +188,14 @@ public:
   //   its just not totally obvious if that would be worth the while (although
   //   making the copy is fairly cheap - I *think*)
   void saveToFileSystemImmediately( SpecMeas *meas ) const;
+
+  /** Makes `info` be saved, with #saveToFileSystemImmediately, when it is destructed - by whichever thread lets go of the
+   last reference to it, unless this object is gone by then.  Replaces the SpecMeas, if any, this was called for before.
+   */
+  void saveWhenDeleted( const std::shared_ptr<SpecMeas> &info ) const;
+
+  /** Undoes #saveWhenDeleted; does not wait if the saving has already started. */
+  void dontSaveWhenDeleted() const;
 
   //errorSavingCallback(...): gets called, from a WServer thread, when there is
   //  an error saving to native file.  Keeps the measurment in memory instead, by
@@ -431,7 +440,12 @@ public:
    */
   mutable bool m_userStateDbIdSetDirectly;
   
-  mutable Wt::Signals::connection m_aboutToBeDeletedConnection;
+  /** Identifies the last call to #saveWhenDeleted; what earlier calls set up does nothing.
+   
+   This is used, rather than keeping the connection to `SpecMeas::aboutToBeDeleted()`, as Wt's signals are not thread
+   safe: the connection can not be disconnected while another thread is destructing the SpecMeas.
+   */
+  mutable std::atomic<int> m_saveWhenDeletedId;
 };//class SpectraFileHeader
 
 

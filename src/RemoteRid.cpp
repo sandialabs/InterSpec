@@ -31,6 +31,7 @@
 
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
 #include <cstdlib>
+#include <future>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -112,6 +113,20 @@ using namespace Wt;
 namespace
 {
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
+/** A `std::wstring` on Windows, and a `std::string` otherwise. */
+typedef boost::filesystem::path::string_type native_string;
+
+/** On Windows, boost and `std::ofstream` would take a UTF-8 string to be in the code page of the computer. */
+native_string to_native( const string &utf8 )
+{
+#ifdef _WIN32
+  return SpecUtils::convert_from_utf8_to_utf16( utf8 );
+#else
+  return utf8;
+#endif
+}
+
+
 /** Runs an executable from the filesystem with the specified arguments.
  
  TODO: currently doesnt handle error super well - mostly because I dont fully trust the return codes of `full-spec` yet, but we can probably improve things a bit as that project matures.
@@ -120,22 +135,31 @@ std::string run_external_command( const string &exe, const vector<string> &args 
 {
   namespace bp = boost::process;
   
-  const auto pp = boost::filesystem::path(exe).parent_path();
+  const native_string native_exe = to_native( exe );
+  const auto pp = boost::filesystem::path(native_exe).parent_path();
+  
+  vector<native_string> native_args;
+  for( const string &arg : args )
+    native_args.push_back( to_native(arg) );
   
   bp::ipstream proc_stdout, proc_stderr; //reading pipe-stream
   
   
 #ifdef _WIN32
   // Keep from poping up a terminal window (also maybe try `bp::windows::hide`)
-  bp::child c( exe, bp::args(args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr, bp::windows::create_no_window );
+  bp::child c( native_exe, bp::args(native_args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr, bp::windows::create_no_window );
 #else
-  bp::child c( exe, bp::args(args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr );
+  bp::child c( native_exe, bp::args(native_args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr );
 #endif
   
-  c.wait();
+  // Both pipes must be read until the program closes them, as it can not finish while either one is full.
+  std::future<string> error_reader = std::async( std::launch::async, [&proc_stderr](){
+    return string( std::istreambuf_iterator<char>(proc_stderr), {} );
+  } );
+  const string output( std::istreambuf_iterator<char>(proc_stdout), {} );
+  const string error = error_reader.get();
 
-  string output( std::istreambuf_iterator<char>(proc_stdout), {});
-  string error( std::istreambuf_iterator<char>(proc_stderr), {});
+  c.wait();
   
   int result = c.exit_code();
   
@@ -202,6 +226,18 @@ std::string run_external_command( const string &exe, const vector<string> &args 
    */
 }
 
+
+/** Returns if _anyone_ can execute the file - we are not checking if _we_ can execute the file, which would require
+ determining if _we_ or our group can execute.  On Windows this depends on the extension of the file (e.g., ".exe" or ".bat").
+ */
+bool is_executable_file( const std::string &path )
+{
+  namespace fs = boost::filesystem;
+  const fs::file_status status = fs::status( to_native(path) );
+  return fs::exists( status )
+         && ((status.permissions() & (fs::perms::owner_exe | fs::perms::group_exe | fs::perms::others_exe)) != 0);
+}
+
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
 }//namespace
 
@@ -255,13 +291,7 @@ ExternalRidResults json_to_results( const string &input )
    */
   
   Json::Object result;
-  try
-  {
-    Json::parse( input, result );
-  }catch( std::exception &e )
-  {
-    throw runtime_error( "Error parsing analysis results: <code>" + string(e.what()) + "</code>" );
-  }
+  Json::parse( input, result );
   
   Json::Value code = result.contains("code") ? result["code"].toNumber() : Json::Value::Null;
   if( code.isNull() )
@@ -285,14 +315,15 @@ ExternalRidResults json_to_results( const string &input )
   answer.isotopeString = result["isotopeString"].orIfNull("");
   answer.analysisType = result["analysisType"].orIfNull("AnalysisTypeNotSpecified");
   
-  if( result.contains("analysisWarnings") )
+  // The arrays are null, instead of empty, if there is nothing to go in them
+  if( !result["analysisWarnings"].isNull() )
   {
     const Json::Array &warnings = result["analysisWarnings"];
     for( const Json::Value &warning : warnings )
       answer.analysisWarnings.push_back( warning.orIfNull( "invalid-warning" ) );
-  }//if( result.contains("analysisWarnings") )
+  }//if( we have warnings )
   
-  if( result.contains("isotopes") )
+  if( !result["isotopes"].isNull() )
   {
     const Json::Array &isotopes = result["isotopes"];
     for( size_t i = 0; i < isotopes.size(); ++i )
@@ -310,10 +341,42 @@ ExternalRidResults json_to_results( const string &input )
       
       answer.isotopes.push_back( iso );
     }//for( size_t i = 0; i < isotopes.size(); ++i )
-  }//if( result.contains("isotopes") )
+  }//if( we have isotopes )
   
   return answer;
 }//ExternalRidResults json_to_results(string)
+
+
+/** The spectrum an analysis was started for; the user may have gone on to another one by the time there is a result.
+ 
+ Only to be made, and asked, by the session, but other threads may hold copies.
+ */
+class AnalyzedSpectrum
+{
+  std::weak_ptr<const SpecMeas> m_foreground;
+  std::set<int> m_samples; //empty if the whole file was analyzed; see `RemoteRid::fileForAnalysis(...)`
+  
+public:
+  AnalyzedSpectrum(){}
+  
+  AnalyzedSpectrum( InterSpec *interspec, const Wt::WFlags<RemoteRid::AnaFileOptions> flags )
+  {
+    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+    m_foreground = foreground;
+    if( foreground && (!foreground->passthrough() || flags.test(RemoteRid::OnlyDisplayedSearchSamples)) )
+      m_samples = interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
+  }
+  
+  bool isDisplayed() const
+  {
+    InterSpec * const interspec = InterSpec::instance();
+    const shared_ptr<const SpecMeas> foreground = m_foreground.lock();
+    
+    return interspec && foreground
+           && (foreground == interspec->measurment(SpecUtils::SpectrumType::Foreground))
+           && (m_samples.empty() || (m_samples == interspec->displayedSamples(SpecUtils::SpectrumType::Foreground)));
+  }
+};//class AnalyzedSpectrum
 
 
 /** A class to stream the current spectrum data and analysis options to the JavaScript FormData
@@ -334,9 +397,9 @@ class RestRidInputResource : public Wt::WResource
 {
   Wt::WFlags<RemoteRid::AnaFileOptions> m_flags;
   std::string m_drf;
-  std::mutex m_drf_flags_mutex;
+  std::shared_ptr<const SpecUtils::SpecFile> m_spec_file;
+  std::mutex m_drf_file_mutex;  //protects `m_drf` and `m_spec_file`
 
-  Wt::WApplication *m_app; //it looks like WApplication::instance() will be valid in handleRequest, but JIC
   InterSpec *m_interspec;
   
 public:
@@ -344,6 +407,16 @@ public:
   
   void setAnaFlags( Wt::WFlags<RemoteRid::AnaFileOptions> flags );
   void setDrf( const std::string &drf );
+  
+  /** Makes the file to send from what is currently displayed; to be called by the session, before the browser is told to
+   request this resource.
+   
+   `handleRequest(...)` does not have the session lock, so writing a large file does not hold up the session, and must not
+   take it: the destructor, which has the lock, waits for `handleRequest(...)`.
+   
+   Returns what the file was made from.
+   */
+  AnalyzedSpectrum prepareFile();
   
   virtual ~RestRidInputResource();
   virtual void handleRequest( const Wt::Http::Request &request,
@@ -364,22 +437,34 @@ public:
 class RestRidInterface : public Wt::WContainerWidget
 {
 public:
-  JSignal<std::string> m_info_response_signal;
-  JSignal<std::string> m_info_error_signal;
-  JSignal<std::string> m_analysis_results_signal;
-  JSignal<std::string> m_analysis_error_signal;
+  /// The number is the one given to #requestRestServiceInfo.
+  JSignal<std::string,int> m_info_response_signal;
+  JSignal<std::string,int> m_info_error_signal;
+  /// The number is the one of the analysis the result, or error, is of; see #isCurrent.
+  JSignal<std::string,int> m_analysis_results_signal;
+  JSignal<std::string,int> m_analysis_error_signal;
   
   RestRidInputResource *m_resource;
+  
+  /// Number of the last analysis started, and what it is of.
+  int m_analysis_number;
+  AnalyzedSpectrum m_analyzed;
+  
+  /// For an automatic analysis, which has a RestRidInterface of its own: InterSpec::newAutoRemoteRidNumber(); otherwise zero.
+  int m_auto_number;
   
 public:
   RestRidInterface( InterSpec *viewer );
   void setAnaFlags( Wt::WFlags<RemoteRid::AnaFileOptions> flags );
   void setDrf( const string &drf );
   void startRestAnalysis( const string ana_service_url );
-  void requestRestServiceInfo( const string url );
+  void requestRestServiceInfo( const string url, const int request_number );
+  
+  /** If the analysis is the last one started, and the spectrum it is of is still displayed; otherwise its result is of no use. */
+  bool isCurrent( const int analysis_number ) const;
   void deleteSelfForToast();
-  void handleAutoAnaResultSuccess( string response );
-  void handleAutoAnaResultFailure( string response );
+  void handleAutoAnaResultSuccess( string response, int analysis_number );
+  void handleAutoAnaResultFailure( string response, int analysis_number );
 };//class RestRidInterface
 
 
@@ -419,6 +504,35 @@ protected:
 
   RestRidInterface *m_rest_interface;
   
+  /// Number of the last analysis started with an executable; #RestRidInterface has one of its own.
+  int m_exe_analysis_number;
+  
+  /// Number of the last request for the detectors; also increased when the URL, or executable, is changed, as the answer to
+  /// come, or error, is then of the previous one.
+  int m_info_request_number;
+  
+  /** Returns the entries of the "ExternalRidUrl" or "ExternalRidExe" preference, most recent first.
+
+   Entries are separated by a ';', so one that is part of an entry is saved as "\;" (see #escapeUrlForPref).
+   */
+  static vector<string> splitUrlsPref( const string &pref_value )
+  {
+    vector<string> answer( 1 );
+    for( size_t i = 0; i < pref_value.size(); ++i )
+    {
+      if( (pref_value[i] == '\\') && ((i+1) < pref_value.size()) && (pref_value[i+1] == ';') )
+        answer.back() += pref_value[++i];
+      else if( pref_value[i] == ';' )
+        answer.push_back( "" );
+      else
+        answer.back() += pref_value[i];
+    }//for( size_t i = 0; i < pref_value.size(); ++i )
+
+    answer.erase( std::remove( begin(answer), end(answer), string() ), end(answer) );
+    return answer;
+  }//vector<string> splitUrlsPref( const string &pref_value )
+  
+  
   void setMostRecentUrl( const string &url )
   {
     try
@@ -436,8 +550,7 @@ protected:
       }//switch( m_type )
       
       const string prev_urls = UserPreferences::preferenceValue<string>( prefname, m_interspec );
-      vector<string> prev;
-      SpecUtils::split( prev, prev_urls, ";" );
+      vector<string> prev = splitUrlsPref( prev_urls );
       
       if( !prev.empty() && (prev.front() == url) )
         return;
@@ -448,9 +561,10 @@ protected:
       string new_url;
       for( size_t i = 0; i < prev.size(); ++i )
       {
-        if( (new_url.size() + 1 + prev[i].size()) >= UserOption::sm_max_value_str_len )
+        const string entry = escapeUrlForPref( prev[i] );
+        if( (new_url.size() + 1 + entry.size()) >= UserOption::sm_max_value_str_len )
           break;
-        new_url += (i ? ";" : "") + prev[i];
+        new_url += (i ? ";" : "") + entry;
       }
       
       UserPreferences::setPreferenceValue( prefname, new_url, m_interspec );
@@ -463,6 +577,14 @@ protected:
   
   
 public:
+  /** Returns the URL, or executable path, in the form it has in the user preferences; see #splitUrlsPref. */
+  static std::string escapeUrlForPref( std::string url )
+  {
+    SpecUtils::ireplace_all( url, ";", "\\;" );
+    return url;
+  }//std::string escapeUrlForPref( std::string url )
+  
+  
   static std::string mostRecentUserUrl( const ServiceType type, InterSpec *interspec )
   {
     const char *prefname = "";
@@ -504,8 +626,7 @@ public:
     try
     {
       const string prev_urls = UserPreferences::preferenceValue<string>( prefname, interspec );
-      vector<string> prev;
-      SpecUtils::split( prev, prev_urls, ";" );
+      const vector<string> prev = splitUrlsPref( prev_urls );
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
       if( prev.empty() )
         return check_for_default();
@@ -544,7 +665,9 @@ public:
    m_result( nullptr ),
    m_alwaysDoAnalysisCb( nullptr ),
    m_autoAnaInDialog( nullptr ),
-   m_rest_interface( nullptr )
+   m_rest_interface( nullptr ),
+   m_exe_analysis_number( 0 ),
+   m_info_request_number( 0 )
   {
     assert( m_remote_rid );
     assert( interspec );
@@ -727,10 +850,22 @@ public:
     {
       m_rest_interface = layout->addWidget( std::make_unique<RestRidInterface>( m_interspec ), 6, 0, 1, 2 );
       
-      m_rest_interface->m_info_response_signal.connect( this, &ExternalRidWidget::handleInfoResponse );
-      m_rest_interface->m_info_error_signal.connect( this, &ExternalRidWidget::handleInfoResponseError );
-      m_rest_interface->m_analysis_results_signal.connect( this, &ExternalRidWidget::handleResultResponse );
-      m_rest_interface->m_analysis_error_signal.connect( this, &ExternalRidWidget::handleResultResponseError );
+      m_rest_interface->m_info_response_signal.connect( this, [this]( const string &msg, const int request_number ){
+        if( request_number == m_info_request_number )
+          handleInfoResponse( msg );
+      } );
+      m_rest_interface->m_info_error_signal.connect( this, [this]( const string &msg, const int request_number ){
+        if( request_number == m_info_request_number )
+          handleInfoResponseError( msg );
+      } );
+      m_rest_interface->m_analysis_results_signal.connect( this, [this]( const string &msg, const int analysis_number ){
+        if( m_rest_interface->isCurrent( analysis_number ) )
+          handleResultResponse( msg );
+      } );
+      m_rest_interface->m_analysis_error_signal.connect( this, [this]( const string &msg, const int analysis_number ){
+        if( m_rest_interface->isCurrent( analysis_number ) )
+          handleResultResponseError( msg );
+      } );
     }//if( m_type == ServiceType::Rest )
     
     urlChanged();
@@ -896,7 +1031,7 @@ protected:
   {
     assert( m_rest_interface );
     if( m_rest_interface )
-      m_rest_interface->requestRestServiceInfo( m_url->text().toUTF8() );
+      m_rest_interface->requestRestServiceInfo( m_url->text().toUTF8(), m_info_request_number );
   }//void requestRestServiceInfo()
 
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
@@ -948,9 +1083,8 @@ public:
     switch( pref )
     {
       case ExternalRidAuotCallPref::DoNotCall:
-        assert( 0 );
+        // Turned off since the analysis was started, or since what is being undone or redone
         return;
-        break;
         
       case ExternalRidAuotCallPref::AlwaysUseRestWithToast:
       case ExternalRidAuotCallPref::AlwaysUseExeWithToast:
@@ -993,7 +1127,7 @@ public:
             results.reset();
           }else
           {
-            message = "rr-gadras-rid-no-id";
+            message = WString::tr("rr-gadras-rid-no-id");
             results.reset();
           }
         }else
@@ -1020,6 +1154,7 @@ public:
       }catch( std::exception &e )
       {
         message = WString::tr("rr-gadras-fail-parse");
+        results.reset();
         
         cerr << "displayAutoRidAnaResult: Failed to parse results from GADRAS: "
         << e.what() << endl;
@@ -1164,7 +1299,8 @@ public:
 public:
 
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
-  static void startExeAnalysis( string exe_path, ExternalRidWidget *parent, string drf, shared_ptr<SpecUtils::SpecFile> spec_file )
+  static void startExeAnalysis( string exe_path, ExternalRidWidget *parent, string drf, shared_ptr<SpecUtils::SpecFile> spec_file,
+                                const AnalyzedSpectrum analyzed )
   {
     vector<string> arguments;
     arguments.push_back( "--mode=command-line" );
@@ -1209,7 +1345,7 @@ public:
     }//if( SpecUtils::is_file(tmpfilename) || SpecUtils::is_directory(tmpfilename) )
     
     {//begin writing temp file
-      ofstream tmpfile( tmpfilename.c_str(), ios::out | ios::binary );
+      ofstream tmpfile( to_native(tmpfilename).c_str(), ios::out | ios::binary );
       if( !tmpfile.is_open() )
       {
         if( parent )
@@ -1249,13 +1385,21 @@ public:
       //  window closed) by then.  Re-resolve via findById() instead of capturing a raw pointer -
       //  thread-safe (plain id string; the std::function is copied onto the worker thread).
       const string parentid = parent->id();
-      doUpdateFcn = [parentid, rcode, result, m](){
+      parent->m_exe_analysis_number += 1;
+      doUpdateFcn = [parentid, rcode, result, m, analyzed, number = parent->m_exe_analysis_number](){
         ExternalRidWidget *p = dynamic_cast<ExternalRidWidget *>( wApp->domRoot() ? wApp->domRoot()->findById(parentid) : nullptr );
-        if( p )
+        if( p && (p->m_exe_analysis_number == number) && analyzed.isDisplayed() )
           p->receiveExeAnalysis( rcode, result, m );
       };
     }else
-      doUpdateFcn = [rcode, result, m](){ ExternalRidWidget::displayAutoRidAnaResult( rcode, result, m ); };
+    {
+      InterSpec * const viewer = InterSpec::instance();
+      const int number = viewer ? viewer->newAutoRemoteRidNumber() : 0;
+      doUpdateFcn = [rcode, result, m, analyzed, number](){
+        if( analyzed.isDisplayed() && (InterSpec::instance()->lastAutoRemoteRidNumber() == number) )
+          ExternalRidWidget::displayAutoRidAnaResult( rcode, result, m );
+      };
+    }//if( parent ) / else
     
     auto commandRunner = [tmpfilename,exe_path,arguments,doUpdateFcn,rcode,result,m,appsession](){
       try
@@ -1320,7 +1464,7 @@ public:
           return;
         }//if( !spec_file )
         
-        startExeAnalysis( exe_path, this, drf_name, spec_file );
+        startExeAnalysis( exe_path, this, drf_name, spec_file, AnalyzedSpectrum(m_interspec, anaFlags()) );
         break;
       }//case ServiceType::Exe:
     }//switch( m_type )
@@ -1375,9 +1519,9 @@ public:
     // Wt4: the worker re-posts this to the session thread; this widget may be destroyed (Remote RID
     //  window closed) by then.  Re-resolve via findById() instead of capturing a raw `this` (thread-safe).
     const string thisid = id();
-    auto doUpdateFcn = std::function<void()>( [thisid, success, result, m](){
+    auto doUpdateFcn = std::function<void()>( [thisid, success, result, m, number = m_info_request_number](){
       ExternalRidWidget *self = dynamic_cast<ExternalRidWidget *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
-      if( self )
+      if( self && (self->m_info_request_number == number) )
         self->receiveExeDrfInfo( success, result, m );
     } );
     
@@ -1412,6 +1556,7 @@ public:
   
   void requestServiceInfo()
   {
+    m_info_request_number += 1;
     m_retrieve_drfs_btn->disable();
     m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_status) );
     m_result->setText( "" );
@@ -1696,6 +1841,7 @@ public:
     {
       m_error->setText( "Error parsing analysis results: " + Wt::Utils::htmlEncode(std::string(e.what())) );
       m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_error) );
+      return;
     }
 
     try
@@ -1784,30 +1930,7 @@ public:
         string url = m_url->text().toUTF8();
         try
         {
-          if( !AppUtils::locate_file(url, false, 0, true) )
-            return false;
-          
-          const boost::filesystem::file_status status = boost::filesystem::status(url);
-          if( !boost::filesystem::exists(status) )
-          {
-            assert( 0 );
-            return false;
-          }
-          
-          const boost::filesystem::perms p = status.permissions();
-          
-          // We'll check if _anyone_ can execute the file, and if so return true - we are not
-          //  checking if _we_ can execute the file, which would require determining if _we_
-          //  or our group can execute
-          if( (p & boost::filesystem::perms::owner_exe)
-             || (p & boost::filesystem::perms::group_exe)
-             || (p & boost::filesystem::perms::others_all)
-             )
-          {
-            return true;
-          }
-          
-          return false;
+          return AppUtils::locate_file(url, false, 0, true) && is_executable_file(url);
         }catch( std::exception & )
         {
           return false;
@@ -1847,22 +1970,24 @@ public:
     const WString new_url = m_url->text();
     const WString old_url = m_prev_url;
     m_prev_url = new_url;
+    if( new_url != old_url )
+      m_info_request_number += 1;
     
     auto spec = m_interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
     
     const bool validUrl = isValidUrl();
-    const char *errmsg = "";
+    WString errmsg;
     switch( m_type )
     {
       case ServiceType::Rest:
       {
-        errmsg = "Invalid URL";
+        errmsg = WString::tr("rr-invalid-url");
         break;
       }//case ServiceType::Rest:
         
       case ServiceType::Exe:
       {
-        errmsg = "Invalid path to executable.";
+        errmsg = WString::tr("rr-invalid-exe-path");
         
         const char *invalid_style_class = "Wt-invalid";
         if( validUrl )
@@ -1891,7 +2016,7 @@ public:
       m_submit->hide();
       m_retrieve_drfs_btn->hide();
       m_retrieve_drfs_btn->disable();
-      m_status->setText( "Invalid URL" );
+      m_status->setText( errmsg );
       m_submit->disable();
     }//if( !validUrl ) / else
     
@@ -2030,7 +2155,10 @@ m_info_response_signal( this, "info_response", false ),
 m_info_error_signal( this, "info_error", false ),
 m_analysis_results_signal( this, "analysis_results", false ),
 m_analysis_error_signal( this, "analysis_error", false ),
-m_resource( addChild( std::make_unique<RestRidInputResource>(viewer) ) )
+m_resource( addChild( std::make_unique<RestRidInputResource>(viewer) ) ),
+m_analysis_number( 0 ),
+m_analyzed(),
+m_auto_number( 0 )
 {
   setPositionScheme( PositionScheme::Absolute ); //or Fixed
   setWidth( 0 );
@@ -2050,6 +2178,10 @@ void RestRidInterface::setDrf( const string &drf )
 
 void RestRidInterface::startRestAnalysis( const string ana_service_url )
 {
+  m_analyzed = m_resource->prepareFile();
+  m_analysis_number += 1;
+  const string number_literal = std::to_string( m_analysis_number );
+  
   const string &resource_url = m_resource->url();
   const string analysis_url = WString::fromUTF8( ana_service_url + "/analysis" ).jsStringLiteral('\'');
   const string resource_url_literal = WString::fromUTF8( resource_url ).jsStringLiteral('\'');
@@ -2076,12 +2208,12 @@ void RestRidInterface::startRestAnalysis( const string ana_service_url )
   "    .then(json_results => {\n"
   //"      console.log( 'Got JSON analysis response:', json_results );\n"
   "      const result_str = JSON.stringify(json_results);\n"
-  "      " << m_analysis_results_signal.createCall({"result_str"}) << "\n"
+  "      " << m_analysis_results_signal.createCall({"result_str", number_literal}) << "\n"
   "    })\n"
   "  .catch( error => {\n"
   "    console.error( 'Error retrieving results from server:', error);\n"
   "    const error_str = 'Error retrieving results from server: ' + error.toString();\n"
-  "  " << m_analysis_error_signal.createCall({"error_str"}) << ";\n"
+  "  " << m_analysis_error_signal.createCall({"error_str", number_literal}) << ";\n"
   "  });\n"
   "};\n";
   
@@ -2096,15 +2228,16 @@ void RestRidInterface::startRestAnalysis( const string ana_service_url )
   "  .catch( error => {\n"
   "    console.error( 'Error getting analysis input:', error);\n"
   "    const error_str = 'Error getting analysis input:' + error.toString();\n"
-  "    " << m_analysis_error_signal.createCall({"error_str"}) << ";\n"
+  "    " << m_analysis_error_signal.createCall({"error_str", number_literal}) << ";\n"
   "});\n})();";
   
   doJavaScript( js.str() );
 }//void startRestAnalysis()
 
-void RestRidInterface::requestRestServiceInfo( const string url )
+void RestRidInterface::requestRestServiceInfo( const string url, const int request_number )
 {
   WStringStream js;
+  const string number_literal = std::to_string( request_number );
   const string info_url = WString::fromUTF8( url + "/info" ).jsStringLiteral('\'');
   
   js <<
@@ -2113,17 +2246,24 @@ void RestRidInterface::requestRestServiceInfo( const string url )
   "  .then( data => {\n"
 //            << "console.log( 'Got service info data:', data );"
   "    const data_str = JSON.stringify(data);\n"
-  "    " << m_info_response_signal.createCall({"data_str"}) << ";\n"
+  "    " << m_info_response_signal.createCall({"data_str", number_literal}) << ";\n"
   "  })\n"
   "  .catch( error => {\n"
   "  console.error( 'Error retrieving info:', error);\n"
   "  const error_str = error.toString();\n"
-  "  " << m_info_error_signal.createCall({"error_str"}) << ";\n"
+  "  " << m_info_error_signal.createCall({"error_str", number_literal}) << ";\n"
   "});";
   
   doJavaScript( js.str() );
 }//void requestRestServiceInfo()
 
+
+
+bool RestRidInterface::isCurrent( const int analysis_number ) const
+{
+  return (analysis_number == m_analysis_number) && m_analyzed.isDisplayed()
+         && (!m_auto_number || (m_auto_number == InterSpec::instance()->lastAutoRemoteRidNumber()));
+}
 
 
 void RestRidInterface::deleteSelfForToast()
@@ -2160,24 +2300,26 @@ void RestRidInterface::deleteSelfForToast()
   } );
 }//deleteSelfForToast()
 
-void RestRidInterface::handleAutoAnaResultSuccess( string response )
+void RestRidInterface::handleAutoAnaResultSuccess( string response, int analysis_number )
 {
   auto result = std::make_shared<string>( response );
   auto rcode = std::make_shared<int>( 0 );
   auto m = make_shared<mutex>();
   
-  RestRidImp::ExternalRidWidget::displayAutoRidAnaResult( rcode, result, m );
+  if( isCurrent( analysis_number ) )
+    RestRidImp::ExternalRidWidget::displayAutoRidAnaResult( rcode, result, m );
   
   deleteSelfForToast();
 }//handleAutoAnaResultSuccess(...)
 
-void RestRidInterface::handleAutoAnaResultFailure( string response )
+void RestRidInterface::handleAutoAnaResultFailure( string response, int analysis_number )
 {
   auto result = std::make_shared<string>( response );
   auto rcode = std::make_shared<int>( -1 );
   auto m = make_shared<mutex>();
   
-  RestRidImp::ExternalRidWidget::displayAutoRidAnaResult( rcode, result, m );
+  if( isCurrent( analysis_number ) )
+    RestRidImp::ExternalRidWidget::displayAutoRidAnaResult( rcode, result, m );
   
   deleteSelfForToast();
 }//handleAutoAnaResultFailure(...)
@@ -2188,12 +2330,12 @@ RestRidInputResource::RestRidInputResource( InterSpec *interspec )
 : WResource(),
 m_flags(),
 m_drf( "auto" ),
-m_drf_flags_mutex{},
-m_app( WApplication::instance() ),
+m_spec_file(),
+m_drf_file_mutex{},
 m_interspec( interspec )
 {
-  assert( m_app && m_interspec );
-  if( !m_app || !m_interspec )
+  assert( m_interspec );
+  if( !m_interspec )
     throw std::runtime_error( "RestRidInputResource constructed outside of a Wt session" );
 }
 
@@ -2205,50 +2347,41 @@ RestRidInputResource::~RestRidInputResource()
 
 void RestRidInputResource::setAnaFlags( Wt::WFlags<RemoteRid::AnaFileOptions> flags )
 {
-  std::lock_guard<std::mutex> lock( m_drf_flags_mutex );
   m_flags = flags;
 }//void setAnaFlags( Wt::WFlags<RemoteRid::AnaFileOptions> flags )
 
 
 void RestRidInputResource::setDrf( const std::string &drf )
 {
-  std::lock_guard<std::mutex> lock( m_drf_flags_mutex );
+  std::lock_guard<std::mutex> lock( m_drf_file_mutex );
   m_drf = drf;
 }
+
+
+AnalyzedSpectrum RestRidInputResource::prepareFile()
+{
+  const shared_ptr<const SpecUtils::SpecFile> spec_file = RemoteRid::fileForAnalysis( m_interspec, m_flags );
+  assert( spec_file );
+  
+  std::lock_guard<std::mutex> lock( m_drf_file_mutex );
+  m_spec_file = spec_file;
+  
+  return AnalyzedSpectrum( m_interspec, m_flags );
+}//AnalyzedSpectrum prepareFile()
+
 
 void RestRidInputResource::handleRequest( const Wt::Http::Request &request,
                                          Wt::Http::Response &response )
 {
 
   std::string ana_drf;
-  Wt::WFlags<RemoteRid::AnaFileOptions> ana_flags;
-
-  {// Begin lock on m_drf_flags_mutex
-    std::lock_guard<std::mutex> lock( m_drf_flags_mutex );
-    ana_drf = m_drf;
-    ana_flags = m_flags;
-  }// End lock on m_drf_flags_mutex
-
   shared_ptr<const SpecUtils::SpecFile> spec_file;
 
-  {// Begin WApplication::UpdateLock
-    WApplication::UpdateLock lock( m_app );
-
-
-    if( !lock )
-    {
-      log("error") << "Failed to WApplication::UpdateLock in RestRidInputResource.";
-
-      response.out() << "Error grabbing application lock to form RestRidInputResource resource; please report to InterSpec@sandia.gov.";
-      response.setStatus(500);
-      assert( 0 );
-
-      return;
-    }//if( !lock )
-
-    spec_file = RemoteRid::fileForAnalysis(m_interspec, ana_flags);
-    assert( spec_file );
-  }// End WApplication::UpdateLock
+  {// Begin lock on m_drf_file_mutex
+    std::lock_guard<std::mutex> lock( m_drf_file_mutex );
+    ana_drf = m_drf;
+    spec_file = m_spec_file;
+  }// End lock on m_drf_file_mutex
 
   if( !spec_file )
   {
@@ -2712,6 +2845,7 @@ void RemoteRid::startAutomatedOnLoadAnalysis( InterSpec *interspec,
       RestRidImp::RestRidInterface *rest = static_cast<Wt::WContainerWidget *>(wApp->domRoot())->addNew<RestRidImp::RestRidInterface>( interspec );
       rest->m_resource->setAnaFlags( flags );
       rest->m_resource->setDrf( "auto" );
+      rest->m_auto_number = interspec->newAutoRemoteRidNumber();
       rest->m_analysis_results_signal.connect( rest, &RestRidImp::RestRidInterface::handleAutoAnaResultSuccess );
       rest->m_analysis_error_signal.connect( rest, &RestRidImp::RestRidInterface::handleAutoAnaResultFailure );
       rest->startRestAnalysis( uri );
@@ -2721,7 +2855,8 @@ void RemoteRid::startAutomatedOnLoadAnalysis( InterSpec *interspec,
       
     case RestRidImp::ExternalRidWidget::ServiceType::Exe:
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
-      RestRidImp::ExternalRidWidget::startExeAnalysis( uri, nullptr, "auto", meas );
+      RestRidImp::ExternalRidWidget::startExeAnalysis( uri, nullptr, "auto", meas,
+                                                       RestRidImp::AnalyzedSpectrum(interspec, flags) );
 #else
       assert( 0 );
       throw runtime_error( "Cannot execute EXE analysis." );
@@ -2837,7 +2972,7 @@ void RemoteRid::handleAppUrl( std::string query_str )
   if( parts.count("PATH") && parts.count("URL") )
     throw runtime_error( "interspec://remoterid?... URI can not contain both PATH and URL parameters." );
   
-  if( !parts.count("PATH") && !parts.count("URL") )
+  if( !parts.count("NONE") && !parts.count("PATH") && !parts.count("URL") )
     throw runtime_error( "interspec://remoterid?... URI must contain either PATH or URL parameters." );
   
   const bool always_call = parts.count("ALWAYS")
@@ -2887,12 +3022,15 @@ void RemoteRid::handleAppUrl( std::string query_str )
 #else
   if( !exe_path.empty() )
   {
-    if( SpecUtils::icontains(exe_path,"http")
-       || (exe_path.find(",;#<$+%>!`&*'\"|{?\"=}@") != string::npos) )
+    // We only refuse characters that wont be in the path of an actual executable; e.g., a '+', '&', '$', or '{' can be.
+    if( exe_path.find_first_of("<>|*?\"`") != string::npos )
       throw runtime_error( "Filename contained invalid characters." );
     
     if( !AppUtils::locate_file(exe_path, false, 0, true) )
       throw runtime_error( "Could not find the '" + exe_path + "' executable asked for on your system." );
+    
+    if( !is_executable_file(exe_path) )
+      throw runtime_error( "The file '" + exe_path + "' is not an executable." );
   }//if( !exe_path.empty() )
 #endif
   
@@ -2939,9 +3077,11 @@ void RemoteRid::handleAppUrl( std::string query_str )
     UserPreferences::setPreferenceValue( "AlwaysCallExternalRid", static_cast<int>(pref_value), interspec );
     //UserPreferences::setPreferenceValue( "ExternalRidWarn", false, interspec );
     if( !url_path.empty() )
-      UserPreferences::setPreferenceValue( "ExternalRidUrl", url_path, interspec );
+      UserPreferences::setPreferenceValue( "ExternalRidUrl",
+                            RestRidImp::ExternalRidWidget::escapeUrlForPref(url_path), interspec );
     if( !exe_path.empty() )
-      UserPreferences::setPreferenceValue( "ExternalRidExe", exe_path, interspec );
+      UserPreferences::setPreferenceValue( "ExternalRidExe",
+                            RestRidImp::ExternalRidWidget::escapeUrlForPref(exe_path), interspec );
     passMessage( "External-RID preferences have been updated.", WarningWidget::WarningMsgInfo );
   };//set_to_new_prefs
   

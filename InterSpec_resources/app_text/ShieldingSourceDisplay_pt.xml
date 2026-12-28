@@ -49,7 +49,7 @@
     de qualquer nuclídeo, serão somadas e atribuídas ao pico. O valor padrão é 1,25 sigma, mas se o pico é
     obviamente alargado devido a interferências, ou é um ajuste ruim, você pode desejar aumentar este valor.
     Diminuí-lo para 0,0 causará que apenas os gamas associados ao pico sejam usados
-    (o mesmo que desmarcar \"Múltiplos nuclídeos contribuem para o pico\").
+    (o mesmo que desmarcar "Múltiplos nuclídeos contribuem para o pico").
   </message>
   <message id="ssd-cb-atten-for-air">Atenuar para ar</message>
   <message id="ssd-tt-atten-for-air">Quando marcado, a atenuação devido ao ar entre a fonte, ou blindagem externa, e o detector será considerada nos cálculos.</message>

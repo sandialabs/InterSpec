@@ -53,6 +53,7 @@
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/InterSpecServer.h"
 #include "InterSpec/LlmToolGui.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmInterface.h"
@@ -798,7 +799,7 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsNuclides_AgeBoundsAndSameElemen
     { R"([{"name":"U234"},{"name":"U238","age_max":"5 dayz"}])", "age_max" },  //bad unit
     { R"([{"name":"U238","age":"2"}])", "age" },                               //no units
     { R"([{"name":"U238","age_min":2}])", "age_min" },                         //not a string
-    { R"([{"name":"U238","fit_age":"false"}])", "fit_age" },                   //not a bool
+    { R"([{"name":"U238","fit_age":"maybe"}])", "fit_age" },                   //not a bool
     { R"([{"name":"U238","age":"-2 days"}])", "age" }                          //negative
   };
   for( const pair<string,string> &bad : bad_inputs )
@@ -824,6 +825,122 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsNuclides_AgeBoundsAndSameElemen
   BOOST_CHECK( !result.contains( "age_synced" ) );
   BOOST_CHECK_CLOSE( get_nuc( "U238" )["age_days"].get<double>(), 2.0, 1.0E-6 );
 }
+
+
+// 'age_days' is documented as an alternative to 'age', and get_isotopics_config gives both.
+BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsNuclides_AgeDays )
+{
+  InterSpecTestFixture fixture;
+
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "reset_isotopics_config", json::object(), fixture.m_interspec ) );
+
+  const auto modify = [&]( const string &action, const json &nuclides ) -> json {
+    return registry.executeTool( "modify_isotopics_nuclides", { {"action", action}, {"nuclides", nuclides} }, fixture.m_interspec );
+  };
+  const auto config_nuclides = [&]() -> json {
+    return registry.executeTool( "get_isotopics_config", json::object(), fixture.m_interspec )["nuclides"];
+  };
+  const auto check_ages = [&]( const double days ){
+    const json nuclides = config_nuclides();
+    BOOST_REQUIRE_EQUAL( nuclides.size(), 2 );
+    for( const json &nuc : nuclides )
+      BOOST_CHECK_CLOSE( nuc["age_days"].get<double>(), days, 1.0E-4 );
+  };
+
+  BOOST_REQUIRE_NO_THROW( modify( "add", json::parse( R"([{"name":"U235","age_days":3650},{"name":"U238","age_days":3650}])" ) ) );
+  check_ages( 3650.0 );
+  BOOST_REQUIRE_NO_THROW( modify( "update", json::parse( R"([{"name":"U235","age_days":12.3456789,"age":""}])" ) ) );
+  check_ages( 12.3456789 );
+
+  // The nuclides as get_isotopics_config gives them, so with both 'age' and 'age_days'
+  json nuclides = config_nuclides();
+  BOOST_REQUIRE( nuclides[0].contains( "age" ) && nuclides[0].contains( "age_days" ) );
+  BOOST_REQUIRE_NO_THROW( modify( "update", nuclides ) );
+  check_ages( 12.3456789 );
+
+  // Only one of the two changed, or a value that is not a number of days
+  const auto check_refused = [&]( const json &bad ){
+    try
+    {
+      modify( "update", bad );
+      BOOST_ERROR( "Not refused: " << bad.dump() );
+    }catch( const std::exception &e )
+    {
+      BOOST_CHECK_MESSAGE( string( e.what() ).find( "age_days" ) != string::npos, "Message: " << e.what() );
+    }
+    check_ages( 12.3456789 );
+  };
+  for( json &nuc : nuclides )
+    nuc["age_days"] = 100.0;
+  check_refused( nuclides );
+  for( const char * const bad : { R"([{"name":"U235","age_days":"3650"}])", R"([{"name":"U235","age_days":-5}])" } )
+    check_refused( json::parse( bad ) );
+
+  // Fluorescence x-rays have no age
+  BOOST_CHECK_THROW( modify( "add", json::parse( R"([{"name":"U","age_days":10}])" ) ), std::exception );
+}//test_executeModifyIsotopicsNuclides_AgeDays
+
+
+// The equation type is accepted as named in the tools' schema, and as get_isotopics_config gives it.
+BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_PhysicalModelNameAndShielding )
+{
+  InterSpecTestFixture fixture;
+
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "reset_isotopics_config", json::object(), fixture.m_interspec ) );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_isotopics_nuclides",
+                      json::parse( R"({"action":"add","nuclides":[{"name":"U235"},{"name":"U238"}]})" ), fixture.m_interspec ) );
+
+  const auto modify = [&]( const json &params ) -> json {
+    return registry.executeTool( "modify_isotopics_curve_settings", params, fixture.m_interspec );
+  };
+  const auto curve = [&]() -> json {
+    return registry.executeTool( "get_isotopics_config", json::object(), fixture.m_interspec )["rel_eff_curve"];
+  };
+
+  for( const char * const name : { "FramPhysicalModel", "FRAM Physical", "FramEmpirical" } )
+  {
+    BOOST_REQUIRE_NO_THROW( modify( {{"rel_eff_eqn_type", "LnX"}} ) );
+    BOOST_CHECK_EQUAL( curve()["rel_eff_eqn_type"].get<string>(), "LnX" );
+    BOOST_REQUIRE_NO_THROW( modify( {{"rel_eff_eqn_type", name}} ) );
+    const json type = curve()["rel_eff_eqn_type"];
+    BOOST_CHECK( type != "LnX" );
+    BOOST_REQUIRE_NO_THROW( modify( {{"rel_eff_eqn_type", type}} ) );
+    BOOST_CHECK( curve()["rel_eff_eqn_type"] == type );
+  }
+  BOOST_CHECK_THROW( modify( {{"rel_eff_eqn_type", "Physical-ish"}} ), std::exception );
+
+  const json iron = json::parse( R"({"material":"Iron","thickness":"2 mm","fit_areal_density":false})" );
+  const json lead = json::parse( R"({"material":"Lead","thickness":"1 cm"})" );
+  BOOST_REQUIRE_NO_THROW( modify( {{"rel_eff_eqn_type", "FramPhysicalModel"}, {"external_attenuation", json::array( {iron} )}} ) );
+  BOOST_REQUIRE_EQUAL( curve()["external_attenuation"].size(), 1 );
+  BOOST_CHECK( SpecUtils::icontains( curve()["external_attenuation"][0]["material"].get<string>(), "Fe" ) );
+
+  // What is not a layer leaves the current one
+  for( const json &bad : vector<json>{ "Lead", 5, json::array( {"Lead"} ), json::array( {lead, {{"thickness", "1 cm"}}} ), {{"thickness", "1 cm"}} } )
+  {
+    BOOST_CHECK_THROW( modify( {{"external_attenuation", bad}} ), std::exception );
+    BOOST_REQUIRE_EQUAL( curve().value( "external_attenuation", json::array() ).size(), 1 );
+    BOOST_CHECK( SpecUtils::icontains( curve()["external_attenuation"][0]["material"].get<string>(), "Fe" ) );
+  }
+
+  // One layer, not in an array
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = modify( {{"external_attenuation", lead}} ) );
+  BOOST_CHECK_EQUAL( result["changes"].size(), 1 );
+  BOOST_REQUIRE_EQUAL( curve().value( "external_attenuation", json::array() ).size(), 1 );
+  BOOST_CHECK( SpecUtils::icontains( curve()["external_attenuation"][0]["material"].get<string>(), "Pb" ) );
+
+  // The ways to remove all the layers
+  for( const json &none : vector<json>{ json::array(), nullptr } )
+  {
+    BOOST_REQUIRE_NO_THROW( modify( {{"external_attenuation", json::array( {iron, lead} )}} ) );
+    BOOST_CHECK_EQUAL( curve()["external_attenuation"].size(), 2 );
+    BOOST_REQUIRE_NO_THROW( modify( {{"external_attenuation", none}} ) );
+    BOOST_CHECK( !curve().contains( "external_attenuation" ) );
+  }
+}//test_executeModifyIsotopicsCurveSettings_PhysicalModelNameAndShielding
 
 
 BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsNuclides_Remove )
@@ -1219,7 +1336,7 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_PhysicalModel )
   bool already_physical = false;
   if( config.contains( "rel_eff_curve" ) && config["rel_eff_curve"].contains( "rel_eff_eqn_type" ) )
   {
-    already_physical = ( config["rel_eff_curve"]["rel_eff_eqn_type"].get<string>() == "FramPhysicalModel" );
+    already_physical = ( config["rel_eff_curve"]["rel_eff_eqn_type"].get<string>() == "FRAM Physical" );
   }
 
   if( !already_physical )
@@ -1236,7 +1353,7 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_PhysicalModel )
   BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "modify_isotopics_curve_settings", params, fixture.m_interspec ) );
 
   BOOST_CHECK( result["success"].get<bool>() == true );
-  BOOST_CHECK( result["rel_eff_eqn_type"].get<string>() == "FramPhysicalModel" );
+  BOOST_CHECK( result["rel_eff_eqn_type"].get<string>() == "FRAM Physical" );
 
   cout << "Modified physical model settings successfully" << endl;
 }
@@ -1293,8 +1410,48 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsOptions )
   BOOST_CHECK( config["energy_cal_type"].get<string>() == "NonLinearFit" );
   BOOST_CHECK( config["skew_type"].get<string>() == "NoSkew" );
 
+  // The additional uncertainty of the branching ratios is a fraction; e.g., 5 (percent) is refused, and nothing is changed
+  const auto br_uncert = [&]() -> double {
+    return registry.executeTool( "get_isotopics_config", json::object(), fixture.m_interspec )["additional_br_uncert"].get<double>();
+  };
+  for( const double good : { 0.0, 1.0, 0.05 } )
+  {
+    BOOST_CHECK_NO_THROW( registry.executeTool( "modify_isotopics_options", {{"additional_br_uncert", good}}, fixture.m_interspec ) );
+    BOOST_CHECK_CLOSE( br_uncert(), good, 0.001 );
+  }
+  for( const double bad : { 5.0, 1.01, -0.01, -3.0 } )
+  {
+    BOOST_CHECK_THROW( registry.executeTool( "modify_isotopics_options", {{"note", "Not used"}, {"additional_br_uncert", bad}},
+                                             fixture.m_interspec ), std::exception );
+    BOOST_CHECK_CLOSE( br_uncert(), 0.05, 0.001 );
+  }
+
   cout << "Modified options successfully: " << result["changes"].size() << " changes" << endl;
 }
+
+
+// The tool has a list of choices for the additional uncertainty; any other one must be kept too when the window is open
+BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsOptions_AddUncertWithWindowOpen )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "load_isotopics_preset", {{"preset", "HPGe U (120-1001 keV)"}}, fixture.m_interspec ) );
+
+  for( const bool window_open : { false, true } )
+  {
+    if( window_open )
+      BOOST_REQUIRE( fixture.m_interspec->relActAutoWindow( true ) );
+    for( const double uncert : { 0.05, 0.03 } )
+    {
+      const json reply = registry.executeTool( "modify_isotopics_options", {{"additional_br_uncert", uncert}}, fixture.m_interspec );
+      BOOST_CHECK( reply["success"].get<bool>() );
+      const json config = registry.executeTool( "get_isotopics_config", json::object(), fixture.m_interspec );
+      BOOST_CHECK_MESSAGE( fabs( config["additional_br_uncert"].get<double>() - uncert ) < 1.0E-6,
+                           "Set to " << uncert << " with the window " << (window_open ? "open" : "closed") << ", but it is "
+                           << config["additional_br_uncert"].dump() << "; the reply was " << reply.dump() );
+    }
+  }//for( const bool window_open : { false, true } )
+}//test_executeModifyIsotopicsOptions_AddUncertWithWindowOpen
 
 
 BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsOptions_BackgroundSubtract )
@@ -1766,7 +1923,7 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_InvalidOrderForPh
   bool uses_physical = false;
   if( config.contains( "rel_eff_curve" ) && config["rel_eff_curve"].contains( "rel_eff_eqn_type" ) )
   {
-    uses_physical = ( config["rel_eff_curve"]["rel_eff_eqn_type"].get<string>() == "FramPhysicalModel" );
+    uses_physical = ( config["rel_eff_curve"]["rel_eff_eqn_type"].get<string>() == "FRAM Physical" );
   }
 
   if( !uses_physical )
@@ -1783,6 +1940,124 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_InvalidOrderForPh
 
   cout << "Correctly rejected equation order for physical model" << endl;
 }
+
+
+// The calculation is given the peaks of the user, for the width of peaks, and to start from; a region peak, which has no width, does not
+//  keep it from working, or change the result.
+BOOST_AUTO_TEST_CASE( test_isotopics_with_region_peak )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  registry.executeTool( "reset_isotopics_config", json::object(), fixture.m_interspec );
+  registry.executeTool( "modify_isotopics_nuclides", json::parse( R"({"action":"add","nuclides":[{"name":"Br82"}]})" ), fixture.m_interspec );
+  json rois = json::array();
+  for( const double energy : { 554.3, 619.1, 698.4, 776.5, 827.8, 1044.0, 1317.5, 1474.9 } )
+    rois.push_back( { {"lower_energy", energy - 7.0}, {"upper_energy", energy + 7.0}, {"continuum_type", "Linear"}, {"range_type", "Fixed"} } );
+  registry.executeTool( "modify_isotopics_rois", { {"action", "replace_all"}, {"rois", rois} }, fixture.m_interspec );
+
+  const shared_ptr<PeakModel> pmodel = fixture.m_interspec->peakModel();
+  const shared_ptr<const SpecUtils::Measurement> data = fixture.m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( pmodel && data );
+  vector<shared_ptr<const PeakDef>> gaussians;
+  for( const pair<double,double> line : { pair<double,double>{ 554.35, 30000.0 }, { 776.52, 28000.0 }, { 1317.47, 6500.0 }, { 1474.88, 3800.0 } } )
+  {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( line.first, 0.6 + 0.0003*line.first, line.second );
+    peak->continuum()->calc_linear_continuum_eqn( data, line.first, line.first - 7.0, line.first + 7.0, 4, 4 );
+    gaussians.push_back( peak );
+  }
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 698.0, 1.0, 1.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->continuum()->calc_linear_continuum_eqn( data, 698.0, 690.0, 706.0, 4, 4 );
+  region->setAreaFromData( data );
+
+  double activity[2] = { 0.0, 0.0 };
+  for( const bool with_region : { false, true } )
+  {
+    vector<shared_ptr<const PeakDef>> peaks = gaussians;
+    if( with_region )
+      peaks.push_back( region );
+    pmodel->setPeaks( peaks );
+
+    json result;
+    BOOST_CHECK_NO_THROW( result = registry.executeTool( "perform_isotopics_calculation", json::object(), fixture.m_interspec ) );
+    result.erase( "_visuals" );
+    BOOST_CHECK_MESSAGE( result.value( "success", false ), (with_region ? "With" : "Without") << " a region peak: " << result.dump().substr( 0, 500 ) );
+    if( result.value( "success", false ) )
+      activity[with_region] = result["isotopics"][0]["rel_activity"].get<double>();
+  }//for( const bool with_region : { false, true } )
+
+  BOOST_CHECK_GT( activity[0], 0.0 );
+  BOOST_CHECK_CLOSE( activity[1], activity[0], 0.1 );
+}//test_isotopics_with_region_peak
+
+
+// A configuration must still be usable after changing between a polynomial and the physical model: the physical model has no
+//  equation order, and the polynomials no shielding.
+BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_ChangeModel )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  const auto run = [&]( const char * const tool, const json &params ) -> json {
+    json result;
+    BOOST_TEST_CONTEXT( tool << " " << params.dump() )
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( tool, params, fixture.m_interspec ) );
+    return result;
+  };
+  const auto check_calculation = [&]( const string &type ){
+    json result = run( "perform_isotopics_calculation", json::object() );
+    result.erase( "_visuals" );
+    BOOST_CHECK_MESSAGE( result.value( "success", false ), type << " failed: " << result.dump().substr( 0, 500 ) );
+  };
+
+  run( "reset_isotopics_config", json::object() );
+  run( "modify_isotopics_nuclides", json::parse( R"({"action":"add","nuclides":[{"name":"Br82"}]})" ) );
+  json rois = json::array();
+  for( const double energy : { 554.3, 619.1, 698.4, 776.5, 827.8, 1044.0, 1317.5, 1474.9 } )
+    rois.push_back( { {"lower_energy", energy - 7.0}, {"upper_energy", energy + 7.0}, {"continuum_type", "Linear"}, {"range_type", "Fixed"} } );
+  run( "modify_isotopics_rois", { {"action", "replace_all"}, {"rois", rois} } );
+
+  run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "LnX"}, {"rel_eff_eqn_order", 3} } );
+  check_calculation( "LnX" );
+
+  // A calculation holds the session, so has to stop if InterSpec is closed
+  InterSpecServer::closingFlag()->store( true );
+  const json stopped = run( "perform_isotopics_calculation", json::object() );
+  InterSpecServer::closingFlag()->store( false );
+  BOOST_CHECK_MESSAGE( !stopped.value( "success", true ), stopped.dump().substr( 0, 500 ) );
+
+  run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "FramPhysicalModel"} } );
+  check_calculation( "FramPhysicalModel, after LnX" );
+
+  run( "modify_isotopics_curve_settings", json::parse( R"({"external_attenuation":[{"material":"Fe","thickness":"1 mm","fit_areal_density":false}]})" ) );
+  run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "LnX"}, {"rel_eff_eqn_order", 3} } );
+  check_calculation( "LnX, after FramPhysicalModel with a shield" );
+
+  const auto curve = [&]() -> json { return run( "get_isotopics_config", json::object() )["rel_eff_curve"]; };
+
+  // Giving the type it already has changes nothing else
+  run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "LnX"}, {"rel_eff_eqn_order", 4} } );
+  run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "LnX"} } );
+  BOOST_CHECK_EQUAL( curve().value( "rel_eff_eqn_order", 0 ), 4 );
+  run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "LnY"} } );
+  BOOST_CHECK_EQUAL( curve().value( "rel_eff_eqn_order", 0 ), 4 );
+  run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "FramPhysicalModel"}, {"rel_eff_eqn_order", 0},
+                                            {"external_attenuation", json::parse( R"([{"material":"Fe","thickness":"1 mm","fit_areal_density":false}])" )} } );
+  run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "FramPhysicalModel"} } );
+  BOOST_CHECK_EQUAL( curve().value( "external_attenuation", json::array() ).size(), 1 );
+
+  // Without giving an order, a polynomial must not be left with the order of the physical model, which would make it a constant,
+  //  whether or not the window is open
+  for( const bool window_open : { false, true } )
+  {
+    if( window_open )
+      BOOST_REQUIRE( fixture.m_interspec->relActAutoWindow( true ) );
+    run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "FramPhysicalModel"} } );
+    check_calculation( "FramPhysicalModel" );
+    run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "LnX"} } );
+    BOOST_CHECK_EQUAL( curve().value( "rel_eff_eqn_order", 0 ), 3 );
+    check_calculation( "LnX, after FramPhysicalModel" );
+  }
+}//test_executeModifyIsotopicsCurveSettings_ChangeModel
 
 
 BOOST_AUTO_TEST_CASE( test_executeIsotopics_Br82_EndToEnd )
@@ -2528,3 +2803,109 @@ BOOST_AUTO_TEST_CASE( test_getMaterials_IncludesPresetMaterials )
 
   BOOST_CHECK( num_checked > 0 );
 }
+
+
+// The thickness of a shielding needs a unit; true and false, and the values from a fixed list, may be written in any way that is clear.
+BOOST_AUTO_TEST_CASE( test_isotopicsUnitsAndSpellings )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "reset_isotopics_config", json::object(), fixture.m_interspec ) );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_isotopics_nuclides",
+                      json::parse( R"({"action":"add","nuclides":[{"name":"U235","age":"20 years"},{"name":"U238","age":"20 years"}]})" ), fixture.m_interspec ) );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_isotopics_curve_settings", {{"rel_eff_eqn_type", "FramPhysicalModel"}}, fixture.m_interspec ) );
+
+  // The error of a call; empty if it worked
+  const auto refusal = [&]( const string &tool, const json &params ) -> string {
+    string error;
+    try
+    {
+      registry.executeTool( tool, params, fixture.m_interspec );
+    }catch( std::exception &e )
+    {
+      error = e.what();
+    }
+    BOOST_TEST_MESSAGE( tool << " " << params.dump() << " -> " << (error.empty() ? string("taken") : error) );
+    return error;
+  };//refusal
+  const auto config = [&]() -> json {
+    return registry.executeTool( "get_isotopics_config", json::object(), fixture.m_interspec );
+  };
+
+  // The thickness
+  for( const string field : { "external_attenuation", "self_attenuation" } )
+  {
+    json layer = {{"material", "Uranium"}, {"thickness", "2 mm"}};
+    BOOST_CHECK_EQUAL( refusal( "modify_isotopics_curve_settings", {{field, layer}} ), "" );
+    const json before = config();
+    for( const json &value : { json(2), json(0.5), json("2"), json(" 0.5 ") } )
+    {
+      layer["thickness"] = value;
+      const string error = refusal( "modify_isotopics_curve_settings", {{field, layer}} );
+      BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "unit" ) && SpecUtils::contains( error, "thickness" ), value.dump() << " gives '" << error << "'" );
+    }
+    BOOST_CHECK( config() == before );
+    BOOST_CHECK_EQUAL( refusal( "modify_isotopics_curve_settings", {{field, {{"material", "Uranium"}, {"areal_density", 3.8}}}} ), "" );
+  }
+
+  // True and false
+  const vector<json> yes_values = { "True", " yes ", "Y", "on", "enabled", "1", 1, "\"true\"" };
+  const vector<json> no_values = { "False", "no ", "n", "OFF", "disabled", "0", 0, "'false'" };
+  const auto check_boolean = [&]( const string &tool, const json &params, const string &pointer ){
+    const auto with = [&]( const json &value ) -> json {
+      json answer = params;
+      answer[json::json_pointer( pointer )] = value;
+      return answer;
+    };
+    BOOST_TEST_CONTEXT( tool << " " << pointer )
+    {
+      for( const bool wanted : { true, false } )
+      {
+        BOOST_CHECK_EQUAL( refusal( tool, with( wanted ) ), "" );
+        const json expected = config();
+        for( const json &value : (wanted ? yes_values : no_values) )
+        {
+          BOOST_CHECK_EQUAL( refusal( tool, with( !wanted ) ), "" );
+          BOOST_CHECK_EQUAL( refusal( tool, with( value ) ), "" );
+          BOOST_CHECK_MESSAGE( config() == expected, value.dump() << " is not " << wanted );
+        }
+      }
+      for( const json &value : vector<json>{ "maybe", 2, "2", 0.5 } )
+        BOOST_CHECK( SpecUtils::contains( refusal( tool, with( value ) ), pointer.c_str() + pointer.rfind( '/' ) + 1 ) );
+    }
+  };//check_boolean
+
+  const json iron = {{"material", "Iron"}, {"thickness", "2 mm"}};
+  check_boolean( "modify_isotopics_curve_settings", json::object(), "/nucs_of_el_same_age" );
+  check_boolean( "modify_isotopics_curve_settings", json::object(), "/use_hoerl" );
+  check_boolean( "modify_isotopics_curve_settings", {{"external_attenuation", json::array( {iron} )}}, "/external_attenuation/0/fit_areal_density" );
+  check_boolean( "modify_isotopics_options", json::object(), "/show_ref_lines" );
+  check_boolean( "modify_isotopics_options", json::object(), "/background_subtract" );
+  const json u235 = {{"name", "U235"}};
+  check_boolean( "modify_isotopics_nuclides", {{"action", "update"}, {"nuclides", json::array( {u235} )}}, "/nuclides/0/fit_age" );
+
+  // Values from a list
+  const auto check_listed = [&]( const string &tool, const string &field, const string &other, const string &value,
+                                 const vector<string> &same, const vector<string> &refused ){
+    BOOST_TEST_CONTEXT( tool << " " << field )
+    {
+      BOOST_CHECK_EQUAL( refusal( tool, {{field, value}} ), "" );
+      const json expected = config();
+      for( const string &given : same )
+      {
+        BOOST_CHECK_EQUAL( refusal( tool, {{field, other}} ), "" );
+        BOOST_CHECK_EQUAL( refusal( tool, {{field, given}} ), "" );
+        BOOST_CHECK_MESSAGE( config() == expected, "'" << given << "' is not '" << value << "'" );
+      }
+      for( const string &given : refused )
+        BOOST_CHECK_MESSAGE( !refusal( tool, {{field, given}} ).empty(), "'" << given << "' is taken" );
+    }
+  };//check_listed
+  check_listed( "modify_isotopics_options", "energy_cal_type", "NoFit", "LinearFit", { "linearfit", " LINEARFIT " }, { "Linear", "fit" } );
+  check_listed( "modify_isotopics_options", "fwhm_form", "Gadras", "Berstein_3", { "berstein_3", "Berstein 3", "BERSTEIN-3" }, { "Berstein", "Berstein_33" } );
+  check_listed( "modify_isotopics_options", "skew_type", "NoSkew", "GaussExp", { "gaussexp", " GaussExp " }, { "Gauss" } );
+  check_listed( "modify_isotopics_curve_settings", "rel_eff_eqn_type", "LnX", "LnY", { "lny", " LNY " }, { "Ln" } );
+  for( const string action : { "Update", " UPDATE " } )
+    BOOST_CHECK_EQUAL( refusal( "modify_isotopics_nuclides", {{"action", action}, {"nuclides", json::array( {u235} )}} ), "" );
+  BOOST_CHECK( !refusal( "modify_isotopics_nuclides", {{"action", "up"}, {"nuclides", json::array( {u235} )}} ).empty() );
+}//test_isotopicsUnitsAndSpellings

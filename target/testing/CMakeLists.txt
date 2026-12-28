@@ -89,6 +89,12 @@ if( Python3_Interpreter_FOUND AND WT_RESOURCES_ORIG_DIR )
   )
 endif()
 
+# Tests of the browser and Electron JavaScript; also needs nothing built.
+find_program( NODE_EXECUTABLE node )
+if( NODE_EXECUTABLE )
+  add_test( NAME JavaScript COMMAND ${NODE_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_JavaScript.js" )
+endif()
+
 add_executable( test_PhysicalUnits test_PhysicalUnits.cpp )
 target_link_libraries( test_PhysicalUnits PRIVATE InterSpecLib )
 add_test( NAME PhysicalUnits
@@ -104,6 +110,31 @@ add_test( NAME test_PhysicalUnitsLocalized
 )
 
 
+add_executable( test_UnitsConverterTool test_UnitsConverterTool.cpp )
+target_link_libraries( test_UnitsConverterTool PRIVATE InterSpecLib )
+add_test( NAME TUnitsConverterTool
+  COMMAND $<TARGET_FILE:test_UnitsConverterTool> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+add_executable( test_MathFormula test_MathFormula.cpp )
+target_link_libraries( test_MathFormula PRIVATE InterSpecLib )
+add_test( NAME TMathFormula
+  COMMAND $<TARGET_FILE:test_MathFormula> ${BOOST_TEST_CL_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
+if( USE_TERMINAL_WIDGET )
+  add_executable( test_Terminal test_Terminal.cpp )
+  target_link_libraries( test_Terminal PRIVATE InterSpecLib )
+  add_test( NAME TTerminal
+    COMMAND $<TARGET_FILE:test_Terminal> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+endif( USE_TERMINAL_WIDGET )
+
+
 add_executable( test_findCharacteristics test_findCharacteristics.cpp )
 target_link_libraries( test_findCharacteristics PRIVATE InterSpecLib )
 add_test( NAME FindCharacteristicNuclides
@@ -113,7 +144,7 @@ add_test( NAME FindCharacteristicNuclides
 
 
 add_executable( test_nuclideSearch test_nuclideSearch.cpp )
-target_link_libraries( test_nuclideSearch PRIVATE InterSpecLib )
+target_link_libraries( test_nuclideSearch PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
 add_test( NAME NuclideSearch
   COMMAND $<TARGET_FILE:test_nuclideSearch> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
@@ -121,7 +152,7 @@ add_test( NAME NuclideSearch
 
 
 add_executable( test_RefLines test_RefLines.cpp )
-target_link_libraries( test_RefLines PRIVATE InterSpecLib )
+target_link_libraries( test_RefLines PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
 add_test( NAME TesRefLines
   COMMAND $<TARGET_FILE:test_RefLines> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
@@ -160,6 +191,15 @@ add_test( NAME TGpsSpeed
 )
 
 
+# Compiles src/LeafletRadMap.cpp itself if USE_LEAFLET_MAP is off
+add_executable( test_LeafletRadMap test_LeafletRadMap.cpp )
+target_link_libraries( test_LeafletRadMap PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TLeafletRadMap
+  COMMAND $<TARGET_FILE:test_LeafletRadMap> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
 add_executable( test_SpecMeasDisplayLabel test_SpecMeasDisplayLabel.cpp )
 target_link_libraries( test_SpecMeasDisplayLabel PRIVATE InterSpecLib )
 add_test( NAME TSpecMeasDisplayLabel
@@ -183,6 +223,14 @@ add_test( NAME TChartImageRender
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_DrfSelect test_DrfSelect.cpp )
+target_link_libraries( test_DrfSelect PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TDrfSelect
+  COMMAND $<TARGET_FILE:test_DrfSelect> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
 # The painter-based DRF images: the efficiency chart with its residual strip, and the detector
 #  geometry cross-section.  Needs Wt::Test for the in-session case (translated text).
 add_executable( test_DrfImages test_DrfImages.cpp )
@@ -193,8 +241,37 @@ add_test( NAME TDrfImages
 )
 
 
+# The library of the unit tests does not have the batch command line, so compile it into the test.
+add_executable( test_BatchCommandLine test_BatchCommandLine.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../../src/BatchCommandLine.cpp )
+target_link_libraries( test_BatchCommandLine PRIVATE InterSpecLib )
+add_test( NAME TBatchCommandLine
+  COMMAND $<TARGET_FILE:test_BatchCommandLine> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
+if( USE_BATCH_GUI_TOOLS )
+  add_executable( test_BatchGuiAnaWidget test_BatchGuiAnaWidget.cpp )
+  target_link_libraries( test_BatchGuiAnaWidget PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+  add_test( NAME TBatchGuiAnaWidget
+    COMMAND $<TARGET_FILE:test_BatchGuiAnaWidget> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+endif( USE_BATCH_GUI_TOOLS )
+
+
+if( USE_SPECRUM_FILE_QUERY_WIDGET )
+  add_executable( test_SpecFileQuery test_SpecFileQuery.cpp )
+  target_link_libraries( test_SpecFileQuery PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+  add_test( NAME TSpecFileQuery
+    COMMAND $<TARGET_FILE:test_SpecFileQuery> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+endif( USE_SPECRUM_FILE_QUERY_WIDGET )
+
+
 add_executable( test_DecayBatchCalc test_DecayBatchCalc.cpp )
-target_link_libraries( test_DecayBatchCalc PRIVATE InterSpecLib )
+target_link_libraries( test_DecayBatchCalc PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
 add_test( NAME TDecayBatchCalc
   COMMAND $<TARGET_FILE:test_DecayBatchCalc> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
@@ -235,6 +312,27 @@ add_executable( test_RelActAutoTruthManifest test_RelActAutoTruthManifest.cpp )
 target_link_libraries( test_RelActAutoTruthManifest PRIVATE InterSpecLib )
 add_test( NAME TRelActAutoTruthManifest
   COMMAND $<TARGET_FILE:test_RelActAutoTruthManifest> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+add_executable( test_PeakInfoDisplay test_PeakInfoDisplay.cpp )
+target_link_libraries( test_PeakInfoDisplay PRIVATE InterSpecLib )
+add_test( NAME TPeakInfoDisplay
+  COMMAND $<TARGET_FILE:test_PeakInfoDisplay> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+add_executable( test_RelActAutoGui test_RelActAutoGui.cpp )
+target_link_libraries( test_RelActAutoGui PRIVATE InterSpecLib )
+add_test( NAME TRelActAutoGui
+  COMMAND $<TARGET_FILE:test_RelActAutoGui> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+add_executable( test_Lifetime test_Lifetime.cpp )
+target_link_libraries( test_Lifetime PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TLifetime
+  COMMAND $<TARGET_FILE:test_Lifetime> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
@@ -608,6 +706,20 @@ add_test( NAME TShieldSourceBackDecay
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_SelfAttenMassFraction test_SelfAttenMassFraction.cpp )
+target_link_libraries( test_SelfAttenMassFraction PRIVATE InterSpecLib )
+add_test( NAME TSelfAttenMassFraction
+  COMMAND $<TARGET_FILE:test_SelfAttenMassFraction> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+add_executable( test_ShieldingSourceDisplay test_ShieldingSourceDisplay.cpp )
+target_link_libraries( test_ShieldingSourceDisplay PRIVATE InterSpecLib )
+add_test( NAME TShieldingSourceDisplay
+  COMMAND $<TARGET_FILE:test_ShieldingSourceDisplay> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_MaterialDB test_MaterialDB.cpp )
 target_link_libraries( test_MaterialDB PRIVATE InterSpecLib )
 add_test( NAME TMaterialDB
@@ -856,9 +968,16 @@ add_test( NAME TAppTextBundles
 )
 
 add_executable( test_ColorTheme test_ColorTheme.cpp )
-target_link_libraries( test_ColorTheme PRIVATE InterSpecLib )
+target_link_libraries( test_ColorTheme PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
 add_test( NAME TColorTheme
   COMMAND $<TARGET_FILE:test_ColorTheme> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+add_executable( test_MoreNuclideInfo test_MoreNuclideInfo.cpp )
+target_link_libraries( test_MoreNuclideInfo PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TMoreNuclideInfo
+  COMMAND $<TARGET_FILE:test_MoreNuclideInfo> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
@@ -870,7 +989,7 @@ add_test( NAME TShieldSourcePullTrend
 )
 
 add_executable( test_MakeDrfSrcDef test_MakeDrfSrcDef.cpp )
-target_link_libraries( test_MakeDrfSrcDef PRIVATE InterSpecLib )
+target_link_libraries( test_MakeDrfSrcDef PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
 add_test( NAME TMakeDrfSrcDef
   COMMAND $<TARGET_FILE:test_MakeDrfSrcDef> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
@@ -933,8 +1052,16 @@ else()
     message(STATUS "Skipping VoigtDistribution unit tests (requires Eigen3, Ceres, and Boost unit_test_framework)")
 endif()
 
+add_executable( test_GammaXsGui test_GammaXsGui.cpp )
+target_link_libraries( test_GammaXsGui PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TGammaXsGui
+  COMMAND $<TARGET_FILE:test_GammaXsGui> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# Also has cases that drive the real tool, which need Wt::Test
 add_executable( test_SimpleActivityCalc test_SimpleActivityCalc.cpp )
-target_link_libraries( test_SimpleActivityCalc PRIVATE InterSpecLib )
+target_link_libraries( test_SimpleActivityCalc PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
 add_test( NAME TSimpleActivityCalc
   COMMAND $<TARGET_FILE:test_SimpleActivityCalc> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
@@ -1066,6 +1193,8 @@ add_test( NAME TFitPeaksForSources
   COMMAND $<TARGET_FILE:test_fitPeaksForSources> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
+# test_norm_fit_preserves_existing_rois fits all background peaks of a crowded spectrum, which alone can take 25 minutes
+set_tests_properties( TFitPeaksForSources PROPERTIES TIMEOUT 7200 )
 
 add_executable( test_BackgroundPeakRecovery test_BackgroundPeakRecovery.cpp )
 target_link_libraries( test_BackgroundPeakRecovery PRIVATE InterSpecLib )
@@ -1231,6 +1360,13 @@ if( USE_LLM_INTERFACE )
       COMMAND $<TARGET_FILE:test_McpAgentServer> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     )
+
+    add_executable( test_LlmMcpDispatcher test_LlmMcpDispatcher.cpp )
+    target_link_libraries( test_LlmMcpDispatcher PRIVATE InterSpecLib )
+    add_test( NAME TLlmMcpDispatcher
+      COMMAND $<TARGET_FILE:test_LlmMcpDispatcher> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+      WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    )
   endif( NOT (IOS OR ANDROID) )
 
   add_executable( test_LlmInterface test_LlmInterface.cpp )
@@ -1245,6 +1381,14 @@ if( USE_LLM_INTERFACE )
   target_link_libraries( test_LlmResume PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
   add_test( NAME TLlmResume
     COMMAND $<TARGET_FILE:test_LlmResume> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+
+  # Claude's thinking being sent back, unchanged, and the rest of the conversation staying as it was.
+  add_executable( test_LlmClaudeThinking test_LlmClaudeThinking.cpp )
+  target_link_libraries( test_LlmClaudeThinking PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+  add_test( NAME TLlmClaudeThinking
+    COMMAND $<TARGET_FILE:test_LlmClaudeThinking> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
   )
 
@@ -1291,7 +1435,7 @@ add_test( NAME TDrfModify
 # Identifying detector-efficiency files and building DRFs from them (DrfImport) - the DRF Select
 #  "Import" tab and the dialog for a DRF file dropped onto the app, less the widgets.
 add_executable( test_DrfImport test_DrfImport.cpp )
-target_link_libraries( test_DrfImport PRIVATE InterSpecLib )
+target_link_libraries( test_DrfImport PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
 add_test( NAME TDrfImport
   COMMAND $<TARGET_FILE:test_DrfImport> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
@@ -1335,6 +1479,13 @@ add_test( NAME TDrfAppearance
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_InjaTemplates test_InjaTemplates.cpp )
+target_link_libraries( test_InjaTemplates PRIVATE InterSpecLib )
+add_test( NAME TInjaTemplates
+  COMMAND $<TARGET_FILE:test_InjaTemplates> ${BOOST_TEST_CL_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_ZipArchive test_ZipArchive.cpp )
 target_link_libraries( test_ZipArchive PRIVATE InterSpecLib )
 add_test( NAME TZipArchive
@@ -1348,6 +1499,15 @@ add_test( NAME TSecurityHardening
   COMMAND $<TARGET_FILE:test_SecurityHardening> ${BOOST_TEST_CL_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
+
+if( USE_REMOTE_RID )
+  add_executable( test_RemoteRid test_RemoteRid.cpp )
+  target_link_libraries( test_RemoteRid PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+  add_test( NAME TRemoteRid
+    COMMAND $<TARGET_FILE:test_RemoteRid> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+endif( USE_REMOTE_RID )
 
 add_executable( test_GadrasDetectorDat test_GadrasDetectorDat.cpp )
 target_link_libraries( test_GadrasDetectorDat PRIVATE InterSpecLib )

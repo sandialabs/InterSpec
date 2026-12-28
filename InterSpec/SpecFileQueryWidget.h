@@ -145,6 +145,7 @@ protected:
   void finishUpdate( std::shared_ptr< std::vector< std::vector<std::string> > > result,
                      const std::string description,
                      const double wallSeconds,
+                     const size_t num_not_checked,
                      const bool wasCanceled,
                      std::shared_ptr< std::atomic<bool> > widgetDeleted );
   
@@ -175,6 +176,9 @@ protected:
    */
   static SpecFileQuery::SpecLogicTest queryFromJson( const std::string &json,
                                                     const std::vector<EventXmlFilterInfo> &eventXml );
+  
+  /** Makes the JSON array, that `FileQueryInit(...)` in SpecFileQueryWidget.js takes, of the Event XML filters. */
+  static std::string eventXmlFiltersToJson( const std::vector<EventXmlFilterInfo> &filters );
   
 protected:
   

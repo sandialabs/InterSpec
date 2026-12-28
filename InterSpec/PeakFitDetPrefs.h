@@ -205,7 +205,7 @@ struct PeakFitDetPrefs
   /** Returns "&"-separated key=value pairs for embedding in a URL query string.
    Returns empty string if all defaults.
    Keys: DT (det type), SK (skew type), LS0..LS5 / US0..US5 (skew params), FM (FWHM method, if not
-   Normal), LR (legacy ROI rules, if set).
+   Normal), RI (ROI-independent skew, if set), LR (legacy ROI rules, if set).
    */
   std::string toUrlQueryParts() const;
 

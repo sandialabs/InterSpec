@@ -439,7 +439,7 @@ const vector<tuple<string, const SandiaDecay::Nuclide *, float>> &characteristic
   
 #ifdef _WIN32
   const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
-  ifstream characteristicFile( filename.c_str(), ios_base::binary|ios_base::in );
+  ifstream characteristicFile( wfilename.c_str(), ios_base::binary|ios_base::in );
 #else
   ifstream characteristicFile( filename.c_str(), ios_base::binary|ios_base::in );
 #endif
@@ -712,10 +712,7 @@ vector<NuclideStatWeightPair> gammasNearInEnergy( float x, double dx )
   {//begin codeblock to ensure thread safety
     std::lock_guard<std::mutex> lock( energyToNucMutex );
     if( !energyToNuc )
-    {
-      EnergyToNuclideServer::setLowerLimits( min_halflife, min_br );
-      energyToNuc = EnergyToNuclideServer::energyToNuclide();
-    }
+      energyToNuc = EnergyToNuclideServer::energyToNuclide( min_halflife, min_br );
   }//end codeblock to ensure thread safety
 
   assert( energyToNuc && !energyToNuc->empty() );
@@ -865,15 +862,16 @@ void suggestNuclides(
     const float lower_e = static_cast<float>(energy - 2.0*sigma);
     const float upper_e = static_cast<float>(energy + 2.0*sigma);
    
+    // The number of lines each nuclide has in CharacteristicGammas.txt
+    map<const SandiaDecay::Nuclide *, size_t> n_times_nuc;
+    for( const tuple<string, const SandiaDecay::Nuclide *, float> &line : characteristicGammas() )
+      n_times_nuc[get<1>(line)] += 1;
+    
     // We could use lower/upper_bound, since characteristicGammas() is sorted by energy,
     //  but its few enough elements I wont bother with this at the moment.
-    map<const SandiaDecay::Nuclide *, size_t> n_times_nuc;
     for( const tuple<string, const SandiaDecay::Nuclide *, float> &line : characteristicGammas() )
     {
       const SandiaDecay::Nuclide * const nuc = get<1>(line);
-      if( n_times_nuc.count(nuc) )
-        n_times_nuc[nuc] = 0;
-      n_times_nuc[nuc] += 1;
       
       const float line_energy = get<2>(line);
       if( nuc && (line_energy >= lower_e) && (line_energy <= upper_e) )
@@ -1395,6 +1393,7 @@ void isotopesFromOtherPeaks( vector<string> &otherpeaknucs,
         {
           snprintf( buff, sizeof(buff), "%s %.2f keV",
                     p->reaction()->name().c_str(), g.energy );
+          otherpeaknucs.push_back( buff );
         }
       }//for( const ReactionGamma::EnergyAbundance &g : gammas )
     }//if( p->parentNuclide() ) / else / else
@@ -1815,13 +1814,13 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
   vector<string> summs;
   for( size_t i = 0; i < allpeaks->size(); ++i )
   {
-    const double peakAmp = peak->gausPeak() ? peak->amplitude() : peak->areaFromData(data);
+    const double peakAmp = peak->gausPeak() ? peak->amplitude() : peak->netAreaFromData(data);
     if( !peak->gausPeak() )
       continue;  //be lazy for the moment and not deal with this edge case
       
     std::shared_ptr<const PeakDef> rpeak = (*allpeaks)[i];
     
-    const double rpeakAmp = rpeak->gausPeak() ? rpeak->amplitude() : rpeak->areaFromData(data);
+    const double rpeakAmp = rpeak->gausPeak() ? rpeak->amplitude() : rpeak->netAreaFromData(data);
     
     if( fabs(2.0*rpeak->mean() - mean) < 2.0*sigma && (peakAmp < rpeakAmp) && !rpeak->isSumPeak() )
     {
@@ -1835,7 +1834,7 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     {
       std::shared_ptr<const PeakDef> lpeak = (*allpeaks)[j];
       
-      const double lpeakAmp = lpeak->gausPeak() ? lpeak->amplitude() : lpeak->areaFromData(data);
+      const double lpeakAmp = lpeak->gausPeak() ? lpeak->amplitude() : lpeak->netAreaFromData(data);
       
       if( !lpeak->gausPeak() )
         continue; //be lazy for the moment and not deal with this edge case
@@ -2075,7 +2074,7 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
       for( const auto &p : allpeaks )
       {
         if( (p->mean() > (energy-w)) && (p->mean() < (energy+w)) )
-          peak_area += p->gausPeak() ? p->amplitude() : p->areaFromData(displayed_measurement);
+          peak_area += p->gausPeak() ? p->amplitude() : std::max( 0.0, p->netAreaFromData(displayed_measurement) );
       }
       
       //If no peaks, use somethign like minimum detectable peak area
@@ -2120,11 +2119,12 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
         continue;
       
       //Check if this srb energy is in a peak.
-      //  Use Mean +- 0.75 FWHM as range (arbitrarily chosen)
+      //  Use Mean +- 0.75 FWHM as range (arbitrarily chosen); or all of the ROI for a region peak, which has no FWHM
       bool in_peak = false;
       auto peak = nearest_peak(src.energy, allpeaks );
-      if( peak && (src.energy > (peak->mean() - 0.75*peak->fwhm()))
-         && (src.energy < (peak->mean() + 0.75*peak->fwhm())) )
+      const bool gaus_peak = (peak && peak->gausPeak());
+      if( peak && (src.energy > (gaus_peak ? (peak->mean() - 0.75*peak->fwhm()) : peak->lowerX()))
+         && (src.energy < (gaus_peak ? (peak->mean() + 0.75*peak->fwhm()) : peak->upperX())) )
       {
         in_peak = true;
         //I think std::map requires its template type (e.g., the double) to be
@@ -2169,7 +2169,7 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     {
       const auto peak = peak_srcamp.first;
       const double peak_mean = peak->mean();
-      const double peak_area = peak->amplitude();
+      const double peak_area = peak->peakArea();
       const double peak_range_rate = peak_srcamp.second;
       
       if( (peak_mean < min_energy) || (peak_area < DBL_EPSILON) || (peak_range_rate < DBL_EPSILON) )

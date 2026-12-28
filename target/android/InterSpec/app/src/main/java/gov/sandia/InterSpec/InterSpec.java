@@ -44,6 +44,7 @@ import android.content.*;
 import android.util.*;
 import android.view.View;
 import android.graphics.Rect;
+import android.graphics.drawable.ColorDrawable;
 import android.view.ViewTreeObserver;
 import android.os.Message;
 import android.os.ParcelFileDescriptor;
@@ -51,8 +52,10 @@ import android.os.ParcelFileDescriptor;
 import java.io.BufferedInputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Scanner;
+import java.util.UUID;
 import java.io.FileInputStream;
 import java.io.File;
 import java.io.FileWriter;
@@ -65,6 +68,7 @@ import android.util.Base64;
 import android.widget.Toast;
 
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -87,6 +91,9 @@ public class InterSpec extends AppCompatActivity
   private static int sHttpPort = 0;
   private static final Object sServerLock = new Object();
 
+  /** Name of the preference for whether the state stored by saveSessionState(...) may be loaded at the next start. */
+  private static final String MAY_RESTORE_PREF = "MayRestoreState";
+
   private String interspecID = "";
   private View mDecorView;
   /** File upload callback for platform versions prior to Android 5.0 */
@@ -103,6 +110,9 @@ public class InterSpec extends AppCompatActivity
   // user picks a destination in onActivityResult.  Initialized to "" so .isEmpty() never NPEs.
   private String mTempFileToSave = "";
   private String mTempFileDisplayName = "";
+
+  /** Whether the window is currently dark; see setBarAppearance(). */
+  private boolean mNightMode = false;
 
   private ViewTreeObserver.OnGlobalLayoutListener mLayoutListener;
   private WebView webview;
@@ -254,26 +264,53 @@ public class InterSpec extends AppCompatActivity
     }
   }
 
+  /** The name to show for a file another app gave us; never null or empty. */
   public String getDisplayFileName( Uri result )
   {
     String name = null;
-    Cursor cursor = InterSpec.this.getContentResolver().query(result, null, null, null, null, null);
-    try 
+    try( Cursor cursor = getContentResolver().query(result, null, null, null, null, null) )
     {
-	  if( cursor != null && cursor.moveToFirst() )
+      if( cursor != null && cursor.moveToFirst() )
         name = cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME));
-    }finally
+    }catch( RuntimeException e )
     {
-	  if( cursor != null )
-        cursor.close();
+      // The app may not give us a name (IllegalArgumentException), or no longer let us
+      // access the file (SecurityException).
+      Log.w("getDisplayFileName", "Could not get name of " + result, e);
     }
-	
-    return name;
+
+    if( name == null || name.isEmpty() )
+      name = result.getLastPathSegment();
+
+    return (name == null || name.isEmpty()) ? "unnamedfile" : name;
   }//public String getDisplayFileName( Uri result ) 
+
+
+  /** Where files other apps give us are copied to, each into its own sub-directory. */
+  private static File openedFilesDir( Context context )
+  {
+    return new File( context.getCacheDir(), "opened_files" );
+  }
+
+
+  /** Changes a display name, which is up to the app that gave it to us, to a valid name for a file. */
+  private static String toFileName( String displayName )
+  {
+    String name = displayName.substring( displayName.lastIndexOf('/') + 1 );
+    name = name.replaceAll( "\\p{Cntrl}", "_" ).trim();
+
+    // Android allows 255 bytes; shorten from the start, to keep the extension
+    while( name.getBytes(StandardCharsets.UTF_8).length > 255 )
+      name = name.substring(1);
+
+    return (name.isEmpty() || name.equals(".") || name.equals("..")) ? "unnamedfile" : name;
+  }
 
   /** Copies a content:// URI into the app's cache directory and returns the on-disk path.
    *  IO-heavy and must be called from a worker thread (use mIoExecutor); throws on UI thread
-   *  for large files. */
+   *  for large files.
+   *  The copy has the file's display name, since InterSpec shows it, and uses it to recognize some
+   *  types of files. */
   private String copyUriToTmpDir( Uri result, final String displayName )
   {
     try
@@ -286,12 +323,9 @@ public class InterSpec extends AppCompatActivity
         return null;
       }
 
-      final File tmpDir = getCacheDir();
-      // A package is recognized by its extension (its manifest supplies its name), so keep that.
-      final boolean isPackage = (displayName != null)
-                       && displayName.toLowerCase(java.util.Locale.ROOT).endsWith(".ispkg");
-      final File outputFile = File.createTempFile("spectrum", (isPackage ? ".ispkg" : ".tmp"), tmpDir);
-      outputFile.deleteOnExit();
+      final File tmpDir = new File( openedFilesDir(this), UUID.randomUUID().toString() );
+      final File outputFile = new File( tmpDir, toFileName(displayName) );
+      tmpDir.mkdirs();
 
       try( InputStream input = new FileInputStream( parcelFD.getFileDescriptor() );
            FileOutputStream output = new FileOutputStream( outputFile ) )
@@ -318,9 +352,11 @@ public class InterSpec extends AppCompatActivity
       } } );
       return null;
     }
-    catch( NullPointerException e )
+    catch( RuntimeException e )
     {
-      Log.w("copyUriToTmpDir", "NPE copying " + result, e);
+      // E.g., a SecurityException if we may no longer read the file, like when InterSpec is
+      // re-started from the recent apps list.
+      Log.w("copyUriToTmpDir", "Exception copying " + result, e);
       runOnUiThread( new Runnable() { public void run() {
         Toast.makeText(getApplicationContext(), "Error (2) copying file into InterSpec.", Toast.LENGTH_SHORT).show();
       } } );
@@ -346,11 +382,7 @@ public class InterSpec extends AppCompatActivity
     }
 
     mIoExecutor.execute( new Runnable() { public void run() {
-      String displayName = getDisplayFileName( result );
-      if( displayName == null )
-        displayName = "unnamedfile";
-
-      final String pathname = copyUriToTmpDir( result, displayName );
+      final String pathname = copyUriToTmpDir( result, getDisplayFileName(result) );
       if( pathname == null )
         return;
 
@@ -358,9 +390,39 @@ public class InterSpec extends AppCompatActivity
       final int status = openFile( interspecID, pathname );
       if( status <= 0 )
         Log.w("openFileInInterSpec", "openFile failed with status=" + status + " for " + pathname);
-      // The temp file is deleteOnExit-marked, so no explicit cleanup here.
+      // InterSpec may still be using the temp file, so it is deleted the next time we start.
     } } );
   }
+
+
+  /** The files, or interspec:// or raddata:// URLs, an intent asks us to open. */
+  private static List<Uri> urisToOpen( Intent intent )
+  {
+    final List<Uri> uris = new ArrayList<>();
+    final String action = intent.getAction();
+
+    if( Intent.ACTION_VIEW.equals(action)
+            || Intent.ACTION_EDIT.equals(action)
+            || Intent.ACTION_PICK.equals(action)
+            || Intent.ACTION_DEFAULT.equals(action)
+    //|| Intent.ACTION_BROWSABLE.equals(action)
+      )
+    {
+      uris.add( intent.getData() );
+    }else if( Intent.ACTION_SEND.equals(action) )
+    {
+      uris.add( (Uri) intent.getParcelableExtra(Intent.EXTRA_STREAM) );
+    }else if( Intent.ACTION_SEND_MULTIPLE.equals(action) && intent.getType() != null )
+    {
+      final ArrayList<Uri> fileUris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+      if( fileUris != null )
+        uris.addAll( fileUris );
+    }
+    // else another intent, such as being started from the home screen
+
+    uris.removeAll( Collections.singleton(null) );
+    return uris;
+  }//urisToOpen(...)
 
   @Override
   protected void onActivityResult( int requestCode, int resultCode, Intent intent )
@@ -448,12 +510,14 @@ public class InterSpec extends AppCompatActivity
 
     if( requestCode == FILECHOOSER_RESULTCODE )
     {
+      // Only the web page knows what the file is for, e.g., a background or a detector response, so
+      // just give it to the page.
+
       // The single-URI callback (pre-API 21) wants exactly one Uri.
       if( mUploadMessage != null )
       {
         final Uri result = (intent == null || resultCode != RESULT_OK) ? null : intent.getData();
         Log.d("onActivityRe", "single-upload result=" + result);
-        openFileInInterSpec( result );
         mUploadMessage.onReceiveValue( result );
         mUploadMessage = null;
       }
@@ -486,11 +550,6 @@ public class InterSpec extends AppCompatActivity
         }
 
         Log.d("onActivityRe", "multi-upload count=" + (dataUris == null ? 0 : dataUris.length));
-        if( dataUris != null )
-        {
-          for( Uri u : dataUris )
-            openFileInInterSpec(u);
-        }
         mUploadMessageMult.onReceiveValue( dataUris );
         mUploadMessageMult = null;
       }
@@ -513,8 +572,38 @@ public class InterSpec extends AppCompatActivity
   public void onConfigurationChanged(Configuration newConfig) {
     super.onConfigurationChanged(newConfig);
     // The configChanges= attribute in AndroidManifest.xml lists everything we want to handle
-    // without recreating the Activity; the WebView itself responds to layout changes via
-    // the OnGlobalLayoutListener registered in onStart, so there's nothing to do here.
+    // without recreating the Activity, which would end the user's session; the WebView itself
+    // responds to layout changes via the OnGlobalLayoutListener registered in onStart.  This leaves
+    // changing the parts of the window that show around the WebView between light and dark.
+    final boolean wasNightMode = mNightMode;
+    setBarAppearance();
+    if( mNightMode != wasNightMode )
+    {
+      getTheme().applyStyle( R.style.AppTheme, true );
+      final TypedValue background = new TypedValue();
+      if( getTheme().resolveAttribute( android.R.attr.colorBackground, background, true ) )
+      {
+        getWindow().setBackgroundDrawable( new ColorDrawable(background.data) );
+        getWindow().setStatusBarColor( background.data );
+      }
+    }
+  }
+
+
+  /** Makes the icons of the system bars contrast with the window background, which shows behind the
+   *  bars, and sets mNightMode. */
+  private void setBarAppearance()
+  {
+    final int uiMode = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK);
+    mNightMode = (uiMode == Configuration.UI_MODE_NIGHT_YES);
+
+    final WindowInsetsControllerCompat barAppearance
+               = WindowCompat.getInsetsController( getWindow(), getWindow().getDecorView() );
+    if( barAppearance != null )
+    {
+      barAppearance.setAppearanceLightStatusBars( !mNightMode );
+      barAppearance.setAppearanceLightNavigationBars( !mNightMode );
+    }
   }
 
   @Override
@@ -527,15 +616,9 @@ public class InterSpec extends AppCompatActivity
 
     Log.d("onCreate", "Starting");
 
-    Intent intent = getIntent();
-    String action = intent.getAction();
-    String type = intent.getType();
-    Uri data = intent.getData();
-
-    if( data != null )
-      Log.d("onCreate", "data: " + data.toString() );
-    else
-      Log.d("onCreate", "data: null" );
+    final Intent intent = getIntent();
+    final List<Uri> uris = urisToOpen( intent );
+    Log.d("onCreate", "action: " + intent.getAction() + ", to open: " + uris );
 
     // SecureRandom + 128 bits of entropy: the Wt server binds to 127.0.0.1, which on Android
     // is shared between all installed apps, so any app on the device can poke at the port.
@@ -610,17 +693,8 @@ public class InterSpec extends AppCompatActivity
         } );
 
       // Now that the content is inset, the window background shows behind the system bars, so the
-      // bar icons need to contrast against it rather than against page content.  uiMode is not
-      // listed in configChanges=, so a day/night switch recreates the Activity and re-runs this.
-      final WindowInsetsControllerCompat barAppearance
-                 = WindowCompat.getInsetsController( getWindow(), getWindow().getDecorView() );
-      if( barAppearance != null )
-      {
-        final int uiMode = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK);
-        final boolean nightMode = (uiMode == Configuration.UI_MODE_NIGHT_YES);
-        barAppearance.setAppearanceLightStatusBars( !nightMode );
-        barAppearance.setAppearanceLightNavigationBars( !nightMode );
-      }
+      // bar icons need to contrast against it rather than against page content.
+      setBarAppearance();
 
       webview = (WebView)findViewById(R.id.webview);
       WebSettings settings = webview.getSettings();
@@ -707,9 +781,10 @@ public class InterSpec extends AppCompatActivity
       // fail if the previous instance's port is still held, or worse, succeed and leak it.
       synchronized( sServerLock )
       {
-        if( sHttpPort == 0 )
+        if( sHttpPort <= 0 )  // Negative if it could not be started before
         {
           Log.i("onCreate", "First-time server start");
+          deleteRecursive( openedFilesDir(InterSpec.this) ); // From when we last ran
           initNative();
           setTempDir( getCacheDir().getPath() );
           sHttpPort = startWt( InterSpec.this );
@@ -720,66 +795,35 @@ public class InterSpec extends AppCompatActivity
         }
       }
 
-      if( Intent.ACTION_VIEW.equals(action)
-              || Intent.ACTION_EDIT.equals(action)
-              || Intent.ACTION_PICK.equals(action)
-              || Intent.ACTION_DEFAULT.equals(action)
-              //|| Intent.ACTION_BROWSABLE.equals(action)
-       )
+      // The session opens the first file (or URL) as it is created, which happens once the WebView
+      // loads the page, below, and any others once it has started.
+      for( int i = 0; i < uris.size(); ++i )
       {
-        Log.d("onCreate", "ACTION_VIEW: Will set initial file to load at start");
-        Uri fileUri = (Uri) intent.getData();
+        final Uri fileUri = uris.get(i);
+        final String scheme = fileUri.getScheme();
 
-        if( fileUri != null )
+        if( i > 0 )
         {
-          String scheme = fileUri.getScheme();
-          Log.d("onCreate", "scheme: '" + scheme + "'" );
-
-          if( scheme.equalsIgnoreCase("raddata") || scheme.equalsIgnoreCase("interspec") )
+          openFileInInterSpec( fileUri );
+        }else if( "raddata".equalsIgnoreCase(scheme) || "interspec".equalsIgnoreCase(scheme) )
+        {
+          int status = setInitialFileToLoad( interspecID, fileUri.toString() );
+          Log.d("onCreate", "Will open URI on load; status=" + status );
+        }else if( ContentResolver.SCHEME_CONTENT.equals(scheme) )
+        {
+          final String pathname = copyUriToTmpDir( fileUri, getDisplayFileName(fileUri) );
+          if( pathname != null )
           {
-            int status = setInitialFileToLoad( interspecID, fileUri.toString() );
-            Log.d("onCreate", "ACTION_VIEW, Will open URI on load; status=" + status );
-          }else if( ContentResolver.SCHEME_CONTENT.equals(scheme) )
-          {
-            // handle as content uri
-            Log.d("onCreate", "ACTION_VIEW, fileUri is a SCHEME_CONTENT" );
-
-            String displayName = getDisplayFileName( fileUri );
-            if( displayName == null )
-              displayName = "unamedfile";
-            String pathname = copyUriToTmpDir( fileUri, displayName );
-            if( pathname != null )
-            {
-              int status = setInitialFileToLoad( interspecID, pathname );
-              Log.d("onCreate", "ACTION_VIEW, Will open file '" + pathname + "' on load; status=" + status );
-              //We should delete the file at some point...
-            }
-          }else
-          {
-            // handle as file uri
-            int status = setInitialFileToLoad( interspecID, fileUri.getPath() );
-            Log.d("onCreate", "ACTION_VIEW, fileUri is NOT a SCHEME_CONTENT, but a path=" + fileUri.getPath()  + "; will open with status=" + status );
+            int status = setInitialFileToLoad( interspecID, pathname );
+            Log.d("onCreate", "Will open file '" + pathname + "' on load; status=" + status );
           }
         }else
         {
-          Log.d("onCreate", "ACTION_VIEW, fileUri is null");
+          // handle as file uri
+          int status = setInitialFileToLoad( interspecID, fileUri.getPath() );
+          Log.d("onCreate", "fileUri is NOT a SCHEME_CONTENT, but a path=" + fileUri.getPath()  + "; will open with status=" + status );
         }
-      }
-
-
-      else if( Intent.ACTION_SEND_MULTIPLE.equals(action) && type != null )
-      {
-        Log.d("onCreate", "ACTION_SEND_MULTIPLE");
-        final ArrayList<Uri> fileUris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-        if( fileUris != null )
-        {
-          for( Uri u : fileUris )
-            openFileInInterSpec(u);
-        }
-      }else
-      {
-        Log.d("onCreate", "Another Action: " + action );
-      }
+      }//for( loop over uris )
 
       Log.d("onCreate", "Will load 'http://127.0.0.1:" + sHttpPort + "/?apptoken=" + interspecID + "'");
       runOnUiThread( new Runnable(){ public void run(){
@@ -795,7 +839,20 @@ public class InterSpec extends AppCompatActivity
           return;
         }
 
-        webview.loadUrl("http://127.0.0.1:" + sHttpPort + "/?apptoken=" + interspecID );
+        if( sHttpPort <= 0 )
+        {
+          webview.loadDataWithBaseURL( null, serverErrorHtml(sHttpPort), "text/html", "utf-8", null );
+          return;
+        }
+
+        // Like for the other platforms, the stored state is not loaded if InterSpec did not get to onStop() the
+        // last time, as it may have crashed because of that state.
+        final SharedPreferences prefs = getPreferences( MODE_PRIVATE );
+        final boolean mayRestore = prefs.getBoolean( MAY_RESTORE_PREF, true );
+        prefs.edit().putBoolean( MAY_RESTORE_PREF, false ).commit();
+
+        webview.loadUrl("http://127.0.0.1:" + sHttpPort + "/?apptoken=" + interspecID
+                        + (mayRestore ? "" : "&restore=no") );
       }} );
 
       }} );  // mIoExecutor.execute( ... ) -- deferred server start
@@ -977,6 +1034,18 @@ public class InterSpec extends AppCompatActivity
   }//unsupportedWebViewHtml(...)
 
 
+  /** Stand-in page shown when the server could not be started; `error` is what startWt() gave. */
+  private static String serverErrorHtml( int error )
+  {
+    return "<html><head><meta name='viewport' content='width=device-width, initial-scale=1'></head>"
+         + "<body style='font-family:sans-serif;margin:2em;line-height:1.5;color:#222'>"
+         + "<h2>InterSpec could not start</h2>"
+         + "<p>" + startErrorMessage(error) + " (Error code: " + error + ")</p>"
+         + "<p>Please close InterSpec, and start it again.</p>"
+         + "</body></html>";
+  }//serverErrorHtml(...)
+
+
   /** Whether the soft keyboard is currently covering part of the window.
    *
    * On API 30+ the IME is a first-class WindowInset, so we just ask.  Below that we fall back to
@@ -1017,6 +1086,14 @@ public class InterSpec extends AppCompatActivity
   protected void onStop() {
     super.onStop();
     mDecorView.getViewTreeObserver().removeOnGlobalLayoutListener(mLayoutListener);
+
+    // From here on Android can end the app without telling us, so store what the user is working on.
+    // The session goes on, as we also get here when, e.g., choosing a file to open.
+    if( sHttpPort > 0 )
+    {
+      saveSessionState( interspecID );
+      getPreferences( MODE_PRIVATE ).edit().putBoolean( MAY_RESTORE_PREF, true ).apply();
+    }
   }
 
   @Override
@@ -1045,38 +1122,9 @@ public class InterSpec extends AppCompatActivity
     //  and another app like Google Drive requests it to open up a file.	  
 	super.onNewIntent( intent );
     setIntent( intent );
-    String action = intent.getAction();
-    String type = intent.getType();
 
-    if( Intent.ACTION_VIEW.equals(action)
-            || Intent.ACTION_EDIT.equals(action)
-            || Intent.ACTION_PICK.equals(action)
-            || Intent.ACTION_DEFAULT.equals(action)
-    //|| Intent.ACTION_BROWSABLE.equals(action)
-      )
-    {
-      Uri fileUri = (Uri) intent.getData();
-
-      openFileInInterSpec( fileUri );
-    }else if( Intent.ACTION_SEND.equals(action) )
-    {
-      Uri fileUri = (Uri) intent.getParcelableExtra(Intent.EXTRA_STREAM);
-      if( fileUri != null )
-        openFileInInterSpec( fileUri );
-    }else if( Intent.ACTION_SEND_MULTIPLE.equals(action) && type != null )
-    {
-      final ArrayList<Uri> fileUris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-      if( fileUris != null )
-      {
-        for( Uri u : fileUris )
-          openFileInInterSpec(u);
-      }
-    } else
-    //Intent.ACTION_QUICK_VIEW.equals(action)
-    //Intent.ACTION_QUICK_VIEW.equals(action)
-    {
-        // Handle other intents, such as being started from the home screen
-    }//if( decide what actiuon is wanted )
+    for( final Uri uri : urisToOpen( intent ) )
+      openFileInInterSpec( uri );
   }//void onNewIntent (Intent intent)
   
 
@@ -1206,7 +1254,7 @@ public class InterSpec extends AppCompatActivity
     if( httpPort <= 0 )
     {
       Log.d("WtAndroid::startWt", "Failed to  " + httpPort);
-      // TODO: display flat HTML page with error
+      return httpPort;  // onCreate shows serverErrorHtml(...)
     }
 
     Log.d("WtAndroid::startWt", "Started wt application on http-port " + httpPort);
@@ -1346,6 +1394,8 @@ public class InterSpec extends AppCompatActivity
 
   public static native void initNative();
   public static native int startServingInterSpec( String process_name, String userdatadir, String basedir, String xml_config_path );
+  /** Why startServingInterSpec(...) returned `error`, for showing to the user. */
+  public static native String startErrorMessage( int error );
   public static native int openFile( String sessionToken, String filepath);
   public static native boolean openAppUrl( String sessionToken, String url );
   public static native boolean killServer();
@@ -1357,6 +1407,8 @@ public class InterSpec extends AppCompatActivity
   public static native boolean addPrimarySessionToken( String token );
   public static native boolean addExternalSessionToken( String token );
   public static native int removeSessionToken( String token );
+  /** Has the session store its state, if the user has that option on; returns before this is done. */
+  public static native void saveSessionState( String token );
   public static native int setInitialFileToLoad( String token, String filepath );
   /** Routes a Wt-served download URL through InterSpecServer::download_to_native_save, which
    *  fetches the response in-process via Wt::Http::Client and pipes the bytes back through

@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 #include <cassert>
+#include <cstring>
 #include <sstream>
 #include <algorithm>
 #include <stdexcept>
@@ -58,7 +59,7 @@ namespace
   const double sm_max_age_half_lives = 500.0;
 
   /** Ends the error for an input activity that could not be read. */
-  const std::string sm_activity_requirement = "; activities must be non-negative numbers.";
+  const std::string sm_activity_requirement = "; activities must be non-negative numbers, in units of becquerel or curie.";
 
   /** The time of a given step, in seconds.  With `num_steps == 1` returns `time_span`; otherwise
    returns `step*time_span/(num_steps-1)` so the points run 0..time_span inclusive.  Matches the
@@ -102,7 +103,8 @@ namespace
     string value = (sp == string::npos) ? txt : txt.substr( 0, sp );
     const string unit = (sp == string::npos) ? string() : txt.substr( sp + 1 );
 
-    if( value.find( '.' ) != string::npos )
+    // (Very long times are printed with an exponent, whose zeros must be kept.)
+    if( (value.find( '.' ) != string::npos) && (value.find_first_of( "eE" ) == string::npos) )
     {
       value.erase( value.find_last_not_of( '0' ) + 1 );
       if( !value.empty() && (value.back() == '.') )
@@ -1253,8 +1255,9 @@ string result_to_csv( const BatchDecayResult &result )
  value that is not a finite, non-negative activity - no measurement gives one, and the decay would
  otherwise silently treat it as zero.  `has_unit` says whether a unit was given.
  */
-static bool read_activity( const string &txt, double &activity, bool &has_unit )
+static bool read_activity( const string &cell, double &activity, bool &has_unit )
 {
+  const string txt = PhysicalUnits::removeThousandsCommas( cell );  //e.g., "1,000 uCi", with quotes around it in the file
   has_unit = false;
   try
   {
@@ -1276,6 +1279,34 @@ static bool read_activity( const string &txt, double &activity, bool &has_unit )
 
   return !IsNan(activity) && !IsInf(activity) && (activity >= 0.0);
 }//read_activity(...)
+
+
+/** Whether a cell is only an activity unit, optionally per area or volume; e.g., "uCi" or "kBq/m2".
+ Includes disintegrations per minute or second, which #read_activity can not read.
+ */
+static bool is_activity_unit( const string &cell )
+{
+  string prefix = SpecUtils::trim_copy( cell.substr( 0, cell.find( '/' ) ) );
+  for( const char * const unit : { "becquerels", "becquerel", "bq", "curies", "curie", "ci", "dpm", "dps" } )
+  {
+    if( !SpecUtils::iends_with( prefix, unit ) )
+      continue;
+
+    prefix.erase( prefix.size() - strlen(unit) );
+    SpecUtils::trim( prefix );
+
+    // The last three are the micro symbol, in UTF-8 and in the encoding of older spreadsheets.
+    for( const char * const metric : { "", "f", "p", "n", "u", "m", "k", "g", "t", "femto", "pico", "nano",
+                             "micro", "milli", "kilo", "mega", "giga", "tera", "\xC2\xB5", "\xCE\xBC", "\xB5" } )
+    {
+      if( SpecUtils::iequals_ascii( prefix, metric ) )
+        return true;
+    }
+    return false;
+  }//for( loop over units )
+
+  return false;
+}//is_activity_unit(...)
 
 
 /** #parse_csv, also saying whether the text identifies itself as batch-decay input (see
@@ -1350,13 +1381,44 @@ static vector<BatchNuclide> parse_csv_imp( const string &file_contents, bool &se
 
   // Detect the header-keyed ("Product"/"Value"/"Unit") format from the first line.
   const vector<string> header = split_fields_keep_empty( lines[0] );
-  int product_col = -1, value_col = -1, unit_col = -1;
+  int product_col = -1, value_col = -1, unit_col = -1, units_col = -1;
   for( size_t i = 0; i < header.size(); ++i )
   {
     if( SpecUtils::iequals_ascii(header[i], "product") ) product_col = static_cast<int>(i);
     else if( SpecUtils::iequals_ascii(header[i], "value") ) value_col = static_cast<int>(i);
     else if( SpecUtils::iequals_ascii(header[i], "unit") ) unit_col = static_cast<int>(i);
+    else if( SpecUtils::iequals_ascii(header[i], "units") ) units_col = static_cast<int>(i);
   }
+
+  // "Units" is only used if there is no "Unit" column, or that is the leading column, naming the locations.
+  const bool has_both_unit_cols = (unit_col >= 0) && (units_col >= 0);
+  if( (units_col >= 0) && (!has_both_unit_cols || ((unit_col == 0) && (product_col > 0))) )
+    unit_col = units_col;
+
+  // Without a unit the value is becquerel, so do not silently ignore another unit that is in a column
+  //  with some other name (or no name).
+  if( (product_col >= 0) && (value_col >= 0) )
+  {
+    for( size_t li = 1; li < lines.size(); ++li )
+    {
+      const vector<string> fields = split_fields_keep_empty( lines[li] );
+      if( (unit_col >= 0) && (unit_col < static_cast<int>(fields.size())) && !fields[unit_col].empty() )
+        continue;
+
+      for( size_t i = 0; i < fields.size(); ++i )
+      {
+        const int col = static_cast<int>( i );
+        if( (col != product_col) && (col != value_col) && is_activity_unit( fields[i] )
+            && !SpecUtils::istarts_with( fields[i], "bq" ) && !SpecUtils::istarts_with( fields[i], "becq" )
+            && !SpecUtils::istarts_with( fields[i], "dps" ) )
+        {
+          throw runtime_error( "Row '" + lines[li] + "' has the activity unit '" + fields[i] + "', but not in a"
+                               " column named 'Unit'; the units of the 'Value' column must be in a column with"
+                               " that name." );
+        }
+      }
+    }//for( each data line )
+  }//if( header-keyed, but values may be without a unit )
 
   vector<BatchNuclide> answer;
 
@@ -1560,6 +1622,16 @@ static vector<BatchNuclide> parse_csv_imp( const string &file_contents, bool &se
       if( !read_activity( fields[1], bn.activity, has_unit ) )
         throw runtime_error( "Could not interpret activity '" + fields[1] + "' for '" + fields[0]
                              + "'" + sm_activity_requirement );
+
+      // After just a number, the next cell must be its unit; else the number may not be the whole
+      //  activity, like for "Cs137, 1,000 uCi".
+      if( !has_unit && (fields.size() > 2)
+          && (!is_activity_unit( fields[2] )
+              || !read_activity( fields[1] + " " + fields[2], bn.activity, has_unit ) || !has_unit) )
+      {
+        throw runtime_error( "The activity in line '" + line + "' is not clear; '" + fields[2] + "', after the"
+                             " number '" + fields[1] + "', could not be read as its unit." );
+      }
       self_identifying |= has_unit;
 
       answer.push_back( bn );

@@ -121,6 +121,30 @@ BOOST_AUTO_TEST_CASE(photon_tables_clamp_only_above_the_window) {
     }
 }
 
+// The nodes are floats, so a query just below the last one can round up to it, where the search
+// for its interval finds no node above it.  (Reading past the table only shows in an ASan build.)
+BOOST_AUTO_TEST_CASE(lookups_just_below_the_last_node) {
+    const auto& xs = CrossSectionData::instance();
+    const auto check = [](const float log_node, const auto& value) {
+        double q = std::pow(10.0, static_cast<double>(log_node));
+        const double at_node = value(q * 1.01);
+        for (int i = 0; i < 20; ++i, q *= 1.0 - 1e-9)
+            BOOST_CHECK_CLOSE(value(q) + 1e-20, at_node + 1e-20, 1e-3);   // F(x,Z) ends at 0
+    };
+    for (int Z = 1; Z <= kMaxZ; ++Z) {
+        const auto& d = g_photon_epics_data[Z - 1];
+        const auto last_x = [](const PhotonAngularCurve& c) {
+            return g_photon_angular_log_x[c.data_offset + c.size - 1];
+        };
+        const int group = (Z - 1) / kRayleighXsElementsPerGroup;
+        check(g_rayleigh_log_energy[g_rayleigh_group_grid_offset[group + 1] - 1],
+              [&](double e) { return xs.sigma_rayleigh(Z, e); });
+        check(last_x(d.form_factor), [&](double x) { return xs.form_factor_F(Z, x); });
+        check(last_x(d.scattering_function),
+              [&](double x) { return xs.scattering_function_S(Z, x); });
+    }
+}
+
 BOOST_AUTO_TEST_CASE(shared_rayleigh_grids_cover_every_element) {
     const auto& xs = CrossSectionData::instance();
     for (int Z = 1; Z <= kMaxZ; ++Z) {

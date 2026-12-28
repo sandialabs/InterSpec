@@ -728,4 +728,19 @@ BOOST_AUTO_TEST_CASE( default_equation_terms )
   BOOST_CHECK_EQUAL( MakeDrfCalc::defaultEquationTerms( 15, 7 ), 7 );
   BOOST_CHECK_EQUAL( MakeDrfCalc::defaultEquationTerms( 6, 5 ), 4 );
   BOOST_CHECK_EQUAL( MakeDrfCalc::defaultEquationTerms( 12, 5 ), 5 );
+
+  // For the efficiency: the same if all energies are different, but fewer with only a few different ones
+  const auto efficiency_terms = []( const int num_energies, const int num_spectra ) -> int {
+    vector<MakeDrfFit::EffFitPoint> points( num_energies * num_spectra );
+    for( size_t i = 0; i < points.size(); ++i )
+      points[i].energy = 100.0f*(1 + (i % num_energies)) + 0.01f*(i / num_energies);
+    return MakeDrfCalc::defaultEfficiencyTerms( points, 7 );
+  };//efficiency_terms
+
+  for( int num_energies = 0; num_energies < 12; ++num_energies )
+    BOOST_CHECK_EQUAL( efficiency_terms( num_energies, 1 ), MakeDrfCalc::defaultEquationTerms( num_energies, 7 ) );
+
+  const vector<int> expected = { 0, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7 };
+  for( size_t num_energies = 0; num_energies < expected.size(); ++num_energies )
+    BOOST_CHECK_EQUAL( efficiency_terms( static_cast<int>(num_energies), 3 ), expected[num_energies] );
 }//BOOST_AUTO_TEST_CASE( default_equation_terms )

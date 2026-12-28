@@ -327,6 +327,12 @@ D3TimeChart = function (elem, options) {
   this.svg = d3.select(this.chart).append("svg")
                .attr("class", "D3TimeChart InterSpecD3Chart" );
 
+  // The area inside of the axes; its color comes from a CSS rule, see the c++ D3TimeChart::setChartBackgroundColor(...)
+  this.chartArea = this.svg.append("rect")
+                       .attr("id", "chartarea" + this.chart.id)
+                       .attr("class", "chartarea")
+                       .attr("fill", "none");
+
   this.verticalGridG = this.svg.append("g").attr("class", "grid xgrid");
   this.horizontalLeftGridG = this.svg.append("g").attr("class", "grid ygrid");
   this.horizontalRightGridG = this.svg.append("g").attr("class", "grid ygrid");
@@ -459,6 +465,10 @@ D3TimeChart.prototype.setData = function (rawData) {
   try {
     // TODO: if rawData is null, clear the contents
     
+    // Like the neutron counts, the gamma counts are left out if none of the displayed detectors have any
+    if( rawData && !rawData.hasOwnProperty("gammaCounts") )
+      rawData.gammaCounts = [];
+    
     //See the c++ function D3TimeChart::setData()
     if (!this.isValidRawData(rawData)) {
       throw new ValidationError("Structure of raw data is not valid.");
@@ -586,6 +596,12 @@ D3TimeChart.prototype.reinitializeChart = function (options) {
   this.svg.attr("width", this.state.width).attr("height", this.state.height);
 
   // set dimensions of interactable area.
+  this.chartArea
+    .attr("width", plotWidth)
+    .attr("height", plotHeight)
+    .attr("x", this.margin.left)
+    .attr("y", this.margin.top);
+
   this.rect
     .attr("width", plotWidth)
     .attr("height", plotHeight)
@@ -1050,12 +1066,10 @@ D3TimeChart.prototype.emitTimeRangeChanged = function( xdomain, compressionIndex
     const lowerTime = xdomain[0];
     const upperTime = xdomain[1];
       
-    const lIdx = this.findDataIndex(lowerTime, compressionIndex);
-    const rIdx = this.findDataIndex(upperTime, compressionIndex);
-    
-    const formatted = this.state.data.formatted[compressionIndex];
-    const firstsample = formatted.sampleNumbers[lIdx];
-    const lastsample = formatted.sampleNumbers[rIdx];
+    // Use the un-compressed data, as each entry of compressed data is for a set of sample numbers
+    const sampleNumbers = this.state.data.formatted[0].sampleNumbers;
+    const firstsample = sampleNumbers[this.findDataIndex(lowerTime, 0)];
+    const lastsample = sampleNumbers[this.findDataIndex(upperTime, 0)];
     
     const server = this.state.toServer;
     const same_samples = (firstsample === server.displayedSamples[0])
@@ -1100,7 +1114,7 @@ D3TimeChart.prototype.updateChart = function( scales, compressionIndex, options 
   const yScaleGamma = scales.yScaleGamma;
   const yScaleNeutron = scales.yScaleNeutron;
   
-  let HAS_GAMMA = true;
+  const HAS_GAMMA = (this.state.data.raw.gammaCounts.length > 0);
   let HAS_NEUTRON = false;
 
   const plotWidth = this.state.width - this.margin.left - this.margin.right;
@@ -1146,14 +1160,10 @@ D3TimeChart.prototype.updateChart = function( scales, compressionIndex, options 
           sampleNumber: sampleNumber,
         };
         
+        // The first point of an interval has the lowest rate in it, and the second the highest
         if( dontRebin && ((idx*2 + 1) < counts.length) ) {
-          if( idx === 0 || (counts[idx * 2 + 1] >= y.gammaCPS) ) {
-            d.gammaCPS.push( counts[idx * 2 + 1].gammaCPS );
-            d.neutronCPS.push( counts[idx * 2 + 1].neutronCPS );
-          } else {
-            d.gammaCPS.push( counts[idx * 2 - 1].gammaCPS );
-            d.neutronCPS.push( counts[idx * 2 - 1].neutronCPS );
-          }
+          d.gammaCPS.push( counts[idx * 2 + 1].gammaCPS );
+          d.neutronCPS.push( counts[idx * 2 + 1].neutronCPS );
         }
         
         if( gps ) {
@@ -1200,7 +1210,7 @@ D3TimeChart.prototype.updateChart = function( scales, compressionIndex, options 
     // if already drawn, just update
     if (!pathGamma.empty()) {
       pathGamma.datum(counts).attr("d", lineGamma);
-    } else {
+    } else if (HAS_GAMMA) {
       this.linesG
         .append("path")
         .attr("class", "line det_" + detName + "_g")
@@ -1718,6 +1728,10 @@ D3TimeChart.prototype.updateChart = function( scales, compressionIndex, options 
     } // if (!axisLabelY1.empty())
 
     // format minor axis labels:
+  } else {
+    this.axisLeftG.selectAll("*").remove();
+    this.horizontalLeftGridG.selectAll("*").remove();
+    this.svg.select("#th_label_y1").remove();
   } // if (HAS_GAMMA)
 
   if (HAS_NEUTRON && !this.options.neutronsHidden ) {
@@ -1856,7 +1870,7 @@ D3TimeChart.prototype.updateFilterInfo = function () {
       } else if (haveLowFilter) {
         txt += "above " + this.state.data.raw.filterLowerEnergy + " keV";
       } else if (haveHighFilter) {
-        txt = "below " + this.state.data.raw.filterUpperEnergy + " keV";
+        txt += "below " + this.state.data.raw.filterUpperEnergy + " keV";
       }
 
       if ((haveLowFilter || haveHighFilter) && (haveLowFilterDenom || haveHighFilterDenom)) {
@@ -1866,7 +1880,7 @@ D3TimeChart.prototype.updateFilterInfo = function () {
           } else if (haveLowFilterDenom) {
               txt += "above " + this.state.data.raw.filterNormLowerEnergy + " keV";
           } else if (haveHighFilterDenom) {
-              txt = "below " + this.state.data.raw.filterNormUpperEnergy + " keV";
+              txt += "below " + this.state.data.raw.filterNormUpperEnergy + " keV";
           }
       }
 
@@ -2247,6 +2261,8 @@ D3TimeChart.prototype.formatDataFromRaw = function (rawData) {
             detectors[det.detName].counts.push(
               new DataPoint(realTimeIntervals[i][1], null, det.maxCps[i])
             );
+            
+            var cps = det.maxCps[i];
           } else {
             // use livetimes for cps if available; realtimes otherwise
             var dt = det.liveTimes ? det.liveTimes[i] : data.realTimes[i];
@@ -2427,9 +2443,10 @@ D3TimeChart.prototype.getYDomainsInRange = function (
   // get the max's and min's over all detectors
   for (var detName in data.detectors) {
     var countsData = data.detectors[detName].counts;
-    for (var i = lIdx; i <= rIdx; i++) {
-      var gammaCPS = countsData[2 * i].gammaCPS;
-      var neutronCPS = countsData[2 * i].neutronCPS;
+    // Each time interval has two entries; these are its minimum and maximum if not rebinning, and otherwise are the same
+    for (var i = 2 * lIdx; i <= 2 * rIdx + 1; i++) {
+      var gammaCPS = countsData[i].gammaCPS;
+      var neutronCPS = countsData[i].neutronCPS;
       if (gammaCPS < gammaLow) gammaLow = gammaCPS;
       if (gammaCPS > gammaHigh) gammaHigh = gammaCPS;
       if (neutronCPS < neutronLow) neutronLow = neutronCPS;
@@ -2795,10 +2812,9 @@ D3TimeChart.prototype.handleBrushZoom = function () {
   if (!this.draggedForward) {
     
     // if no selection (not already zoomed in), dragback does nothing.
-    if (!this.state.selection) {
-      this.emitXAxisRangeChanged();
+    if (!this.state.selection)
       return;
-    }
+
     console.log( "handleBrushZoom: this.state.selection==true" );
 
     // calculate new extent if it is same as extent when all the way zoomed out, set selection to null.
@@ -3283,19 +3299,21 @@ D3TimeChart.prototype.setMouseInfoText = function (time, data, optargs) {
     }
     s += "<\n>";
 
-    if( this.state.data.raw && this.state.data.raw.isCountsRatio )
-      s += "G ratio: " + data[i].gammaCPS[0].toPrecision(6);
-    else
-      s += "G CPS: " + data[i].gammaCPS[0].toPrecision(6);
-    
-    if( data[i].gammaCPS.length > 1 ) {
-      s += " - " + data[i].gammaCPS[1].toPrecision(6);
-    }
+    if (data[i].gammaCPS[0] != null) {
+      if( this.state.data.raw && this.state.data.raw.isCountsRatio )
+        s += "G ratio: " + data[i].gammaCPS[0].toPrecision(6);
+      else
+        s += "G CPS: " + data[i].gammaCPS[0].toPrecision(6);
+      
+      if( data[i].gammaCPS.length > 1 ) {
+        s += " - " + data[i].gammaCPS[1].toPrecision(6);
+      }
 
-    if (data[i].detName.length > 0) {
-      s += " (" + data[i].detName + ")";
+      if (data[i].detName.length > 0) {
+        s += " (" + data[i].detName + ")";
+      }
+      s += "<\n>";
     }
-    s += "<\n>";
 
     if (data[i].neutronCPS[0] != null) {
       // cps of 0 is still valid to display
@@ -3764,30 +3782,32 @@ D3TimeChart.prototype.compress = function (data, n) {
 
   // process for output
   for (var detName in detectorsAccumulator) {
-    //gamma
-    var gammaCount = {
-      detName: detName,
-      color: detectorsAccumulator[detName].gammaColor,
-      counts: detectorsAccumulator[detName].gammaCounts
-    };
+    //gamma (optional)
+    if (detectorsAccumulator[detName].hasOwnProperty("gammaCounts")) {
+      var gammaCount = {
+        detName: detName,
+        color: detectorsAccumulator[detName].gammaColor,
+        counts: detectorsAccumulator[detName].gammaCounts
+      };
     
-    if ( dontRebin ) {
-      gammaCount.minCps = detectorsAccumulator[detName].minGammaCps;
-      gammaCount.maxCps = detectorsAccumulator[detName].maxGammaCps;
-    }
+      if ( dontRebin ) {
+        gammaCount.minCps = detectorsAccumulator[detName].minGammaCps;
+        gammaCount.maxCps = detectorsAccumulator[detName].maxGammaCps;
+      }
     
-    // optional fields:
-    if (detectorsAccumulator[detName].hasOwnProperty("gammaLiveTimes")) {
-      gammaCount.liveTimes = detectorsAccumulator[detName].gammaLiveTimes;
-    }
+      // optional fields:
+      if (detectorsAccumulator[detName].hasOwnProperty("gammaLiveTimes")) {
+        gammaCount.liveTimes = detectorsAccumulator[detName].gammaLiveTimes;
+      }
 
 
-    if( data.isCountsRatio ) {
-      console.assert( detectorsAccumulator[detName].hasOwnProperty("gammaNormCounts") );
-      gammaCount.gammaNormCounts = detectorsAccumulator[detName].gammaNormCounts;
-    }
+      if( data.isCountsRatio ) {
+        console.assert( detectorsAccumulator[detName].hasOwnProperty("gammaNormCounts") );
+        gammaCount.gammaNormCounts = detectorsAccumulator[detName].gammaNormCounts;
+      }
 
-    out.gammaCounts.push(gammaCount);
+      out.gammaCounts.push(gammaCount);
+    } // if (detectorsAccumulator[detName].hasOwnProperty("gammaCounts"))
 
     //neutron (optional)
     if (detectorsAccumulator[detName].hasOwnProperty("neutronCounts")) {
@@ -4114,13 +4134,12 @@ D3TimeChart.prototype.setXAxisZoomSamples = function (firstsample, lastsample) {
     const plotWidth = this.state.width - this.margin.left - this.margin.right;
     const compressionIndex = Math.ceil( Math.log2(Math.ceil(nPoints / plotWidth)));
     console.assert( compressionIndex < this.state.data.formatted.length );
-    const data = this.state.data.formatted[compressionIndex];
     let startTime = 0, endTime = 0;
-    for(let i = 0; i < data.sampleNumbers.length; i++) {
-      if( data.sampleNumbers[i] === firstsample )
-        startTime = data.realTimeIntervals[i][0];
-      if( data.sampleNumbers[i] === lastsample )
-        endTime = data.realTimeIntervals[i][1];
+    for(let i = 0; i < uncompData.sampleNumbers.length; i++) {
+      if( uncompData.sampleNumbers[i] === firstsample )
+        startTime = uncompData.realTimeIntervals[i][0];
+      if( uncompData.sampleNumbers[i] === lastsample )
+        endTime = uncompData.realTimeIntervals[i][1];
     }
   
     // Set the selection state, so reinitializeChart() will plot the specified data range.
@@ -4201,15 +4220,13 @@ D3TimeChart.prototype.getStaticSvg = function() {
       return el ? window.getComputedStyle( el ) : null;
     }
 
-    // Helper: return a non-transparent fill, or null
+    // Helper: return a non-transparent fill, or null.  Browsers give a color as "rgb(0, 0, 0)", or, if
+    //  it is not opaque, as "rgba(0, 0, 0, 0)".
     function getSvgFill( sel ) {
       const style = getStyle( sel );
       const fill = style && style.fill ? style.fill : "";
-      const comps = fill.match( /\d+/g );
-      if( (comps && (comps.reduce( function( a, b ){ return parseFloat( a ) + parseFloat( b ); } ) > 0.01))
-         || (fill.length > 2 && fill.substring( 0, 1 ) === '#') )
-        return fill;
-      return null;
+      const comps = fill.match( /[\d.]+/g );
+      return (comps && ((comps.length < 4) || (parseFloat( comps[3] ) > 0))) ? fill : null;
     }
 
     function getStroke( sel ) {

@@ -272,7 +272,7 @@ namespace DrfModifyCalc
   /** The inverse split, for seeding the editor from a stored covariance: sigma from the diagonal,
    rho from the off-diagonal (0 where either sigma is 0).
    */
-  void sigmaRhoFromCovariance( const std::vector<float> &covRowMajor,
+  void sigmaRhoFromCovariance( const std::vector<double> &covRowMajor,
                                std::vector<double> &sigmas,
                                std::vector<double> &rho );
 

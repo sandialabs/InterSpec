@@ -721,8 +721,7 @@ void UserLibraryImportDialog::render()
         add_text( row, WString::fromUTF8( item.notes ), "UserLibItemNotes" );
       if( item.hashMismatch )
         add_text( row, WString::tr( "ul-import-hash-mismatch" ), "UserLibWarn" );
-      if( ((item.state == ItemState::Unreadable) || (item.state == ItemState::NeedsNewer))
-          && !item.validation.message.empty() )
+      if( !item.validation.message.empty() )
         add_text( row, WString::fromUTF8( item.validation.message ), "UserLibItemNotes" );
 
       // Name conflicts the user decides.

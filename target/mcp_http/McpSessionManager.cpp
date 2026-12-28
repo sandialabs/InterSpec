@@ -43,6 +43,8 @@
 #include <sys/wait.h>
 #endif
 
+#include <boost/asio/ip/address.hpp>
+
 #include <Wt/WServer.h>
 #include <Wt/WRandom.h>
 #include <Wt/WIOService.h>
@@ -758,7 +760,8 @@ std::string McpSessionManager::createSession()
     Session session;
     session.info.handle = handle;
     session.info.created = std::chrono::system_clock::now();
-    session.info.expires = session.info.created + std::chrono::seconds( m_settings.sessionMaxLifetimeSeconds );
+    if( m_settings.sessionMaxLifetimeSeconds > 0 )  // (as in reap())
+      session.info.expires = session.info.created + std::chrono::seconds( m_settings.sessionMaxLifetimeSeconds );
     session.created = session.last_activity = std::chrono::steady_clock::now();
     session.info.dir_name = utc_date_string( session.info.created ) + "_" + handle;
 
@@ -1136,6 +1139,40 @@ std::string McpSessionManager::uniqueFilename( const std::string &directory, con
 
   return stem + "-" + Wt::WRandom::generateId(8) + ext;
 }//uniqueFilename(...)
+
+
+std::string McpSessionManager::moveToUniqueName( const std::string &path, const std::string &directory,
+                                                 const std::string &filename )
+{
+  // rename() replaces an existing file, so no other upload may pick a name until this one has its.
+  static std::mutex s_mutex;
+  std::lock_guard<std::mutex> lock( s_mutex );
+
+  const string name = uniqueFilename( directory, filename );
+  std::error_code ec;
+  fs::rename( path, fs::path(directory) / name, ec );
+  if( ec )
+  {
+    fs::remove( path, ec );
+    throw runtime_error( "Could not save the file." );
+  }
+
+  return name;
+}//moveToUniqueName(...)
+
+
+std::string McpSessionManager::browserHost( const std::string &http_address )
+{
+  boost::system::error_code ec;
+  const boost::asio::ip::address address = boost::asio::ip::make_address( http_address, ec );
+  if( http_address.empty() || (!ec && address.is_unspecified()) )
+    return "127.0.0.1";
+  if( ec || !address.is_v6() )
+    return http_address;  // a host name, or an IPv4 address
+
+  // (Browsers try both loopback addresses for "localhost"; and see sessionAppUrl().)
+  return address.is_loopback() ? string("localhost") : ("[" + http_address + "]");
+}//browserHost(...)
 
 
 uint64_t McpSessionManager::sessionBytesUsed( const std::string &handle ) const

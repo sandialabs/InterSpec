@@ -23,10 +23,10 @@
 
 #include "InterSpec_config.h"
 
+#include <cstdio>
 #include <fstream>
 #include <numeric>
 
-#include <Wt/Utils.h>
 #include <Wt/Json/Value.h>
 #include <Wt/Json/Array.h>
 #include <Wt/Json/Parser.h>
@@ -268,10 +268,17 @@ namespace Wt {
       bool first = true;
       for( const auto &val : v )
       {
+        strm << string(first ? "" : ",");
         if( std::is_integral<T>::value || std::is_enum<T>::value )
-          strm << string(first ? "" : ",") << static_cast<long long>(val);
-        else
-          strm << string(first ? "" : ",") << static_cast<double>(val);
+        {
+          strm << static_cast<long long>(val);
+        }else
+        {
+          // Nine digits, which identify a float exactly; see #do_splitting for reading it back
+          char buffer[32];
+          snprintf( buffer, sizeof(buffer), "%.9g", static_cast<double>(val) );
+          strm << buffer;
+        }
         first = false;
       }
       statement->bind( column, strm.str() );
@@ -288,14 +295,20 @@ namespace Wt {
 #if( USE_TEXT_FOR_BLOB )
     bool do_splitting( const std::string &data, set<float> &v )
     {
-      vector<float> valfloats;
-      if( !SpecUtils::split_to_floats( data.c_str(), data.size(), valfloats ) )
+      // SpecUtils::split_to_floats can be off in the last bit, so instead read each value as a double,
+      //  whose error is much too small to change which float it is rounded to.
+      vector<string> fields;
+      SpecUtils::split( fields, data, "," );
+      for( const string &field : fields )
       {
-        cerr << "do_splitting: Failed to split to floats" << endl;
-        return false;
+        double val = 0.0;
+        if( !SpecUtils::parse_double( field.c_str(), field.size(), val ) )
+        {
+          cerr << "do_splitting: Failed to read '" << field << "' as a float" << endl;
+          return false;
+        }
+        v.insert( static_cast<float>(val) );
       }
-      for( const auto &i : valfloats )
-        v.insert( i );
       return true;
     }//do_splitting( float )
 
@@ -449,16 +462,12 @@ namespace Wt {
         totallen += str.size();
 
 #if( USE_TEXT_FOR_BLOB )
-      //In principal it looks like spectrum file almost never contain quotes,
-      //  but JIC we will go through the hassle of quoting things
+      // Quote everything; this also escapes the quotes and backslashes in the text.
       bool first = true;
       stringstream strm;
       for( const auto &val : v )
       {
-        if( val.find_last_of("\",") != string::npos )
-          strm << (first ? "" : ",") << boost::io::quoted(val);
-        else
-          strm << (first ? "" : ",") << val;
+        strm << (first ? "" : ",") << boost::io::quoted(val);
         first = false;
       }
       statement->bind( column, strm.str() );
@@ -497,18 +506,7 @@ namespace Wt {
         boost::escaped_list_separator<char> separator("\\",",", "\"");
         Tokeniser t( line, separator );
         for( Tokeniser::iterator it = t.begin(); it != t.end(); ++it )
-        {
-          if( it->find_last_of("\",") != string::npos )
-          {
-            string unqotval;
-            stringstream unqotstrm(*it);
-            unqotstrm >> boost::io::quoted(unqotval); //Also unsure if boost::io::quoted could throw
-            v.emplace( std::move(unqotval) );
-          }else
-          {
-            v.insert(*it);
-          }
-      }
+          v.insert( *it ); //the tokenizer has already removed the quoting
       }catch(...)
       {
 #if( PERFORM_DEVELOPER_CHECKS )
@@ -611,123 +609,6 @@ namespace Wt {
       return result;
     }
     
-  
-    std::string sql_value_traits<std::map<std::string,std::vector<std::string>>>::type(SqlConnection *conn, int size)
-    {
-#if( USE_TEXT_FOR_BLOB )
-      return conn->textType(-1);
-#else
-      static_assert( 0, "You should specialize sql_value_traits::type for map<string,vector<string>> to store as binary data (or just use the slower XML version)" );
-#endif
-    }
-    void sql_value_traits< std::map<std::string,std::vector<std::string>> >::bind(
-                           const std::map<std::string,std::vector<std::string>> &v,
-                           SqlStatement *statement, int column, int size)
-    {
-#if( USE_TEXT_FOR_BLOB )
-/*  //For some reason I couldnt figure out in 10 minutes, the below constructing of an XML document using pugixml was not working
- // The "value" nodes werent getting created, and instead their values was being put into the "filter" nodes - weird!
- // Also, maybe the text values were garbled.
-      pugi::xml_document xmldoc;
-      
-      for( const auto &np : v )
-      {
-        if( np.second.empty() )
-          continue;
-        
-        pugi::xml_node filter_node = xmldoc.append_child("filter");
-        pugi::xml_attribute attrib = filter_node.append_attribute("name");
-        attrib.set_value( np.first.c_str() );
-        
-        for( const string &val : np.second )
-        {
-          pugi::xml_node child = filter_node.append_child(pugi::node_pcdata);
-          child.set_name( "value" );
-          child.set_value( val.c_str() );
-        }
-      }//for( const auto &np : v )
-      
-      xml_string_writer output;
-      xmldoc.save( output );
- 
-      cout << "event_xml_filter_values->\"" << output.result << "\"" << endl << endl;
- 
-      statement->bind(column, output.result );
-*/
-      //Lets run with scisors: we will not allocate any rapidxml string, but
-      //  instead rely on the values in 'v' - this should be fine, but also also
-      //  using this level of indirection (map->pair->{string->c_str(),vector->string->c_str())
-      //  seems a little precarious
-      rapidxml::xml_document<char> xmldoc;
-      
-      for( const auto &np : v )
-      {
-        if( np.first.empty() || np.second.empty() )
-          continue;
-        
-        auto filter_node = xmldoc.allocate_node( rapidxml::node_element, "filter", nullptr, 6, 0 );
-        filter_node->append_attribute( xmldoc.allocate_attribute("name", np.first.c_str(),4,np.first.size()) );
-        xmldoc.append_node( filter_node );
-        
-        for( const string &val : np.second )
-        {
-          auto child = xmldoc.allocate_node( rapidxml::node_element, "value", val.c_str(), 5, val.size() );
-          filter_node->append_node( child );
-        }
-      }//for( const auto &np : v )
-      
-      string xml_data;
-      rapidxml::print( std::back_inserter(xml_data), xmldoc, 0 );
-      
-      statement->bind(column, xml_data );
-#else
-      static_assert( 0, "You should specialize sql_value_traits::bind for map<string,vector<string>> to store as binary data (or just use the slower XML version)" );
-#endif
-    }
-    bool sql_value_traits< std::map<std::string,std::vector<std::string>> >::read(
-                           std::map<std::string,std::vector<std::string>> &v,
-                           SqlStatement *statement, int column, int size )
-    {
-      v.clear();
-#if( USE_TEXT_FOR_BLOB )
-      string xmlstring;
-      bool result = statement->getResult( column, &xmlstring, size );
-      if( !result || xmlstring.size() < 20 )
-        return result;
-      
-      pugi::xml_document doc;
-      pugi::xml_parse_result xml_result = doc.load_string( xmlstring.c_str() );
-      
-      if( !xml_result )
-      {
-        //Shouldnt ever happen
-        stringstream msg;
-        msg << "Failed to parse event_xml_filter_values: \n"
-        "Error description: " << xml_result.description() << "\n"
-        "Error offset: " << xml_result.offset << ", size(xml)=" << xmlstring.size();
-#if( PERFORM_DEVELOPER_CHECKS )
-        log_developer_error( __func__, msg.str().c_str() );
-#else
-        cerr << msg.str().c_str() << endl;
-#endif
-        return false;
-      }//if( failed to parse XML )
-      
-      for( const auto &filter_node : doc.children("filter") )
-      {
-        const auto name = filter_node.attribute("name").as_string();
-        vector<string> values;
-        for( const auto &value_node : filter_node.children("value") )
-          values.push_back( value_node.text().as_string() );
-        if( values.size() )
-          v[name] = std::move(values);
-      }//
-      
-      return result;
-#else
-      static_assert( 0, "You should specialize sql_value_traits::read for map<string,vector<string>> to store as binary data (or just use the slower XML version)" );
-#endif
-    }
   }//namespace Dbo
 }//namespace Wt
 
@@ -773,7 +654,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
       if( label.isNull() || label.type()!=Json::Type::String )
         throw runtime_error( "Each Event XML JSON object must have a string label" );
       
-      info.m_label = Wt::Utils::htmlEncode( static_cast<const string &>(label) );
+      info.m_label = static_cast<const string &>(label);
       
       //Make sure no duplicate labels
       bool alreadyExists = false;
@@ -835,7 +716,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
       const auto &placeholder = valobj.get("placeholder");
       if( !placeholder.isNull() && placeholder.type()==Json::Type::String )
       {
-        info.m_placeholder = Wt::Utils::htmlEncode( static_cast<const string &>(placeholder) );
+        info.m_placeholder = static_cast<const string &>(placeholder);
         const size_t len = SpecUtils::utf8_str_len(info.m_placeholder.c_str(), info.m_placeholder.size());
         if( len > 64 )
           throw runtime_error( "The Event XML query condition '" + info.m_label
@@ -921,7 +802,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
             if( op.type() != Json::Type::String )
               throw runtime_error( "The Event XML query condition '" + info.m_label
                                   + "' has an array entry to 'discreet_options' that is not a string." );
-            string strval = Wt::Utils::htmlEncode( static_cast<const string &>(op) );
+            string strval = static_cast<const string &>(op);
             SpecUtils::trim( strval );
             const size_t len = SpecUtils::utf8_str_len(strval.c_str(), strval.size());
             if( len==0 )
@@ -1418,7 +1299,8 @@ void SpecFileInfoToQuery::fill_event_xml_filter_values( const std::string &filep
         
         for( pugi::xpath_node_set::const_iterator it = tools.begin(); it != tools.end(); ++it )
         {
-          const string strval = it->node().text().as_string();
+          const pugi::xml_attribute attrib = it->attribute(); //only valid if the xpath selects an attribute
+          const string strval = attrib ? attrib.as_string() : it->node().text().as_string();
           if( !strval.empty() ) //probably shouldnt ever be empty, but could if the xpath is wonky
             event_xml_filter_values[test.m_label].push_back( strval );
         }//for( pugi::xpath_node_set::const_iterator it = tools.begin(); it != tools.end(); ++it )
@@ -1494,7 +1376,7 @@ std::string SpecFileQueryDbCache::construct_persisted_db_filename( std::string p
   SpecUtils::make_canonical_path(persisted_path);
   
   const size_t path_hash = boost_hash::hash_value( persisted_path );
-  return SpecUtils::append_path( persisted_path, "InterSpec_file_query_cache_" + std::to_string(path_hash) + "_v3.sqlite3" );
+  return SpecUtils::append_path( persisted_path, "InterSpec_file_query_cache_" + std::to_string(path_hash) + "_v4.sqlite3" );
 }//std::string construct_persisted_db_filename( std::string basepath )
 
 
@@ -1777,6 +1659,8 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
     
     try
     {
+      event_xml_values( filename ); //so the search wont have to read this
+      
       {//begin lock on m_db_mutex
         std::lock_guard<std::mutex> lock( m_db_mutex );
         
@@ -1803,26 +1687,24 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
         trans.commit();
       }//end lock on m_db_mutex
       
-      auto dbinfoOwner = std::make_unique<SpecFileInfoToQuery>();
-      SpecFileInfoToQuery * const dbinforaw = dbinfoOwner.get();
-      Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(dbinfoOwner) );
-      dbinforaw->fill_info_from_file(filename);
-      dbinforaw->fill_event_xml_filter_values(filename,m_xmlfilters);
+      auto fileinfo = std::make_unique<SpecFileInfoToQuery>();
+      fileinfo->fill_info_from_file(filename);
       
-      {//begin lock on m_db_mutex
-        std::lock_guard<std::mutex> lock( m_db_mutex );
+      //The `Dbo::ptr` has to be gone before `m_db_mutex` is let go, as its destructor changes the session.
+      std::lock_guard<std::mutex> lock( m_db_mutex );
+      Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(fileinfo) );
+      
+      {//begin add to database
         Wt::Dbo::Transaction trans( *m_db_session );
         
         //We could be adding this file info uncessarily to the database, but I think end-logic will be fine...
         m_db_session->add( dbinfo );
         
         trans.commit();
-      }//end lock on m_db_mutex
+      }//end add to database
       
 #if( PERFORM_DEVELOPER_CHECKS )
       {//Begin check we can read back in the identical object from the database
-        std::lock_guard<std::mutex> lock( m_db_mutex );
-        
         Wt::Dbo::Transaction trans( *m_db_session );
         auto results = m_db_session->find<SpecFileInfoToQuery>().where( "file_path_hash = ?" ).bind(dbinfo->file_path_hash).resultList();
         if( !results.size() )
@@ -1879,6 +1761,9 @@ void SpecFileQueryDbCache::allow_start_caching()
     std::unique_lock<std::mutex> lock( m_cv_mutex );
     m_stop_caching = false;
   }
+  
+  std::lock_guard<std::mutex> lock( m_event_xml_mutex );
+  m_event_xml_values.clear();
 }
 
 
@@ -2025,6 +1910,27 @@ const std::vector<EventXmlFilterInfo> &SpecFileQueryDbCache::xml_filters() const
 }
 
 
+std::map<std::string,std::vector<std::string>> SpecFileQueryDbCache::event_xml_values( const std::string &filepath )
+{
+  const string directory = SpecUtils::parent_path( filepath );
+  
+  {//begin lock on m_event_xml_mutex
+    std::lock_guard<std::mutex> lock( m_event_xml_mutex );
+    const auto pos = m_event_xml_values.find( directory );
+    if( pos != end(m_event_xml_values) )
+      return pos->second;
+  }//end lock on m_event_xml_mutex
+  
+  SpecFileInfoToQuery info;
+  info.fill_event_xml_filter_values( filepath, m_xmlfilters );
+  
+  std::lock_guard<std::mutex> lock( m_event_xml_mutex );
+  m_event_xml_values[directory] = info.event_xml_filter_values;
+  
+  return info.event_xml_filter_values;
+}//event_xml_values(...)
+
+
 std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const std::string &filepath )
 {
   //ToDo: A copy or two of the results could probably be eliminated in this function.
@@ -2039,6 +1945,7 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
   
   const long long filenamehash = static_cast<long long>( boost_hash::hash_value( filepath ) );
   const size_t filesize = SpecUtils::file_size(filepath);
+  const map<string,vector<string>> event_xml = event_xml_values( filepath );
   
   try
   {
@@ -2049,7 +1956,7 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
       {
         //Shouldnt ever get here!
         info->fill_info_from_file( filepath );
-        info->fill_event_xml_filter_values(filepath,m_xmlfilters);
+        info->event_xml_filter_values = event_xml;
         return info;
       }
       
@@ -2061,8 +1968,11 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
         if( c->file_size == filesize )
         {
           *info = *c;
+          info->event_xml_filter_values = event_xml;
           return info;
         }
+        
+        c.remove();  //The file has changed since; a second row for it can not be added
       }else
       {
         for( auto p : results )
@@ -2073,31 +1983,27 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
     
     //Wasnt in the database
     info->fill_info_from_file( filepath );
-    info->fill_event_xml_filter_values( filepath, m_xmlfilters );
+    info->event_xml_filter_values = event_xml;
     
-    auto dbinfoOwner2 = std::make_unique<SpecFileInfoToQuery>();
-    SpecFileInfoToQuery * const dbinforaw2 = dbinfoOwner2.get();
-    Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(dbinfoOwner2) );
-    *dbinforaw2 = *info;
-    
-    {//begin check in DB
+    {//begin add to DB
+      //The `Dbo::ptr` has to be gone before `m_db_mutex` is let go, as its destructor changes the session.
       std::lock_guard<std::mutex> lock( m_db_mutex );
       Wt::Dbo::Transaction trans( *m_db_session );
       
-      m_db_session->add( dbinfo );
+      m_db_session->add( std::make_unique<SpecFileInfoToQuery>( *info ) );
       trans.commit();
-    }//end check in DB
+    }//end add to DB
   }catch( Wt::Dbo::Exception &e )
   {
     cerr << "Caught Dbo::Exception in spec_file_info: '" << e.what() <<"', backend code: '"
          << e.code() << "'" << endl;
     info->fill_info_from_file( filepath );
-    info->fill_event_xml_filter_values( filepath, m_xmlfilters );
+    info->event_xml_filter_values = event_xml;
   }catch( std::exception &e )
   {
     cerr << "Caught std::Exception in spec_file_info: " << e.what() << endl;
     info->fill_info_from_file( filepath );
-    info->fill_event_xml_filter_values( filepath, m_xmlfilters );
+    info->event_xml_filter_values = event_xml;
   }
   
   return info;

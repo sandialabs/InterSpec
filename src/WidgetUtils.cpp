@@ -35,17 +35,24 @@
 #include <Wt/WPanel.h>
 #include <Wt/WServer.h>
 #include <Wt/WWidget.h>
+#include <Wt/WValidator.h>
 #include <Wt/WDateEdit.h>
+#include <Wt/WLineEdit.h>
 #include <Wt/WFormWidget.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/WDateValidator.h>
+#include <Wt/WDoubleValidator.h>
 #include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/StringAlgo.h"
 
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WidgetUtils.h"
+#include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 
 
 namespace WidgetUtils
@@ -72,29 +79,39 @@ void destroy_on_session_thread( std::unique_ptr<Wt::WWidget> doomed )
   if( !doomed )
     return;
 
-  Wt::WApplication * const app = Wt::WApplication::instance();
+  InterSpecApp * const app = dynamic_cast<InterSpecApp *>( Wt::WApplication::instance() );
   Wt::WServer * const server = Wt::WServer::instance();
 
-  // No session/server to post to - destroy now, on this (session) thread, rather than leak.
+  // No session/server to post to, or the session is already past ~InterSpecApp - destroy now, on this
+  //  (session) thread, rather than leak.
   if( !app || !server )
     return;
 
-  // Park ownership on wApp rather than inside the posted task.  If the task is never delivered -
-  //  the session dies between the post and its pickup, so WebController::handleApplicationEvent
-  //  returns without running it - asio destroys the undelivered task on an io-service thread, and
-  //  a widget owned by that task would be destroyed there.  Parked on wApp instead, the worst case
-  //  is that it lives until ~WApplication destroys it, on the session thread.
+  // Park ownership on the application rather than inside the posted task.  If the task is never
+  //  delivered - the session dies between the post and its pickup, so
+  //  WebController::handleApplicationEvent returns without running it - asio destroys the undelivered
+  //  task on an io-service thread, and a widget owned by that task would be destroyed there.  Parked on
+  //  the application instead, the worst case is that it lives until ~InterSpecApp destroys it, on the
+  //  session thread.  (`WObject::addChild` will not do: ~WApplication destroys such children only after
+  //  the page is gone and `WApplication::instance()` is null, which crashes.)
   Wt::WWidget * const raw = doomed.get();
-  app->addChild( std::move(doomed) );
+  app->widgetsToDestroy().push_back( std::move(doomed) );
 
   server->post( app->sessionId(), [raw](){
-    Wt::WApplication * const a = Wt::WApplication::instance();
-    if( a )
-    {
-      // Dropping the returned unique_ptr destroys `raw` here, on the session thread, under the
-      //  update lock.
-      const std::unique_ptr<Wt::WObject> owned = a->removeChild( raw );
-    }
+    InterSpecApp * const a = dynamic_cast<InterSpecApp *>( Wt::WApplication::instance() );
+    if( !a )
+      return;
+
+    std::vector<std::unique_ptr<Wt::WWidget>> &waiting = a->widgetsToDestroy();
+    const auto pos = std::find_if( begin(waiting), end(waiting), [raw]( const std::unique_ptr<Wt::WWidget> &w ){
+      return (w.get() == raw);
+    } );
+    if( pos == end(waiting) )
+      return;
+
+    // `raw` is destroyed when `owned` goes out of scope, on the session thread, under the update lock.
+    const std::unique_ptr<Wt::WWidget> owned = std::move( *pos );
+    waiting.erase( pos );
   } );
 }//void destroy_on_session_thread( std::unique_ptr<Wt::WWidget> )
 }//namespace
@@ -225,6 +242,88 @@ void revealAndFocus( Wt::WFormWidget *w )
                      "if(e&&e.scrollIntoView)e.scrollIntoView({block:'center',inline:'nearest'});"
                    "},0);" );
 }//void revealAndFocus( Wt::WFormWidget *w )
+
+
+std::string distanceWithUnit( const std::string &text )
+{
+  const std::string txt = PhysicalUnitsLocalized::removeTypedThousandsCommas( SpecUtils::trim_copy( text ) );
+  double number = 0.0;
+  return XmlUtils::parse_number( txt, number ) ? (txt + " cm") : text;
+}//std::string distanceWithUnit( const std::string &text )
+
+
+void addMissingDistanceUnit( Wt::WLineEdit *edit )
+{
+  const auto add_unit = [edit](){
+    const std::string txt = edit->text().toUTF8(), with_unit = distanceWithUnit( txt );
+    if( with_unit != txt )
+      edit->setText( Wt::WString::fromUTF8( with_unit ) );
+  };
+
+  edit->changed().connect( edit, add_unit );
+  edit->enterPressed().connect( edit, add_unit );
+}//void addMissingDistanceUnit( Wt::WLineEdit *edit )
+
+
+namespace
+{
+  /** The attribute of the <html> element that tells the browser if typed commas may separate thousands, as this changes with the language. */
+  const char * const sm_thousands_commas_attribute = "data-commas-separate-thousands";
+
+  /** Checks text without the commas that separate thousands; for the browser the "wtEncodeValue" function removes them. */
+  class ThousandsCommaValidator : public Wt::WValidator
+  {
+  public:
+    explicit ThousandsCommaValidator( const std::shared_ptr<Wt::WValidator> &validator )
+    : Wt::WValidator( validator->isMandatory() ),
+      m_validator( validator )
+    {
+    }
+
+    virtual Result validate( const Wt::WString &input ) const override
+    {
+      return m_validator->validate( Wt::WString::fromUTF8( PhysicalUnitsLocalized::removeTypedThousandsCommas( input.toUTF8() ) ) );
+    }
+
+    virtual std::string javaScriptValidate() const override
+    {
+      return m_validator->javaScriptValidate();
+    }
+
+  private:
+    const std::shared_ptr<Wt::WValidator> m_validator;
+  };//class ThousandsCommaValidator
+}//namespace
+
+
+void acceptThousandsCommas( Wt::WLineEdit *edit )
+{
+  wApp->setHtmlAttribute( sm_thousands_commas_attribute, PhysicalUnitsLocalized::typedCommaMayBeThousands() ? "true" : "false" );
+
+  // Wt calls this function, if there is one, to get the text both to validate it, and to send it to the server
+  edit->setJavaScriptMember( "wtEncodeValue",
+    "function(e){"
+      "if(document.documentElement.getAttribute('" + std::string(sm_thousands_commas_attribute) + "')!=='true')"
+        "return e.value;"
+      "return e.value.replace(/" + std::string(PhysicalUnits::sm_thousandsCommaRegex) + "/g,"
+        "function(m,before,number){return before+number.replace(/,/g,'');});"
+    "}" );
+
+  // A WDoubleValidator stays, as it may be looked for to change its range, and what the browser sends does not have the commas
+  const std::shared_ptr<Wt::WValidator> validator = edit->validator();
+  if( validator && !std::dynamic_pointer_cast<Wt::WDoubleValidator>(validator) )
+    edit->setValidator( std::make_shared<ThousandsCommaValidator>( validator ) );
+}//void acceptThousandsCommas( Wt::WLineEdit *edit )
+
+
+void updateThousandsCommas()
+{
+  // Wt sends this before the change of the attribute, so the commas are still removed by the previous rule
+  wApp->doJavaScript( "document.querySelectorAll('input').forEach(function(e){"
+                        "if(e.wtEncodeValue&&/\\d,\\d/.test(e.value))e.value=e.wtEncodeValue(e);"
+                      "});" );
+  wApp->setHtmlAttribute( sm_thousands_commas_attribute, PhysicalUnitsLocalized::typedCommaMayBeThousands() ? "true" : "false" );
+}//void updateThousandsCommas()
 
 
 void compensateRowHandleLeak( Wt::WContainerWidget *layoutOwner )

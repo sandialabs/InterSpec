@@ -23,7 +23,10 @@
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include <atomic>
+#include <memory>
 #include <string>
+#include <vector>
 #include <stdio.h>
 
 #include "InterSpec_config.h"
@@ -107,7 +110,12 @@ namespace InterSpecServer
 #endif
                    );
   
+  /** Says why #start_server returned the (negative) value `error_code`, for showing to the user. */
+  InterSpec_API std::string start_server_error( const int error_code );
 
+  /** Stops the server, waiting for the sessions to finish what they are doing; so do not call this from a thread they may
+   be waiting for, such as the main thread of the native macOS app.
+   */
   InterSpec_API void killServer();
   
   /** Blocks current thread until the Wt server is stopped by some other means. */
@@ -131,6 +139,13 @@ namespace InterSpecServer
    */
   InterSpec_API Wt::WServer *get_wt_server();
 #endif //if( !NO_WT_HTTP_SERVER )
+  
+  /** Is true while #killServer stops the server.
+   
+   For long calculations that hold their session while they run, to give up on: the session, and so InterSpec, can not
+   be closed before they are done.
+   */
+  InterSpec_API std::shared_ptr<std::atomic_bool> closingFlag();
   
   enum class InterSpec_API SessionType
   {
@@ -225,15 +240,21 @@ namespace InterSpecServer
    \param session_token session token you want to open the file.
    \param files_json: a JSON array of files to open.  Opened,
    ex. ["/path/to/some/file","/some/other/file","interspec://drf/define?..."] .
-   Input files are opened one at a time using #InterSpecApp::userOpenFromFileSystem
-   \returns number of files opened.
+   If there are four or more spectrum files, they are opened in the batch tool, in builds that have it; the other files are
+   opened one at a time, see #InterSpecApp::userOpenAllAtOnce.
+   
+   If the session is still starting, it will open the files once it has started; see #session_started.  Otherwise this
+   waits for the session to open them, so must not be called from within a session.
+   
+   \returns number of files opened, or that the session will open once it has started.
    Will be zero if files were not valid spectrum files.
    -1 if files_json is invalid format.
    -2 if session_token is invalid (however, for everywhere besides iOS, currently asks ALL
    sessions to open the files... ToDo: decide on this behavior).
 
-   TODO: currently if session_token is valid, file will be opened synchronously, meaning you 
-         can delete the file immediately after this call.  But if token is invalid, it will
+   TODO: currently if session_token is valid, and its session has started, file will be opened synchronously,
+         meaning you can delete the file immediately after this call (unless it is for the batch tool, which reads it
+         later).  But if token is invalid, it will
          open it asynchonously (in all open sessions), meaning you cant delete the file yet... 
          Not a very nice interface, should brobably remove this latter behaviour
    */
@@ -241,6 +262,8 @@ namespace InterSpecServer
 
   /** Passes the specified url to InterSpecApp::handleAppUrl(url), and returns
   if the URL was used.
+  If the session is still starting, it will handle the url once it has started, and true is returned.  Otherwise this
+  waits for the session, so must not be called from within a session.
   */
   InterSpec_API bool pass_app_url_to_session( const char *session_token, const std::string &url );
 
@@ -269,6 +292,14 @@ namespace InterSpecServer
    loading the file/url again later
    */
   InterSpec_API void clear_file_to_open_on_load( const std::string &session_token );
+
+  /** A session calls this when it has started, i.e., once #InterSpecApp::sessionIdFromExternalToken finds it.
+   
+   \returns the files and app urls that #open_file_in_session and #pass_app_url_to_session were given for the
+   session until now, which the session should open; from now on they will be passed to it directly.  There is one entry
+   for each of these calls, as what is opened at once matters to #InterSpecApp::userOpenAllAtOnce.
+   */
+  InterSpec_API std::vector<std::vector<std::string>> session_started( const std::string &session_token );
 
 #if( !NO_WT_HTTP_SERVER )
   /** Asynchronously fetches `url` from the embedded Wt server's I/O service

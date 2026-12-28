@@ -61,6 +61,7 @@
 #include "InterSpec/GammaXsGui.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/PhysicalUnits.h"
@@ -416,7 +417,9 @@ void DetectionLimitSimple::init()
   auto validator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
   validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_distance->setValidator( validator );
+  WidgetUtils::acceptThousandsCommas( m_distance );
   HelpSystem::attachToolTipOn( m_distance, WString::tr("app-tt-distance-from-face"), showToolTips );
+  WidgetUtils::addMissingDistanceUnit( m_distance );
   m_distance->changed().connect( this, &DetectionLimitSimple::handleDistanceChanged );
   m_distance->enterPressed().connect( this, &DetectionLimitSimple::handleDistanceChanged );
   
@@ -463,6 +466,12 @@ void DetectionLimitSimple::init()
   m_detectorDisplay->addStyleClass( "DetectorDisplay GridFourthCol GridThirdRow GridSpanTwoCol GridSpanTwoRows GridVertCenter" );
   m_viewer->detectorChanged().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> det ){ handleDetectorChanged( det ); } );
   m_viewer->detectorModified().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> det ){ handleDetectorChanged( det ); } );
+  
+  // The highlighted regions of the spectrum have the colors of the theme
+  m_viewer->colorThemeChanged().connect( this, [this]( std::shared_ptr<const ColorTheme> ){
+    m_renderFlags |= DetectionLimitSimple::RenderActions::UpdateSpectrumDecorations;
+    scheduleRender();
+  } );
   
   
   
@@ -570,6 +579,7 @@ void DetectionLimitSimple::init()
     auto scaleTimeValidator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationRegex() );
     scaleTimeValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_planTimeEdit->setValidator( scaleTimeValidator );
+    WidgetUtils::acceptThousandsCommas( m_planTimeEdit );
   }
   m_planTimeEdit->changed().connect( this, &DetectionLimitSimple::handlePlanTimeChanged );
   m_planTimeEdit->blurred().connect( this, &DetectionLimitSimple::handlePlanTimeChanged );
@@ -590,7 +600,7 @@ void DetectionLimitSimple::init()
                           = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
     if( hist && (hist->real_time() > 0.0f) )
       m_planTimeEdit->setText( WString::fromUTF8(
-          PhysicalUnits::printToBestTimeUnits( hist->real_time(), 3 ) ) );
+          PhysicalUnitsLocalized::printToBestTimeUnits( hist->real_time(), 3 ) ) );
     else
       m_planTimeCb->setDisabled( true );
   }
@@ -691,12 +701,12 @@ void DetectionLimitSimple::init()
   m_distanceUncert->setAttributeValue( "spellcheck", "off" );
 #endif
   {
-    // Same grammar as the distance field above it.  Note `PhysicalUnits::stringToDistance` requires
-    //  a unit *unless* the value is exactly "0" - which is what makes "0" the natural spelling of
-    //  "none", and stops a bare "1" being silently read as some unit.
+    // Same grammar as the distance field above it, with a number without a unit being in cm.
     auto distUncertVal = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
     distUncertVal->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_distanceUncert->setValidator( distUncertVal );
+    WidgetUtils::acceptThousandsCommas( m_distanceUncert );
+    WidgetUtils::addMissingDistanceUnit( m_distanceUncert );
   }
   m_distanceUncert->changed().connect( this, &DetectionLimitSimple::handleSystematicUncertChanged );
   m_distanceUncert->enterPressed().connect( this, &DetectionLimitSimple::handleSystematicUncertChanged );
@@ -968,7 +978,7 @@ void DetectionLimitSimple::handlePlanTimeChanged()
                           = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
     if( hist && (hist->real_time() > 0.0f) )
       m_planTimeEdit->setText( WString::fromUTF8(
-          PhysicalUnits::printToBestTimeUnits( hist->real_time(), 3 ) ) );
+          PhysicalUnitsLocalized::printToBestTimeUnits( hist->real_time(), 3 ) ) );
     else if( !checked )
       m_planTimeEdit->setText( "" );
   }
@@ -991,7 +1001,7 @@ double DetectionLimitSimple::currentPlanTimeSeconds() const
   if( txt.empty() )
     return 0.0;
 
-  const double t = PhysicalUnits::stringToTimeDuration( txt ); //throws on parse error
+  const double t = PhysicalUnitsLocalized::stringToTimeDuration( txt ); //throws on parse error
   if( t <= 0.0 )
     throw runtime_error( WString::tr("dl-err-bad-plan-time").toUTF8() );
 
@@ -1116,7 +1126,7 @@ void DetectionLimitSimple::setNuclide( const SandiaDecay::Nuclide *nuc,
   
   if( (age >= 0.0) && !m_nucEnterController->nuclideAgeStr().empty() )
   {
-    const string agestr = PhysicalUnits::printToBestTimeUnits( age, 5 );
+    const string agestr = PhysicalUnitsLocalized::printToBestTimeUnits( age, 5 );
     m_nucEnterController->setNuclideAgeTxt( agestr );
   }//if( age > 0.0 )
   
@@ -1673,7 +1683,7 @@ void DetectionLimitSimple::handleSpectrumChanged( const SpecUtils::SpectrumType 
       if( !m_planTimeCb->isChecked() )
       {
         m_planTimeEdit->setText( WString::fromUTF8(
-            PhysicalUnits::printToBestTimeUnits( hist->real_time(), 3 ) ) );
+            PhysicalUnitsLocalized::printToBestTimeUnits( hist->real_time(), 3 ) ) );
       }
     }
   }
@@ -3464,7 +3474,7 @@ void DetectionLimitSimple::handleAppUrl( std::string uri )
         m_planTimeCb->setChecked( true );
         m_planTimeEdit->setEnabled( true );
         m_planTimeEdit->setText( WString::fromUTF8(
-            PhysicalUnits::printToBestTimeUnits( t, 4 ) ) );
+            PhysicalUnitsLocalized::printToBestTimeUnits( t, 4 ) ) );
         ok = true;
       }
     }catch( std::exception & ){ }
@@ -3485,7 +3495,7 @@ void DetectionLimitSimple::handleAppUrl( std::string uri )
                           = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
     if( hist && (hist->real_time() > 0.0f) )
       m_planTimeEdit->setText( WString::fromUTF8(
-          PhysicalUnits::printToBestTimeUnits( hist->real_time(), 3 ) ) );
+          PhysicalUnitsLocalized::printToBestTimeUnits( hist->real_time(), 3 ) ) );
   }
   
   // The advanced statistical inputs.  Reset all five to their defaults first, because for these the
@@ -3724,7 +3734,7 @@ std::string DetectionLimitSimple::encodeStateToUrl() const
   {
     try
     {
-      const double t = PhysicalUnits::stringToTimeDuration( m_planTimeEdit->text().toUTF8() );
+      const double t = PhysicalUnitsLocalized::stringToTimeDuration( m_planTimeEdit->text().toUTF8() );
       if( t > 0.0 )
         answer += "&SCALE=" + SpecUtils::printCompact( t / PhysicalUnits::second, 6 ) + "s";
     }catch( std::exception & )

@@ -32,6 +32,7 @@
 #include <Wt/WApplication.h>
 #include <Wt/WStringStream.h>
 
+#include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/LlmJsSandboxBridge.h"
 
 using namespace std;
@@ -218,7 +219,7 @@ json LlmJsSandboxBridge::toolResult( const json &incoming )
     if( incoming.contains("resultJson") && !incoming["resultJson"].is_null() )
     {
       try {
-        response["result"] = json::parse( incoming["resultJson"].get<std::string>() );
+        response["result"] = LlmTools::parse_json( incoming["resultJson"].get<std::string>() );
       } catch( std::exception &e ) {
         response["result"] = incoming["resultJson"];
         response["resultParseWarning"] = std::string("Could not parse JSON result: ") + e.what();

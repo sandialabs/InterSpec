@@ -316,9 +316,12 @@ namespace SpecFileQuery
   
   bool SpecTest::test_date( const std::string &teststr, const NumericFieldMatchType &t, const boost::posix_time::ptime &dt )
   {
-    auto testdate = to_ptime( SpecUtils::time_from_string(teststr.c_str()) );
-    if( testdate.is_special() )
+    // (must be checked before converting it, as `to_ptime` gives 1970-01-01 for text that is not a date)
+    const SpecUtils::time_point_t test_time = SpecUtils::time_from_string( teststr.c_str() );
+    if( SpecUtils::is_special(test_time) )
       return false;
+    
+    const boost::posix_time::ptime testdate = to_ptime( test_time );
     
     if( dt.is_special() )
     {
@@ -379,10 +382,10 @@ namespace SpecFileQuery
     switch( m_searchField )
     {
       case FileDataField::ParentPath:
-        return test_string( SpecUtils::parent_path(meas.filename), m_stringSearchType, m_searchString );
+        return test_string( SpecUtils::parent_path(meas.file_path), m_stringSearchType, m_searchString );
         
       case FileDataField::Filename:
-        return test_string( meas.filename, m_stringSearchType, m_searchString );
+        return test_string( meas.file_path, m_stringSearchType, m_searchString );
         
       case FileDataField::DetectorName:
       {
@@ -482,8 +485,12 @@ namespace SpecFileQuery
         vector<string> user_wanted_nuclides;
         SpecUtils::split( user_wanted_nuclides, m_searchString, ",;" );
         
-        for( const auto &search_nuc : user_wanted_nuclides )
+        for( string search_nuc : user_wanted_nuclides )
         {
+          SpecUtils::trim( search_nuc );
+          if( search_nuc.empty() )
+            continue;
+          
           const SandiaDecay::Nuclide * const nuc = db->nuclide( search_nuc );
           
           //const vector<string> &remarks = ana->remarks_;
@@ -527,11 +534,11 @@ namespace SpecFileQuery
             for( size_t i = 0; !found_nuclide && (i < res.size()); ++i )
             {
               const SpecUtils::DetectorAnalysisResult &r = res[i];
-              if( test_string( r.nuclide_, TextIsContained, m_searchString ) )
+              if( test_string( r.nuclide_, TextIsContained, search_nuc ) )
                 found_nuclide = true;
-              if( test_string( r.nuclide_type_, TextIsContained, m_searchString ) )
+              if( test_string( r.nuclide_type_, TextIsContained, search_nuc ) )
                 found_nuclide = true;
-              if( test_string( r.remark_, TextIsContained, m_searchString ) )
+              if( test_string( r.remark_, TextIsContained, search_nuc ) )
                 found_nuclide = true;
             }//for( size_t i = 0; i < res.size(); ++i )
           }//if( user is searching for valid nuclide ) / else (user searching for like "HEU" )
@@ -999,7 +1006,7 @@ namespace SpecFileQuery
         break;
         
       case FileDataField::HasRIIDAnalysis:
-        summary += "does " + string(m_discreteOption ? "" : "not ") + " have RIID Analysis Results";
+        summary += string(m_discreteOption ? ": does" : ": does not") + " have RIID Analysis Results";
         break;
         
       case FileDataField::DetectionSystemType:
@@ -1011,18 +1018,19 @@ namespace SpecFileQuery
         break;
         
       case FileDataField::ContainedNuetronDetector:
-        summary += "does " + string(m_discreteOption ? "" : "not ") + " have a neutron detectoor";
+        summary += string(m_discreteOption ? ": does" : ": does not") + " have a neutron detector";
         break;
         
       case FileDataField::ContainedDeviationPairs:
-        summary += "does " + string(m_discreteOption ? "" : "not ") + " have non-linear deviation pairs";
+        summary += string(m_discreteOption ? ": does" : ": does not") + " have non-linear deviation pairs";
         break;
         
       case FileDataField::HasGps:
-        summary += "does " + string(m_discreteOption ? "" : "not ") + " have GPS information";
+        summary += string(m_discreteOption ? ": does" : ": does not") + " have GPS information";
         break;
         
       case FileDataField::EnergyCalibrationType:
+        summary += ": ";
         switch( SpecUtils::EnergyCalType(m_discreteOption) )
         {
           case SpecUtils::EnergyCalType::Polynomial: summary += "polynomial"; break;
@@ -1038,12 +1046,21 @@ namespace SpecFileQuery
         
       case FileDataField::TotalLiveTime: case FileDataField::TotalRealTime:
       case FileDataField::IndividualSpectrumLiveTime: case FileDataField::IndividualSpectrumRealTime:
+        summary += " is " + string(to_string(m_compareType)) + " " + PhysicalUnits::printToBestTimeUnits(m_numeric);
+        break;
+        
       case FileDataField::NumberOfSamples: case FileDataField::NumberOfRecords:
       case FileDataField::NumberOfGammaChannels: case FileDataField::MaximumGammaEnergy:
       case Latitude: case FileDataField::Longitude:
       case FileDataField::NeutronCountRate: case FileDataField::GammaCountRate:
-        summary += " is " + string(to_string(m_compareType)) + " " + PhysicalUnits::printToBestTimeUnits(m_numeric);
+      {
+        char buffer[64] = { '\0' };
+        snprintf( buffer, sizeof(buffer), "%.9g", m_numeric );
+        summary += " is " + string(to_string(m_compareType)) + " " + buffer;
+        if( m_searchField == FileDataField::MaximumGammaEnergy )
+          summary += " keV";
         break;
+      }
         
       case FileDataField::StartTimeIoI:
       case FileDataField::MeasurementsStartTimes:
@@ -1056,6 +1073,21 @@ namespace SpecFileQuery
     
     return summary;
   }//string summary()
+  
+  
+  /** Throws an exception, with a message for the user, if the regular expression can not be used. */
+  static void check_regex( const std::string &regex )
+  {
+    try
+    {
+      boost::regex expression( regex, boost::regex::icase );
+      boost::regex_match( "Somedummystr", expression );
+    }catch( std::exception &e )
+    {
+      cout << e.what() << endl;
+      throw runtime_error( "\"" + regex + "\" is an invalid regular expression" );
+    }
+  }//check_regex(...)
   
   
   void SpecTest::isvalid()
@@ -1090,16 +1122,7 @@ namespace SpecFileQuery
             if( m_searchString.empty() )
               throw runtime_error( string("Search string for ") + to_string(m_stringSearchType) + " can not be empty" );
             
-            try
-            {
-              boost::regex expression( m_searchString, boost::regex::icase );
-              boost::regex_match( "Somedummystr", expression );
-            }catch( std::exception &e )
-            {
-              cout << e.what() << endl;
-              throw runtime_error( "\"" + m_searchString + "\" is an invalid regular expression" );
-            }
-            
+            check_regex( m_searchString );
             break;
         }//switch ( m_stringSearchType)
         
@@ -1374,6 +1397,9 @@ namespace SpecFileQuery
         if( !validTestField )
           throw runtime_error( "String test type somehow isnt valid." );
         
+        if( m_fieldTestType == TextRegex )
+          check_regex( m_test_string );
+        
         break;
       }
     }//switch( m_testType )
@@ -1462,24 +1488,20 @@ namespace SpecFileQuery
     //find open and close parenthesis, and evaluate them recursively
     for( size_t i = 0; i < fields.size(); ++i )
     {
-      try
+      if( const LogicType * const startlogic = Wt::cpp17::any_cast<LogicType>( &(fields[i]) ) )
       {
-        const LogicType startlogic = Wt::cpp17::any_cast<LogicType>( fields[i] );
-        if( startlogic == LogicalOpenParan )
+        if( *startlogic == LogicalOpenParan )
         {
           int nparen = 1;
           size_t closepos = i + 1;
           
           for( ; closepos < fields.size(); ++closepos )
           {
-            try
-            {
-              const LogicType closelogic = Wt::cpp17::any_cast<LogicType>( fields[closepos] );
-              if( closelogic == LogicalOpenParan )
-                ++nparen;
-              else if( closelogic == LogicalCloseParan )
-                --nparen;
-            }catch( ... ){}
+            const LogicType * const closelogic = Wt::cpp17::any_cast<LogicType>( &(fields[closepos]) );
+            if( closelogic && (*closelogic == LogicalOpenParan) )
+              ++nparen;
+            else if( closelogic && (*closelogic == LogicalCloseParan) )
+              --nparen;
             
             if( nparen == 0 )
               break;
@@ -1505,62 +1527,44 @@ namespace SpecFileQuery
           fields.insert( fields.begin() + i, Wt::cpp17::any(answer) );
           //cerr << "New eqn becomes:" << endl;
           //print_equation( fields, cerr ) << endl;
-        }//if( startlogic == LogicalOpenParan )
-        
-        continue;
-      }catch( ... ){}
-      
-      try
+        }//if( *startlogic == LogicalOpenParan )
+      }else if( const SpecTest * const spec_test = Wt::cpp17::any_cast<SpecTest>( &(fields[i]) ) )
       {
         //At some point in the future should imlement doing things a little
         //  better so we can short-circuit some logic.  But since parsing the
         //  file is the lions share of the time for this test, this optimization
         //  can be put off.
-        const SpecTest test = Wt::cpp17::any_cast<SpecTest>( fields[i] );
-        const bool pass = test.test( meas );
+        const bool pass = spec_test->test( meas );
         fields[i] = Wt::cpp17::any( pass );
-        continue;
-      }catch(... ){}
-      
-      
-      try
+      }else if( const EventXmlTest * const xml_test = Wt::cpp17::any_cast<EventXmlTest>( &(fields[i]) ) )
       {
-        const EventXmlTest test = Wt::cpp17::any_cast<EventXmlTest>( fields[i] );
-        const bool pass = test.test( meas );
+        const bool pass = xml_test->test( meas );
         fields[i] = Wt::cpp17::any( pass );
-        continue;
-      }catch(...){}
-      
-      //hmmm... should we ever get here?
+      }
     }//for( size_t i = 0; i < fields.size(); ++i )
     
     
     //cerr << "After getting rid of parenthesis and evaluating terms this eqn becomes:\n\t";
     //print_equation( fields, cerr ) << endl;
     
-    //go through and toggle flip NOTs
-    for( size_t i = 0; i < fields.size(); ++i )
+    //go through and toggle flip NOTs, starting from the last, so a NOT can follow another
+    for( size_t i = fields.size(); i > 0; --i )
     {
-      try
-      {
-        const LogicType notlogic = Wt::cpp17::any_cast<LogicType>( fields[i] );
-        if( notlogic == LogicalNot )
-        {
-          if( i == (fields.size()-1) )
-            throw runtime_error( "! encountered at end of equation" );
-          
-          try
-          {
-            const bool nextval = Wt::cpp17::any_cast<bool>( fields[i+1] );
-            fields[i+1] = Wt::cpp17::any( !nextval );
-            fields.erase( fields.begin() + i );
-          }catch(...)
-          {
-            throw runtime_error( "Expected boolean following !" );
-          }
-        }
-      }catch(...){}
-    }//for( size_t i = 0; i < fields.size(); ++i )
+      const LogicType * const notlogic = Wt::cpp17::any_cast<LogicType>( &(fields[i-1]) );
+      if( !notlogic || (*notlogic != LogicalNot) )
+        continue;
+      
+      if( i == fields.size() )
+        throw runtime_error( "! encountered at end of equation" );
+      
+      const bool * const nextval = Wt::cpp17::any_cast<bool>( &(fields[i]) );
+      if( !nextval )
+        throw runtime_error( "Expected boolean following !" );
+      
+      const bool negated = !(*nextval);
+      fields[i] = Wt::cpp17::any( negated );
+      fields.erase( fields.begin() + (i - 1) );
+    }//for( size_t i = fields.size(); i > 0; --i )
     
     //    cerr << "After getting rid of NOTS, eqn becomes:\n\t";
     //    print_equation( fields, cerr ) << endl;
@@ -1623,10 +1627,10 @@ namespace SpecFileQuery
       return;
     
     //1) Same number of ( as ), and they must match
-    //2) !, ||, and && must be followed by ( or a condition
+    //2) !, ||, and && must be followed by ( or a condition, and || and && can not start an expression, or follow a (
     //3) except for last condition, all conditions and ) must be followed by || && or )
     //4) All regular exression matches should have valid regex
-    //5) And && followed by a condition then an || is ambiguouse, and visa versa
+    //5) And && followed by a condition then an || is ambiguouse, and visa versa, so needs parentheses
     
     {//1) Check matching parenthesis
       int nparan = 0;
@@ -1673,6 +1677,10 @@ namespace SpecFileQuery
           
           if( (i+1) == m_fields.size() )
             throw runtime_error( oper + " (last item) is dangling" );
+          
+          const LogicType * const prevt = i ? Wt::cpp17::any_cast<LogicType>( &(m_fields[i-1]) ) : nullptr;
+          if( (t != LogicalNot) && (!i || (prevt && (*prevt == LogicalOpenParan))) )
+            throw runtime_error( oper + " must come after a test, or a closing parenthesis" );
           
           bool nextislogic = false;
           LogicType nextt;
@@ -1783,7 +1791,7 @@ namespace SpecFileQuery
         try
         {
           xmltest = Wt::cpp17::any_cast<EventXmlTest>( m_fields[i] );
-          isxmltest = false;
+          isxmltest = true;
         }catch(...){}
         
         if( istest )
@@ -1794,7 +1802,25 @@ namespace SpecFileQuery
     }//END 4) All regular exression matches should have valid regex
     
     {//BEGIN 5) And && followed by a condition then an || is ambiguouse, and visa versa
-      //cout << "Need to enforce no ambigous order of evaluation of ORs and ANDs" << endl;
+      // The first AND or OR of each parenthesis that is open, with the innermost last (NumLogicType if none yet)
+      vector<LogicType> group_logic( 1, NumLogicType );
+      for( const Wt::cpp17::any &field : m_fields )
+      {
+        const LogicType * const t = Wt::cpp17::any_cast<LogicType>( &field );
+        if( t && (*t == LogicalOpenParan) )
+        {
+          group_logic.push_back( NumLogicType );
+        }else if( t && (*t == LogicalCloseParan) )
+        {
+          group_logic.pop_back();
+        }else if( t && ((*t == LogicalOr) || (*t == LogicalAnd)) )
+        {
+          if( group_logic.back() == NumLogicType )
+            group_logic.back() = *t;
+          else if( group_logic.back() != *t )
+            throw runtime_error( "AND and OR can only be used together when separated by parentheses" );
+        }
+      }//for( const Wt::cpp17::any &field : m_fields )
     }//END 5) And && followed by a condition then an || is ambiguouse, and visa versa
     
   }//void isvalid()

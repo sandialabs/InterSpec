@@ -20,15 +20,29 @@
  License along with this library; if not, write to the Free Software
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
+// Must be defined before Windows.h (or any header that includes it) is included.
+#ifdef _WIN32
+  #define WIN32_LEAN_AND_MEAN
+  #include <winsock2.h>
+  #include <windows.h>
+#endif
+
+#include "InterSpec_config.h"
+
 #include <map>
 #include <deque>
 #include <tuple>
 #include <cmath>
+#include <chrono>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #include <cstdlib>
+#include <functional>
 
+#include <Wt/WApplication.h>
+#include <Wt/Test/WTestEnvironment.h>
 
 #define BOOST_TEST_DYN_LINK
 #define BOOST_TEST_MODULE nuclideSearch_suite
@@ -37,12 +51,19 @@
 
 #include "SandiaDecay/SandiaDecay.h"
 
+#include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/EnergyCalibration.h"
 
+#include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/InterSpecApp.h"
+#include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/RowStretchTreeView.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/IsotopeSearchByEnergy.h"
 #include "InterSpec/IsotopeSearchByEnergyModel.h"
 
 
@@ -226,3 +247,236 @@ BOOST_AUTO_TEST_CASE( testNuclideSearch )
                                 elements, nuclides, reactions, "", updatefcn );
   BOOST_CHECK( !has_nuc( workingspace->matches, "U238") );
 }//BOOST_AUTO_TEST_CASE( testNuclideSearch )
+
+
+/** When the energy is only matched by fluorescence x-rays of the element, the nearest one must be given. */
+BOOST_AUTO_TEST_CASE( testNearestFluorescenceXray )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const po210 = db->nuclide( "Po210" );
+  const SandiaDecay::Element * const po = db->element( "Po" );
+  BOOST_REQUIRE( po210 && po && (po->xrays.size() > 2) );
+
+  // Only give the gamma of Po210, so the x-rays can only be found as fluorescence x-rays
+  const IsotopeSearchByEnergyModel::NucToEnergiesMap candidates{ { po210, { 803.13 } } };
+  for( const SandiaDecay::EnergyIntensityPair &xray : po->xrays )
+  {
+    IsotopeSearchByEnergyModel::SearchResults answer;
+    IsotopeSearchByEnergyModel::nuclidesWithAllEnergies( candidates, { xray.energy, 803.13 }, { 5.0, 1.0 }, 0.0, false,
+                                                         nullptr, nullptr, {}, {}, answer );
+    BOOST_REQUIRE_EQUAL( answer.size(), 1u );
+    BOOST_REQUIRE_EQUAL( answer[0].size(), 2u );
+    BOOST_REQUIRE( answer[0][0].m_xray );
+    BOOST_CHECK_SMALL( answer[0][0].m_xray->energy - xray.energy, 1.0E-3 );
+    BOOST_CHECK_SMALL( answer[0][0].m_distance, 1.0E-3 );
+  }//for( loop over x-rays )
+
+  // None are within 1 keV of this
+  IsotopeSearchByEnergyModel::SearchResults answer;
+  IsotopeSearchByEnergyModel::nuclidesWithAllEnergies( candidates, { 60.0, 803.13 }, { 1.0, 1.0 }, 0.0, false,
+                                                       nullptr, nullptr, {}, {}, answer );
+  BOOST_CHECK( answer.empty() );
+}//BOOST_AUTO_TEST_CASE( testNearestFluorescenceXray )
+
+
+/** A session, with a flat spectrum displayed. */
+struct SessionFixture
+{
+  unique_ptr<Wt::Test::WTestEnvironment> m_env;
+  InterSpecApp *m_app = nullptr;
+  unique_ptr<Wt::WApplication::UpdateLock> m_update_lock;
+  InterSpec *m_interspec = nullptr;
+
+  explicit SessionFixture( const string &writable_dir )
+  {
+    set_data_dir();
+    InterSpec::setWritableDataDirectory( writable_dir );
+    m_env.reset( new Wt::Test::WTestEnvironment( "", "", Wt::EntryPointType::Application ) );
+    m_env->setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+    m_app = new InterSpecApp( *m_env );  //owned by `m_env`
+    m_update_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+    m_interspec = m_app->viewer();
+    BOOST_REQUIRE( m_interspec );
+
+    const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( 3000, { 0.0f, 1.0f }, {} );
+    const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>();
+    meas->set_gamma_counts( make_shared<vector<float>>( 3000, 10.0f ), 300.0f, 300.0f );
+    meas->set_energy_calibration( cal );
+    meas->set_sample_number( 1 );
+    const shared_ptr<SpecMeas> spec = make_shared<SpecMeas>();
+    spec->add_measurement( meas, true );
+    m_interspec->setSpectrum( spec, { 1 }, SpecUtils::SpectrumType::Foreground, {} );
+  }//SessionFixture constructor
+
+  ~SessionFixture()
+  {
+    m_update_lock.reset();
+    m_env.reset();
+    InterSpec::setWritableDataDirectory( "" );
+  }
+
+  /** Lets the session run what other threads post to it, until `done` returns true; false if this takes too long. */
+  bool run_posted( const std::function<bool()> &done )
+  {
+    for( size_t i = 0; i < 1200; ++i )
+    {
+      m_update_lock.reset();
+      m_env->endRequest();
+      std::this_thread::sleep_for( std::chrono::milliseconds(50) );
+      m_env->startRequest();
+      m_update_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+      if( done() )
+        return true;
+    }
+    return false;
+  }//run_posted(...)
+};//struct SessionFixture
+
+
+/** Lets a test use the parts of the tool that the user would click on. */
+struct SearchAccess : public IsotopeSearchByEnergy
+{
+  static RowStretchTreeView *results( IsotopeSearchByEnergy &search ){ return search.*(&SearchAccess::m_results); }
+  static shared_ptr<IsotopeSearchByEnergyModel> model( IsotopeSearchByEnergy &search ){ return search.*(&SearchAccess::m_model); }
+};//struct SearchAccess
+
+
+/** Redoing the selection of a result, when there are no results, because the search was not done yet. */
+BOOST_AUTO_TEST_CASE( testRedoSelectWithoutResults )
+{
+  string error_msg;  //must outlive the session
+  SessionFixture session( "" );
+  IsotopeSearchByEnergy * const search = session.m_interspec->nuclideSearch();
+  UndoRedoManager * const undo_manager = session.m_interspec->undoRedoManager();
+  BOOST_REQUIRE( search && undo_manager && session.m_interspec->referenceLinesWidget() );
+  RowStretchTreeView * const results = SearchAccess::results( *search );
+  const shared_ptr<IsotopeSearchByEnergyModel> model = SearchAccess::model( *search );
+  BOOST_REQUIRE( results && model );
+
+  session.m_interspec->messageLogged().connect( session.m_interspec, [&error_msg]( const Wt::WString &msg, int ){
+    if( SpecUtils::icontains( msg.toUTF8(), "error" ) )
+      error_msg += msg.toUTF8();
+  } );
+
+  search->search_categories();
+  const auto start_search = [&]( const double energy ){
+    UndoRedoManager::EventLoopSentry sentry;
+    search->searches().at(0)->setEnergy( energy );
+    search->searches().at(0)->setWindow( 1.0 );
+    search->startSearch( false );
+  };
+
+  start_search( 661.66 );
+  BOOST_REQUIRE( session.run_posted( [&]() -> bool { return (model->rowCount() > 0); } ) );
+  const Wt::WModelIndex first_row = model->index( 0, 0 );
+  BOOST_REQUIRE( model->nuclide( first_row ) );
+  {
+    UndoRedoManager::EventLoopSentry sentry;
+    results->setSelectedIndexes( { first_row } );
+  }
+
+  start_search( 54321.0 );
+  BOOST_REQUIRE( session.run_posted( [&]() -> bool { return (model->rowCount() == 0); } ) );
+
+  // An index of a row that does not exist any more
+  BOOST_CHECK_NO_THROW( BOOST_CHECK( !model->nuclide( first_row ) ) );
+  BOOST_CHECK_NO_THROW( BOOST_CHECK( !model->xrayElement( first_row ) ) );
+  BOOST_CHECK_NO_THROW( BOOST_CHECK( !model->reaction( first_row ) ) );
+  BOOST_CHECK_NO_THROW( BOOST_CHECK_EQUAL( model->assumedAge( first_row ), -1.0 ) );
+
+  // Undo the last search, and the selection, and then redo the selection before the undone search has its results
+  for( const bool undo : { true, true, false } )
+  {
+    UndoRedoManager::EventLoopSentry sentry;
+    if( undo )
+      undo_manager->executeUndo();
+    else
+      undo_manager->executeRedo();
+  }
+  BOOST_REQUIRE_EQUAL( model->rowCount(), 0 );
+  BOOST_CHECK_EQUAL( error_msg, "" );
+  BOOST_CHECK( results->selectedIndexes().empty() );
+
+  // The results do still arrive, and redoing the selection when they are there does select the row
+  BOOST_REQUIRE( session.run_posted( [&]() -> bool { return (model->rowCount() > 0); } ) );
+  for( const bool undo : { true, false } )
+  {
+    UndoRedoManager::EventLoopSentry sentry;
+    if( undo )
+      undo_manager->executeUndo();
+    else
+      undo_manager->executeRedo();
+  }
+  BOOST_REQUIRE_EQUAL( results->selectedIndexes().size(), 1u );
+  BOOST_CHECK_EQUAL( results->selectedIndexes().begin()->row(), 0 );
+  BOOST_CHECK_EQUAL( error_msg, "" );
+}//BOOST_AUTO_TEST_CASE( testRedoSelectWithoutResults )
+
+
+BOOST_AUTO_TEST_CASE( NuclideNames )
+{
+  set_data_dir();
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE( db );
+
+  const pair<string,string> names[] = {
+    // The isomer flag between the mass number and the element
+    { "99mTc", "Tc99m" }, { "137mBa", "Ba137m" }, { "166mHo", "Ho166m" }, { "242mAm", "Am242m" }, { "93mMo", "Mo93m" },
+    { "178m2Hf", "Hf178m2" }, { "99m-Tc", "Tc99m" }, { "99mTechnetium", "Tc99m" },
+    { "Tc99m", "Tc99m" }, { "Tc-99m", "Tc99m" }, { "99Tc", "Tc99" }, { "Tc99 meta", "Tc99m" },
+    { "Tc99 metastable", "Tc99m" }, { "Hf178 meta2", "Hf178m2" },
+
+    // Elements that start with an "m"
+    { "56Mn", "Mn56" }, { "28Mg", "Mg28" }, { "99Mo", "Mo99" }, { "99mo", "Mo99" }, { "256Md", "Md256" },
+
+    // "metal" does not mean metastable
+    { "U235 metal", "U235" }, { "Pu239 metal", "Pu239" }, { "uranium 238 metal", "U238" }, { "In115 metallic", "In115" },
+
+    // Times, activities, and masses are not nuclides
+    { "115min", "" }, { "99 mTcx", "" }, { "28mCi", "" }
+  };
+
+  for( const pair<string,string> &val : names )
+  {
+    const SandiaDecay::Nuclide * const nuc = db->nuclide( val.first );
+    const string symbol = nuc ? nuc->symbol : string();
+    BOOST_CHECK_MESSAGE( symbol == val.second, "'" << val.first << "' was read as '" << symbol
+                         << "', but expected '" << val.second << "'" );
+  }
+}//BOOST_AUTO_TEST_CASE( NuclideNames )
+
+
+// A data file that can not be used must be reported, and leave the database empty.
+BOOST_AUTO_TEST_CASE( InvalidDecayXml )
+{
+  const auto num_nuclides = []( const string &xml ) -> size_t {
+    vector<char> data( begin(xml), end(xml) );
+    data.push_back( '\0' );
+    SandiaDecay::SandiaDecayDataBase db;
+    db.initialize( data );
+    BOOST_CHECK_EQUAL( db.initialized(), !db.nuclides().empty() );
+    return db.nuclides().size();
+  };
+
+  // Used to crash
+  BOOST_CHECK_EQUAL( num_nuclides( "" ), 0 );
+  BOOST_CHECK_EQUAL( num_nuclides( "<!-- nothing here -->" ), 0 );
+  BOOST_CHECK_EQUAL( num_nuclides( "<document></document>" ), 0 );
+
+  // More transitions than there is room for would leave the nuclides pointing to freed memory
+  const auto doc_with_transitions = []( const size_t num ) -> string {
+    string xml = "<document>"
+      "<nuclide symbol=\"Co60\" atomicNumber=\"27\" massNumber=\"60\" isomerNumber=\"0\" atomicMass=\"59.9\" halfLife=\"1.66E8\"/>"
+      "<nuclide symbol=\"Ni60\" atomicNumber=\"28\" massNumber=\"60\" isomerNumber=\"0\" atomicMass=\"59.9\" halfLife=\"INF\"/>";
+    for( size_t i = 0; i < num; ++i )
+      xml += "<transition parent=\"Co60\" child=\"Ni60\" mode=\"b-\" branchRatio=\"1.0\"/>";
+    return xml + "</document>";
+  };
+
+  BOOST_CHECK_EQUAL( num_nuclides( doc_with_transitions(1) ), 2 );
+  BOOST_CHECK_EQUAL( num_nuclides( doc_with_transitions(4300) ), 2 );
+  BOOST_CHECK_EQUAL( num_nuclides( doc_with_transitions(4301) ), 0 );
+}//BOOST_AUTO_TEST_CASE( InvalidDecayXml )

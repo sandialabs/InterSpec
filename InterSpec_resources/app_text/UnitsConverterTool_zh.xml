@@ -18,7 +18,7 @@
     允许的活度单位：bq，becquerel，ci，curie，gray，Gy，rad，sievert，Sv，rem，
     roentgen，m，meter，ft，inch，in，gram，g，ounce，oz，pound，lb和grain。<br />
     允许的（可选）前缀：n，nano，u，µ，micro，m，milli，
-     k，killo，M，mega，G，Giga，T和Tera
+     k，kilo，M，mega，G，Giga，T和Tera
   </message>
 </messages>
 

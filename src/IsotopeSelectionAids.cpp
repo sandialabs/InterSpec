@@ -179,6 +179,36 @@ vector< NearGammaInfo >
 
 
 
+SaveChangedOnBlurDelegate::SaveChangedOnBlurDelegate( const bool saveEmpty )
+  : WItemDelegate(),
+    m_saveEmpty( saveEmpty )
+{
+}//SaveChangedOnBlurDelegate constructor
+
+
+std::unique_ptr<WWidget> SaveChangedOnBlurDelegate::createEditor( const WModelIndex &index,
+                                                                  WFlags<ViewItemRenderFlag> flags ) const
+{
+  std::unique_ptr<WWidget> editor = WItemDelegate::createEditor( index, flags );
+
+  WContainerWidget * const container = dynamic_cast<WContainerWidget *>( editor.get() );
+  WLineEdit * const edit = (container && container->count())
+                             ? dynamic_cast<WLineEdit *>( container->widget(0) ) : nullptr;
+  assert( edit );
+  if( edit )
+  {
+    WWidget * const editorPtr = editor.get();
+    const WString original = edit->text();
+    edit->blurred().connect( this, [this, editorPtr, edit, original](){
+      const WString &text = edit->text();
+      closeEditor().emit( editorPtr, (text != original) && (m_saveEmpty || !text.empty()) );
+    } );
+  }//if( edit )
+
+  return editor;
+}//std::unique_ptr<WWidget> createEditor(...)
+
+
 void PhotopeakDelegate::EditWidget::nuclideNameMatcherJs( std::string &js )
 {
   js = INLINE_JAVASCRIPT
@@ -310,6 +340,11 @@ PhotopeakDelegate::EditWidget::EditWidget( const Wt::WModelIndex& index,
   //  height doesn't fit below, which pushes it off-screen for the top rows.  ~9em (~6 rows) usually
   //  fits below; the list still scrolls for more matches.
   m_suggestions->setMaximumSize( WLength::Auto, WLength(9, WLength::Unit::FontEm) );
+
+  // Pressing the mouse on a suggestion, or on the scroll bar, must not take the focus from the edit: losing the focus closes
+  //  this editor, which would then be gone before the click on the suggestion gets here.
+  m_suggestions->doJavaScript( m_suggestions->jsRef()
+                               + ".addEventListener('mousedown',function(e){e.preventDefault();});" );
 
   auto editUPtr = std::make_unique<WLineEdit>();
   m_edit = editUPtr.get();
@@ -486,26 +521,10 @@ void PhotopeakDelegate::EditWidget::handleBlurWorker( std::function<void()> work
 
 void PhotopeakDelegate::EditWidget::handleBlur()
 {
-  // We need to introduce a delay to handling the blur, incase the user clicked on an item in
-  //  the suggestion popup, in which case the blur signal will be processed before the click
-  //  signal, which will result in the clicked on entry *not* filling out the cell
-  // We must protect against this EditWidget (and hence m_parent) being deleted before the callback
-  //  scheduled 250ms later fires on the session thread.  Wt4: re-resolve this widget via findById()
-  //  rather than capturing a raw `this` - this is thread-safe (we capture a plain id string; the
-  //  scheduled std::function is copied across threads, so an observing_ptr would race), and we reach
-  //  m_parent through the re-resolved live `self`.  Avoids use-after-free.
-  const string sessionId = wApp->sessionId();
-  const string selfid = id();
-  std::function<void()> self_closer = [selfid](){
-    EditWidget *self = dynamic_cast<EditWidget *>( wApp->domRoot() ? wApp->domRoot()->findById(selfid) : nullptr );
-    if( self && self->m_parent )
-    {
-      self->m_parent->doCloseEditor( self, true, true );
-      wApp->triggerUpdate();
-    }
-  };
-
-  WServer::instance()->schedule( std::chrono::milliseconds(250), sessionId, self_closer );
+  // Save now: if the user clicked on another cell, the view closes this editor, without saving, when that click gets here.
+  //  Clicking on a suggestion does not get us here (see the constructor).
+  if( m_parent )
+    m_parent->doCloseEditor( this, true, true );
 }//void PhotopeakDelegate::EditWidget::handleBlur()
 
 

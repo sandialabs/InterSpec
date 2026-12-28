@@ -44,6 +44,7 @@
   <message id="dbc-no-inputs">Enter one or more nuclides to see decay results.</message>
   <message id="dbc-invalid-time">Enter a valid decay time to see results.</message>
   <message id="dbc-invalid-nuclide">One or more nuclide entries are not valid; fix them to enable export.</message>
+  <message id="dbc-invalid-steps">The number of steps must be between 1 and {1}.</message>
   <message id="dbc-invalid-min-activity">The minimum activity must be a number with no units (e.g. "1e-20"), or blank for no cut.</message>
   <message id="dbc-calc-error">Could not compute decay: {1}</message>
   <message id="dbc-too-large">Results are too large to preview; use Export CSV or Copy to clipboard instead.</message>

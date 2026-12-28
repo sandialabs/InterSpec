@@ -16,9 +16,9 @@
   <message id="uct-invalid-input">Entrada inválida</message>
   <message id="uct-err-gen">Error: {1}.<br />
     Unidades de actividad permitidas: bq, becquerel, ci, curie, gray, Gy, rad, sievert, Sv, rem,
-    roentgen, m, metro, ft, pulgada, in, gramo, g, onza, oz, libra, lb, y grano.<br />
+    roentgen, m, meter, ft, inch, in, gram, g, ounce, oz, pound, lb, y grain.<br />
     Prefijos permitidos (opcionales): n, nano, u, µ, micro, m, milli,
-     k, killo, M, mega, G, Giga, T, y Tera
+     k, kilo, M, mega, G, Giga, T, y Tera
   </message>
 </messages>
 

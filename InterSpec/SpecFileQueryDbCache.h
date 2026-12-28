@@ -25,6 +25,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <set>
 #include <mutex>
 #include <ctime>
@@ -109,15 +110,6 @@ namespace Wt {
       static void bind( const SpecUtils::DetectorAnalysis &v, SqlStatement *statement, int column, int size);
       static bool read( SpecUtils::DetectorAnalysis &v, SqlStatement *statement, int column, int size );
     };
-    
-    template<>
-    struct sql_value_traits<std::map<std::string,std::vector<std::string>>, void>
-    {
-      static const bool specialized = true;
-      static std::string type(SqlConnection *conn, int size);
-      static void bind( const std::map<std::string,std::vector<std::string>> &v, SqlStatement *statement, int column, int size);
-      static bool read( std::map<std::string,std::vector<std::string>> &v, SqlStatement *statement, int column, int size );
-    };
   }//namespace Dbo
 }//namespace Wt
 
@@ -153,9 +145,9 @@ struct EventXmlFilterInfo
   
   
   /** Parses a JSON string into EventXmlFilterInfo.
-   Throws exception with message appropriate for displaying to user upon
-   parsing error.  Also enforces relevant constraints and ensures text is
-   escaped.
+   Throws exception with message appropriate for displaying to user (as plain
+   text) upon parsing error.  Also enforces relevant constraints.  The texts are
+   as in the JSON, so must be escaped before being used in HTML.
    
    ToDo: Document JSON format.  Untill then see implementation of function.
    */
@@ -222,12 +214,10 @@ struct SpecFileInfoToQuery
   std::time_t start_time_ioi; //time of first non-background or intrinsic spectrum
   std::set<std::time_t> start_times;  //long; good to the second - good enough.
   
-  /** For a particularly large dataset (~40k specfiles, 14k events),
-      and maybe a dozen Event XML search criteria, caching the Event XML
-      information increases initial search time from somethign like 3:40 (for
-      no Event XML search criterial defined) to somewhere between 4:00 and 4:40.
-      Also increases subsequent search times from 9 seconds, to 11 seconds, or
-      18 seconds if a blanket xpath is defined for all event tag values.
+  /** The values found by each Event XML filter (by its label).
+   
+   Not saved to the database, because they depend on the filters, and on another file than the spectrum
+   file; see SpecFileQueryDbCache::event_xml_values.
    */
   std::map<std::string,std::vector<std::string>> event_xml_filter_values;
   
@@ -277,7 +267,6 @@ struct SpecFileInfoToQuery
     Wt::Dbo::field( a, gamma_count_rate, "gamma_count_rate" );
     Wt::Dbo::field( a, start_time_ioi, "start_time_ioi" );
     Wt::Dbo::field( a, start_times, "start_times" );
-    Wt::Dbo::field( a, event_xml_filter_values, "event_xml_filter_values" );
     
     //bool peaks_fit;
     //std::vector<std::tuple<float,float,float>> peak_info; //mean, fwhm, rate
@@ -323,7 +312,9 @@ public:
    */
   void stop_caching();
   
-  /** Called after #stop_caching to re-enable caching. */
+  /** Called after #stop_caching to re-enable caching.
+   Event XML files will be read again when next needed.
+   */
   void allow_start_caching();
   
   /** Returns whether cahcing to the database is enabled.
@@ -361,6 +352,11 @@ protected:
   /** Constructs a unique file */
   static std::string construct_persisted_db_filename( std::string basepath );
   
+  /** Returns the #SpecFileInfoToQuery::event_xml_filter_values for a spectrum file.
+   They are the same for all spectrum files of a directory, so are only read once per directory.
+   */
+  std::map<std::string,std::vector<std::string>> event_xml_values( const std::string &filepath );
+  
 protected:
   bool m_use_db_caching;
   bool m_using_persist_caching;
@@ -378,6 +374,10 @@ protected:
   std::unique_ptr<Wt::Dbo::Session> m_db_session;
   
   const std::vector<EventXmlFilterInfo> m_xmlfilters;
+  
+  /** Results of #event_xml_values, by directory. */
+  std::mutex m_event_xml_mutex;
+  std::map<std::string,std::map<std::string,std::vector<std::string>>> m_event_xml_values;
 };//class SpecFileQueryDbCache
 
 

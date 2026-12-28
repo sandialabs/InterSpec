@@ -67,7 +67,7 @@
 							<UpperFitArealDensity>0.00000000e+00</UpperFitArealDensity>
 						</PhysicalModelShield>
 					</ExtAtten>
-					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (default Hoerl if absent).">None</CorrectionFcnType>
+					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (None if absent).">None</CorrectionFcnType>
 				</PhysicalModelOptions>
 				<MassFractionConstraints>
 					<MassFractionConstraint version="0">
@@ -133,7 +133,7 @@
 							<UpperFitArealDensity>0.00000000e+00</UpperFitArealDensity>
 						</PhysicalModelShield>
 					</ExtAtten>
-					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (default Hoerl if absent).">None</CorrectionFcnType>
+					<CorrectionFcnType remark="The empirical correction form. Possible values: None, Hoerl, Chebyshev (None if absent).">None</CorrectionFcnType>
 				</PhysicalModelOptions>
 				<MassFractionConstraints>
 					<MassFractionConstraint version="0">

@@ -464,6 +464,24 @@ BOOST_AUTO_TEST_CASE( EfficiencyImageThemeAndRaster )
 }//EfficiencyImageThemeAndRaster
 
 
+/** A peak color given by name, or as hsl(...), is converted before it is painted, as Wt's WRasterImage (used
+ on Windows) would draw it black.  An SVG has the text of the colors the painter used. */
+BOOST_AUTO_TEST_CASE( EfficiencyImageNamedColors )
+{
+  vector<TestPoint> points = ns_good_points;
+  points[0].color = "yellow";
+  points[1].color = "hsl(240, 100%, 50%)";
+  points.push_back( { 244.7f, 10.0, false, "yellow" } );              //off scale
+  points.push_back( { 778.9f, 1.04, false, "hsl(240, 100%, 50%)" } );  //hollow
+
+  const string svg = render_fit( fit_input( points, true ), "svg" );
+  BOOST_CHECK( contains( svg, "rgb(255,255,0)" ) );
+  BOOST_CHECK( contains( svg, "rgb(0,0,255)" ) );
+  BOOST_CHECK( !contains( svg, "yellow" ) );
+  BOOST_CHECK( !contains( svg, "hsl(" ) );
+}//EfficiencyImageNamedColors
+
+
 /** In a session, as the MCP servers and the reference sheet have one: the text is translated. */
 BOOST_AUTO_TEST_CASE( EfficiencyImageInSession )
 {

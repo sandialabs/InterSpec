@@ -31,8 +31,10 @@
 
 #include <set>
 #include <deque>
+#include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include <cstdlib>
 #include <fstream>
@@ -144,6 +146,10 @@ BOOST_AUTO_TEST_CASE( EnvReferenceResolution )
   BOOST_CHECK_EQUAL( LlmConfig::resolveEnvReference( "  env( INTERSPEC_TEST_VALUE , dflt )  ", was_ref ), "the value" );
   BOOST_CHECK( was_ref );
 
+  // Whitespace around the value is not part of it (a file of secrets often ends in a newline).
+  set_env( "INTERSPEC_TEST_VALUE", " the value\n" );
+  BOOST_CHECK_EQUAL( LlmConfig::resolveEnvReference( "env(INTERSPEC_TEST_VALUE)", was_ref ), "the value" );
+
   // Defaults, including an empty one; a set-but-empty variable is used as is.
   BOOST_CHECK_EQUAL( LlmConfig::resolveEnvReference( "env(INTERSPEC_TEST_UNSET,some default)", was_ref ), "some default" );
   BOOST_CHECK_EQUAL( LlmConfig::resolveEnvReference( "env(INTERSPEC_TEST_UNSET,)", was_ref ), "" );
@@ -166,7 +172,7 @@ BOOST_AUTO_TEST_CASE( EnvReferencesInConfigFile )
 {
   set_env( "INTERSPEC_TEST_ENDPOINT", "https://llm.example.com/v1/messages" );
   set_env( "INTERSPEC_TEST_TOKEN", "secret-llm-token" );
-  set_env( "INTERSPEC_TEST_MCP_TOKEN", "secret-mcp-token-0123456789" );
+  set_env( "INTERSPEC_TEST_MCP_TOKEN", "secret-mcp-token-0123456789\n" );
   set_env( "INTERSPEC_TEST_MODEL", nullptr );
   set_env( "INTERSPEC_TEST_API_FORMAT", nullptr );
   set_env( "INTERSPEC_TEST_IMAGES", nullptr );
@@ -259,6 +265,69 @@ BOOST_AUTO_TEST_CASE( FilenameSanitizing )
   BOOST_CHECK_EQUAL( McpSessionManager::uniqueFilename( dir.string(), "a.n42" ), "a-2.n42" );
   fs::remove_all( dir );
 }//FilenameSanitizing
+
+
+// Files of the same name uploaded at the same moment used to be able to replace each other.
+BOOST_AUTO_TEST_CASE( SimultaneousUploadsOfOneName )
+{
+  const fs::path dir = fs::path( SpecUtils::temp_dir() ) / ("mcp_uploads_" + std::to_string( std::rand() ));
+
+  const int num_threads = 4, num_rounds = 50;
+  for( int round = 0; round < num_rounds; ++round )
+  {
+    fs::create_directories( dir );
+
+    std::atomic<int> num_ready( 0 );
+    vector<string> names( num_threads );
+    vector<std::thread> threads;
+    for( int i = 0; i < num_threads; ++i )
+    {
+      const fs::path partial = dir / (".partial-" + std::to_string(i));
+      ofstream( partial.string() ) << i;
+      threads.emplace_back( [i, partial, &dir, &names, &num_ready](){
+        ++num_ready;
+        while( num_ready < num_threads )
+        {
+        }
+        names[i] = McpSessionManager::moveToUniqueName( partial.string(), dir.string(), "spectrum.n42" );
+      } );
+    }//for( loop over threads )
+
+    for( std::thread &thread : threads )
+      thread.join();
+
+    BOOST_CHECK_EQUAL( set<string>( begin(names), end(names) ).size(), static_cast<size_t>(num_threads) );
+    for( int i = 0; i < num_threads; ++i )
+    {
+      int contents = -1;
+      ifstream( (dir / names[i]).string() ) >> contents;
+      BOOST_CHECK_EQUAL( contents, i );
+    }
+    fs::remove_all( dir );
+  }//for( loop over rounds )
+
+  // A file that can not be moved is an error, and is not left behind.
+  fs::create_directories( dir );
+  ofstream( (dir / "partial").string() ) << "x";
+  BOOST_CHECK_THROW( McpSessionManager::moveToUniqueName( (dir / "partial").string(), (dir / "none").string(), "a" ), std::exception );
+  BOOST_CHECK( !fs::exists( dir / "partial" ) );
+  fs::remove_all( dir );
+}//SimultaneousUploadsOfOneName
+
+
+BOOST_AUTO_TEST_CASE( BrowserHost )
+{
+  // The browser is on the same machine, so uses loopback if the server is on all interfaces...
+  for( const char * const all : { "", "0.0.0.0", "::", "0::0", "0:0:0:0:0:0:0:0" } )
+    BOOST_CHECK_EQUAL( McpSessionManager::browserHost( all ), "127.0.0.1" );
+  BOOST_CHECK_EQUAL( McpSessionManager::browserHost( "::1" ), "localhost" );
+
+  // ...and otherwise the address, which in a URL needs brackets if IPv6.
+  BOOST_CHECK_EQUAL( McpSessionManager::browserHost( "127.0.0.1" ), "127.0.0.1" );
+  BOOST_CHECK_EQUAL( McpSessionManager::browserHost( "192.168.1.20" ), "192.168.1.20" );
+  BOOST_CHECK_EQUAL( McpSessionManager::browserHost( "2001:db8::5" ), "[2001:db8::5]" );
+  BOOST_CHECK_EQUAL( McpSessionManager::browserHost( "analysis.example.com" ), "analysis.example.com" );
+}//BrowserHost
 
 
 BOOST_AUTO_TEST_CASE( SessionPathConfinement )
