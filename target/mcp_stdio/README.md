@@ -80,6 +80,7 @@ which holds:
   and the Claude skills in `data/skills/`); local `data/llm_knowledge/` skills are left out;
 - `share/interspec/InterSpec_resources/app_text/` - InterSpec's text (without it, messages in tool
   results show as `??key??` placeholders);
+- `share/interspec/InterSpec_resources/themes/` - the color themes' CSS, for the background of chart images;
 - `share/interspec/{README.md, LICENSE.txt, NOTICE.html}` and `share/interspec/licenses/`, which must
   accompany the executable.
 

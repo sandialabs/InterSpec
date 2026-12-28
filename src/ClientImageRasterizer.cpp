@@ -137,7 +137,7 @@ WT_DECLARE_WT_MEMBER
 
 /** Images a SpectrumChartD3 or D3TimeChart: its static SVG, at the chart's size on screen (without the
  slider chart or scaler widget), scaled down to at most `maxSize` pixels on its longest side and
- `maxPixels` in total.  `callback` is as for SvgToImageData.
+ `maxPixels` in total, with the background it has on screen.  `callback` is as for SvgToImageData.
  */
 WT_DECLARE_WT_MEMBER
 (ChartToImageData, Wt::JavaScriptFunction, "ChartToImageData",
@@ -166,9 +166,25 @@ WT_DECLARE_WT_MEMBER
       return;
     }
 
+    /* Unless the color theme gives the chart a background, it is transparent, and on screen the page shows
+       through - which the colors of its lines and text were chosen for - so give the image the page's color. */
+    var isClear = function( color ){
+      var parts = (color || 'transparent').split( ',' );  /* e.g., "rgb(44, 45, 48)", or "rgba(0, 0, 0, 0)" */
+      return (parts[0] === 'transparent') || ((parts.length === 4) && !(parseFloat( parts[3] ) > 0));
+    };
+    var page = document.querySelector( '.Wt-domRoot' );
+    var pageColor = page ? window.getComputedStyle( page ).backgroundColor : "";
+    if( isClear( pageColor ) )
+      pageColor = 'rgb(255, 255, 255)';
+
     if( format === 'svg' )
     {
-      Wt.WT.SvgToImageData( svgMarkup, format, width, height, 'white', callback );
+      /* On a white page, SVGs are left transparent. */
+      var chartIsClear = isClear( window.getComputedStyle( chart.svg.node() ).backgroundColor );
+      if( chartIsClear && (pageColor !== 'rgb(255, 255, 255)') )
+        svgMarkup = svgMarkup.replace( '<svg', '<svg style="background: ' + pageColor + ';"' );
+
+      Wt.WT.SvgToImageData( svgMarkup, format, width, height, pageColor, callback );
       return;
     }
 
@@ -181,8 +197,7 @@ WT_DECLARE_WT_MEMBER
     var targetWidth = Math.max( 1, Math.round( width * scale ) );
     var targetHeight = Math.max( 1, Math.round( height * scale ) );
 
-    /* White, as the default theme's chart has no background of its own. */
-    Wt.WT.SvgToImageData( svgMarkup, format, targetWidth, targetHeight, 'white', callback );
+    Wt.WT.SvgToImageData( svgMarkup, format, targetWidth, targetHeight, pageColor, callback );
   }catch( e )
   {
     callback( "", "", 0, 0, 'Browser error capturing the chart: ' + e );

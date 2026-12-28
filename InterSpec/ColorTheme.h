@@ -170,6 +170,18 @@ struct ColorTheme
    */
   static std::vector<std::string> availableCssThemes( const std::string &resourcesDir );
 
+  /** The theme to draw an image of a chart with, for charts drawn by C++ rather than the browser.
+
+   If a theme (e.g., the predefined dark one) gives no background for the spectrum chart, then in the browser
+   the app's background shows through, which its line and text colors were chosen for.  An image has nothing
+   behind it, so for such a theme this returns a copy that has the app's background color (from #appColors, or
+   else the CSS theme) as its #spectrumChartBackground.  Otherwise, or if the app's background is just "white",
+   returns `theme`.
+   `resourcesDir` is as for #cssThemeTokenDefaults.
+   */
+  static std::shared_ptr<const ColorTheme> themeForImage( const std::shared_ptr<const ColorTheme> &theme,
+                                                          const std::string &resourcesDir );
+
   /** CSS theme that styles the rest of the app besides the charts: the `<name>` of
       InterSpec_resources/themes/<name>/<name>.css.  Empty (or "default") means the base light
       theme, which is always loaded.

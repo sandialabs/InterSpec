@@ -129,7 +129,8 @@ set_target_properties( test_native_http PROPERTIES CXX_STANDARD 20 CXX_STANDARD_
 
 # `cmake --install` gives a self-contained directory to hand to others: the executable finds the
 #  data in ../share/interspec/data, and InterSpec's text next to it (so the app root is
-#  share/interspec).  Of InterSpec_resources only the text is needed, as there is no browser.
+#  share/interspec).  Of InterSpec_resources only the text, and the color themes (for the background
+#  of chart images; see ColorTheme::themeForImage), are needed, as there is no browser.
 set( INTERSPEC_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." )
 set( SHARE_DEST "share/interspec" )
 
@@ -151,7 +152,8 @@ install( DIRECTORY "${INTERSPEC_SRC_DIR}/data" DESTINATION "${SHARE_DEST}"
 install( FILES "${INTERSPEC_SRC_DIR}/data/llm_knowledge/README.md" DESTINATION "${SHARE_DEST}/data/llm_knowledge" )
 install( FILES "${INTERSPEC_SRC_DIR}/external_libs/SandiaDecay/sandia.decay.min.xml"
          DESTINATION "${SHARE_DEST}/data" RENAME "sandia.decay.xml" )
-install( DIRECTORY "${INTERSPEC_SRC_DIR}/InterSpec_resources/app_text" DESTINATION "${SHARE_DEST}/InterSpec_resources"
+install( DIRECTORY "${INTERSPEC_SRC_DIR}/InterSpec_resources/app_text" "${INTERSPEC_SRC_DIR}/InterSpec_resources/themes"
+         DESTINATION "${SHARE_DEST}/InterSpec_resources"
          PATTERN ".DS_Store" EXCLUDE )
 
 install( FILES "${CMAKE_CURRENT_SOURCE_DIR}/README.md" "${INTERSPEC_SRC_DIR}/LICENSE.txt" "${INTERSPEC_SRC_DIR}/NOTICE.html"

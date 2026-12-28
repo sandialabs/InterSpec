@@ -9903,6 +9903,13 @@ namespace
       return theme->spectrumChartBackground;
     return WColor( 255, 255, 255 );
   }//chart_image_background(...)
+
+
+  /** The theme to draw charts for images with; see ColorTheme::themeForImage(...). */
+  std::shared_ptr<const ColorTheme> chart_image_theme( const std::shared_ptr<const ColorTheme> &theme )
+  {
+    return ColorTheme::themeForImage( theme, SpecUtils::append_path( wApp->docRoot(), "InterSpec_resources" ) );
+  }//chart_image_theme(...)
 }//namespace
 
 
@@ -10036,7 +10043,7 @@ void InterSpec::captureSpectrumImage( const std::string &format, int maxLongestS
 
   options.log_y = yAxisLog.value_or( m_spectrum->yAxisIsLog() );
   options.background_subtract = backgroundSubtract.value_or( m_spectrum->backgroundSubtract() );
-  options.theme = getColorTheme();
+  options.theme = chart_image_theme( getColorTheme() );
 
   options.legend_shows_titles = m_spectrum->legendShowsTitles();
   options.compact_legend = m_spectrum->compactLegend();
@@ -10080,7 +10087,7 @@ void InterSpec::captureTimeChartImage( const std::string &format, int maxLongest
     options.background_samples = displayedSamples( SpecUtils::SpectrumType::Background );
   if( measurment( SpecUtils::SpectrumType::SecondForeground ) == options.meas )
     options.secondary_samples = displayedSamples( SpecUtils::SpectrumType::SecondForeground );
-  options.theme = getColorTheme();
+  options.theme = chart_image_theme( getColorTheme() );
 
   const std::pair<int,int> size = painted_chart_size( maxLongestSide );
   renderPaintedImage( size.first, size.second, format, chart_image_background( options.theme.get() ),

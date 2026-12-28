@@ -217,6 +217,30 @@ std::vector<std::string> ColorTheme::availableCssThemes( const std::string &reso
 }//availableCssThemes(...)
 
 
+std::shared_ptr<const ColorTheme> ColorTheme::themeForImage( const std::shared_ptr<const ColorTheme> &theme,
+                                                             const std::string &resourcesDir )
+{
+  if( !theme || !theme->spectrumChartBackground.isDefault() || !theme->spectrumChartMargins.isDefault() )
+    return theme;
+
+  const string token = "background-color";
+  string color;
+  const map<string,WColor>::const_iterator app_color = theme->appColors.find( token );
+  if( (app_color != end(theme->appColors)) && !app_color->second.isDefault() )
+    color = app_color->second.cssText();
+  else
+    color = cssThemeTokenDefaults( resourcesDir, theme->nonChartAreaTheme )[token];
+
+  // The light theme's "white" is what images have anyway; and paint devices need colors with numeric values.
+  if( !SpecUtils::istarts_with( color, "#" ) && !SpecUtils::istarts_with( color, "rgb" ) )
+    return theme;
+
+  const auto image_theme = make_shared<ColorTheme>( *theme );
+  image_theme->spectrumChartBackground = colorFromText( color );
+  return image_theme;
+}//themeForImage(...)
+
+
 std::string ColorTheme::predefinedThemeName( const PredefinedColorTheme theme )
 {
   switch( theme )

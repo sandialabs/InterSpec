@@ -283,6 +283,41 @@ BOOST_AUTO_TEST_CASE( TableMatchesCss )
 }//BOOST_AUTO_TEST_CASE( TableMatchesCss )
 
 
+// Images of charts get the background that is behind the chart in the app
+BOOST_AUTO_TEST_CASE( ThemeForImage )
+{
+  const auto background = []( const shared_ptr<const ColorTheme> &theme ) -> string {
+    return ColorTheme::themeForImage( theme, resources_dir() )->spectrumChartBackground.cssText();
+  };
+
+  BOOST_CHECK( !ColorTheme::themeForImage( nullptr, resources_dir() ) );
+
+  // Nothing to do for the light theme, or one with a CSS theme that does not exist
+  const auto light = make_shared<ColorTheme>();
+  BOOST_CHECK( ColorTheme::themeForImage( light, resources_dir() ) == light );
+  light->nonChartAreaTheme = "no-such-theme";
+  BOOST_CHECK( ColorTheme::themeForImage( light, resources_dir() ) == light );
+
+  // The dark theme has no chart background of its own; the rest of the theme is not changed
+  const shared_ptr<ColorTheme> dark( ColorTheme::predefinedTheme( ColorTheme::DarkColorTheme ).release() );
+  const string css_color = ColorTheme::cssThemeTokenDefaults( resources_dir(), "dark" ).at( "background-color" );
+  BOOST_CHECK( dark->spectrumChartBackground.isDefault() && dark->spectrumChartMargins.isDefault() );
+  BOOST_CHECK_EQUAL( background( dark ), css_color );
+  BOOST_CHECK( dark->spectrumChartBackground.isDefault() );
+  BOOST_CHECK( ColorTheme::themeForImage( dark, resources_dir() )->spectrumChartText == dark->spectrumChartText );
+
+  // The user's own app background is used over the CSS theme's, and the chart's own over either
+  dark->appColors["background-color"] = Wt::WColor( 1, 2, 3 );
+  BOOST_CHECK_EQUAL( background( dark ), "rgb(1,2,3)" );
+
+  dark->spectrumChartMargins = Wt::WColor( 4, 5, 6 );
+  BOOST_CHECK( ColorTheme::themeForImage( dark, resources_dir() ) == dark );
+  dark->spectrumChartMargins = Wt::WColor();
+  dark->spectrumChartBackground = Wt::WColor( 7, 8, 9 );
+  BOOST_CHECK( ColorTheme::themeForImage( dark, resources_dir() ) == dark );
+}//BOOST_AUTO_TEST_CASE( ThemeForImage )
+
+
 BOOST_AUTO_TEST_CASE( EveryUsedTokenIsDeclared )
 {
   const map<string,string> light = declared_tokens( SpecUtils::append_path( resources_dir(), "themes/default/default.css" ) );
