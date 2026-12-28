@@ -30,6 +30,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <algorithm>
 
 #include <Wt/Utils.h>
 #include <Wt/WResource.h>
@@ -59,6 +60,19 @@
 
 using namespace Wt;
 using namespace std;
+
+
+SpooledFile::SpooledFile( const string &path )
+  : m_path( path )
+{
+}
+
+
+SpooledFile::~SpooledFile()
+{
+  if( !m_path.empty() && !SpecUtils::remove_file( m_path ) )
+    cerr << "SpooledFile: Warning, could not delete file '" << m_path << "'" << endl;
+}
 
 
 FileDragUploadResource::FileDragUploadResource()
@@ -216,6 +230,22 @@ vector<tuple<string,string,bool>> FileDragUploadResource::takeSpooledFiles()
   files.swap( m_spooledFiles );
   return files;
 }
+
+
+shared_ptr<const SpooledFile> FileDragUploadResource::takeSpooledFile( const string &spoolName )
+{
+  const vector<tuple<string,string,bool>>::iterator pos = std::find_if( begin(m_spooledFiles), end(m_spooledFiles),
+    [&spoolName]( const tuple<string,string,bool> &file ){ return (std::get<1>(file) == spoolName); } );
+
+  if( pos == end(m_spooledFiles) )
+    return nullptr;
+
+  const bool isTempFile = std::get<2>( *pos );
+  m_spooledFiles.erase( pos );
+
+  return isTempFile ? make_shared<const SpooledFile>( spoolName ) : nullptr;
+}//takeSpooledFile(...)
+
 
 const std::vector<std::tuple<std::string,std::string,bool>> &FileDragUploadResource::spooledFiles() const
 {

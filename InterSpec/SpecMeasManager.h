@@ -72,6 +72,7 @@ namespace Wt
 
 class PopupDiv;
 class SpecMeas;
+class SpooledFile;
 class UserFileInDb;
 class PopupDivMenu;
 class SpectraHeader;
@@ -282,8 +283,11 @@ public:
   /** A file from #drfDragNDrop: added to the DRF import dialog if one is open (so both halves of
    a dropped pair end up in it), else opens one; anything that is not a DRF file is handled as a
    normal foreground drop.
+
+   See #handleFileDrop for `file`.
    */
-  void handleDrfFileDrop( const std::string &displayName, const std::string &spoolName );
+  void handleDrfFileDrop( const std::string &displayName, const std::string &spoolName,
+                          std::shared_ptr<const SpooledFile> file = nullptr );
 
   /** Some input files contain duplicate data - we will ask the user how they want to handle
    this, first handling "Derived Data", then "Multiple Energy Calibration Types", then
@@ -481,10 +485,12 @@ public:
   //  is the actual file on disk.  If spectrum_type is not SpecUtils::SpectrumType::Foreground,
   //  SpecUtils::SpectrumType::SecondForeground, or SpecUtils::SpectrumType::Background, then user will be given option of what
   //  to open it as.
+  //  See #handleFileDrop for 'file'; the dialog holds on to it until it is closed.
   // ToDo: having SpecUtils::SpectrumType potentially be invalid feels very wrong - should fix signature of function up
   bool handleZippedFile( const std::string &name,
                          const std::string &spoolName,
-                         const SpecUtils::SpectrumType spectrum_type );
+                         const SpecUtils::SpectrumType spectrum_type,
+                         std::shared_ptr<const SpooledFile> file = nullptr );
   
   //group should have three buttons coorespnding SpecUtils::SpectrumType::Foreground, SpecUtils::SpectrumType::Background, and
   //  SpecUtils::SpectrumType::SecondForeground.
@@ -504,25 +510,28 @@ public:
   
   //Handles a file dropped onto the application, or finishes opening files from
   //  filesystem URL.
-  //  Does not delete the file after opening.
+  //  If 'file' is given, it is held on to for as long as 'spoolName' may still get read, which then usually deletes it;
+  //  otherwise the file is not deleted after opening.
   //  Note: This function may return immediately, and do the actual work in a later event of the session.
   //        If you want to complete the parsing/opening of the file before returning, call
   //        #handleFileDropWorker.
   void handleFileDrop( const std::string &name,
                        const std::string &spoolName,
-                       SpecUtils::SpectrumType type );
+                       SpecUtils::SpectrumType type,
+                       std::shared_ptr<const SpooledFile> file = nullptr );
   
   /** Parses + displays a dropped/uploaded spectrum file.
 
    Must be called in the session, whose application is `app`.
 
    The caller is responsible for any "please wait" UI feedback and for
-   dismissing it when this returns (see `handleFileDrop`).
+   dismissing it when this returns (see `handleFileDrop`, also for `file`).
    */
   void handleFileDropWorker( const std::string &name,
                        const std::string &spoolName,
                        SpecUtils::SpectrumType type,
-                       Wt::WApplication *app );
+                       Wt::WApplication *app,
+                       std::shared_ptr<const SpooledFile> file = nullptr );
 
 #if( USE_BATCH_GUI_TOOLS )
   /** Shows the batch analysis dialog; wired to the batch drag-n-drop resource. */
@@ -835,10 +844,6 @@ protected:
 
   /** See #drfDragNDrop. */
   std::unique_ptr<FileDragUploadResource> m_drfDragNDrop;
-
-  /** ZIP files from #finishQuickUpload; kept until the session ends, since the user may still have to choose what to open
-   from them (the drag-n-drop resources also keep their files this long). */
-  std::vector<std::string> m_uploadedZipFiles;
 
   /** The widget of the open dialog from #openDrfImportDialog, if any. */
   Wt::Core::observing_ptr<DrfImportWidget> m_drfImportWidget;

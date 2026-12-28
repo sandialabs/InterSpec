@@ -120,6 +120,7 @@
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/RowStretchTreeView.h"
+#include "InterSpec/FileDragUploadResource.h"
 #if( USE_BATCH_GUI_TOOLS )
 #include "InterSpec/BatchGuiWidget.h"
 #include "InterSpec/BatchGuiInputFile.h"
@@ -1778,7 +1779,8 @@ BOOST_AUTO_TEST_CASE( CloseAfterLargeNonSpectrumFile )
 }//CloseAfterLargeNonSpectrumFile
 
 
-// A ZIP file chosen in the "Open File..." dialog is handled like one that is dropped.
+// A ZIP file chosen in the "Open File..." dialog is handled like one that is dropped.  The uploaded files get deleted once they
+//  are not needed any more, which for a ZIP file is when the user is done choosing from it.
 BOOST_FIXTURE_TEST_CASE( ZipFromOpenFileDialog, SessionFixture )
 {
   const string first = pcf_of( make_low_count_file( "first", 1024 ) );
@@ -1802,23 +1804,69 @@ BOOST_FIXTURE_TEST_CASE( ZipFromOpenFileDialog, SessionFixture )
     return hist ? hist->num_gamma_channels() : size_t(0);
   };
 
+  const auto on_disk = [this](){ return SpecUtils::is_file( m_dropped_files.back() ); };
+
   open( "spectrum.pcf", second );
   BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
+  BOOST_CHECK( !on_disk() );
 
   open( "one_file.zip", zip_of( { {"b.pcf", first} } ) );
   BOOST_CHECK_EQUAL( displayed_channels(), 1024 );
+  BOOST_CHECK( !on_disk() );
   BOOST_CHECK_MESSAGE( !SpecUtils::icontains( dialog_text(), "invalid ZIP" ), dialog_text() );
 
   open( "two_files.zip", zip_of( { {"b.pcf", first}, {"c.pcf", second} } ) );
   Wt::WTreeView * const table = dynamic_cast<Wt::WTreeView *>( find_by_class( m_app->domRoot(), "FilesInZipTable" ) );
   BOOST_REQUIRE( table );
+  BOOST_CHECK( on_disk() );
   table->doubleClicked().emit( table->model()->index( 1, 0 ), Wt::WMouseEvent() );
+  BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
+  BOOST_CHECK( !on_disk() );
+
+  // The user cancels, instead of choosing a file
+  open( "two_files.zip", zip_of( { {"b.pcf", first}, {"c.pcf", second} } ) );
+  Wt::WWidget *window = find_by_class( m_app->domRoot(), "FilesInZipTable" );
+  while( window && !dynamic_cast<AuxWindow *>( window ) )
+    window = window->parent();
+  BOOST_REQUIRE( window );
+  BOOST_CHECK( on_disk() );
+  AuxWindow::deleteAuxWindow( dynamic_cast<AuxWindow *>( window ) );
+  BOOST_CHECK( !on_disk() );
   BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
 
   open( "damaged.zip", "PK\x03\x04 is how a ZIP file starts" );
   BOOST_CHECK_MESSAGE( SpecUtils::icontains( dialog_text(), "invalid ZIP" ), dialog_text() );
   BOOST_CHECK_EQUAL( displayed_channels(), 2048 );
+  BOOST_CHECK( !on_disk() );
 }//ZipFromOpenFileDialog
+
+
+// The desktop apps give the path of a dropped file, instead of uploading a copy of it; that is the users file, so stays.
+BOOST_FIXTURE_TEST_CASE( DroppedUsersOwnFileIsKept, SessionFixture )
+{
+  const string first = pcf_of( make_low_count_file( "first", 1024 ) );
+  const string second = pcf_of( make_low_count_file( "second", 2048 ) );
+  FileDragUploadResource * const resource = m_manager->foregroundDragNDrop();
+
+  const auto drop_own_file = [&]( const string &contents ){
+    m_dropped_files.push_back( SpecUtils::temp_file_name( "own", InterSpecApp::tempDirectory() ) + ".zip" );
+    ofstream( m_dropped_files.back().c_str(), ios::out | ios::binary ) << contents;
+    resource->addLocalFiles( { m_dropped_files.back() } );
+    BOOST_CHECK( resource->spooledFiles().empty() );
+  };
+
+  drop_own_file( zip_of( { {"b.pcf", first} } ) );
+  BOOST_REQUIRE( m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ) );
+  BOOST_CHECK_EQUAL( m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground )->num_gamma_channels(), 1024 );
+  BOOST_CHECK( SpecUtils::is_file( m_dropped_files.back() ) );
+
+  drop_own_file( zip_of( { {"b.pcf", first}, {"c.pcf", second} } ) );
+  Wt::WTreeView * const table = dynamic_cast<Wt::WTreeView *>( find_by_class( m_app->domRoot(), "FilesInZipTable" ) );
+  BOOST_REQUIRE( table );
+  table->doubleClicked().emit( table->model()->index( 1, 0 ), Wt::WMouseEvent() );
+  BOOST_CHECK_EQUAL( m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground )->num_gamma_channels(), 2048 );
+  BOOST_CHECK( SpecUtils::is_file( m_dropped_files.back() ) );
+}//DroppedUsersOwnFileIsKept
 
 
 // Files chosen in the "Import Spectrum Files" dialog of the Spectrum Manager are handled the same way, and one that is not a

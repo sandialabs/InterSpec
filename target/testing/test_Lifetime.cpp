@@ -487,35 +487,52 @@ BOOST_FIXTURE_TEST_CASE( ShowWelcomeThenClearSession, SessionFixture )
 }
 
 
-/** A large file is dropped, for which a dialog is shown while it is parsed; the session is cleared, or ends, before that. */
+/** A large file is dropped, for which a dialog is shown while it is parsed; the session is cleared, or ends, before that.
+ The uploaded copy of the file must be there until it is parsed, and be deleted in all cases.
+ */
 BOOST_FIXTURE_TEST_CASE( DropLargeFileThenClearSession, SessionFixture )
 {
   // All .txt files are treated as large ones, as they may take long to parse
-  const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+  const string original = SpecUtils::append_path( InterSpec::staticDataDirectory(),
                                 "reference_spectra/Common_Field_Nuclides/Detective X/Br82_Unshielded.txt" );
   const auto foreground = SpecUtils::SpectrumType::Foreground;
   const size_t num_before = num_dialogs();
 
-  m_app->viewer()->fileManager()->handleFileDrop( "Br82.txt", path, foreground );
+  string path;
+  const auto drop_copy = [&](){
+    path = SpecUtils::temp_file_name( "dropped", InterSpecApp::tempDirectory() );
+    BOOST_REQUIRE( std::filesystem::copy_file( original, path ) );
+    m_app->viewer()->fileManager()->handleFileDrop( "Br82.txt", path, foreground,
+                                                    std::make_shared<const SpooledFile>( path ) );
+    BOOST_CHECK( SpecUtils::is_file( path ) );
+  };
+
+  drop_copy();
   BOOST_CHECK_EQUAL( num_dialogs(), num_before + 1 );
   clear_session();
-  pump( 20 );
+  pump( 20, [&](){ return !SpecUtils::is_file( path ); } );
+  pump( 5 );
   BOOST_CHECK( !m_app->viewer()->measurment( foreground ) );
   BOOST_CHECK_EQUAL( num_dialogs(), num_before );
+  BOOST_CHECK( !SpecUtils::is_file( path ) );
 
-  m_app->viewer()->fileManager()->handleFileDrop( "Br82.txt", path, foreground );
+  drop_copy();
   BOOST_CHECK_EQUAL( num_dialogs(), num_before + 1 );
   pump( 500, [&](){ return !!m_app->viewer()->measurment( foreground ); } );
   pump( 5 );
   BOOST_CHECK( m_app->viewer()->measurment( foreground ) );
   BOOST_CHECK_EQUAL( num_dialogs(), num_before );
+  BOOST_CHECK( !SpecUtils::is_file( path ) );
 
   // The server's threads are busy with something else, so the file only gets its turn after the session has ended
   Wt::WIOService &io = Wt::WServer::instance()->ioService();
   for( int i = 0; i < io.threadCount(); ++i )
     boost::asio::post( io, [](){ std::this_thread::sleep_for( std::chrono::seconds(2) ); } );
-  m_app->viewer()->fileManager()->handleFileDrop( "Br82.txt", path, foreground );
+  drop_copy();
   end_session();
+  for( int i = 0; (i < 100) && SpecUtils::is_file( path ); ++i )
+    std::this_thread::sleep_for( std::chrono::milliseconds(50) );
+  BOOST_CHECK( !SpecUtils::is_file( path ) );
 }
 
 

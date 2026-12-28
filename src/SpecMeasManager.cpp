@@ -1803,14 +1803,15 @@ SpecMeasManager::SpecMeasManager( InterSpec *viewer )
     ensureInFileModel( meas );
   } );
 
+  // The files are taken from the resources, so they get deleted once opened, instead of when the session ends.
   m_foregroundDragNDrop->fileDrop().connect( this, [this]( const std::string &name, const std::string &spoolName ){
-    handleFileDrop( name, spoolName, SpectrumType::Foreground );
+    handleFileDrop( name, spoolName, SpectrumType::Foreground, m_foregroundDragNDrop->takeSpooledFile( spoolName ) );
   } );
   m_secondForegroundDragNDrop->fileDrop().connect( this, [this]( const std::string &name, const std::string &spoolName ){
-    handleFileDrop( name, spoolName, SpectrumType::SecondForeground );
+    handleFileDrop( name, spoolName, SpectrumType::SecondForeground, m_secondForegroundDragNDrop->takeSpooledFile( spoolName ) );
   } );
   m_backgroundDragNDrop->fileDrop().connect( this, [this]( const std::string &name, const std::string &spoolName ){
-    handleFileDrop( name, spoolName, SpectrumType::Background );
+    handleFileDrop( name, spoolName, SpectrumType::Background, m_backgroundDragNDrop->takeSpooledFile( spoolName ) );
   } );
 
   m_foregroundDragNDrop->dataReceived().connect( this, [this]( uint64_t num_bytes_recieved, uint64_t num_bytes_total ){
@@ -1831,7 +1832,9 @@ SpecMeasManager::SpecMeasManager( InterSpec *viewer )
 #endif
 
   m_drfDragNDrop = std::make_unique<FileDragUploadResource>();
-  m_drfDragNDrop->fileDrop().connect( this, &SpecMeasManager::handleDrfFileDrop );
+  m_drfDragNDrop->fileDrop().connect( this, [this]( const std::string &name, const std::string &spoolName ){
+    handleDrfFileDrop( name, spoolName, m_drfDragNDrop->takeSpooledFile( spoolName ) );
+  } );
 }// SpecMeasManager
 
 //Moved what use to be SpecMeasManager, out to a startSpectrumManager() to correct modal issues
@@ -1994,9 +1997,6 @@ SpecMeasManager::~SpecMeasManager()
       header->dontSaveWhenDeleted();
   }//for( loop over files )
 
-  for( const string &filename : m_uploadedZipFiles )
-    SpecUtils::remove_file( filename );
-
   // These WResources are solely owned by this manager (no widget parent); the unique_ptr members free
   //  them (and any temp files they hold) when the manager is destroyed.
 } // SpecMeasManager::~SpecMeasManager()
@@ -2118,7 +2118,8 @@ bool SpecMeasManager::isZipFile( const std::string &path )
 
 bool SpecMeasManager::handleZippedFile( const std::string &name,
                                         const std::string &spoolName,
-                                        const SpecUtils::SpectrumType spectrum_type )
+                                        const SpecUtils::SpectrumType spectrum_type,
+                                        std::shared_ptr<const SpooledFile> file )
 {
   try
   {
@@ -2344,12 +2345,13 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
     openButton->disable();
     //selection->activated().connect( openButton, &WPushButton::enable );
     table->clicked().connect( openButton, &WPushButton::enable );
-    table->doubleClicked().connect( this, [this, spoolName, group, table, window]( const WModelIndex &index ){
+    // `file` is captured so the ZIP file is there until the window, and with it these connections, are deleted.
+    table->doubleClicked().connect( this, [this, spoolName, file, group, table, window]( const WModelIndex &index ){
       extractAndOpenFromZip( spoolName, group.get(), table, window, index );
     } );
 
     //openButton->clicked().connect( this, [this, spoolName, group, table, window](){ extractAndOpenFromZip( spoolName, type, selection, window ); } );
-    openButton->clicked().connect( this, [this, spoolName, group, table, window](){ extractAndOpenFromZip( spoolName, group.get(), table, window, WModelIndex() ); } );
+    openButton->clicked().connect( this, [this, spoolName, file, group, table, window](){ extractAndOpenFromZip( spoolName, group.get(), table, window, WModelIndex() ); } );
     
     window->centerWindow();
     window->disableCollapse();
@@ -4060,7 +4062,8 @@ bool SpecMeasManager::openDrfImportDialog( const std::string &displayName,
 }//bool openDrfImportDialog(...)
 
 
-void SpecMeasManager::handleDrfFileDrop( const std::string &displayName, const std::string &spoolName )
+void SpecMeasManager::handleDrfFileDrop( const std::string &displayName, const std::string &spoolName,
+                                         std::shared_ptr<const SpooledFile> file )
 {
   shared_ptr<const DrfImport::ParsedFile> parsed;
   try
@@ -4071,7 +4074,7 @@ void SpecMeasManager::handleDrfFileDrop( const std::string &displayName, const s
   {
     // The file names looked like a detector definition, but this is not one; open it as if
     //  dropped normally (it may still be a spectrum file).
-    handleFileDrop( displayName, spoolName, SpecUtils::SpectrumType::Foreground );
+    handleFileDrop( displayName, spoolName, SpecUtils::SpectrumType::Foreground, file );
     return;
   }
 
@@ -4095,9 +4098,6 @@ void SpecMeasManager::handleDrfFileDrop( const std::string &displayName, const s
         return !!m_drfImportWidget;
       } );
   }//if( m_drfImportWidget ) / else
-
-  // Like the other drop resources, spooled files are left for the resource to delete at session
-  //  end - a non-DRF file above may still be being read, asynchronously, by handleFileDrop.
 }//void handleDrfFileDrop(...)
 
 
@@ -4392,7 +4392,8 @@ void SpecMeasManager::handleDataRecievedStatus( uint64_t num_bytes_recieved, uin
 void SpecMeasManager::handleFileDropWorker( const std::string &name,
                      const std::string &spoolName,
                      SpecUtils::SpectrumType type,
-                     Wt::WApplication *app )
+                     Wt::WApplication *app,
+                     std::shared_ptr<const SpooledFile> file )
 {
   // The caller owns any "please wait" UI and dismisses it; this worker does not.
   if( !app )
@@ -4429,7 +4430,7 @@ void SpecMeasManager::handleFileDropWorker( const std::string &name,
   if( (name.length() > 4)
      && (SpecUtils::iequals_ascii( name.substr(name.length()-4), ".zip")
          || SpecUtils::iequals_ascii( name.substr(name.length()-4), ".tfa"))
-     && handleZippedFile( name, spoolName, type ) )
+     && handleZippedFile( name, spoolName, type, file ) )
   {
     return;
   }
@@ -4459,7 +4460,8 @@ void SpecMeasManager::handleFileDropWorker( const std::string &name,
 
 void SpecMeasManager::handleFileDrop( const std::string &name,
                                              const std::string &spoolName,
-                                             SpecUtils::SpectrumType type )
+                                             SpecUtils::SpectrumType type,
+                                             std::shared_ptr<const SpooledFile> file )
 {
   if( m_processingUploadTimer )
   {
@@ -4484,7 +4486,7 @@ void SpecMeasManager::handleFileDrop( const std::string &name,
   if( (SpecUtils::file_size(spoolName) < 512*1024)
      && !SpecUtils::iends_with(name, ".csv") && !SpecUtils::iends_with(name, ".txt") )
   {
-    handleFileDropWorker( name, spoolName, type, wApp );
+    handleFileDropWorker( name, spoolName, type, wApp, file );
     return;
   }
 
@@ -4500,7 +4502,7 @@ void SpecMeasManager::handleFileDrop( const std::string &name,
   //  because the parsing would hold up everything posted to other sessions (Wt runs posts one after the other).
   const WidgetUtils::WidgetHandle dialog_handle( dialog );
   WServer::instance()->schedule( std::chrono::milliseconds(50), wApp->sessionId(),
-    [this, name, spoolName, type, dialog_handle, mutex = m_destructMutex, destructed = m_destructed](){
+    [this, name, spoolName, file, type, dialog_handle, mutex = m_destructMutex, destructed = m_destructed](){
       {// This runs in the session, so `this` cant be destructed after this check
         std::lock_guard<std::mutex> lock( *mutex );
         if( *destructed )
@@ -4512,7 +4514,7 @@ void SpecMeasManager::handleFileDrop( const std::string &name,
       if( dlg )
         dlg->accept();
 
-      handleFileDropWorker( name, spoolName, type, wApp );
+      handleFileDropWorker( name, spoolName, type, wApp, file );
     } );
 }//handleFileDrop(...)
 
@@ -4985,17 +4987,14 @@ void SpecMeasManager::finishQuickUpload( Wt::WFileUpload *upload,
   const string spool_path = AppUtils::utf8_spool_path( upload->spoolFileName() );
   const string display_name = upload->clientFileName().toUTF8();
   
-  // `upload` deletes the file when it is deleted, but the user may first have to choose what to open from a ZIP file.
-  if( isZipFile( spool_path ) )
-  {
-    upload->stealSpooledFile();
-    m_uploadedZipFiles.push_back( spool_path );
-  }
+  // Take the file from `upload`, as it may be deleted before the user has chosen what to open from a ZIP file.
+  upload->stealSpooledFile();
+  const shared_ptr<const SpooledFile> file = make_shared<const SpooledFile>( spool_path );
   
   if( m_treeView )
     m_treeView->setSelectedIndexes( WModelIndexSet() );
   
-  handleFileDropWorker( display_name, spool_path, type, wApp );
+  handleFileDropWorker( display_name, spool_path, type, wApp, file );
 }//void finishQuickUpload(...)
 
 
