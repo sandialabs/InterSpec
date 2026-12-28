@@ -418,7 +418,7 @@ function()
       matches.forEach( function(dialog){
 
         // Skip dealing with hidden AuxWindows
-        if( (dialog.style.display === 'none') || (dialog.style.visibility === 'hidden') )
+        if( (dialog.style.display === 'none') || dialog.classList.contains('AuxWindowHidden') )
           return;
 
         const ws = Wt.WT.windowSize();
@@ -733,19 +733,10 @@ AuxWindow::AuxWindow(const Wt::WString& windowTitle, Wt::WFlags<AuxWindowPropert
   if( properties.test(AuxWindowProperties::StartHidden) )
   {
     // Caller wants the dialog to be invisible until they explicitly call show().
-    // In Wt4, setHidden(true) here does not reliably suppress the first paint — the rendered
-    // DOM ends up with visibility:visible.  Force-hide via a one-shot JS snippet.  Use only
-    // visibility (not display:none) so child layouts still get measured for first render;
-    // otherwise inner WGridLayout-positioned widgets end up with no width when shown later.
+    // See the note in setHidden() for why this is done with a style class.
     WDialog::setHidden( true, WAnimation() );
     m_auxIsHidden = true;
-    // Run after the dialog's own DOM element has been appended (it doesn't exist when this
-    // doJavaScript fires synchronously during construction).  setTimeout(..,0) defers to the
-    // next macrotask, which is past the initial render append.
-    doJavaScript( "setTimeout(function(){"
-                    "var el=document.getElementById('" + id() + "');"
-                    "if(el) el.style.visibility='hidden';"
-                  "},0);" );
+    addStyleClass( "AuxWindowHidden", true );
   }else
   {
     show();
@@ -1230,10 +1221,6 @@ void AuxWindow::show()
     //Check original modal value, as modal doesn't work well with hide/show
     if( m_modalOrig )
       WDialog::setModal( true );
-    // If the window was constructed with StartHidden, the initial-render JS snippet forced
-    // visibility:hidden on the DOM element.  Undo that here so the next paint shows the dialog.
-    doJavaScript( "(function(){var el=document.getElementById('" + id() + "');"
-                    "if(el){el.style.visibility='';}})();" );
     setHidden( false, WAnimation() ); //Also brings the window to the front
 }//void show()
 
@@ -1270,17 +1257,20 @@ void AuxWindow::setMaximumSize( const Wt::WLength &width, const Wt::WLength &hei
 
 void AuxWindow::setHidden( bool hide, const WAnimation &/*animation*/ ) //TODO: incorportate WAnimation
 {
-  /* Note on why hiding needs the JavaScript below.
+  /* Note on why hiding is done with the `AuxWindowHidden` style class.
 
    `isHidden()` is overridden to report `m_auxIsHidden`, which is assigned before Wt is told, and
    Wt decides whether there is anything to do by comparing the request against `isHidden()`:
    `WPopupWidget::setHidden()` returns immediately when it sees no change, and
    `WDialog::setHidden()` guards the dialog-cover push/pop the same way.  So the calls below are
-   no-ops as far as the DOM is concerned - which is also why `show()` has to clear `visibility`
-   itself.  Assigning `m_auxIsHidden` after the call instead makes Wt do the real work, but that
-   turns on the dialog-cover machinery this port has never used, and Wt then segfaults in
-   `DialogCover::render()` on the next page render.  So: hide the element the same way `show()`
-   reveals it, and leave Wt's dialog plumbing alone.
+   no-ops as far as the DOM is concerned.  Assigning `m_auxIsHidden` after the call instead makes
+   Wt do the real work, but that turns on the dialog-cover machinery this port has never used, and
+   Wt then segfaults in `DialogCover::render()` on the next page render.
+
+   So the class hides the window, using `visibility` (not `display`) so its contents still get laid
+   out.  Setting the element's inline style, from JavaScript, instead does not work for a window that
+   is shown and hidden before it is first rendered: Wt's own JavaScript for the dialog runs after,
+   and makes it visible when it centers it.
    */
   if( m_destructing )
   {
@@ -1306,14 +1296,12 @@ void AuxWindow::setHidden( bool hide, const WAnimation &/*animation*/ ) //TODO: 
     }//if( m_escapeIsReject )
 
     WDialog::setHidden( true, WAnimation() );
-
-    // Counterpart of the `visibility` clear in show(); without it the dialog stays on screen.
-    doJavaScript( "(function(){var el=document.getElementById('" + id() + "');"
-                    "if(el){el.style.visibility='hidden';}})();" );
+    addStyleClass( "AuxWindowHidden", true ); //`true`: dont overwrite classes set by JavaScript
 
     emitReject();
   }else
   {
+    removeStyleClass( "AuxWindowHidden", true );
     WDialog::setHidden( false, WAnimation() );
 
     // If the user clicked a button in another window to open this one, then Wt raises that other
