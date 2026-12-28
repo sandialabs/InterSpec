@@ -50,6 +50,8 @@
 #include "SpecUtils/EnergyCalibration.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/SpecMeas.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/SpectrumChartImage.h"
 #include "InterSpec/ClientImageRasterizer.h"
 
@@ -128,6 +130,77 @@ BOOST_AUTO_TEST_CASE( SvgOutput )
   BOOST_CHECK( svg.find( "Chart image test" ) != string::npos );  // the title
   BOOST_CHECK( svg.find( "<foreignObject" ) == string::npos );    // the browser path refuses these
 }//BOOST_AUTO_TEST_CASE( SvgOutput )
+
+
+// The neutron (right-hand) axis of a time chart is drawn in the theme's color, and there is room for its labels.
+BOOST_AUTO_TEST_CASE( TimeSeriesNeutronAxis )
+{
+  const int width = 800;
+  const auto theme = make_shared<ColorTheme>();
+  theme->foregroundLine = theme->secondaryLine = theme->spectrumChartText = Wt::WColor( 171, 205, 239 );
+  theme->spectrumAxisLines = Wt::WColor( 18, 52, 86 );
+
+  // A negative neutron count is for no neutron detector.
+  const auto render = [&]( const float neutrons ) -> string {
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( 64, { 0.0f, 47.0f }, {} );
+
+    auto file = make_shared<SpecMeas>();
+    for( int sample = 1; sample <= 20; ++sample )
+    {
+      auto meas = make_shared<SpecUtils::Measurement>();
+      meas->set_detector_name( "Aa1" );
+      meas->set_sample_number( sample );
+      meas->set_gamma_counts( make_shared<vector<float>>( 64, 1.0f*sample ), 1.0f, 1.0f );
+      meas->set_energy_calibration( cal );
+      if( neutrons >= 0.0f )
+        meas->set_neutron_counts( { neutrons*sample }, 1.0f );
+      file->add_measurement( meas, false );
+    }
+    file->cleanup_after_load( SpecUtils::SpecFile::DontChangeOrReorderSamples );
+
+    SpectrumChartImage::TimeSeriesOptions options;
+    options.meas = file;
+    options.theme = theme;
+    return SpectrumChartImage::renderImage( width, 300, "svg", [&options]( Wt::WPaintDevice &device ){
+      BOOST_REQUIRE( SpectrumChartImage::paintTimeSeries( device, options ) );
+    } );
+  };//render
+
+  // The position and text of the labels of the right-hand axis: the only text of the chart that is left aligned
+  const auto right_labels = []( const string &svg ) -> vector<pair<double,string>> {
+    vector<pair<double,string>> answer;
+    for( size_t pos = svg.find( "<text" ); pos != string::npos; pos = svg.find( "<text", pos + 1 ) )
+    {
+      const size_t tag_end = svg.find( '>', pos );
+      const string tag = svg.substr( pos, tag_end - pos );
+      const size_t x_pos = tag.find( " x=\"" );
+      BOOST_REQUIRE( x_pos != string::npos );
+      if( tag.find( "text-anchor" ) == string::npos )
+        answer.emplace_back( std::stod( tag.substr( x_pos + 4 ) ),
+                             svg.substr( tag_end + 1, svg.find( '<', tag_end ) - tag_end - 1 ) );
+    }
+    return answer;
+  };//right_labels
+
+  BOOST_CHECK( right_labels( render( -1.0f ) ).empty() );
+
+  // Labels such as "2", "0.05", "200", and "2.5e+4"
+  for( const float neutrons : { 0.1f, 0.0025f, 10.0f, 1500.0f } )
+  {
+    const string svg = render( neutrons );
+    BOOST_CHECK( svg.find( "rgb(18,52,86)" ) != string::npos );
+    BOOST_CHECK_MESSAGE( svg.find( "rgb(0,0,0)" ) == string::npos, "Something is drawn black, not in the theme's colors" );
+
+    const vector<pair<double,string>> labels = right_labels( svg );
+    BOOST_CHECK_GE( labels.size(), size_t(2) );
+    for( const pair<double,string> &label : labels )
+    {
+      const double right = label.first + SpectrumChartImage::estimatedTextWidth( Wt::WString::fromUTF8( label.second ), 14.0 );
+      BOOST_CHECK_MESSAGE( right <= width, "Label '" << label.second << "' ends at " << right << ", of " << width << " px" );
+    }
+  }//for( loop over neutron counts )
+}//BOOST_AUTO_TEST_CASE( TimeSeriesNeutronAxis )
 
 
 BOOST_AUTO_TEST_CASE( LegendTitles )

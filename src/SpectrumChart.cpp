@@ -3354,6 +3354,27 @@ void SpectrumChart::setCompactLegend( const bool compact )
 }//void setCompactLegend( const bool compact )
 
 
+void SpectrumChart::fitRightPaddingToY2Labels( Wt::WPainter &painter )
+{
+  const Chart::WAxis &yaxis = axis(Chart::Axis::Y2);
+  if( !yaxis.isVisible() || !initLayout( painter.window(), painter.device() ) )
+    return;
+
+  // The labels depend on the height of the chart, but not on its width, so will not change with the padding
+  vector<MyTickLabel> ticks;
+  getYAxisLabelTicks( this, yaxis, ticks );
+
+  double label_width = 0.0;
+  for( const MyTickLabel &tick : ticks )
+    label_width = std::max( label_width, SpectrumChartImage::textWidth( painter, tick.label, yaxis.labelFont() ) );
+
+  // `renderYAxis(...)` starts the labels at the end of the major ticks; leave a few pixels past them
+  const int needed = ns_major_tick_length + static_cast<int>( std::ceil(label_width) ) + 3;
+  if( needed > plotAreaPadding(Side::Right) )
+    setPlotAreaPadding( needed, Side::Right );
+}//void fitRightPaddingToY2Labels( Wt::WPainter &painter )
+
+
 #if(DYNAMICALLY_ADJUST_LEFT_CHART_PADDING)
 int SpectrumChart::setLeftYAxisPadding( double width, double height, Wt::WPaintDevice *paintDevice )
 {
@@ -3478,6 +3499,7 @@ void SpectrumChart::setAxisLineColor( const Wt::WColor &color )
   WPen pen( color);
   axis(Chart::Axis::X).setPen( pen);
   axis(Chart::Axis::Y1).setPen( pen);
+  axis(Chart::Axis::Y2).setPen( pen);
 }//void setAxisLineColor( const Wt::WColor &color )
 
 void SpectrumChart::setChartMarginColor( const Wt::WColor &color )

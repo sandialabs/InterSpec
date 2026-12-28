@@ -434,6 +434,8 @@ bool paintTimeSeries( Wt::WPaintDevice &device, const TimeSeriesOptions &options
     chart.axis( Chart::Axis::Y2 ).setAutoLimits( Chart::AxisValue::Minimum | Chart::AxisValue::Maximum );
 
   WPainter p( &device );
+  if( width >= ns_min_large_render_width )  // (smaller charts do not show y-axis labels)
+    chart.fitRightPaddingToY2Labels( p );
   chart.paint( p );
   p.end();
 

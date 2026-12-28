@@ -371,6 +371,13 @@ public:
    */
   void saveChartToPng( const std::string &name );
 
+  /** Widens the right padding, if needed, so the tick labels of the Y2 axis (if it is visible) fit.
+
+   To be called right before painting to `painter`; i.e., after the data, axis ranges, fonts, and other
+   paddings are set.
+   */
+  void fitRightPaddingToY2Labels( Wt::WPainter &painter );
+
 #if(DYNAMICALLY_ADJUST_LEFT_CHART_PADDING)
   //setLeftYAxisPadding(): tries to guess how many characters will be used for
   //  the y-axis label, and then sets the left padding of the chart accordingly,
