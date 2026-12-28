@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -200,6 +201,14 @@ BOOST_AUTO_TEST_CASE( TimeSeriesNeutronAxis )
       BOOST_CHECK_MESSAGE( right <= width, "Label '" << label.second << "' ends at " << right << ", of " << width << " px" );
     }
   }//for( loop over neutron counts )
+
+  // A detector that recorded no neutrons: the axis goes a little past 1
+  set<string> zero_labels;
+  for( const pair<double,string> &label : right_labels( render( 0.0f ) ) )
+    zero_labels.insert( label.second );
+  BOOST_CHECK( zero_labels.count( "0" ) && zero_labels.count( "1" ) );
+  for( const string &label : zero_labels )
+    BOOST_CHECK_MESSAGE( label.empty() || (std::stod( label ) <= 1.1), "Unexpected label '" << label << "'" );
 }//BOOST_AUTO_TEST_CASE( TimeSeriesNeutronAxis )
 
 

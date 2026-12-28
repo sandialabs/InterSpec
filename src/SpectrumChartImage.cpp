@@ -431,7 +431,13 @@ bool paintTimeSeries( Wt::WPaintDevice &device, const TimeSeriesOptions &options
   chart.setXAxisRange( times->front(), times->back() );
   chart.axis( Chart::Axis::Y1 ).setAutoLimits( Chart::AxisValue::Minimum | Chart::AxisValue::Maximum );
   if( has_neutrons )
-    chart.axis( Chart::Axis::Y2 ).setAutoLimits( Chart::AxisValue::Minimum | Chart::AxisValue::Maximum );
+  {
+    // With no counts there is no range to find; go a little past 1, like the D3 chart.
+    if( *std::max_element( begin(*neutron_cps), end(*neutron_cps) ) > 0.0f )
+      chart.axis( Chart::Axis::Y2 ).setAutoLimits( Chart::AxisValue::Minimum | Chart::AxisValue::Maximum );
+    else
+      chart.axis( Chart::Axis::Y2 ).setRange( 0.0, 1.1 );
+  }//if( has_neutrons )
 
   WPainter p( &device );
   if( width >= ns_min_large_render_width )  // (smaller charts do not show y-axis labels)

@@ -2219,6 +2219,11 @@ D3TimeChart.prototype.formatDataFromRaw = function (rawData) {
         // detector already exists, so set neutron metadata
         detectors[detName].meta.setNeutronColor(det.color);
       }
+
+      // Counts are only sent for neutron detectors, so show the neutron axis even if they are all zero
+      detectors[detName].meta.isNeutronDetector = true;
+      HAS_NEUTRON = true;
+
       // add neutron livetime if exists
       detectors[det.detName].neutronLiveTimes = det.liveTimes;
 
@@ -2260,11 +2265,6 @@ D3TimeChart.prototype.formatDataFromRaw = function (rawData) {
               new DataPoint(realTimeIntervals[i][1], null, cps)
             );
           }
-
-          if (!detectors[det.detName].meta.isNeutronDetector && cps > 0) {
-            detectors[det.detName].meta.isNeutronDetector = true;
-            HAS_NEUTRON = true;
-          }
         }
       } else {
         // data is already present for this detector, so only set neutron CPS for each data point.
@@ -2278,12 +2278,6 @@ D3TimeChart.prototype.formatDataFromRaw = function (rawData) {
             
             detectors[det.detName].counts[2 * i].setNeutronCPS( det.minCps[i] );
             detectors[det.detName].counts[2 * i + 1].setNeutronCPS( det.maxCps[i] );
-            
-            // if cps > 0 ever, then is a neutrondetector
-            if (!detectors[det.detName].meta.isNeutronDetector && det.maxCps[i] > 0) {
-              detectors[det.detName].meta.isNeutronDetector = true;
-              HAS_NEUTRON = true;
-            }
           } else {
             // use livetimes for cps if available; realtimes otherwise
             var dt = det.liveTimes ? det.liveTimes[i] : data.realTimes[i];
@@ -2294,12 +2288,6 @@ D3TimeChart.prototype.formatDataFromRaw = function (rawData) {
             var cps = det.counts[i] / dt;
             detectors[det.detName].counts[2 * i].setNeutronCPS(cps);
             detectors[det.detName].counts[2 * i + 1].setNeutronCPS(cps);
-            
-            // if cps > 0 ever, then is a neutrondetector
-            if (!detectors[det.detName].meta.isNeutronDetector && cps > 0) {
-              detectors[det.detName].meta.isNeutronDetector = true;
-              HAS_NEUTRON = true;
-            }
           } // if( dontRebin && (Number(rawData.compression) > 1) ) / else
         } // for (var i = 0; i < nSamples; i++)
       } // if (!detectors[det.detName].hasOwnProperty("counts"))
@@ -2505,10 +2493,14 @@ D3TimeChart.prototype.getScales = function (domains) {
     }
   }//if( domains.yGamma )
   
+  // If there are no neutron counts in the time shown, have the axis go a little past 1, so it has labels
+  //  (`SpectrumChartImage::paintTimeSeries(...)` does the same).
+  const noNeutronCounts = domains.yNeutron && !(domains.yNeutron[1] > 0);
+
   var yScaleNeutron = domains.yNeutron
     ? d3.scale
         .linear()
-        .domain([domains.yNeutron[0],yNeutMult*domains.yNeutron[1]])
+        .domain( noNeutronCounts ? [0, 1.1] : [domains.yNeutron[0],yNeutMult*domains.yNeutron[1]] )
         .range([this.state.height - this.margin.bottom, this.margin.top])
     : undefined;
 
