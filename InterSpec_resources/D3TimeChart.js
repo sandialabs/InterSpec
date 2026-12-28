@@ -2261,8 +2261,6 @@ D3TimeChart.prototype.formatDataFromRaw = function (rawData) {
             detectors[det.detName].counts.push(
               new DataPoint(realTimeIntervals[i][1], null, det.maxCps[i])
             );
-            
-            var cps = det.maxCps[i];
           } else {
             // use livetimes for cps if available; realtimes otherwise
             var dt = det.liveTimes ? det.liveTimes[i] : data.realTimes[i];

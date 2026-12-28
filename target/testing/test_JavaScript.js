@@ -512,6 +512,87 @@ for( const [file, chart_type] of [['external_libs/SpecUtils/d3_resources/Spectru
 }
 
 
+/** Captures a picture of a chart as `ChartToImageData` in ClientImageRasterizer.cpp does; the browser says that the page and the chart have the
+ background colors `page_color` and `chart_color`.  Returns the SVG that is drawn, and the color it is drawn on. */
+function captureChart( format, page_color, chart_color ){
+  const source = read( 'src/ClientImageRasterizer.cpp' );
+  const start = source.indexOf( 'function( chart,', source.indexOf( '"ChartToImageData",' ) ), end = source.indexOf( '\n);', start );
+  assert.ok( (start > 0) && (end > start) );
+  const code = source.slice( start, end );
+  assert.ok( !code.includes( '\\' ), 'WT_DECLARE_WT_MEMBER leaves out backslashes' );
+
+  let result = null;
+  const chart = { getStaticSvg: () => '<svg width="80"><rect/></svg>', svg: { attr: () => '80', node: () => 'chart' } };
+  const page = { console: quiet, document: { querySelector: () => 'page' },
+    getComputedStyle: element => ({ backgroundColor: (element === 'page') ? page_color : chart_color }),
+    Wt: { WT: { SvgToImageData: (svg, format, width, height, color) => { result = { svg, color }; } } } };
+  page.window = page;
+  vm.runInNewContext( '(' + code + ')', page )( chart, format, 0, 1.0E6, (b, m, w, h, error) => assert.fail( error ) );
+  return result;
+}//captureChart
+
+test( 'ClientImageRasterizer.cpp: the picture of a chart has the background of the page', () => {
+  const dark = 'rgb(44, 45, 48)', white = 'rgb(255, 255, 255)', clear = 'rgba(0, 0, 0, 0)';
+  for( const [page_color, expected] of [[dark, dark], ['rgb(0, 0, 0)', 'rgb(0, 0, 0)'], [white, white], [clear, white], ['transparent', white], ['', white]] )
+    assert.strictEqual( captureChart( 'png', page_color, clear ).color, expected, page_color );
+
+  // An SVG has its background as a style, unless the page is white, or the chart has its own background
+  const svg_tag = (page_color, chart_color) => captureChart( 'svg', page_color, chart_color ).svg.match( /<svg[^>]*>/ )[0];
+  assert.ok( svg_tag( dark, clear ).includes( 'style="background: ' + dark + ';"' ) );
+  assert.ok( !svg_tag( white, clear ).includes( 'style' ) );
+  assert.ok( !svg_tag( dark, 'rgb(1, 2, 3)' ).includes( 'style' ) );
+} );
+
+
+/* ---- The neutron axis of D3TimeChart.js ---- */
+
+/** The labels of the neutron axis, or null if it is not shown, for the neutron counts of each second; `neutrons` is undefined for a file without
+ a neutron detector.  `options` are those of the chart, and `zoom` the first and last time shown. */
+function neutronAxisLabels( neutrons, options, zoom ){
+  const page = { console: { ...quiet, assert: ok => assert.ok( ok ) }, document: { documentElement: {}, createElement: () => ({ style: { setProperty(){} } }) } };
+  page.window = page;
+  vm.createContext( page );
+  vm.runInContext( read( 'external_libs/SpecUtils/d3_resources/d3.v3.min.js' ), page );
+  vm.runInContext( read( 'InterSpec_resources/D3TimeChart.js' ), page );
+
+  const num = 40, seconds = f => Array.from( { length: num }, (_, index) => f( index ) );
+  const chart = Object.create( page.D3TimeChart.prototype );
+  chart.options = { yAxisGammaNeutronRelMaxSf: 1, ...options };
+  chart.margin = { top: 5, right: 0, bottom: 50, left: 60 };
+  chart.state = { width: 800, height: 250, data: {} };
+
+  const raw = { realTimes: seconds( () => 1 ), sampleNumbers: seconds( index => index + 1 ),
+                gammaCounts: [{ detName: '', color: 'black', counts: seconds( index => 100 + index ), liveTimes: seconds( () => 1 ) }] };
+  if( neutrons )
+    raw.neutronCounts = [{ detName: '', color: 'green', counts: seconds( neutrons ), liveTimes: seconds( () => 1 ) }];
+
+  const data = chart.formatDataFromRaw( raw );
+  const shown = !!data.detectors[''].meta.isNeutronDetector && !chart.options.neutronsHidden;
+  assert.strictEqual( chart.margin.right, shown ? 60 : 10 );
+  if( !shown )
+    return null;
+
+  chart.state.data.formatted = [data];
+  const domain = zoom ? chart.getYDomainsInRange( zoom, 0 ).yNeutronDomain : data.domains.yNeutron;
+  const scale = chart.getScales( { x: data.domains.x, yGamma: data.domains.yGamma, yNeutron: domain } ).yScaleNeutron;
+  return Array.from( scale.ticks( 3 ), scale.tickFormat( 3 ) );
+}//neutronAxisLabels
+
+test( 'D3TimeChart.js: the neutron axis goes to 1 if a neutron detector has no counts', () => {
+  assert.strictEqual( neutronAxisLabels( undefined ), null );
+  assert.strictEqual( neutronAxisLabels( () => 0, { neutronsHidden: true } ), null );
+  assert.deepStrictEqual( neutronAxisLabels( () => 0 ), ['0.0', '0.5', '1.0'] );
+  assert.deepStrictEqual( neutronAxisLabels( () => 0, { yAxisGammaNeutronRelMaxSf: 5 } ), ['0.0', '0.5', '1.0'] );
+} );
+
+test( 'D3TimeChart.js: the neutron axis goes to 1 when zoomed in to times with no neutron counts', () => {
+  const first_half = index => (index < 20) ? 4 : 0;
+  assert.deepStrictEqual( neutronAxisLabels( first_half ), ['0', '2', '4'] );
+  assert.deepStrictEqual( neutronAxisLabels( first_half, {}, [15, 35] ), ['0', '2', '4'] );
+  assert.deepStrictEqual( neutronAxisLabels( first_half, {}, [25, 35] ), ['0.0', '0.5', '1.0'] );
+} );
+
+
 /* ---- Which dialog is in front (src/SimpleDialog.cpp) ---- */
 
 /** Calls a JavaScript function of SimpleDialog.cpp with `id`, and if it is modal.  `elements` are the [id, classes, z-index] of what is on the page, in the

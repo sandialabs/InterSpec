@@ -345,6 +345,28 @@ BOOST_AUTO_TEST_CASE( ThemeForImage )
   dark->spectrumChartMargins = Wt::WColor();
   dark->spectrumChartBackground = Wt::WColor( 7, 8, 9 );
   BOOST_CHECK( ColorTheme::themeForImage( dark, resources_dir() ) == dark );
+
+  // With a transparent chart, the app's background shows through too
+  dark->spectrumChartBackground = dark->spectrumChartMargins = Wt::WColor( Wt::WString("transparent") );
+  BOOST_CHECK_EQUAL( background( dark ), "rgb(1,2,3)" );
+
+  // The app background can be written in other ways than "rgb(1,2,3)"
+  for( const string text : { "black", "hsl(0, 0%, 0%)", "rgb(0 0 0)", "#000000" } )
+  {
+    dark->appColors["background-color"] = ColorTheme::colorFromText( text );
+    const Wt::WColor color = ColorTheme::themeForImage( dark, resources_dir() )->spectrumChartBackground;
+    BOOST_CHECK_MESSAGE( ColorTheme::isVisible( color ) && ColorTheme::sameRgb( color, Wt::WColor( 0, 0, 0 ) ),
+                         "App background '" << text << "' gives '" << color.cssText() << "'" );
+  }
+  dark->appColors["background-color"] = ColorTheme::colorFromText( "hsl(210, 10%, 18%)" );
+  const Wt::WColor hsl = ColorTheme::themeForImage( dark, resources_dir() )->spectrumChartBackground;
+  BOOST_CHECK_MESSAGE( (hsl.red() == 41) && (hsl.green() == 46) && (hsl.blue() == 50), hsl.cssText() );
+
+  for( const string text : { "white", "#ffffff" } )
+  {
+    dark->appColors["background-color"] = ColorTheme::colorFromText( text );
+    BOOST_CHECK( ColorTheme::themeForImage( dark, resources_dir() ) == dark );
+  }
 }//BOOST_AUTO_TEST_CASE( ThemeForImage )
 
 

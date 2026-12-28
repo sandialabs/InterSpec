@@ -221,23 +221,23 @@ std::vector<std::string> ColorTheme::availableCssThemes( const std::string &reso
 std::shared_ptr<const ColorTheme> ColorTheme::themeForImage( const std::shared_ptr<const ColorTheme> &theme,
                                                              const std::string &resourcesDir )
 {
-  if( !theme || !theme->spectrumChartBackground.isDefault() || !theme->spectrumChartMargins.isDefault() )
+  if( !theme || isVisible( theme->spectrumChartBackground ) || isVisible( theme->spectrumChartMargins ) )
     return theme;
 
   const string token = "background-color";
-  string color;
+  WColor color;
   const map<string,WColor>::const_iterator app_color = theme->appColors.find( token );
-  if( (app_color != end(theme->appColors)) && !app_color->second.isDefault() )
-    color = app_color->second.cssText();
+  if( (app_color != end(theme->appColors)) && isVisible( app_color->second ) )
+    color = app_color->second;
   else
-    color = cssThemeTokenDefaults( resourcesDir, theme->nonChartAreaTheme )[token];
+    color = colorFromText( cssThemeTokenDefaults( resourcesDir, theme->nonChartAreaTheme )[token] );
 
-  // The light theme's "white" is what images have anyway; and paint devices need colors with numeric values.
-  if( !SpecUtils::istarts_with( color, "#" ) && !SpecUtils::istarts_with( color, "rgb" ) )
+  // Images are white anyway
+  if( !isVisible( color ) || sameRgb( color, WColor( 255, 255, 255 ) ) )
     return theme;
 
   const auto image_theme = make_shared<ColorTheme>( *theme );
-  image_theme->spectrumChartBackground = colorFromText( color );
+  image_theme->spectrumChartBackground = withRgb( color );
   return image_theme;
 }//themeForImage(...)
 
@@ -771,7 +771,7 @@ void ColorTheme::fromJson( const std::string &json, ColorTheme &info )
 
       const string colorStr = static_cast<const WString &>(nonChartAreaObj.get(key)).toUTF8();
       if( !colorStr.empty() )
-        info.appColors[token.name] = colorFromText( colorStr );  //only used as CSS text
+        info.appColors[token.name] = colorFromText( colorStr );  //used as CSS text, and by `themeForImage(...)`
     }//for( const AppColorToken &token : appColorTokens() )
   }//if( nonChartArea is an object )
   
