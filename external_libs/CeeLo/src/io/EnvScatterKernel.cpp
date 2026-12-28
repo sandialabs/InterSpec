@@ -251,6 +251,7 @@ bool save_env_kernel(const EnvKernelTable& t, const std::string& path)
            << n.direct_transmission << " " << n.direct_fluence << " "
            << n.histories << " " << n.max_rel_sigma << " "
            << n.multi_slab_fraction << "\n";
+        if (!n.energy_edges.empty()) write_grid(os, "EDGES", n.energy_edges);
         os << "SHAT " << n.s_hat.size();
         for (double v : n.s_hat) os << " " << v;
         os << "\n";
@@ -595,15 +596,30 @@ bool load_env_kernel(EnvKernelTable& t, const std::string& path)
             const std::string k = std::string("# ") + key + ": ";
             return (line.rfind(k, 0) == 0) ? line.substr(k.size()) : std::string();
         };
+        // "NAME rho=DENSITY g/cm3"
+        auto read_material = [](const std::string& text, std::string& name, double& density) {
+            const std::size_t rho = text.rfind(" rho=");
+            if (rho == std::string::npos) return false;
+            name = text.substr(0, rho);
+            return static_cast<bool>(std::istringstream(text.substr(rho + 5)) >> density);
+        };
         std::string v;
         if (!(v = after("kind")).empty()) t.kind = v;
         else if (!(v = after("provenance")).empty()) t.provenance = v;
-        else if (!(v = after("format")).empty() && v != "1") {
+        else if (!(v = after("air")).empty()) {
+            if (!read_material(v, t.air_name, t.air_density)) return false;
+        } else if (!(v = after("slab")).empty()) {
+            if (!read_material(v, t.slab_name, t.slab_density)) return false;
+        } else if (!(v = after("scoring_radius_cm")).empty()) {
+            if (!(std::istringstream(v) >> t.scoring_radius_cm)) return false;
+        } else if (!(v = after("format")).empty() && v != "1") {
             // Only the current text format is read.
             return false;
         }
     }
 
+    std::size_t n_nodes = 0;
+    bool have_n_nodes = false;
     std::string tok;
     while (is >> tok) {
         if (tok == "AXES") {
@@ -620,9 +636,8 @@ bool load_env_kernel(EnvKernelTable& t, const std::string& path)
         } else if (tok == "EXTENTGRID") {
             if (!read_grid(is, t.extent_grid_cm)) return false;
         } else if (tok == "NODES") {
-            std::size_t n = 0;
-            if (!(is >> n)) return false;
-            t.nodes.reserve(n);
+            if (!(is >> n_nodes)) return false;
+            have_n_nodes = true;
         } else if (tok == "NODE") {
             EnvKernelNode n;
             if (!(is >> n.e0_keV >> n.distance_cm >> n.h_src_cm >> n.h_det_cm >>
@@ -630,6 +645,8 @@ bool load_env_kernel(EnvKernelTable& t, const std::string& path)
                   n.direct_fluence >> n.histories >> n.max_rel_sigma >>
                   n.multi_slab_fraction)) return false;
             t.nodes.push_back(std::move(n));
+        } else if (tok == "EDGES") {
+            if (t.nodes.empty() || !read_grid(is, t.nodes.back().energy_edges)) return false;
         } else if (tok == "LINES") {
             std::size_t n = 0;
             if (!(is >> n)) return false;
@@ -662,6 +679,11 @@ bool load_env_kernel(EnvKernelTable& t, const std::string& path)
                 if (!(is >> dst[i])) return false;
         }
     }
+    if (!have_n_nodes || t.nodes.size() != n_nodes) return false;   // the file was cut off
+    // Nor can values be used that do not match their axis: EDGES was not always written.
+    for (const EnvKernelNode& n : t.nodes)
+        if (n.s_hat.size() != static_cast<std::size_t>(n.n_energy(t.axes)) * t.axes.n_mu)
+            return false;
     return true;
 }
 

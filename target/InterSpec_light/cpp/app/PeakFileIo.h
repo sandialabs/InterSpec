@@ -78,15 +78,20 @@ namespace PeakFileIo
 
   /** A SpecFile that, like InterSpec's SpecMeas, keeps the sample numbers of files InterSpec wrote,
    since their saved peaks are keyed by sample number (cleanup_after_load may otherwise renumber
-   e.g., gapped sample numbers).
+   e.g., gapped sample numbers), and restores them if the N42 itself does not have them.
    */
   class SampleKeepingSpecFile : public SpecUtils::SpecFile
   {
   public:
     explicit SampleKeepingSpecFile( const bool keep ) : m_keep_sample_numbers( keep ) {}
     void cleanup_after_load( const unsigned int flags = StandardCleanup ) override;
+    bool load_N42_file( const std::string &filename ) override;
 
   private:
+    /** Port of InterSpec's `SpecMeas::reconcileSampleNumbersWithInterSpecXml`: makes the sample numbers
+     the ones the `<DHS:InterSpec>` element is keyed by. */
+    void reconcile_sample_numbers( const rapidxml::xml_node<char> *RadInstrumentData );
+
     bool m_keep_sample_numbers;
   };//class SampleKeepingSpecFile
 

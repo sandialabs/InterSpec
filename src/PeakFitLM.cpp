@@ -4219,6 +4219,19 @@ void fit_peaks_LM( vector<shared_ptr<const PeakDef>> &results,
 
     if( datadefined_peaks.size() )
     {
+      // The ROI has a new continuum; the region peaks stay in the ROI, and their area is what is above its continuum
+      if( !results.empty() )
+      {
+        const shared_ptr<PeakContinuum> continuum = PeakDef( *results.front() ).continuum();
+        for( shared_ptr<const PeakDef> &p : datadefined_peaks )
+        {
+          const shared_ptr<PeakDef> region_peak = make_shared<PeakDef>( *p );
+          region_peak->setContinuum( continuum );
+          region_peak->setAreaFromData( data );
+          p = region_peak;
+        }
+      }//if( !results.empty() )
+
       results.insert( end(results), begin(datadefined_peaks), end(datadefined_peaks) );
       std::sort( begin(results), end(results), &PeakDef::lessThanByMeanShrdPtr );
     }
@@ -4392,7 +4405,7 @@ double peak_detection_significance( const PeakDef &peak,
                                     const bool chi2_weights )
 {
   const double amp_uncert = peak.amplitudeUncert();
-  const double fallback = (amp_uncert > 0.0) ? (peak.amplitude() / amp_uncert) : 0.0;
+  const double fallback = (amp_uncert > 0.0) ? (peak.peakArea() / amp_uncert) : 0.0;
 
   const shared_ptr<const PeakContinuum> cont = peak.continuum();
   if( !peak.gausPeak() || !peak.fitFor( PeakDef::GaussAmplitude ) || !cont || !data

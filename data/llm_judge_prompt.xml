@@ -18,6 +18,7 @@ Grade on scientific substance, not wording:
 - A numeric answer is correct if it agrees with the expected value to the precision the question calls for; a range is correct if it contains or is consistent with the expected value, unless the range is so wide it does not answer the question.
 - Do not reward an answer for content beyond what was asked, and do not penalize it for extra correct detail; penalize statements that are wrong.
 - Apply each rubric criterion independently and consistently: award a criterion's points when the answer meets it, partial points only if the rubric allows it, and none otherwise.  The score is the sum of the points earned.
+- A penalty for wrongly listed nuclides is for nuclides the answer concludes are in the measured item, and for lists of candidates it does not choose between.  Do not apply it to nuclides the answer attributes to natural background (K-40, or the U-238 and Th-232 series) or to the detector itself, rules out, gives as the progeny of a correctly identified source, or names as a less likely alternative to a correct first answer.  A parent of the correct source is a wrong nuclide (e.g. Th-232 for Th-228, or U-238 for Ra-226), unless the answer names the two as one source because the lines can not tell them apart, and that is so (e.g. Ge-68/Ga-68).
 - If there is no rubric, give score 1 (correct) or 0 (incorrect), with maxScore 1.
 
 Reply with only the JSON object the request asks for - no markdown code fences and no other text.]]></SystemPrompt>

@@ -152,12 +152,12 @@ namespace NativeHttp
 
     /** Reset on every byte received.
 
-     An LLM can legitimately think for a minute or more before emitting its first byte, so a
-     short overall timeout is wrong here.  An idle timeout is the right shape: it tolerates a
-     slow start but still notices a connection that a proxy has silently reaped (commonly done
-     somewhere between 60 s and 300 s).
+     The wait for the first byte counts too, and InterSpec's LLM requests are not streamed: nothing
+     arrives until the model has finished the whole answer, which can take minutes.  So by default
+     this is no shorter than `totalTimeout`, or slow answers would be thrown away.  (A connection
+     that a proxy has silently reaped looks just the same, so is only noticed after this long.)
      */
-    std::chrono::seconds idleTimeout{ 120 };
+    std::chrono::seconds idleTimeout{ 300 };
 
     /** Wall-clock ceiling on the whole request; zero means no ceiling.
 

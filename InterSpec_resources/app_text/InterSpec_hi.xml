@@ -121,6 +121,7 @@
   <message id="units-labels-minute">minute|minutes|min|m</message>
   <message id="units-labels-hours">hours|hour|hrs|h</message>
   <message id="units-labels-days">days|day|d</message>
+  <message id="units-labels-weeks">सप्ताह|weeks|week|wks|wk</message>
   <message id="units-labels-year">years|year|yr|y</message>
   <message id="units-labels-half-lives">hl|halflife|halflives|half-life|half-lives|half lives|half life</message>
   <!-- Units to use when writing a time duration out -->

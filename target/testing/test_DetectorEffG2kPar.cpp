@@ -795,6 +795,63 @@ BOOST_AUTO_TEST_CASE( CrystalFaceSitsD7BehindTheEndcap )
 }//BOOST_AUTO_TEST_CASE( CrystalFaceSitsD7BehindTheEndcap )
 
 
+/** A field of a DETECTOR.txt definition line that is blank, or not a number, is not a value, and does not move the ones
+ after it.  Needs no files. */
+BOOST_AUTO_TEST_CASE( DetectorTxtDefinitionFields )
+{
+  const auto parse_one = []( const string &txt ) -> DetEffG2kPar::DetectorDef {
+    istringstream strm( txt );
+    const vector<DetEffG2kPar::DetectorDef> defs = DetEffG2kPar::parseDetectorTxt( strm );
+    BOOST_REQUIRE_EQUAL( defs.size(), 1 );
+    return defs.front();
+  };
+
+  const auto check_after_d3 = []( const DetEffG2kPar::DetectorDef &def ){
+    BOOST_CHECK_EQUAL( def.d1_crystal_diam_mm, 64.0 );
+    BOOST_CHECK_EQUAL( def.d2_crystal_len_mm, 55.0 );
+    BOOST_CHECK_EQUAL( def.d4_endcap_od_mm, 76.2 );
+    BOOST_CHECK_EQUAL( def.d5_endcap_len_mm, 133.4 );
+    BOOST_CHECK_EQUAL( def.d6_mm, 5.0 );
+    BOOST_CHECK_EQUAL( def.d7_mm, 5.0 );
+    BOOST_CHECK_EQUAL( def.typeCode, 26 );
+    BOOST_CHECK_EQUAL( def.kCode, 3 );
+    BOOST_CHECK( def.kind == DetEffG2kPar::DetectorDef::Kind::ThickWindowCoax );
+  };//check_after_d3
+
+  for( const char * const d3 : { "", " ", "n/a", "inf" } )
+  {
+    const DetEffG2kPar::DetectorDef def = parse_one( string("DET1,64.0,55.0,") + d3 + ",76.2,133.4,5.0,5.0,26,DET1.PAR,3\n" );
+    BOOST_TEST_CONTEXT( "D3 is '" << d3 << "'" )
+    {
+      BOOST_CHECK( std::isnan( def.d3_window_diam_mm ) );
+      check_after_d3( def );
+
+      vector<string> warnings;
+      const ceelo::GeometryDescriptor gd = DetEffG2kPar::geometryFromDetectorDef( def, warnings );
+      BOOST_CHECK_CLOSE( gd.endcap_front_offset_cm(), 0.5, 1.0e-9 );
+      BOOST_REQUIRE_EQUAL( warnings.size(), 1 );
+      BOOST_CHECK( SpecUtils::icontains( warnings.front(), "window diameter" ) );
+    }
+  }//for( const char * const d3 : ... )
+
+  // With all the fields there is nothing to warn about - also with a comma in the detector's name
+  for( const char * const name : { "DET1", "DET1, on the cart" } )
+  {
+    const DetEffG2kPar::DetectorDef def = parse_one( string(name) + ",64.0,55.0,0,76.2,133.4,5.0,5.0,26,DET1.PAR,3\n" );
+    BOOST_CHECK_EQUAL( def.d3_window_diam_mm, 0.0 );
+    check_after_d3( def );
+    vector<string> warnings;
+    DetEffG2kPar::geometryFromDetectorDef( def, warnings );
+    BOOST_CHECK( warnings.empty() );
+  }
+
+  // The constants around the .par field are integers; anything else is not used
+  const DetEffG2kPar::DetectorDef def = parse_one( "DET1,64.0,55.0,0,76.2,133.4,5.0,5.0,1e300,DET1.PAR,inf\n" );
+  BOOST_CHECK_EQUAL( def.typeCode, 0 );
+  BOOST_CHECK_EQUAL( def.kCode, 0 );
+}//BOOST_AUTO_TEST_CASE( DetectorTxtDefinitionFields )
+
+
 /** No K-edge segment of the assembled eta table may hold a single node, and the
  assembled efficiency must be CONTINUOUS across every edge.
 

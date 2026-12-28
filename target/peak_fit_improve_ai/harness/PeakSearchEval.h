@@ -57,6 +57,8 @@ struct SearchEvalSettings
   /** Score the search's own (chi2) decision fits, not its peaks as reported (sparse ROIs refit by
    `ExperimentalAutomatedPeakSearch::refit_sparse_rois`). */
   bool decision_peaks = false;
+  /** Run every problem this many times; problems whose peaks differ between runs are listed. */
+  int repeat = 1;
   /** `ExperimentalAutomatedPeakSearch::SearchCuts` fields, as name=value. */
   std::vector<std::pair<std::string,std::string>> sets;
   std::string sweep_name;

@@ -36,11 +36,13 @@ Your categories are listed after the default ones; one with the same <Name> as a
      
     <!-- You can specify specific element, that will be the only elements fluorescence x-rays can come from.
     If empty or not specified, will allow all elements.
-    Use same values you would type into Ref. Photopeak tool - Invalid values will be silently discarded.
+    Use same values you would type into Ref. Photopeak tool - Invalid values will be silently discarded,
+    unless there are no valid ones, in which case the whole category is left out (the same applies to the
+    nuclides and reactions below).
     Also, if you specify any values, AllowFluorXrays must have value "1"
     <Elements>
-      <Element>U<Element>
-      <Element>Pu<Element>
+      <Element>U</Element>
+      <Element>Pu</Element>
     </Elements>
     --> 
 

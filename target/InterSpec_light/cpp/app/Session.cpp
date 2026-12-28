@@ -119,6 +119,12 @@ Session::SpecType Session::typeFromName( const string &name )
 }//typeFromName(...)
 
 
+string Session::toText( const json &response )
+{
+  return response.dump( -1, ' ', false, json::error_handler_t::replace );
+}//toText(...)
+
+
 Session::Session()
   : m_next_file_id( 0 )
 {
@@ -707,7 +713,17 @@ json Session::timeDrag( const json &p )
 
 json Session::setDetectors( const json &p )
 {
-  m_shown_detectors = p.at( "shown" ).get<vector<string>>();
+  const set<string> shown = p.at( "shown" ).get<set<string>>();
+  m_shown_detectors.clear();
+  if( m_slots[Foreground].file )
+  {
+    for( const string &name : m_slots[Foreground].file->spec->detector_names() )
+    {
+      if( shown.count( json::parse( toText( name ) ).get<string>() ) )  //the name as the page has it
+        m_shown_detectors.push_back( name );
+    }
+  }//if( m_slots[Foreground].file )
+
   updateAllSummed();
   resetDragCaches();
   return state( PartSpectra | PartTimeChart | PartPeaks | PartEnergyCal | PartDetectors );

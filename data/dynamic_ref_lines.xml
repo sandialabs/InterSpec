@@ -15,7 +15,7 @@
     Currently you can define two source type:
     1) SourceLines: this is simple energy and branching ratio pairs.  
     2) NucMixture:  this is a mixture of nuclides, at a specified relative 
-                    activities to each other.
+                    activities, or masses, to each other.
 -->
 
 <RefLineDefinitions>

@@ -41,6 +41,7 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/RelActCalc.h"
+#include "InterSpec/BatchInfoLog.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/BatchRelActAuto.h"
@@ -200,8 +201,8 @@ static bool fwhm_method_requires_drf( const RelActCalcAuto::FwhmEstimationMethod
 
 
 // Build the on-disk output filename for a rendered template.  Mirrors
-// BatchInfoLog::suggested_output_report_filename's name-cleanup logic, but
-// keeps the isotopics path independent of BatchPeak's option struct.
+// BatchInfoLog::suggested_output_report_filename, but keeps the isotopics
+// path independent of BatchPeak's option struct.
 //   - filename:   input spectrum filename (empty for summary reports)
 //   - tmplt:      shorthand ("html","txt","json") or template path
 //   - is_summary: true → use "rel_eff_summary"; false → use "rel_eff" as base
@@ -216,8 +217,7 @@ static std::string isotopics_output_filename( const std::string &filename,
   if( !file_ext.empty() )
     outname = outname.substr( 0, outname.size() - file_ext.size() );
 
-  std::string tmplt_name = SpecUtils::filename( tmplt );
-  std::string tmplt_ext = SpecUtils::file_extension( tmplt_name );
+  std::string tmplt_name, tmplt_ext;
 
   const bool shorthand = SpecUtils::iequals_ascii( tmplt, "html" )
                       || SpecUtils::iequals_ascii( tmplt, "txt" )
@@ -238,29 +238,13 @@ static std::string isotopics_output_filename( const std::string &filename,
       tmplt_ext = "." + tmplt;
       SpecUtils::to_lower_ascii( tmplt_ext );
     }
+    outname += (outname.empty() ? "" : "_") + tmplt_name + tmplt_ext;
   }
   else
   {
-    // Strip "_tmplt" / "_template" markers from filename to get a clean base
-    size_t pos = SpecUtils::ifind_substr_ascii( tmplt_name, "tmplt" );
-    if( pos == std::string::npos )
-      pos = SpecUtils::ifind_substr_ascii( tmplt_name, "template" );
-    if( pos != std::string::npos )
-      tmplt_name = tmplt_name.substr( 0, pos );
-    if( SpecUtils::iends_with(tmplt_name, "_")
-        || SpecUtils::iends_with(tmplt_name, ".")
-        || SpecUtils::iends_with(tmplt_name, "-") )
-      tmplt_name = tmplt_name.substr( 0, tmplt_name.size() - 1 );
-
-    if( tmplt_ext.empty()
-        || SpecUtils::iequals_ascii(tmplt_ext, "tmplt")
-        || SpecUtils::iequals_ascii(tmplt_ext, "template") )
-      tmplt_ext = SpecUtils::file_extension( tmplt_name );
-    if( tmplt_ext.empty() )
-      tmplt_ext = ".txt";
+    outname = BatchInfoLog::custom_report_filename( outname, SpecUtils::filename( tmplt ) );
   }
 
-  outname += (outname.empty() ? "" : "_") + tmplt_name + tmplt_ext;
   return SpecUtils::append_path( output_dir, outname );
 }//isotopics_output_filename(...)
 
@@ -306,6 +290,7 @@ Result run_on_file( const std::string &exemplar_filename,
 
   // ---- 2. Resolve RelActAutoGuiState ----------------------------------------
   shared_ptr<RelActCalcAuto::RelActAutoGuiState> state;
+  set<int> state_fore_samples;  // The foreground samples of the exemplar the state was saved for; empty if not known
 
   if( options.state_override )
   {
@@ -314,7 +299,8 @@ Result run_on_file( const std::string &exemplar_filename,
   }else if( cached_exemplar )
   {
     // The state saved for the exemplar samples, or else the one most recently used in the file.
-    unique_ptr<RelActCalcAuto::RelActAutoGuiState> tmp = cached_exemplar->getRelActAutoGuiState( exemplar_sample_nums );
+    bool is_exact = false;
+    unique_ptr<RelActCalcAuto::RelActAutoGuiState> tmp = cached_exemplar->getRelActAutoGuiState( exemplar_sample_nums, &is_exact );
     if( !tmp )
     {
       result.m_error_msg = "Exemplar '" + exemplar_filename
@@ -323,6 +309,8 @@ Result run_on_file( const std::string &exemplar_filename,
       return result;
     }
     state = make_shared<RelActCalcAuto::RelActAutoGuiState>( std::move(*tmp) );
+    state_fore_samples = is_exact ? exemplar_sample_nums
+                                  : cached_exemplar->toolStates( SpecMeas::ToolState::RelActAuto ).entries().front().samples;
   }
   else
   {
@@ -521,52 +509,70 @@ Result run_on_file( const std::string &exemplar_filename,
   }
   else if( state->background_subtract )
   {
-    // Use exemplar's stored background.  First, try to find it inside the
-    // exemplar SpecMeas (typical case — the exemplar N42 includes both).
-    shared_ptr<const SpecMeas> source = cached_exemplar;
-    set<int> bk_samples = state->options.background_sample_numbers;
+    // Use exemplar's stored background, which typically is inside the exemplar SpecMeas (the
+    // exemplar N42 includes both).  But if it was of a separate file, then the sample numbers in
+    // the state are of that file, and mean nothing for the exemplar.
+    const string &back_name = state->options.background_filename;
+    const set<int> &state_samples = state->options.background_sample_numbers;
+    const bool is_separate_file = !back_name.empty()
+                                  && (back_name != state->options.foreground_filename);
 
-    auto try_extract = [&]() -> bool {
-      if( !source )
-        return false;
+    // Uses the samples of the file as the background, or if none are given, its one background sample.
+    const auto use_background = [&]( const shared_ptr<const SpecMeas> &file, set<int> samples ) -> bool {
       try
       {
-        if( bk_samples.empty() )
-        {
-          const int n = find_single_sample( source, SpecUtils::SourceType::Background );
-          bk_samples.insert( n );
-        }
-        background = extract_measurement( source, bk_samples );
+        if( samples.empty() )
+          samples.insert( find_single_sample( file, SpecUtils::SourceType::Background ) );
+        background = extract_measurement( file, samples );
       }catch( std::exception & )
       {
         background = nullptr;
       }
+
+      if( background )
+      {
+        background_file = file;
+        background_sample_numbers = samples;
+      }
       return !!background;
     };
 
-    bool ok = try_extract();
-    if( !ok && !state->options.background_filename.empty() )
+    // The state has no sample numbers if all of the background file was used, or if the foreground and background are of the same
+    //  file, and together are all of it (see `set_input_spec_info`).
+    set<int> exemplar_back_samples = state_samples;
+    if( state_samples.empty() && !back_name.empty() && !state_fore_samples.empty() )
     {
-      // Background lives in a separate file referenced by the exemplar.
-      shared_ptr<SpecMeas> tmp = make_shared<SpecMeas>();
-      if( tmp->load_file( state->options.background_filename, SpecUtils::ParserType::Auto ) )
+      exemplar_back_samples = cached_exemplar->sample_numbers();
+      for( const int sample : state_fore_samples )
+        exemplar_back_samples.erase( sample );
+    }
+
+    bool ok = !is_separate_file && use_background( cached_exemplar, exemplar_back_samples );
+    if( !ok && !back_name.empty() )
+    {
+      const shared_ptr<SpecMeas> tmp = make_shared<SpecMeas>();
+      if( tmp->load_file( back_name, SpecUtils::ParserType::Auto ) )
       {
-        source = tmp;
-        bk_samples = state->options.background_sample_numbers;
-        ok = try_extract();
+        ok = use_background( tmp, (is_separate_file && state_samples.empty()) ? tmp->sample_numbers() : state_samples );
       }
+    }
+
+    if( !ok && is_separate_file && use_background( cached_exemplar, {} ) )
+    {
+      ok = true;
+      result.m_warnings.push_back( "Could not use the background file of the exemplar, '" + back_name
+                                   + "', so used the background measurement in the exemplar instead." );
     }
 
     if( !ok )
     {
       result.m_error_msg = "Exemplar requested background subtraction, but the background"
                            " measurement could not be located.";
+      if( is_separate_file )
+        result.m_error_msg += "  It is of the file '" + back_name + "'; please specify the background file to use.";
       result.m_result_code = ResultCode::BackgroundSampleNumberUnderSpecified;
       return result;
     }
-
-    background_file = source;
-    background_sample_numbers = bk_samples;
   }
   result.m_background_file = background_file;
   result.m_background_sample_numbers = background_sample_numbers;
@@ -612,6 +618,7 @@ Result run_on_file( const std::string &exemplar_filename,
   }
 
   // Move warnings out so the per-file reporter sees them.
+  solution.m_warnings.insert( begin(solution.m_warnings), begin(result.m_warnings), end(result.m_warnings) );
   result.m_warnings = solution.m_warnings;
 
   switch( solution.m_status )
@@ -643,7 +650,7 @@ Result run_on_file( const std::string &exemplar_filename,
 }//run_on_file(...)
 
 
-void run_in_files( const std::string &exemplar_filename,
+size_t run_in_files( const std::string &exemplar_filename,
                    std::shared_ptr<const SpecMeas> cached_exemplar,
                    const std::set<int> &exemplar_sample_nums,
                    const std::vector<std::string> &files,
@@ -789,7 +796,7 @@ void run_in_files( const std::string &exemplar_filename,
     if( summary )
     {
       summary->file_results.push_back( file_result );
-      summary->file_json.push_back( file_json.dump() );
+      summary->file_json.push_back( file_json.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace ) );
       summary->file_reports.push_back( vector<string>() );
     }
 
@@ -946,9 +953,11 @@ void run_in_files( const std::string &exemplar_filename,
 
   if( summary )
   {
-    summary->summary_json = summary_json.dump();
+    summary->summary_json = summary_json.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
     summary->warnings = warnings;
   }
+
+  return num_succeeded;
 }//run_in_files(...)
 
 }//namespace BatchRelActAuto

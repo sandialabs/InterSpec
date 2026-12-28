@@ -123,7 +123,7 @@ namespace
   {
     if( call.status != LlmToolCall::CallStatus::Error )
       return false;
-    const nlohmann::json result = nlohmann::json::parse( call.content, nullptr, false );
+    const nlohmann::json result = LlmTools::parse_json( call.content, false );
     return result.is_object() && (result.value( "status", string() ) == "cancelled");
   }//bool is_cancelled( const LlmToolCall &call )
 
@@ -160,7 +160,7 @@ namespace
     if( raw.empty() )
       return nlohmann::json::object();
 
-    const nlohmann::json parsed = nlohmann::json::parse( raw, nullptr, false );
+    const nlohmann::json parsed = LlmTools::parse_json( raw, false );
     return parsed.is_discarded() ? nlohmann::json( raw ) : parsed;
   }//nlohmann::json tool_call_args( const LlmToolCall &call )
 
@@ -679,7 +679,7 @@ namespace
   {
     try
     {
-      const nlohmann::json j = nlohmann::json::parse( jsonStr );
+      const nlohmann::json j = LlmTools::parse_json( jsonStr );
       return formatJson( j );
     }catch( std::exception & )
     {
@@ -1280,6 +1280,13 @@ void LlmInteractionFinalResponseDisplay::createBodyContent()
   // "Error reading XHTML string" before silently falling back); LlmMarkdown.js escapes everything it
   // does not explicitly allow.
   m_contentDiv = LlmMarkdown::add_text( m_bodyContainer, m_response->content(), "LlmResponseContent" );
+
+  if( m_response->cutOff() )
+  {
+    WText *note = m_bodyContainer->addNew<WText>( WString::tr( "lcw-answer-cut-off" ) );
+    note->setInline( false );
+    note->addStyleClass( "LlmCutOffNote" );
+  }
 
   // Add metadata section
   WContainerWidget *metadataDiv = m_bodyContainer->addNew<WContainerWidget>();
@@ -2967,6 +2974,14 @@ void LlmInteractionDisplay::handleResponseAdded( shared_ptr<LlmInteractionTurn> 
 
       finalizeActiveStatus();  // The LLM answered
 
+      // What the LLM wrote along with its tool calls; on phones it is in the summary row, with the tools.
+      if( request && !request->content().empty() )
+      {
+        if( m_phoneLayout )
+          ensurePhoneToolSummary();
+        LlmMarkdown::add_text( m_phoneLayout ? m_phoneToolList : m_turnContainer, request->content(), "LlmResponseContent" );
+      }
+
       // A round whose tools have all run already has its duration set, so this only counts while
       //  async tools or sub-agents are still running.
       const bool countRunningTools = m_isLive && !turn->callDuration().has_value();
@@ -3720,11 +3735,7 @@ void LlmInteractionDisplay::showMenu()
     // LlmSubAgentFollowup self-deletes when done
     try
     {
-      // Owned by wApp (Wt4 has no parent-taking WObject ctor); it hands itself back via
-      //  removeChild() in startDeleteSelf() when the user closes its dialog.
-      LlmSubAgentFollowup *followup
-            = wApp->addChild( std::make_unique<LlmSubAgentFollowup>( m_interaction ) );
-      followup->showDialog();
+      LlmSubAgentFollowup::start( m_interaction );
     }catch( const std::exception &e )
     {
       cerr << "LlmSubAgentFollowup: failed to create: " << e.what() << endl;

@@ -262,8 +262,8 @@ public:
   /** The choices of a fit. */
   struct FitOptions
   {
-    /** The number of efficiency equation terms; not positive for the default for the number of
-     points (MakeDrfCalc::defaultEquationTerms). */
+    /** The number of efficiency equation terms; not positive for the default for the points
+     (MakeDrfCalc::defaultEfficiencyTerms). */
     int efficiencyTerms = 0;
 
     /** Whether the efficiency equation is in MeV (else keV). */

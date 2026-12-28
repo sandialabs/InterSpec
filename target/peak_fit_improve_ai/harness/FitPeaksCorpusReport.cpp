@@ -351,9 +351,12 @@ void write_per_peak_tsv( const string &path, const vector<ProblemResult> &result
   out << "id\tset\tindex\tenergy\tfwhm\tamplitude\tamplitude_uncert\tcontinuum_counts\tz_det"
          "\tcontinuum_type\tfamily\troi_index\troi_lower\troi_upper\troi_width_fwhm\troi_num_peaks"
          "\tsource\tgamma_type\tdont_care\tverdict\tmatch_energy\tmatch_amplitude\tauto_dist_fwhm\tauto_z"
-         "\ttruth_energy\ttruth_area\ttruth_z\n";
+         "\ttruth_energy\ttruth_area\ttruth_z\tlabel\texp_excess_z\n";
+  // `expected` (PCF record 3, inject problems) gives each fitted peak the noise-free excess at its
+  // energy: a peak on no truth line with exp_excess_z >= 2 sits on a real feature the truth omits.
   const auto write_set = [&out]( const string &id, const char *label, const PeakSet &set, const PeakSet &other,
-                                 const PeakSet *autosearch, const InjectTruth *inject ){
+                                 const PeakSet *autosearch, const InjectTruth *inject,
+                                 const SpecUtils::Measurement *expected, const SpecUtils::Measurement *data ){
     for( size_t i = 0; i < set.peaks.size(); ++i )
     {
       const ScoredPeak &p = set.peaks[i];
@@ -392,14 +395,19 @@ void write_per_peak_tsv( const string &path, const vector<ProblemResult> &result
       {
         out << "\t\t\t";
       }
+      out << '\t' << (p.peak ? tsv_safe( p.peak->userLabel() ) : string()) << '\t';
+      if( expected && data )
+        out << fmt( expected_excess_z( *expected, *data, p.energy, p.fwhm ), 4 );
       out << '\n';
     }
   };
   for( const ProblemResult &r : results )
   {
-    write_set( r.id, "truth", r.truth, r.fitted, &r.autosearch, r.inject_truth.get() );
-    write_set( r.id, "fitted", r.fitted, r.truth, &r.autosearch, r.inject_truth.get() );
-    write_set( r.id, "auto", r.autosearch, r.truth, nullptr, nullptr );
+    const SpecUtils::Measurement * const expected = r.expected.get();
+    const SpecUtils::Measurement * const data = r.foreground.get();
+    write_set( r.id, "truth", r.truth, r.fitted, &r.autosearch, r.inject_truth.get(), nullptr, nullptr );
+    write_set( r.id, "fitted", r.fitted, r.truth, &r.autosearch, r.inject_truth.get(), expected, data );
+    write_set( r.id, "auto", r.autosearch, r.truth, nullptr, nullptr, nullptr, nullptr );
   }
 }//write_per_peak_tsv
 
@@ -407,7 +415,7 @@ void write_per_peak_tsv( const string &path, const vector<ProblemResult> &result
 void write_per_truth_area_tsv( const string &path, const vector<ProblemResult> &results )
 {
   ofstream out = open_or_throw( path );
-  out << "id\tcluster\tenergy\ttruth_area\ttruth_z\tsigma\tfit_n\tfit_area\tfit_pull\tref_n\tref_area\tref_pull\n";
+  out << "id\tcluster\tenergy\ttruth_area\ttruth_z\tsigma\tfit_n\tfit_area\tfit_pull\tref_n\tref_area\tref_pull\txray_affected\n";
   for( const ProblemResult &r : results )
   {
     for( const TruthAreaRecord &rec : r.score.truth_area_records )
@@ -415,10 +423,29 @@ void write_per_truth_area_tsv( const string &path, const vector<ProblemResult> &
       out << tsv_safe(r.id) << '\t' << rec.cluster << '\t' << fmt(rec.energy,7) << '\t' << fmt(rec.area,6) << '\t'
           << fmt(rec.z,4) << '\t' << fmt(rec.sigma,5) << '\t' << rec.fit_n << '\t' << fmt(rec.fit_area,6) << '\t'
           << (rec.fit_graded ? fmt(rec.fit_pull,4) : string()) << '\t' << rec.ref_n << '\t' << fmt(rec.ref_area,6) << '\t'
-          << (rec.ref_graded ? fmt(rec.ref_pull,4) : string()) << '\n';
+          << (rec.ref_graded ? fmt(rec.ref_pull,4) : string()) << '\t' << (rec.xray_affected ? 1 : 0) << '\n';
     }
   }
 }//write_per_truth_area_tsv
+
+
+void write_per_roi_fidelity_tsv( const string &path, const vector<ProblemResult> &results )
+{
+  ofstream out = open_or_throw( path );
+  out << "id\troi_index\tlower\tupper\tn_peaks\tn_channels\tdata\texpected\tmodel\tcont\ttrue_cont"
+         "\tpeaks\ttrue_peaks\tshape_chi2_expected\tshape_chi2_data\tcont_z\ttotal_z\n";
+  for( const ProblemResult &r : results )
+  {
+    for( const RoiFidelityRecord &rec : r.roi_fidelity )
+    {
+      out << tsv_safe(r.id) << '\t' << rec.roi << '\t' << fmt(rec.lower,7) << '\t' << fmt(rec.upper,7) << '\t'
+          << rec.num_peaks << '\t' << rec.num_channels << '\t' << fmt(rec.data,7) << '\t' << fmt(rec.expected,7) << '\t'
+          << fmt(rec.model,7) << '\t' << fmt(rec.cont,7) << '\t' << fmt(rec.true_cont,7) << '\t' << fmt(rec.peaks,7) << '\t'
+          << fmt(rec.true_peaks,7) << '\t' << fmt(rec.shape_chi2_expected,5) << '\t' << fmt(rec.shape_chi2_data,5) << '\t'
+          << fmt(rec.cont_z,4) << '\t' << fmt(rec.total_z,4) << '\n';
+    }
+  }
+}//write_per_roi_fidelity_tsv
 
 
 void write_per_roi_tsv( const string &path, const vector<ProblemResult> &results )
@@ -938,6 +965,39 @@ void write_plot_data_json( const string &path, const ProblemResult &result )
     for( size_t i = 0; i < nchannel; ++i )
       out << (i ? "," : "") << (*bg->gamma_counts())[i];
     out << "]";
+  }
+
+  // The noise-free spectrum (PCF record 3) and the continuum it implies once the truth lines are
+  // taken out, so plots can show what the fit should have found under the noise.
+  if( result.expected && result.expected->gamma_counts() && (result.expected->num_gamma_channels() == nchannel) )
+  {
+    const vector<float> &expected = *result.expected->gamma_counts();
+    out << ",\n\"expected\":[";
+    for( size_t i = 0; i < nchannel; ++i )
+      out << (i ? "," : "") << fmt( expected[i], 6 );
+    out << "]";
+    if( result.inject_truth )
+    {
+      const vector<double> true_cont = true_continuum( *result.inject_truth, *result.expected );
+      out << ",\n\"true_cont\":[";
+      for( size_t i = 0; i < nchannel; ++i )
+        out << (i ? "," : "") << fmt( true_cont[i], 6 );
+      out << "]";
+    }
+  }
+
+  // A global fit's own model components, over its fit range
+  if( !result.components.empty() )
+  {
+    out << ",\n\"components\":{\"first\":" << result.components_first;
+    for( const pair<const string,vector<double>> &comp : result.components )
+    {
+      out << ",\"" << json_escape( comp.first ) << "\":[";
+      for( size_t i = 0; i < comp.second.size(); ++i )
+        out << (i ? "," : "") << fmt( comp.second[i], 6 );
+      out << "]";
+    }
+    out << "}";
   }
 
   // ROIs of a set: per-channel continuum and per-peak Gaussian counts over the ROI's channels

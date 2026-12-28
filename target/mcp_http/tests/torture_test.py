@@ -358,6 +358,7 @@ def sweep(client, report, args, out_dir, mode_agent):
             ('ERR traversal', 'load_spectrum_file', {'path': '../../../../etc/hosts', 'specType': 'Foreground'}, 'error'),
             ('ERR image traversal', 'assistant_submit_prompt', {'prompt': 'x', 'images': [{'path': '../../../../etc/hosts'}]}, 'any'),
             ('ERR export nothing', 'export_analysis', {'items': ['bogus']}, 'error'),
+            ('ERR export wrong type', 'export_analysis', {'items': 3}, 'error'),
             ('ERR bad turn', 'assistant_get_result', {'turn_id': 'turn-nope'}, 'error'),
             ('ERR upload bad name', 'upload_file', {'filename': '../../evil.sh', 'base64Data': base64.b64encode(b'#!/bin/sh').decode()}, 'ok'),
         ]
@@ -468,7 +469,7 @@ def chaos(client, report, args, out_dir):
     status, _ = client.http('GET', up + '/a.txt')
     report.add(phase, 'GET on upload URL -> 405', 'ok' if status == 405 else 'FAIL', 0, str(status))
     r, _, err, _ = client.call('upload_file', {'userSession': h, 'filename': 'x.bin', 'base64Data': '!!!not base64!!!'})
-    report.add(phase, 'upload_file invalid base64', 'ok', 0, err or json.dumps(r))
+    report.add(phase, 'upload_file invalid base64 -> error', 'ok' if err else 'FAIL', 0, err or json.dumps(r))
     big = os.urandom(300 * 1024 * 1024 // 100)  # 3 MB; limits are tested with the server's configured caps
     status, body = client.http('PUT', up + '/big.bin', big)
     report.add(phase, 'PUT 3 MB', 'ok' if status == 201 else 'FAIL', 0, str(status))

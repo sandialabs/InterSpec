@@ -66,6 +66,7 @@
   <message id="dlt-err-distance-invalid">दूरी वैध नहीं है</message>
   <message id="dlt-err-min-rel-intensity">दिखाने के लिए न्यूनतम सापेक्ष तीव्रता अमान्य है।</message>
   <message id="dlt-err-shielding">सुरक्षा के प्रभावों की गणना त्रुटि</message>
+  <message id="dlt-err-state-shielding">लोड की गई स्थिति की सुरक्षा का उपयोग नहीं किया जा सका, इसलिए सीमाओं की गणना बिना किसी सुरक्षा के की जाती है: {1}</message>
   <message id="dlt-err-gamma-yields">गामा उपज त्रुटि - सभी तीव्रताएं शून्य हैं।</message>
   <message id="dlt-err-no-peaks-selected">कोई पीक चयनित नहीं हैं</message>
   <message id="dlt-err-calculating-chi2">Chi2 गणना त्रुटि: {1}</message>

@@ -35,7 +35,8 @@
 //@property (nonatomic, strong) WKWebViewConfiguration *webConfig;
 
 @property (nonatomic) BOOL isServing;
-@property (strong, nonatomic) NSString *fileNeedsOpening;
+// The files, and "interspec://..." links, to open once there is a session.
+@property (strong, nonatomic) NSMutableArray<NSURL *> *urlsNeedOpening;
 @property (strong, nonatomic) NSString *UrlServingOn;
 @property (strong, nonatomic) NSString *UrlUniqueId;
 

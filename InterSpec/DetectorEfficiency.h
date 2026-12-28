@@ -103,7 +103,8 @@ public:
    for any corrLength > 0.
 
    @param energies Node energies in keV; will be sorted (and exact duplicates
-          removed, keeping the first).  All must be > 0.
+          removed, keeping the first).  All must be > 0.  If there are more than
+          #sm_maxCovarianceNodes, those closest to each other are merged.
    @param fracUncerts Fractional 1-sigma uncertainties (>= 0), one per energy.
    @param corrLength Correlation length in natural-log-energy units.  A value
           <= 0 gives an uncorrelated (diagonal) covariance; very large values
@@ -127,7 +128,8 @@ public:
    correlated across energy, while the Monte-Carlo convergence (%cnvrg)
    component is an independent per-energy estimate.
 
-   @param energies Node energies in keV; sorted (exact duplicates removed).
+   @param energies Node energies in keV; sorted (exact duplicates removed), and
+          merged if there are too many, as for #fromPointUncerts.
    @param correlatedFrac Correlated fractional 1-sigma uncertainties (>= 0),
           one per energy.
    @param uncorrelatedFrac Uncorrelated (diagonal) fractional 1-sigma
@@ -165,22 +167,34 @@ public:
    covariance.  Nothing in this class uses it - it is the curve that knows the representation, and
    hence which of the two stores applies.
 
+   @param covRowMajor The covariance of the coefficients that the equation has with energies in
+          `energyUnits`.
+   @param energyUnits Need not be the units of the equation itself, and for a fitted equation should
+          be MeV: in keV the terms of the propagated variance are up to 1E15 times their sum, so even
+          the rounding of a double matters with seven or more terms (and that of a float with five).
+          The covariance in MeV of an equation in keV gives the uncertainty without such a loss.
+
    A matrix that is not a possible set of errors (asymmetric, or not positive semi-definite - see
    #covarianceIsUsable) is REFUSED rather than stored: for an equation curve it would silently win
    over a usable node covariance, and an impossible covariance propagates to *less* apparent
    uncertainty (the fit's Cholesky whitening fails and falls back to counting statistics alone).
    Throws std::runtime_error, naming the problem.
    */
-  void setCoefficientCovariance( const std::vector<float> &covRowMajor );
+  void setCoefficientCovariance( const std::vector<double> &covRowMajor, const double energyUnits );
+
+  /** The covariance of the coefficients that an equation, whose coefficients have the covariance `covRowMajor` when its
+   energies are in `fromUnits`, has when its energies are in `toUnits`. */
+  static std::vector<double> coefCovarianceInUnits( const std::vector<double> &covRowMajor,
+                                                    const double fromUnits, const double toUnits );
 
   /** Whether `covRowMajor` (row-major, size N*N) describes a possible set of errors: square,
    symmetric to within rounding, and positive semi-definite to within `1.0E-6 * max(diagonal)`.
 
    That tolerance is not arbitrary, and it must not be tightened without measuring first.  A real
-   `MakeDrfFit::performEfficiencyFit` covariance is badly conditioned and stored as float: measured
-   over an 11-energy calibration set, its smallest eigenvalue relative to the matrix scale is
-   -2.2E-10 at 6 terms but -1.45E-8 at 7, so a 1.0E-8 tolerance would start silently dropping the
-   coefficient covariance of every 7-term DRF.  A hand-entered impossible correlation set is negative
+   `MakeDrfFit::performEfficiencyFit` covariance is badly conditioned, and earlier versions saved it
+   as floats: measured over an 11-energy calibration set, its smallest eigenvalue relative to the
+   matrix scale is -2.2E-10 at 6 terms but -1.45E-8 at 7, so a 1.0E-8 tolerance would start silently
+   dropping the coefficient covariance of every 7-term DRF.  A hand-entered impossible correlation set is negative
    by of order 0.1 to 1 of the scale, which is four orders away from either.
 
    `why`, when given, receives a short explanation when the answer is false.  An empty matrix is
@@ -188,6 +202,15 @@ public:
    */
   static bool covarianceIsUsable( const std::vector<double> &covRowMajor,
                                   std::string *why = nullptr );
+
+  /** For a coefficient covariance that was read from a file: whether it still has the uncertainty of the efficiency in it.
+   For an equation in keV, what was rounded off can be more than the whole variance; see #setCoefficientCovariance.
+
+   Earlier versions saved the matrix as floats, with nine digits.  The values of such a matrix are set to exactly those
+   floats, so the detector keeps its hash.  If they had read the detector from a URL, the matrix was rounded much more than
+   that before, to four digits of its Cholesky factor, which can be told from its values.
+   */
+  static bool checkCoefCovarianceRounding( std::vector<double> &covRowMajor, const double energyUnits );
 
   /** Sets the (optional) per-node correlated / uncorrelated fractional 1-sigma
    components the node covariance was built from - retained as provenance so a
@@ -215,8 +238,12 @@ public:
   /** Row-major N*N node covariance matrix; empty if not defined. */
   const std::vector<float> &covarianceMatrix() const;
 
-  /** Row-major M*M fit-coefficient covariance; empty if not defined. */
-  const std::vector<float> &coefficientCovariance() const;
+  /** Row-major M*M fit-coefficient covariance, for energies in #coefficientCovarianceUnits; empty if
+   not defined. */
+  const std::vector<double> &coefficientCovariance() const;
+
+  /** See #setCoefficientCovariance. */
+  double coefficientCovarianceUnits() const;
 
   /** Per-node correlated fractional 1-sigma component; empty if not defined.
    See #setComponentSplit.
@@ -233,11 +260,17 @@ public:
    */
   double correlationLength() const;
 
-  /** Appends a "EfficiencyUncert" node under `parent`. */
-  void toXml( ::rapidxml::xml_node<char> *parent, ::rapidxml::xml_document<char> *doc ) const;
+  /** Appends a "EfficiencyUncert" node under `parent`.
 
-  /** Parses a "EfficiencyUncert" node; throws std::runtime_error on error. */
-  void fromXml( const ::rapidxml::xml_node<char> *node );
+   A coefficient covariance for other energy units than the ones of the curve is written as "CoefCovMatrixMeV", which
+   earlier versions ignore, instead of as "CoefCovMatrix".
+
+   @param energyUnits The energy units of the curve this is the uncertainty of; see #DetectorEfficiencyCurve::energyUnits.
+   */
+  void toXml( ::rapidxml::xml_node<char> *parent, ::rapidxml::xml_document<char> *doc, const double energyUnits ) const;
+
+  /** Parses a "EfficiencyUncert" node; throws std::runtime_error on error.  See #toXml for `energyUnits`. */
+  void fromXml( const ::rapidxml::xml_node<char> *node, const double energyUnits );
 
   /** Appends url query-string entries to `parts`:
    - prefix+"EFUE" / prefix+"EFUC" / prefix+"EFUL": the node covariance - node energies, the upper
@@ -247,20 +280,32 @@ public:
      construction, and perturbed smoothly by the rounding, where rounding the raw entries of a
      strongly anti-correlated fit matrix can blow up the propagated variance through cancellation.
      For an equation curve this is the authoritative uncertainty (see
-     #DetectorEfficiencyCurve::fracCovariance), and at 4 significant figures it costs about a third
-     of what the node covariance does.
+     #DetectorEfficiencyCurve::fracCovariance), and at 5 significant figures it costs about a third
+     of what the node covariance does.  Equations with many terms, at low energies, get more digits.
+   - prefix+"EFCM": written instead of "EFCC" for an equation that is not in MeV: the same, but of the
+     covariance for energies in MeV (see #setCoefficientCovariance).
 
    The correlated/uncorrelated split is still not written (it is editing provenance only, and the
    covariance it describes round-trips without it).
+
+   @param energyUnits The energy units of the curve this is the uncertainty of; see
+          #DetectorEfficiencyCurve::energyUnits.
    */
-  void toUrlParts( std::map<std::string,std::string> &parts, const std::string &prefix ) const;
+  void toUrlParts( std::map<std::string,std::string> &parts, const std::string &prefix,
+                   const double energyUnits ) const;
 
   /** Creates an instance from url query-string entries; returns nullptr if no
    relevant keys present.  Throws std::runtime_error on malformed entries.
+   See #toUrlParts for the arguments.
+
+   Earlier versions wrote "EFCC" for the energy units of the equation, with four digits.  For an
+   equation in keV with five or more terms that is mostly too few; such a matrix is left out, so the
+   node covariance, if the URL has it, is used.
    */
   static std::shared_ptr<DetectorEfficiencyUncert> fromUrlParts(
                               const std::map<std::string,std::string> &parts,
-                              const std::string &prefix );
+                              const std::string &prefix,
+                              const double energyUnits );
 
   /** Feeds all defined content to `hasher` (for the hash of a detector with content newer than v1.0.14). */
   void appendToHash( ceelo::ContentHasher &hasher ) const;
@@ -318,7 +363,10 @@ private:
   /** Optional provenance: row-major M*M covariance of efficiency-equation fit
    coefficients.
    */
-  std::vector<float> m_coefCovMatrix;
+  std::vector<double> m_coefCovMatrix;
+
+  /** The energy units #m_coefCovMatrix is for; see #setCoefficientCovariance. */
+  double m_coefCovUnits;
 
   /** Optional provenance: the per-node correlated (common-mode across energy)
    fractional 1-sigma component the node covariance was built from; empty when
@@ -677,9 +725,8 @@ public:
    the energy-independent constant `factor` (> 0).
 
    For pairs the efficiencies are scaled; for exp-of-log the constant term is
-   shifted by log(factor); for a formula the parsed function is wrapped (the
-   stored formula string is left unchanged - matching legacy behavior).  The
-   (fractional) uncertainty is carried across unchanged.
+   shifted by log(factor); a formula becomes "factor*(formula)", since its text
+   is what gets saved.  The (fractional) uncertainty is carried across unchanged.
 
    Throws std::runtime_error if the curve is invalid or factor is not > 0.
    */

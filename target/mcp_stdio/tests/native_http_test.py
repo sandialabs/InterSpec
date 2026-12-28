@@ -81,6 +81,17 @@ class TestHandler(http.server.BaseHTTPRequestHandler):
             self.send_body(429, b'{"error":"rate limited"}', [('Retry-After', '7')])
         elif self.path == '/big':
             self.send_body(200, b'y' * 50000)
+        elif self.path in ('/cut-length', '/cut-chunk'):
+            # The connection closes before all of the response has been sent.
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            if self.path == '/cut-length':
+                self.send_header('Content-Length', '1000')
+            else:
+                self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            self.wfile.write(b'z' * 100 if (self.path == '/cut-length') else (b'3e8\r\n' + b'z' * 100))
+            self.close_connection = True
         elif self.path == '/redirect':
             self.send_response(302)
             self.send_header('Location', '/hello')
@@ -168,6 +179,14 @@ def main():
                     '-addext', 'basicConstraints=critical,CA:TRUE'],
                    check=True, capture_output=True)
 
+    # The certificate in other forms, and an unrelated one.
+    latin1_cert, der_cert, other_cert = [os.path.join(workdir, n) for n in ('latin1.pem', 'cert.cer', 'other.pem')]
+    with open(cert, 'rb') as f, open(latin1_cert, 'wb') as out:
+        out.write('# Autorit\u00e9 de certification\n'.encode('latin-1') + f.read())
+    subprocess.run(['openssl', 'x509', '-in', cert, '-outform', 'DER', '-out', der_cert], check=True, capture_output=True)
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', os.path.join(workdir, 'other.key'),
+                    '-out', other_cert, '-days', '30', '-subj', '/CN=other'], check=True, capture_output=True)
+
     https = ThreadingServer(('127.0.0.1', 0), TestHandler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
@@ -217,6 +236,14 @@ def main():
 
     run('HTTPS without the test CA is untrusted', lambda r: r['error'] == 'TlsCertificateUntrusted',
         '--url', base + '/hello')
+    run('CA file with a Latin-1 comment', lambda r: r['error'] == 'Ok' and r['body'] == 'hello world',
+        '--url', base + '/hello', '--ca', latin1_cert)
+    run('CA file with another CA is untrusted', lambda r: r['error'] == 'TlsCertificateUntrusted',
+        '--url', base + '/hello', '--ca', other_cert)
+    run('CA file that is not PEM is untrusted', lambda r: r['error'] == 'TlsCertificateUntrusted',
+        '--url', base + '/hello', '--ca', der_cert)
+    run('CA file that does not exist is named', lambda r: r['error'] != 'Ok' and 'missing.pem' in r['detail'],
+        '--url', base + '/hello', '--ca', os.path.join(workdir, 'missing.pem'))
     run('disableCertVerification', lambda r: r['error'] == 'Ok' and r['body'] == 'hello world',
         '--url', base + '/hello', '--insecure')
     run('POST body and headers', lambda r: r['error'] == 'Ok' and r['body'] == 'echo:{"q":1};auth=',
@@ -238,6 +265,10 @@ def main():
             '--url', base + '/trickle', '--ca', cert, '--total', '3', '--idle', '60')
     run('429 is a response, not an error', lambda r: r['error'] == 'Ok' and r['status'] == 429
         and r['headers'].get('Retry-After') == '7' and 'rate limited' in r['body'], '--url', base + '/429', '--ca', cert)
+    run('response cut off (Content-Length)', lambda r: r['error'] == 'ConnectFailed',
+        '--url', base + '/cut-length', '--ca', cert)
+    run('response cut off (in a chunk)', lambda r: r['error'] == 'ConnectFailed',
+        '--url', base + '/cut-chunk', '--ca', cert)
     run('response too large', lambda r: r['error'] == 'ResponseTooLarge',
         '--url', base + '/big', '--ca', cert, '--max-size', '1000')
     run('redirect not followed by default', lambda r: r['error'] == 'Ok' and r['status'] == 302,

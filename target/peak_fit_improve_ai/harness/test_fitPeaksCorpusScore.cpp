@@ -23,11 +23,13 @@
 #include "InterSpec_config.h"
 
 #include <cmath>
+#include <fstream>
 #include <string>
 #include <vector>
 #include <memory>
 
 #include "SpecUtils/SpecFile.h"
+#include "SpecUtils/Filesystem.h"
 #include "SpecUtils/EnergyCalibration.h"
 
 #include "InterSpec/PeakDef.h"
@@ -322,4 +324,68 @@ BOOST_AUTO_TEST_CASE( config_reflection_roundtrip )
   BOOST_CHECK( !config.set_field( "auto_keep_significance_z", "abc" ) );
   BOOST_CHECK_THROW( config.get_field( "no_such_field" ), std::invalid_argument );
   BOOST_CHECK( config.to_string( ";" ).find( "auto_keep_significance_z=3.25" ) != string::npos );
+}
+
+
+BOOST_AUTO_TEST_CASE( inject_truth_lines_and_true_continuum )
+{
+  // A truth file of the compact format: per-line rows follow their cluster row in every section.
+  const string path = SpecUtils::temp_file_name( "fpc_truth", SpecUtils::temp_dir() );
+  {
+    ofstream out( path.c_str() );
+    out << "# PeakFitImprove Compact Truth V1\n# Source: Test_Unsh\n\n"
+           "Expected Photopeaks:\n"
+           "NSigmaOverBkg,ROILower,ROIUpper,EffectiveEnergy,PeakArea,ContinuumArea,EffectiveFWHM,NumGammaLines\n"
+           "50,480,540,510,1000,4000,20,2\n"
+           "505,1,600,20,40,Peak\n"
+           "515,1,400,20,40,Peak\n"
+           "30,980,1020,1000,500,1600,10,1\n"
+           "1000,1,500,10,20,Peak\n\n"
+           "Expected Signal Photopeaks:\n"
+           "NSigmaOverBkg,ROILower,ROIUpper,EffectiveEnergy,PeakArea,ContinuumArea,EffectiveFWHM,NumGammaLines\n"
+           "50,480,540,510,1000,4000,20,2\n"
+           "505,1,600,20,40,Peak\n"
+           "515,1,400,20,40,EscapeXRay\n\n"
+           "Expected Background Photopeaks:\n"
+           "NSigmaOverBkg,ROILower,ROIUpper,EffectiveEnergy,PeakArea,ContinuumArea,EffectiveFWHM,NumGammaLines\n"
+           "30,980,1020,1000,500,1600,10,1\n"
+           "1000,1,500,10,20,Peak\n";
+  }
+  const InjectTruth truth = parse_inject_truth_csv( path );
+  SpecUtils::remove_file( path );
+
+  BOOST_REQUIRE_EQUAL( truth.combined.size(), 2u );
+  BOOST_REQUIRE_EQUAL( truth.signal.size(), 1u );
+  BOOST_REQUIRE_EQUAL( truth.background.size(), 1u );
+  for( const vector<TruthPhotopeak> *section : { &truth.combined, &truth.signal, &truth.background } )
+  {
+    for( const TruthPhotopeak &cluster : *section )
+    {
+      double sum = 0.0;
+      for( const TruthLine &line : cluster.lines )
+        sum += line.area;
+      BOOST_CHECK_CLOSE( sum, cluster.area, 1.0E-9 );
+    }
+  }
+  BOOST_CHECK_EQUAL( truth.signal[0].lines.size(), 2u );
+  BOOST_CHECK_EQUAL( truth.signal[0].lines[1].label, "EscapeXRay" );
+  BOOST_CHECK_CLOSE( truth.background[0].lines[0].fwhm, 10.0, 1.0E-9 );
+
+  // Record 3 = flat 100 counts/channel + the combined lines: the true continuum gives back the 100.
+  const shared_ptr<SpecUtils::Measurement> expected = make_flat_spectrum( 2000, 100.0f );
+  {
+    auto counts = make_shared<vector<float>>( *expected->gamma_counts() );
+    const vector<double> lines = truth_line_counts( truth, *expected );
+    double total = 0.0;
+    for( size_t c = 0; c < counts->size(); ++c )
+    {
+      (*counts)[c] += static_cast<float>( lines[c] );
+      total += lines[c];
+    }
+    BOOST_CHECK_CLOSE( total, 1500.0, 0.01 );
+    expected->set_gamma_counts( counts, 300.0f, 300.0f );
+  }
+  const vector<double> true_cont = true_continuum( truth, *expected );
+  for( size_t c = 400; c < 1100; ++c )
+    BOOST_CHECK_SMALL( true_cont[c] - 100.0, 1.0E-3 );
 }

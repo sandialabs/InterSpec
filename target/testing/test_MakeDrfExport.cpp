@@ -31,10 +31,12 @@
 
 #include <set>
 #include <cmath>
+#include <ctime>
 #include <deque>
 #include <chrono>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <sstream>
 #include <utility>
@@ -733,6 +735,11 @@ BOOST_AUTO_TEST_CASE( source_from_gadras_like_string )
     BOOST_CHECK( spec->nuclide == meta_src.nuclide );
   }
 
+  // GADRAS writes curie as "C"
+  spec = MakeDrfCalc::sourceFromGadrasLikeString( "133Ba,10uC{26,10}" );
+  BOOST_REQUIRE( spec.has_value() );
+  BOOST_CHECK_CLOSE_FRACTION( spec->activity, 10.0*PhysicalUnits::microCi, 1.0E-9 );
+
   // The uncertainty of a distance is not the distance
   spec = MakeDrfCalc::sourceFromGadrasLikeString( "137Cs,37 kBq DistanceUncert=2 mm Distance=1.5 m" );
   BOOST_REQUIRE( spec );
@@ -750,12 +757,1179 @@ BOOST_AUTO_TEST_CASE( source_from_gadras_like_string )
   BOOST_CHECK_CLOSE( MakeDrfCalc::distanceFromSpectrumTitle( "U-232 @ the bench, then @ 25 cm" ), 25.0*PhysicalUnits::cm, 1.0E-6 );
   BOOST_CHECK_LT( MakeDrfCalc::distanceFromSpectrumTitle( "Background, H=100 cm" ), 0.0 );
 
+  // Other numbers may follow the distance, like the count time, or the thickness of a shield
+  const vector<pair<string,double>> title_distances{ { "Cs137 @ 25 cm 30 min", 25.0 }, { "Cs137 @ 25 cm 10 minutes", 25.0 },
+    { "Cs137 @ 50 cm 5 mm Pb", 50.0 }, { "Cs137 @ 100 cm 2 in lead", 100.0 }, { "Cs137 @ 25 cm 3 MeV range", 25.0 },
+    { "Eu152 @ 25 cm 20 M", 25.0 }, { "Cs137 @ 1 m 2 in lead", 100.0 }, { "Cs137 @ 25 cm (5 mm Pb)", 25.0 },
+    { "Cs137 @1m 50cm", 150.0 }, { "Cs137 @ 1 meter 50 cm 5 mm Pb", 150.0 }, { "Cs137 @ 1.5E1 CM, 1200 s", 15.0 },
+    { "Cs137 @ 5' 3\" 10 min", 63.0*2.54 }, { "Cs137 @ 5 ft 3.5 in", 63.5*2.54 }, { "Cs137 @ 2 in", 5.08 },
+    { "Cs137 @ 3 MeV", -1.0 }, { "Cs137 @ 30 min", -1.0 }, { "Cs137 @ 25 cm (H @ 5 cm)", 25.0 },
+    { "Cs137 @ 25.@ 5 cm", 5.0 }, { "me@lab Cs137 @1m@shelf", 100.0 } };
+  for( const pair<string,double> &dist : title_distances )
+  {
+    const double distance = MakeDrfCalc::distanceFromSpectrumTitle( dist.first );
+    const double expected = (dist.second > 0.0) ? dist.second*PhysicalUnits::cm : -1.0;
+    BOOST_CHECK_MESSAGE( fabs(distance - expected) < 1.0E-6*PhysicalUnits::cm,
+                         "'" << dist.first << "' gave " << distance/PhysicalUnits::cm << " cm" );
+  }
+
   // A title is whatever a file has in it: a very long one is not a problem
   string long_title = "Cs137 @";
   for( size_t i = 0; i < 20000; ++i )
     long_title += " 1m";
   BOOST_CHECK_NO_THROW( MakeDrfCalc::distanceFromSpectrumTitle( long_title ) );
+  SpecUtils::ireplace_all( long_title, " 1m", "@1" );
+  BOOST_CHECK_LT( MakeDrfCalc::distanceFromSpectrumTitle( long_title ), 0.0 );
+
+  // ... and does not take long: these took over ten seconds together, instead of around 0.1 s
+  const std::clock_t start = std::clock();
+  for( const string at : { "@1", "@x", "@", "@(", "@ 1 " } )
+  {
+    string title = "Cs137 ";
+    while( title.size() < 1024 )
+      title += at;
+    BOOST_CHECK_LT( MakeDrfCalc::distanceFromSpectrumTitle( title ), 0.0 );
+  }
+  BOOST_CHECK_LT( static_cast<double>(std::clock() - start) / CLOCKS_PER_SEC, 4.0 );
+
+  // The same for a text with many keys that have no value after them
+  size_t num_tries = 0;
+  const auto to_distance = [&num_tries]( const string &text ) -> double {
+    num_tries += 1;
+    return MakeDrfCalc::distanceInText( text );
+  };//to_distance
+
+  std::optional<double> keyed = MakeDrfCalc::keyedValue( "Distance=?, dist=unknown, Distance = 30 cm, 5 mm Pb", {"distance", "dist"}, to_distance );
+  BOOST_REQUIRE( keyed.has_value() );
+  BOOST_CHECK_CLOSE( *keyed, 30.0*PhysicalUnits::cm, 1.0E-6 );
+
+  string many_keys;
+  for( size_t i = 0; i < 2000; ++i )
+    many_keys += "dist=1 ";
+  num_tries = 0;
+  keyed = MakeDrfCalc::keyedValue( many_keys, {"distance", "dist"}, to_distance );
+  BOOST_CHECK( !keyed.has_value() );
+  BOOST_CHECK_LE( num_tries, 500 );
 }//BOOST_AUTO_TEST_CASE( source_from_gadras_like_string )
+
+
+namespace
+{
+/** Checks the distance of a title, given after an "@", or as "Distance=". */
+void check_title_distance( const string &text, const double expected_cm )
+{
+  const double from_title = MakeDrfCalc::distanceFromSpectrumTitle( "Cs137 @ " + text );
+  BOOST_CHECK_MESSAGE( fabs(from_title - expected_cm*PhysicalUnits::cm) < 1.0E-6*PhysicalUnits::cm,
+                       "'Cs137 @ " << text << "' gave " << from_title/PhysicalUnits::cm << " cm, and not " << expected_cm );
+
+  const double keyed = MakeDrfCalc::keyedValue( "Distance=" + text, {"distance", "dist"}, MakeDrfCalc::distanceInText ).value_or( -1.0 );
+  BOOST_CHECK_MESSAGE( fabs(keyed - expected_cm*PhysicalUnits::cm) < 1.0E-6*PhysicalUnits::cm,
+                       "'Distance=" << text << "' gave " << keyed/PhysicalUnits::cm << " cm, and not " << expected_cm );
+}//check_title_distance(...)
+}//namespace
+
+
+// "1 m 2 cm Pb" is a distance of 1 m, with 2 cm of lead: a second length is not of the distance if it is the thickness of a shield
+BOOST_AUTO_TEST_CASE( title_distance_before_shield_thickness )
+{
+  set_data_dir();
+
+  const vector<pair<string,double>> distances{ { "1 m 2 cm Pb", 100.0 }, { "1m 2cm Pb", 100.0 }, { "1m 2cm of lead", 100.0 }, { "1 m 2 cm lead", 100.0 },
+    { "1 m 2.5 cm Pb", 100.0 }, { "1 meter 2 cm lead", 100.0 }, { "1.5 m 1 cm Fe", 150.0 }, { "1 m 1 cm Fe, 300 s", 100.0 }, { "1 m 2 cm Al", 100.0 },
+    { "1 m 2 cm aluminum", 100.0 }, { "1 m 1 cm Cu", 100.0 }, { "1 m 1 cm W", 100.0 }, { "1 m 1 cm tungsten", 100.0 }, { "1 m 10 cm concrete", 100.0 },
+    { "1 m 50 cm water", 100.0 }, { "1 m 10 cm polyethylene", 100.0 }, { "1 m 2 cm stainless steel", 100.0 }, { "5 ft 3 in steel", 152.4 },
+    { "5 ft 3 in of lead", 152.4 }, { "5' 3\" Pb", 152.4 }, { "1 m 2 cm thick Pb", 100.0 }, { "1 m 2 cm thick shield", 100.0 }, { "1 m 2 cm shield", 100.0 },
+    { "1 m 2 cm shielding", 100.0 }, { "1 m 2 cm absorber", 100.0 }, { "1 m 2 cm Lead", 100.0 }, { "1 M 2 CM PB", 100.0 }, { "1 M 2 CM LEAD", 100.0 },
+    { "1 m 2 cm (Pb)", 100.0 }, { "1 m 2 cm-Pb", 100.0 }, { "1 m 2 cm Pb 300 s", 100.0 }, { "1 m 1 cm Fe 60 s", 100.0 }, { "1 m 1 cm Al 30 min", 100.0 }, { "1 m 2 cm Pb 210 uCi", 100.0 } };
+  for( const pair<string,double> &dist : distances )
+    check_title_distance( dist.first, dist.second );
+
+  // Without a space between the two lengths
+  for( const pair<string,double> &dist : vector<pair<string,double>>{ { "1m2cm Pb", 100.0 }, { "1m2 cm Pb", 100.0 }, { "1 m2cm Pb", 100.0 },
+                                                                      { "1.5m10cm water", 150.0 }, { "1m2cm of lead, 300 s", 100.0 }, { "1meter2cm lead", 100.0 },
+                                                                      { "5ft3in steel", 152.4 }, { "5'3\" Pb", 152.4 }, { "1M2CM PB", 100.0 } } )
+    check_title_distance( dist.first, dist.second );
+
+  // With something in parentheses between them
+  for( const pair<string,double> &dist : vector<pair<string,double>>{ { "1 m (3.28 ft) 2 cm Pb", 100.0 }, { "1 m (from face) 2 cm Pb", 100.0 },
+                                                                      { "1m(3.28ft)2cm Pb", 100.0 }, { "1.5 m (side) (59 in) 10 cm mild steel", 150.0 },
+                                                                      { "5 ft (1.52 m) 3 in lead", 152.4 } } )
+    check_title_distance( dist.first, dist.second );
+
+  // With words before the material that say which kind it is
+  for( const string material : { "carbon steel", "mild steel", "low carbon steel", "low-carbon steel", "cold rolled steel", "cast iron", "304 stainless", "316L SS", "SS304", "SS",
+                                 "A36 steel", "6061 aluminum", "borated poly", "borated polyethylene", "5% borated poly", "high density polyethylene", "high-density poly", "solid Pb",
+                                 "of solid lead", "(mild steel)", "heavy concrete", "reinforced concrete", "dry sand", "leaded glass", "MILD STEEL", "PVC" } )
+  {
+    check_title_distance( "1 m 2 cm " + material, 100.0 );
+    check_title_distance( "1m2cm " + material, 100.0 );
+  }
+}//BOOST_AUTO_TEST_CASE( title_distance_before_shield_thickness )
+
+
+// ... but anything else after it does not make it one; these were read this way before too
+BOOST_AUTO_TEST_CASE( title_distance_of_two_lengths )
+{
+  set_data_dir();
+
+  const vector<string> after_metres{ "", ", Cs137", " Co60", " Co-60", " Co 60", " 60Co", " Cs137 10 uCi", " cobalt-60", " Pb210", " Pb-210", " 210Pb", " Fe55", " Fe-55",
+    " In111", " In-111", " Al26", " in air", " in front", " IN BOX", " from face", " at 45 deg", " H=83.5cm", " 300 s", " 30 min", " 5 mm Pb", " 5 mm lead",
+    ", 2 cm Pb", ", 5 mm Pb shield", " shielded", " unshielded", " bare", " NaI", " NaI 3x3", " HPGe", " Ge det", " CZT", " leading edge", " feet", " alpha",
+    " no shield", " without shield", " w/o Pb", " with Pb", " and 2 mm Pb", " run 3", " Shelf 2",
+    " lead-210", " SN 12345", " SN: 12", " W/ PB", " W/O PB", " DU", " - Pb shield", " bgo", " plastic scintillator", " Be-7",
+    " solid angle", " high", " high voltage", " carbon", " 304", " 300 W", " 300 V", " 300 s steel", " 300 mm steel", " 137 Cs", " 5%", " low rate", " (from face), Pb", " heavy", " solid Co-60" };
+  for( const string &after : after_metres )
+  {
+    check_title_distance( "1 m 50 cm" + after, 150.0 );
+    check_title_distance( "1m 50cm" + after, 150.0 );
+    check_title_distance( "1m50cm" + after, 150.0 );
+    check_title_distance( "1 m (from face) 50 cm" + after, 150.0 );
+  }
+
+  for( const string &after : { "", ", Cs137", " Co60", " Co-60", " In-111", " in air", " 5 mm Pb", " H=100 cm", " 300 s" } )
+  {
+    check_title_distance( "5 ft 3 in" + after, 160.02 );
+    check_title_distance( "5ft3in" + after, 160.02 );
+  }
+  check_title_distance( "5' 3\"", 160.02 );
+  check_title_distance( "5' 3\" 10 min", 160.02 );
+
+  // A single length, whatever is after it
+  for( const string &after : { " Pb", " 5 mm Pb", " 2 in lead", " Pb shield", " water", " thick", " (5 mm Pb)" } )
+    check_title_distance( "50 cm" + after, 50.0 );
+  check_title_distance( "1 m Pb", 100.0 );
+  check_title_distance( "1 m, 2 cm Pb", 100.0 );
+  check_title_distance( "1 m 2 in lead", 100.0 );
+  check_title_distance( "1 m 20 mm Pb", 100.0 );
+}//BOOST_AUTO_TEST_CASE( title_distance_of_two_lengths )
+
+
+// The shield that is after the distance does not change what else is read from a title, or what is written to a characterization file
+BOOST_AUTO_TEST_CASE( title_with_shield_after_distance )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi;
+
+  for( const char * const text : { "137Cs @ 1 m 2 cm Pb, 10 uCi", "137Cs, 10 uCi @ 1 m 2 cm Pb", "Cs137 at 1 m 2 cm Pb, 10 uCi", "137Cs, 10 uCi Distance=1 m 2 cm Pb",
+                                   "137Cs, 10 uCi, Distance=5 ft 3 in steel", "137Cs @ 1 m 50 cm water, 10 uCi", "Distance=1 m 2 cm Pb, 137Cs, 10 uCi",
+                                   "137Cs, 10 uCi Distance=1m2cm Pb", "137Cs @ 1m2cm Pb, 10 uCi", "137Cs, 10 uCi, Distance=1 m 2 cm carbon steel" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK_MESSAGE( src->unread.empty(), "'" << text << "' has a part that was not read: '" << (src->unread.empty() ? string() : src->unread[0]) << "'" );
+  }
+
+  const string dist25 = PhysicalUnits::printToBestLengthUnits( 25.0*PhysicalUnits::cm );
+  for( const pair<string,string> &title : vector<pair<string,string>>{ { "Cs137 @ 1 m 2 cm Pb", "Cs137 @ " + dist25 + " 2 cm Pb" },
+                                                                       { "Cs137 @ 1m2cm Pb", "Cs137 @ " + dist25 + " 2cm Pb" },
+                                                                       { "Cs137 @ 1 m 50 cm Co60", "Cs137 @ " + dist25 + " Co60" } } )
+  {
+    MakeDrfCalc::CalFileInput input;
+    input.samples.emplace_back();
+    input.samples.back().spectrum = make_spectrum( title.first, 600.0f, 610.0f, 3 );
+    input.samples.back().titleDistance = 25.0 * PhysicalUnits::cm;
+    shared_ptr<SpecMeas> file;
+    BOOST_REQUIRE_NO_THROW( file = MakeDrfCalc::assembleCalFile( input ) );
+    BOOST_REQUIRE( file && (file->num_measurements() == 1) );
+    BOOST_CHECK_EQUAL( file->measurements()[0]->title(), title.second );
+  }
+}//BOOST_AUTO_TEST_CASE( title_with_shield_after_distance )
+
+
+// What people, and other programs, put in the title of a spectrum, or in a "Source:" remark
+BOOST_AUTO_TEST_CASE( source_from_title )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const SandiaDecay::Nuclide * const u232 = nuclide( "U232" );
+  const double uCi = PhysicalUnits::microCi, cm = PhysicalUnits::cm, g_cm2 = PhysicalUnits::gram / PhysicalUnits::cm2;
+
+  const auto read = []( const string &text, const SandiaDecay::Nuclide *nuc, const bool is_remark ) -> MakeDrfCalc::TitleSource {
+    const std::optional<MakeDrfCalc::TitleSource> answer = MakeDrfCalc::sourceFromTitle( text, nuc, is_remark );
+    BOOST_REQUIRE_MESSAGE( answer.has_value(), "'" << text << "' was not read" );
+    BOOST_CHECK( answer->spec.nuclide == nuc );
+    return *answer;
+  };//read
+
+  // Shielding, down to the shortest there can be
+  const vector<tuple<string,double,double>> shieldings{ { "{6,5}", 6.0, 5.0 }, { "{8,3}", 8.0, 3.0 }, { "{26,5}", 26.0, 5.0 },
+                                        { "{6,10}", 6.0, 10.0 }, { "{6.000000,5.000000}", 6.0, 5.0 }, { "{ 26, 0.5 }", 26.0, 0.5 } };
+  for( const tuple<string,double,double> &shield : shieldings )
+  {
+    const MakeDrfCalc::TitleSource src = read( "137Cs,100uCi" + get<0>(shield), cs137, true );
+    BOOST_CHECK_CLOSE( src.spec.shieldAtomicNumber, get<1>(shield), 1.0E-4 );
+    BOOST_CHECK_CLOSE( src.spec.shieldArealDensity, get<2>(shield)*g_cm2, 1.0E-4 );
+    BOOST_CHECK_CLOSE( src.spec.activity, 100.0*uCi, 1.0E-6 );
+    BOOST_CHECK( src.unread.empty() );
+  }
+
+  // Activities, also as GADRAS abbreviates curie, and with other text after them
+  const vector<pair<string,double>> activities{ { "137Cs,100uC{26,10}", 100.0 }, { "137Cs,3.2mC", 3200.0 }, { "137Cs,100uC on shelf", 100.0 },
+    { "137Cs,100uC Distance=25 cm", 100.0 }, { "137Cs, 100 uCi", 100.0 }, { "137Cs,100\xC2\xB5""Ci, red", 100.0 }, { "137Cs,3.7E+6 Bq @ 25 cm", 100.0 },
+    { "137Cs,100uCi Becky's source", 100.0 }, { "Cs137,58.599uCi @ 100cm H=83.5cm", 58.599 }, { "137Cs,100 uC on shelf", 100.0 },
+    { "137Cs,100 micro-curies on shelf", 100.0 }, { "137Cs, 100, 10 uCi", 10.0 }, { "137Cs, run 12,10uCi", 10.0 }, { "137Cs @ 1 m, 10 uCi", 10.0 } };
+  for( const pair<string,double> &act : activities )
+  {
+    const MakeDrfCalc::TitleSource src = read( act.first, cs137, true );
+    BOOST_CHECK_MESSAGE( fabs(src.spec.activity - act.second*uCi) < 1.0E-6*act.second*uCi,
+                         "'" << act.first << "' gave " << src.spec.activity/uCi << " uCi" );
+    BOOST_CHECK( src.unread.empty() );
+  }
+
+  // A count rate, a temperature, other words, and numbers of which only the end was read
+  for( const char * const text : { "137Cs, 100 c/s", "137Cs, 25 C", "137Cs, 25 C chamber", "137Cs, 5 Cubicle", "137Cs, 5 Cu filters", "137Cs, 5 g Cu",
+                                   "137Cs,1,50 uCi", "137Cs,1,5000 uCi", "137Cs,1'500 uCi" } )
+  {
+    BOOST_CHECK_MESSAGE( read( text, cs137, false ).spec.activity == 0.0, "'" << text << "' gave an activity" );
+    BOOST_CHECK_MESSAGE( read( text, cs137, true ).unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+  }
+
+  // Ages: the whole of the unit is read
+  const double sec = PhysicalUnits::second, year = PhysicalUnits::year;
+  const vector<pair<string,double>> ages{ { "Age=2 months", 2.0*PhysicalUnits::month }, { "Age=5 ms", 0.005*sec },
+    { "Age=2 half-lives", 2.0*u232->halfLife }, { "Age=1.5 hl", 1.5*u232->halfLife }, { "Age=20y", 20.0*year },
+    { "Age= 13y 5d 3s something something", 13.0*year + 5.0*PhysicalUnits::day + 3.0*sec }, { "Age=2 y, on the bench", 2.0*year },
+    { "age = 2.50 y Distance=25 cm", 2.5*year }, { "Age=P1Y", year }, { "Age=2 m", 2.0*PhysicalUnits::minute },
+    { "Age=                2 y", 2.0*year }, { "Age=0", 0.0 }, { "Age=36 hr", 36.0*PhysicalUnits::hour }, { "Age=36hr. Red", 36.0*PhysicalUnits::hour },
+    { "Age=30 mins", 30.0*PhysicalUnits::minute }, { "Age=30 secs", 30.0*sec }, { "Age=2 yrs old", 2.0*year } };
+  for( const pair<string,double> &age : ages )
+  {
+    const MakeDrfCalc::TitleSource src = read( "232U,10uCi{26,10} " + age.first, u232, true );
+    BOOST_CHECK_MESSAGE( fabs(src.spec.ageAtReference - age.second) <= 1.0E-6*age.second, "'" << age.first << "' gave "
+                         << src.spec.ageAtReference/sec << " s, rather than " << age.second/sec << " s" );
+    BOOST_CHECK_CLOSE( src.spec.activity, 10.0*uCi, 1.0E-6 );
+    BOOST_CHECK( src.unread.empty() );
+  }
+  BOOST_CHECK_CLOSE( read( "U232 Age=2 y", u232, false ).spec.ageAtReference, 2.0*year, 1.0E-6 );
+
+  // Distances
+  const vector<pair<string,double>> distances{ { "Distance=25 cm", 25.0 }, { "Dist=1m 50cm, shelf 2", 150.0 }, { "distance = 25cm", 25.0 },
+    { "Distance=25 cm DistanceUncert=1 mm", 25.0 }, { "DistanceUncert=1 mm", -1.0 }, { "H=100 cm", -1.0 }, { "Distance=2 meters", 200.0 },
+    { "Distance=2 metres, red", 200.0 }, { "Dist=1 meter", 100.0 }, { "Distance=25cms", 25.0 }, { "Distance=50 cm 5 mm Pb", 50.0 } };
+  for( const pair<string,double> &dist : distances )
+  {
+    const MakeDrfCalc::TitleSource src = read( "137Cs,10uCi " + dist.first, cs137, true );
+    const double expected = (dist.second > 0.0) ? dist.second*cm : -1.0;
+    BOOST_CHECK_MESSAGE( fabs(src.spec.distance - expected) < 1.0E-6*cm, "'" << dist.first << "' gave " << src.spec.distance/cm << " cm" );
+    BOOST_CHECK( src.unread.empty() );
+  }
+
+  // The "m" of a distance does not make it the metastable state of the nuclide, if it has one
+  const vector<tuple<string,string,double,double>> meters{ { "Eu152", "152Eu,10.0 uCi Age=20.00 y Distance=1.00 m", 10.0, 100.0 },
+    { "Am241", "241Am,10.0 uCi{26,10} Age=20.00 y Distance=1.00 m", 10.0, 100.0 }, { "Eu152", "Eu152,10uCi @ 1 m, Age=20 y", 10.0, -1.0 },
+    { "Eu152", "152EU_A1 @ 1 m, Age=20 y", 0.0, -1.0 }, { "Eu152", "Eu152 @ 1 m, Age=20 y", 0.0, -1.0 },
+    { "Eu152", "Eu152 Age=20 y Distance=1 m", 0.0, 100.0 }, { "Ho166m", "Ho166m,10uCi Age=20 y Distance=1 m", 10.0, 100.0 },
+    { "Ho166m", "Ho 166 m Age=20 y Distance=1 m", 0.0, 100.0 }, { "Ho166m", "Ho166 m,10uCi Age=20 y", 10.0, -1.0 },
+    // With no comma, "@", or "_" after the nuclide; "at" and "cm" are also the symbols of astatine and curium
+    { "Eu152", "Eu152 1 m, Age=20 y", 0.0, -1.0 }, { "Eu152", "Eu152 at 1 m, Age=20 y", 0.0, -1.0 }, { "U232", "U232 at 1 m, Age=20 y", 0.0, -1.0 },
+    { "Co60", "Co60 at 1 m, 10 uCi, Age=20 y", 10.0, -1.0 }, { "Ba133", "Ba133 at 25 cm, Age=20 y", 0.0, -1.0 },
+    { "Ba133", "Ba-133 25cm Age=20 y", 0.0, -1.0 }, { "Ba133", "Ba133 H=100 cm, Age=20 y", 0.0, -1.0 },
+    { "Eu152", "Eu152 Age=20 y at 1 m", 0.0, -1.0 }, { "Eu152", "152Eu at 1 m Age=20 y", 0.0, -1.0 },
+    { "Eu152", "152Eu Age=20.00 y Distance=1.00 m DistanceUncert=1.00 cm", 0.0, 100.0 },
+    { "Cs137", "Button source, cesium 137 at 25 cm, Age=20 y", 0.0, -1.0 },
+    // Other ways to write nuclides
+    { "Tc99m", "99mTc at 25 cm, Age=20 y", 0.0, -1.0 }, { "Tc99m", "Tc-99m,10uCi Age=20 y", 10.0, -1.0 }, { "Am241", "Am_241,10uCi Age=20 y", 10.0, -1.0 },
+    { "Hf178m2", "Hf178m2 at 1 m, Age=20 y", 0.0, -1.0 }, { "Ho166m", "metastable Ho166 @ 1 m, Age=20 y", 0.0, -1.0 },
+    { "Cs137", "Cs source 137, 10uCi, Age=20 y", 10.0, -1.0 } };
+  for( const tuple<string,string,double,double> &text : meters )
+  {
+    const MakeDrfCalc::TitleSource src = read( get<1>(text), nuclide( get<0>(text) ), true );
+    BOOST_CHECK_CLOSE( src.spec.ageAtReference, 20.0*year, 1.0E-6 );
+    BOOST_CHECK_CLOSE( src.spec.activity + uCi, (get<2>(text) + 1.0)*uCi, 1.0E-6 );
+    BOOST_CHECK_CLOSE( src.spec.distance, (get<3>(text) > 0.0) ? get<3>(text)*cm : -1.0, 1.0E-6 );
+    BOOST_CHECK( src.unread.empty() );
+  }
+  BOOST_CHECK_EQUAL( read( "152EU_A1 @ 1 m", nuclide("Eu152"), false ).libraryName, "152EU_A1" );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "Ho166 m,10uCi", nuclide("Ho166"), true ) );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "Eu152 at 1 m, Age=20 y", nuclide("Eu152m"), true ) );
+
+  // With several nuclides, the age is of each, but which of them the activity and shielding are of is not known
+  for( const char * const symbol : { "Cs137", "Co60" } )
+  {
+    const MakeDrfCalc::TitleSource src = read( "Cs137 and Co60 at 1 m, 10 uCi{26,10}, Age=20 y", nuclide(symbol), true );
+    BOOST_CHECK_CLOSE( src.spec.ageAtReference, 20.0*year, 1.0E-6 );
+    BOOST_CHECK_EQUAL( src.spec.activity, 0.0 );
+    BOOST_CHECK_EQUAL( src.spec.shieldAtomicNumber, 0.0 );
+  }
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "232U,10uC{26,10}+137Cs,3.2mC{13,5}", cs137, true ) );
+  BOOST_CHECK_CLOSE( read( "232U,10uC{26,10}+137Cs,3.2mC{13,5}", u232, true ).spec.activity, 10.0*uCi, 1.0E-6 );
+
+  // What is there, but can not be read, is said to be
+  const vector<pair<string,string>> unreadable{ { "137Cs,100 foo", "100 foo" }, { "137Cs,100 foo, red", "100 foo" }, { "137Cs,0 uCi", "0 uCi" },
+    { "137Cs,1E400 uCi", "1E400 uCi" }, { "137Cs,1,00 uCi", "1,00 uCi" }, { "137Cs,1,00uC{26,10}", "1,00uC" }, { "137Cs,1,50 uCi, red", "1,50 uCi" },
+    { "137Cs,100", "100" }, { "137Cs,100, red", "100" }, { "137Cs, .5", ".5" }, { "137Cs,100 c/s", "100 c/s" },
+    { "137Cs,10uCi Age=2 fortnights", "Age=2 fortnights" }, { "137Cs,10uCi Age=0.5", "Age=0.5" }, { "137Cs,10uCi Age=-2 y", "Age=-2 y" },
+    { "137Cs,10uCi Distance=0.5", "Distance=0.5" }, { "137Cs,10uCi Distance=2 millimeters", "Distance=2 millimeters" }, { "137Cs,10uCi Dist=25 foo, red", "Dist=25 foo" }, { "137Cs,10uCi{260,5}", "{260,5}" },
+    { "137Cs,10uCi{Fe}", "{Fe}" } };
+  for( const pair<string,string> &text : unreadable )
+  {
+    const MakeDrfCalc::TitleSource src = read( text.first, cs137, true );
+    BOOST_REQUIRE_MESSAGE( src.unread.size() == 1, "'" << text.first << "' has " << src.unread.size() << " unread parts" );
+    BOOST_CHECK_EQUAL( src.unread[0], text.second );
+  }
+
+  // A title may have other things after the comma, and a remark other text; no shielding is not a problem either
+  BOOST_CHECK( read( "137Cs, 25 cm, 300 s", cs137, false ).unread.empty() );
+  BOOST_CHECK( read( "137Cs, 100", cs137, false ).unread.empty() );
+  BOOST_CHECK_EQUAL( read( "137Cs, 1,50 uCi", cs137, false ).unread.size(), 1 );  //but this can only be the activity
+  BOOST_CHECK( read( "137Cs, button source", cs137, true ).unread.empty() );
+  BOOST_CHECK( read( "137Cs,10uCi{0,0}", cs137, true ).unread.empty() );
+
+  // The name of a source in a Source.lib file
+  BOOST_CHECK_EQUAL( read( "137CS_A12 @ 25 cm", cs137, false ).libraryName, "137CS_A12" );
+  BOOST_CHECK_EQUAL( read( "137Cs,10uCi", cs137, false ).libraryName, "" );
+
+  // Another nuclide, or none
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "137Cs,10uCi", u232, true ) );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "Background, 300 s", cs137, true ) );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "", cs137, true ) );
+
+  // Odd texts: these made the match for the age or distance give up with an exception
+  for( const size_t num_spaces : { 16, 80, 20000 } )
+  {
+    const string spaces( num_spaces, ' ' );
+    for( const string &text : { "Cs137,10uCi Age=" + spaces + "x", "Cs137,10uCi Distance=" + spaces + "x", "Cs137," + spaces + "x",
+                                "Cs137,10uCi {" + spaces + "}", "Cs137,1" + spaces + "x" } )
+      BOOST_CHECK_NO_THROW( MakeDrfCalc::sourceFromTitle( text, cs137, true ) );
+  }
+}//BOOST_AUTO_TEST_CASE( source_from_title )
+
+
+// A metastable source is also read when its "m" is after the element, as GADRAS and gadrasLikeSourceString(...) write it
+BOOST_AUTO_TEST_CASE( source_from_title_metastable )
+{
+  set_data_dir();
+  const double uCi = PhysicalUnits::microCi, year = PhysicalUnits::year;
+
+  for( const char * const symbol : { "Ho166m", "Ag110m", "Tc99m", "Am242m", "Hf178m2" } )
+  {
+    const SandiaDecay::Nuclide * const nuc = nuclide( symbol );
+    MakeDrfCalc::SourceRemarkInput written;
+    written.nuclide = nuc;
+    written.activity = 10.0 * uCi;
+    written.hasShielding = true;
+    written.shieldAtomicNumber = 26.0;
+    written.shieldArealDensity = 10.0 * PhysicalUnits::gram / PhysicalUnits::cm2;
+    written.ageText = "2.5 y";
+    written.distance = 25.0 * PhysicalUnits::cm;
+    const string text = MakeDrfCalc::gadrasLikeSourceString( written );
+
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, nuc, is_remark );
+      BOOST_CHECK_MESSAGE( src.has_value(), "'" << text << "' was not read" );
+      if( !src )
+        continue;
+      BOOST_CHECK_CLOSE( src->spec.activity, 10.0*uCi, 1.0E-3 );
+      BOOST_CHECK_CLOSE( src->spec.ageAtReference, 2.5*year, 1.0E-3 );
+      BOOST_CHECK_CLOSE( src->spec.distance, written.distance, 1.0E-3 );
+      BOOST_CHECK_CLOSE( src->spec.shieldAtomicNumber, 26.0, 1.0E-3 );
+      BOOST_CHECK( src->unread.empty() );
+    }
+  }//for( loop over metastable nuclides )
+
+  for( const char * const text : { "166Hom,10uCi", "166HOM,10uCi", "166mHo,10uCi" } )
+  {
+    const std::optional<MakeDrfCalc::SourceSpec> spec = MakeDrfCalc::sourceFromGadrasLikeString( text );
+    BOOST_CHECK_MESSAGE( spec && (spec->nuclide == nuclide("Ho166m")), "'" << text << "' was not read" );
+  }
+
+  // It is not the ground state, and the "m" of an element is not a metastable state
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "166Hom,10uCi", nuclide("Ho166"), true ) );
+  for( const pair<string,string> &text : { make_pair( string("241Am,10uCi"), string("Am241") ), make_pair( string("147Pm,10uCi"), string("Pm147") ),
+                                           make_pair( string("244Cm,10uCi"), string("Cm244") ), make_pair( string("170Tm,10uCi"), string("Tm170") ) } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, nuclide(text.second), true );
+    BOOST_CHECK_MESSAGE( src && (fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi), "'" << text.first << "' was not read" );
+  }
+}//BOOST_AUTO_TEST_CASE( source_from_title_metastable )
+
+
+// Only the end of a number with separators is not an activity, wherever the number is in the text
+BOOST_AUTO_TEST_CASE( source_from_title_separators )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi;
+
+  for( const char * const text : { "137Cs, about 1,50 uCi", "137Cs,+1,50 uCi", "137Cs, ~1,50 uCi", "137Cs (1,50 uCi)", "137Cs, A=1'500 uCi",
+                                   "137Cs, run 12, 1,50 uCi", "137Cs @ 1 m, about 1,50 uCi", "137Cs, about 1,234,50 uCi",
+                                   "137Cs, about 0,5 uCi", "137Cs, about 1_500 uCi", "137Cs, 10^4 Bq", "137Cs, about 10^4 Bq" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+    }
+  }//for( loop over texts )
+
+  // A comma that is not within the number; and other numbers before that of the activity
+  for( const char * const text : { "137Cs, run 12, 10 uCi", "137Cs, run 12,10uCi", "137Cs, 100, 10 uCi", "137Cs, about 10 uCi", "137Cs,+10 uCi",
+                                   "137Cs, 25 cm, 10 uCi", "137Cs, 25 cm,10 uCi", "137Cs, 300 s, 10 uCi", "Cs137, 2022-08-25, 10 uCi",
+                                   "137Cs, 250 cm, 10 uCi", "137Cs, approx. 10 uCi", "137Cs H=1,000 cm, 10 uCi",
+                                   // Serial numbers, labels, and times that look like nuclides
+                                   "137Cs, SN 123, 10 uCi", "137Cs, SN123, 10 uCi", "137Cs, SN-113, 10 uCi", "137Cs, sn 113, 10 uCi",
+                                   "137Cs @ 25 cm, SN 123, 10 uCi", "137Cs SN 123, 10 uCi", "137Cs, room B12, 10 uCi", "137Cs, No 250, 10 uCi",
+                                   "137Cs, at 200, 10 uCi", "137Cs, at 211, 10 uCi", "137Cs, at 211 s, 10 uCi", "137Cs, at 25cm, 10 uCi",
+                                   "137Cs, SN 1234A, 10 uCi", "137Cs, 30 s, 10 uCi", "137Cs, 35s, 10 uCi", "137Cs, t=30 s, 10 uCi",
+                                   "137Cs, live 30s, 10 uCi", "137Cs, live time 35 s, 10 uCi", "137Cs, Cs-137 35 s, 10 uCi",
+                                   "Cs-137 35 s, 10 uCi", "Cs-137 s/n 12, 10 uCi", "Cs-137 h=10 cm, 10 uCi",
+                                   "137Cs, live 35 s, 10 uCi", "137Cs, at 200 cm, 10 uCi", "137Cs, dist 244 cm, 10 uCi", "Cs137 dist 244 cm, 10 uCi",
+                                   "137Cs, hall 22 C, 10 uCi",
+                                   // Units in capital letters, and the start of another value
+                                   "137CS, LIVE 35 S, 10 UCI", "137CS, DIST 250 CM, 10 UCI", "137CS, DIST 244 CM, 10 UCI",
+                                   "137Cs, run 3 H=100 cm, 10 uCi", "137Cs, room 14 C, 10 uCi", "137Cs, at 14 C, 10 uCi" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, true );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK( src->unread.empty() );
+  }
+
+  // An activity after what may be another source is not read, which is said, as it is not known which of them it is of
+  const vector<pair<string,string>> others{ { "137Cs, Co60, 5 uCi", "Co60, 5 uCi" }, { "137Cs, 60Co, 5 uCi, red", "60Co, 5 uCi" },
+    { "137Cs, 25 cm, Co60, 5 uCi", "Co60, 5 uCi" }, { "137Cs, Co60 5 uCi", "Co60 5 uCi" }, { "137Cs, Co60, 25 cm, 5 uCi", "Co60, 25 cm, 5 uCi" },
+    { "137Cs, Co60, 1,500 uCi", "Co60, 1,500 uCi" }, { "137Cs, Sn113, 5 uCi", "Sn113, 5 uCi" }, { "137Cs, C14, 10 uCi", "C14, 10 uCi" },
+    // The number of a nuclide is not that of a time or serial number
+    { "137Cs, Co-60 s/n 1234, 5 uCi", "Co-60 s/n 1234, 5 uCi" }, { "Cs-137 @ 25 cm, Co-60 s/n 12, 5 uCi", "Co-60 s/n 12, 5 uCi" },
+    { "Cs-137, Co-60 h=10 cm, 5 uCi", "Co-60 h=10 cm, 5 uCi" }, { "137Cs, Co 60 s/n 1234, 5 uCi", "Co 60 s/n 1234, 5 uCi" },
+    { "137Cs, Co60 s/n 1234, 5 uCi", "Co60 s/n 1234, 5 uCi" }, { "137Cs, 60Co s/n 1234, 5 uCi", "60Co s/n 1234, 5 uCi" },
+    { "137Cs, Cal_Co-60 s/n 12, 5 uCi", "Cal_Co-60 s/n 12, 5 uCi" }, { "137Cs, Co-60s, 5 uCi", "Co-60s, 5 uCi" },
+    { "137Cs, Co60s, 5 uCi", "Co60s, 5 uCi" }, { "137Cs, Hf178m2 s/n 3, 5 uCi", "Hf178m2 s/n 3, 5 uCi" },
+    { "137Cs, in 60Co holder, 5 uCi", "in 60Co holder, 5 uCi" }, { "137Cs, SN 12 60Co, 5 uCi", "SN 12 60Co, 5 uCi" },
+    // Also if it is before the name, and after a word
+    { "137Cs, with 60-Co s/n 1234, 5 uCi", "with 60-Co s/n 1234, 5 uCi" }, { "137Cs, and 60 Co s/n 1234, 5 uCi", "and 60 Co s/n 1234, 5 uCi" },
+    { "137Cs, near 60-Co h=10 cm, 5 uCi", "near 60-Co h=10 cm, 5 uCi" }, { "137Cs, with 60-Co, 5 uCi", "with 60-Co, 5 uCi" }, { "137Cs, in 60-Co holder, 5 uCi", "in 60-Co holder, 5 uCi" },
+    { "137Cs, 25 cm, and 60 Co, 5 uCi", "and 60 Co, 5 uCi" } };
+  for( const pair<string,string> &text : others )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text.first << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_REQUIRE_MESSAGE( src->unread.size() == 1, "'" << text.first << "' has " << src->unread.size() << " unread parts" );
+      BOOST_CHECK_EQUAL( src->unread[0], text.second );
+    }
+  }//for( loop over texts )
+
+  // Nor is it read if both are before the first comma
+  for( const char * const text : { "Cs137 and Co60, 10 uCi", "Cs-137 and Co-60 s/n 1234, 5 uCi", "Cs-137 and Co-60 h=10 cm, 5 uCi",
+                                   "Cs-137 and Co 60 s/n 1234, 5 uCi", "137Cs in 60Co holder, 5 uCi", "137Cs at 60Co lab, 5 uCi",
+                                   "Cs137 and 60 Co, 10 uCi", "Cs137 with 60-Co, 10 uCi", "137Cs in 60-Co holder, 5 uCi" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    }
+  }//for( loop over texts )
+
+  // A temperature after other text, and another nuclide without an activity
+  for( const char * const text : { "137Cs, 25 cm, 22C", "137Cs, 25 cm, 22 C", "137Cs, Co60, 25 cm", "137Cs, 25 cm, Co60, 22C" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK( src->unread.empty() );
+  }
+}//BOOST_AUTO_TEST_CASE( source_from_title_separators )
+
+
+// The nuclide is found with other text directly before it, and the "at" of a distance is not astatine
+BOOST_AUTO_TEST_CASE( source_from_title_text_around_nuclide )
+{
+  set_data_dir();
+  const double uCi = PhysicalUnits::microCi, year = PhysicalUnits::year;
+
+  // The text, its nuclide, the activity (zero for none), and the age (negative for none)
+  const vector<tuple<string,string,double,double>> texts{
+    { "2022-08-25 Cs-137 at 1 m, Age=20 y", "Cs137", 0.0, 20.0 }, { "2022-08-25 Cs-137 @ 1 m, Age=20 y", "Cs137", 0.0, 20.0 },
+    { "2022-08-25 Cs-137, 10 uCi", "Cs137", 10.0, -1.0 }, { "12 Cs-137 at 1 m, Age=20 y", "Cs137", 0.0, 20.0 },
+    { "2022-08-24 Na-22 at 1 m, Age=20 y", "Na22", 0.0, 20.0 },  //not Na24
+    { "Cal_Eu152 at 25 cm, Age=20 y", "Eu152", 0.0, 20.0 }, { "Det1_Eu152_25cm, Age=20 y", "Eu152", 0.0, 20.0 },
+    { "Cs137 at 200 cm, 10 uCi", "Cs137", 10.0, -1.0 }, { "Cs137 at 210 mm, 10 uCi, Age=20 y", "Cs137", 10.0, 20.0 },
+    { "At-211 at 200 cm, 10 uCi", "At211", 10.0, -1.0 }, { "Cs137 in 125 mm steel, 10 uCi", "Cs137", 10.0, -1.0 },
+    { "Cs137 250 cm, 10 uCi", "Cs137", 10.0, -1.0 },
+    // The end of a date or time is not a mass number
+    { "2022_08_25 Na 22 at 25 cm, Age=2 y", "Na22", 0.0, 2.0 }, { "2022-08-24 Na 22 at 25 cm, Age=2 y", "Na22", 0.0, 2.0 },
+    { "08/25/24 Na 22, 10 uCi", "Na22", 10.0, -1.0 }, { "25-Aug-24 Na 22, 10 uCi", "Na22", 10.0, -1.0 }, { "2022-08-25 10:24 Na 22, 10 uCi", "Na22", 10.0, -1.0 },
+    { "A1_24 Na 22, Age=2 y", "Na22", 0.0, 2.0 }, { "2022_08_26 Al box, Cs137, Age=2 y", "Cs137", 0.0, 2.0 },
+    // These are read already
+    { "Cs137 at 100 cm, 10 uCi", "Cs137", 10.0, -1.0 }, { "Cs137 at 200cm, 10 uCi", "Cs137", 10.0, -1.0 }, { "Run 12 Cs-137, 10 uCi", "Cs137", 10.0, -1.0 },
+    { "2022-08-25, Cs-137, 10 uCi", "Cs137", 10.0, -1.0 }, { "Cal Eu152 at 25 cm, Age=20 y", "Eu152", 0.0, 20.0 }, { "3 152Eu at 25 cm, Age=20 y", "Eu152", 0.0, 20.0 },
+    { "152Eu 154Eu at 1 m, Age=20 y", "Eu152", 0.0, 20.0 }, { "152Eu 154Eu at 1 m, Age=20 y", "Eu154", 0.0, 20.0 },
+    { "57Co 60Co at 1 m, Age=20 y", "Co57", 0.0, 20.0 }, { "57Co 60Co at 1 m, Age=20 y", "Co60", 0.0, 20.0 },
+    { "152Eu 25 cm, 10 uCi", "Eu152", 10.0, -1.0 }, { "At 211, 10 uCi", "At211", 10.0, -1.0 }, { "60 Co 57 cm, 10 uCi", "Co60", 10.0, -1.0 },
+    { "Run 3-57 Co 60 cm, 10 uCi", "Co57", 10.0, -1.0 },
+    { "Cs137 and 244Cm, 10 uCi", "Cm244", 0.0, -1.0 }, { "In111 and In 113 m, Age=20 y", "In113m", 0.0, 20.0 } };
+  for( const tuple<string,string,double,double> &text : texts )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( get<0>(text), nuclide( get<1>(text) ), false );
+    BOOST_CHECK_MESSAGE( src.has_value(), "'" << get<0>(text) << "' is not taken to be of " << get<1>(text) );
+    if( !src )
+      continue;
+    BOOST_CHECK_MESSAGE( fabs( std::max( src->spec.activity, 0.0 ) - get<2>(text)*uCi ) < 1.0E-6*uCi,
+                         "'" << get<0>(text) << "' gave " << src->spec.activity/uCi << " uCi" );
+    const double age = (src->spec.ageAtReference < 0.0) ? -1.0 : src->spec.ageAtReference/year;
+    BOOST_CHECK_MESSAGE( fabs( age - get<3>(text) ) < 1.0E-6, "'" << get<0>(text) << "' gave an age of " << age << " y" );
+  }
+
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "2022-08-24 Na-22 at 1 m, Age=20 y", nuclide("Na24"), false ) );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromTitle( "2022-08-24 Na 22 at 1 m, Age=20 y", nuclide("Na24"), false ) );
+}//BOOST_AUTO_TEST_CASE( source_from_title_text_around_nuclide )
+
+
+// The activity is also found after another number without a comma between them
+BOOST_AUTO_TEST_CASE( source_from_title_activity_after_number )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi;
+
+  for( const char * const text : { "137Cs, run 12 10 uCi", "137Cs, 25 cm 10 uCi", "137Cs, 300 s 10 uCi", "137Cs, SN 1234 10 uCi",
+                                   "137Cs, 2022-08-25 10 uCi", "137Cs, 25 cm (10 uCi)", "137Cs, 300 s, 25 cm 10 uCi",
+                                   "137Cs, 08/25/2022 10 uCi", "137Cs, 10:24 10 uCi", "137Cs, SN 12-34 10 uCi", "137Cs, run 12/10 uCi",
+                                   "137Cs, run 12,10 uCi", "137Cs, 2022-08-25,10 uCi", "137Cs, 25 cm at 10 uCi", "137Cs, 5 mm Pb 10 uCi",
+                                   "137Cs, 22 \xC2\xB0""C 10 uCi", "137Cs, 10:24 AM 10 uCi", "137Cs, #3 (10 uCi)", "137Cs, run 12: 10 uCi", "137Cs, (3) 10 uCi" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.empty(), "'" << text << "' is said to be unread" );
+    }
+  }//for( loop over texts )
+
+  // But not if the numbers are of the same value, so the last one alone is not the activity; nor after another nuclide
+  for( const char * const text : { "137Cs, 1 500 uCi", "137Cs, 12 500 uCi", "137Cs, 10 +- 1 uCi", "137Cs, 10 +/- 1 uCi", "137Cs, 10 - 20 uCi",
+                                   "137Cs, 10-20 uCi", "137Cs, 10 to 20 uCi", "137Cs, 3 x 10 uCi", "137Cs, 25 cm Co60 5 uCi", "137Cs, 5 cm 22 C" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, true );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+  }
+
+  // The comma may be a decimal one, and an unknown word or dots may make the two numbers one value
+  for( const char * const text : { "137Cs, 25 cm 2,5 uCi", "137Cs, 25 cm (2,5 uCi)", "137Cs, 2022-08-25 2,5 uCi", "137Cs, 300 s 37,5 kBq", "137Cs, 2,5 uCi",
+                                   "137Cs, run 3 2,5 uCi", "137Cs, 25 cm 0,5 uCi", "137Cs, 10 err 0.5 uCi", "137Cs, about 10 err 0.5 uCi",
+                                   "137Cs, 10 ... 20 uCi", "137Cs, 10\xE2\x80\xA6 20 uCi", "137Cs, 10 bis 20 uCi", "137Cs, 25 cm 10 (0.5 uCi)",
+                                   "137Cs, 1\xC2\xA0""500 uCi", "137Cs, 10\xC2\xA0\xC2\xB1\xC2\xA0""0.5 uCi" } )  //with no-break spaces
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+    }
+  }//for( loop over texts )
+
+  // In a title too, only if there is an activity; and with other text before the numbers
+  for( const char * const text : { "137Cs, 1 500 uCi", "137Cs, 1 000 uCi", "137Cs, about 1 000 uCi", "137Cs, run 12 500 uCi", "137Cs, 12 10 uCi",
+                                   "137Cs, 25 cm 1,50 uCi", "137Cs, 10 - 20 uCi", "137Cs, 25 cm Co60 5 uCi", "137Cs, Co60: 5 uCi" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+  }
+  const std::optional<MakeDrfCalc::TitleSource> no_activity = MakeDrfCalc::sourceFromTitle( "137Cs, 25 cm 300 s 22 C", cs137, false );
+  BOOST_REQUIRE( no_activity );
+  BOOST_CHECK_EQUAL( no_activity->spec.activity, 0.0 );
+  BOOST_CHECK( no_activity->unread.empty() );
+}//BOOST_AUTO_TEST_CASE( source_from_title_activity_after_number )
+
+
+// The uncertainty of an activity is not taken as the activity
+BOOST_AUTO_TEST_CASE( source_from_title_activity_uncertainty )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi;
+
+  for( const char * const text : { "137Cs,10\xC2\xB1""0.5 uCi", "137Cs, 10\xC2\xB1""1 uCi", "137Cs, 10+-0.5 uCi", "137Cs, 10+/-0.5 uCi",
+                                   "137Cs, 10 uCi \xC2\xB1 0.5 uCi", "137Cs, 10 uCi +- 5%" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      // Either it is read, or the user is told that it was not
+      const bool is_read = (fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi);
+      BOOST_CHECK_MESSAGE( is_read || ((src->spec.activity <= 0.0) && !src->unread.empty()),
+                           "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    }
+  }//for( loop over texts )
+
+  // Nor is the end of a range, product, or other number
+  for( const char * const text : { "137Cs, 10~20 uCi", "137Cs, 10\xE2\x80\x93""20 uCi", "137Cs, 10/20 uCi", "137Cs, 10..20 uCi", "137Cs, 3*10 uCi",
+                                   "137Cs, 3.7\xC3\x97""10 kBq", "137Cs, 1.5.2 uCi" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+  }
+}//BOOST_AUTO_TEST_CASE( source_from_title_activity_uncertainty )
+
+
+// An underscore before the first comma does not always make the text the name of a source in a Source.lib file
+BOOST_AUTO_TEST_CASE( source_from_title_activity_after_underscore )
+{
+  set_data_dir();
+  const double uCi = PhysicalUnits::microCi;
+
+  const vector<pair<string,string>> texts{ { "Cal_Eu152, 10 uCi", "Eu152" }, { "Am_241,10uCi", "Am241" }, { "Am_241, 10 uCi", "Am241" },
+    { "Run_12 137Cs, 10 uCi", "Cs137" }, { "2022_08_25 Cs137, 10 uCi", "Cs137" }, { "Cs137 shelf_2, 10 uCi", "Cs137" }, { "137CS_A12, 10 uCi", "Cs137" },
+    { "137CS_A12,10 uCi", "Cs137" }, { "Cs137_SN123, 10 uCi", "Cs137" }, { "Cs137_HPGe at 200 cm, 10 uCi", "Cs137" },
+    { "Cs137_A12 @ 250 CM, 10 uCi", "Cs137" }, { "Cs137_A12 @ 1 m 35S, 10 uCi", "Cs137" }, { "Cs137 @ 250CM_run 2, 10 uCi", "Cs137" },
+    // Without an underscore, a distance, time, or temperature after an "@" is not another nuclide either
+    { "Cs137 @ 250 CM, 10 uCi", "Cs137" }, { "Cs-137 @ 250 CM, 10 uCi", "Cs137" }, { "CS137 @ 250CM, 10 UCI", "Cs137" }, { "CS137 @ 240CM, 10 UCI", "Cs137" },
+    { "Cs137 @ 35 S, 10 uCi", "Cs137" }, { "Cs137 @ 1 m 35S, 10 uCi", "Cs137" }, { "Cs137 @ 14 C, 10 uCi", "Cs137" }, { "Cs137 @ +14 C, 10 uCi", "Cs137" },
+    { "Cs137 @ 3H, 10 uCi", "Cs137" }, { "Cs137 @ 90 Y, 10 uCi", "Cs137" }, { "Cs137 @ 111 in, 10 uCi", "Cs137" }, { "Cs137 @ 25 CM 35 S, 10 uCi", "Cs137" },
+    { "Cm244 @ 250 CM, 10 uCi", "Cm244" } };
+  for( const pair<string,string> &text : texts )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, nuclide(text.second), is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text.first << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK( src->unread.empty() );
+    }
+  }//for( loop over texts )
+
+  // Of which source the activity is, is not known if another one is before the comma
+  const vector<pair<string,string>> two_sources{ { "Cs137_Co60, 10 uCi", "Cs137" }, { "Cs137_60Co mix, 10 uCi", "Cs137" }, { "137CS_A12 + Co60, 10 uCi", "Cs137" },
+    { "Eu152_Cs137, 10 uCi", "Eu152" }, { "Cs137 @ 1 m with Co60, 10 uCi", "Cs137" }, { "Cs137 Co60, 10 uCi", "Cs137" },
+    { "Cs137 @ 1 m with 244Cm, 10 uCi", "Cs137" }, { "Cs137 @ 250 CM + Co60, 10 uCi", "Cs137" }, { "Cs137_Co60 @ 250 CM, 10 uCi", "Cs137" },
+    { "Cs137 @ 1 m_Co60, 10 uCi", "Cs137" } };
+  for( const pair<string,string> &text : two_sources )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, nuclide(text.second), false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text.first << "' gave " << src->spec.activity/uCi << " uCi" );
+  }
+
+  // It may still be the name of one
+  std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( "137CS_A12, 10 uCi", nuclide("Cs137"), false );
+  BOOST_REQUIRE( src );
+  BOOST_CHECK( SpecUtils::istarts_with( src->libraryName, "137CS_A12" ) );
+  src = MakeDrfCalc::sourceFromTitle( "137CS_A12, 25 cm", nuclide("Cs137"), false );
+  BOOST_REQUIRE( src );
+  BOOST_CHECK_EQUAL( src->spec.activity, 0.0 );
+  BOOST_CHECK( src->unread.empty() );
+  src = MakeDrfCalc::sourceFromTitle( "137CS_A12, 25 cm", nuclide("Cs137"), true );
+  BOOST_REQUIRE( src );
+  BOOST_CHECK( src->unread.empty() );
+  src = MakeDrfCalc::sourceFromTitle( "137CS_A12,100 uCi", nuclide("Cs137"), true );  //not "12,100"
+  BOOST_REQUIRE( src );
+  BOOST_CHECK_CLOSE( src->spec.activity, 100.0*uCi, 1.0E-6 );
+
+  // The activity that can not be read is not needed if there is a source with the name, so it is known which text it is
+  src = MakeDrfCalc::sourceFromTitle( "137CS_A12, 1,50 uCi, Age=2 fortnights", nuclide("Cs137"), false );
+  BOOST_REQUIRE( src );
+  BOOST_CHECK_EQUAL( src->unread.size(), 2 );
+  BOOST_CHECK_EQUAL( src->unreadActivity, "1,50 uCi" );
+}//BOOST_AUTO_TEST_CASE( source_from_title_activity_after_underscore )
+
+
+// After an "@", the number of a nuclide written like "Co-60" is not that of a time or distance, whose unit is the letter after it, while
+//  the number of "250-cm" or "3-h" is not a mass number
+BOOST_AUTO_TEST_CASE( source_from_title_dash_after_at )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi;
+
+  // Of which of the two sources the activity is, is not known
+  for( const char * const text : { "Cs137 @ 1 m with Co-60 s/n 12, 10 uCi", "Cs137 @ 1 m with Co-60 in holder, 10 uCi",
+                                   "Cs137 @ 1 m with Co-60 H=100 cm, 10 uCi", "Cs137 @ 1 m with Co 60 in pig, 10 uCi",
+                                   "Cs137_A12 @ 25 cm with Co-60 s/n 12, 10 uCi", "Cs137 @ 1 m with Eu_152 in box, 10 uCi",
+                                   "Cs137 @ 1 m with 244-Cm, 10 uCi",
+                                   // The "m" is a distance, and not of a metastable state
+                                   "Cs137 @ 1 m Co-60, 10 uCi", "Cs137 @ 1 m Co-60 in holder, 10 uCi", "Cs137 1 m Co-60, 10 uCi",
+                                   "Cs137 1 m Co 60, 10 uCi", "Cs137 1 m Co 60 in pig, 10 uCi",
+                                   // But here it is of a metastable state, and the word before the number is not part of the name
+                                   "Cs137 1 m with 166m Ho, 10 uCi", "Cs137 1 m and 110m Ag, 10 uCi", "Cs137 1 m and 99m Tc, 10 uCi",
+                                   "Cs137 1 m with 110m-Ag, 10 uCi", "Cs137 @ 1 m near 166m Ho, 10 uCi", "Cs137 @ 1 m with 166m Ho, 10 uCi",
+                                   "Cs137 with 166m Ho, 10 uCi", "cs137 1 m with 166m ho, 10 uci", "cs137 1 m with 60 co, 10 uci",
+                                   "Cs137 1 m In 111 in pig, 10 uCi",
+                                   // These are read already
+                                   "Cs137 1 m Co60, 10 uCi", "Cs137 with 166mHo, 10 uCi",
+                                   "Cs137 @ 1 m with Co60 s/n 12, 10 uCi", "Cs137 @ 1 m with Co-60, 10 uCi", "Cs137 with Co-60 s/n 12, 10 uCi" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    }
+  }//for( loop over texts )
+
+  // There is only one source
+  for( const char * const text : { "Cs137 @ 250-cm, 10 uCi", "Cs137 @ 1 m 3-h count, 10 uCi", "Cs137 @ 1 m 35-s count, 10 uCi", "Cs137_A12 @ 250-cm, 10 uCi",
+                                   "Cs137 @ 14-c, 10 uCi", "Cs137 3-h count, 10 uCi", "Cs137 35-s count, 10 uCi", "Cs137 250-cm, 10 uCi",
+                                   "Cs137, 3-h count, 10 uCi", "Cs137, 250-cm, 10 uCi",
+                                   // A height, voltage, or thickness is not tritium, astatine, or iron
+                                   "Cs137 1 m h 3 cm, 10 uCi", "Cs137 1 m H 3 cm, 10 uCi", "Cs137 at 1 m h 3 cm, 10 uCi", "Cs137 1 m h 3.5 in, 10 uCi",
+                                   "Cs137 @ 1 m h 3.5 cm, 10 uCi", "Cs137 1 m at 211 V, 10 uCi", "Cs137 1 m Fe 55 mm, 10 uCi",
+                                   // These are read already
+                                   "Cs137 1 m Cs-137, 10 uCi", "Cs137 1 m Al-27 box, 10 uCi", "Cs137 @ H 3 cm, 10 uCi",
+                                   "Cs137 @ 25-cm, 10 uCi", "Cs137 @ 250 cm, 10 uCi", "Cs137 @ 1 m 3 h count, 10 uCi", "Cs-137 @ 1 m in holder, 10 uCi",
+                                   "Cs137 @ 1 m, Cs-137 s/n 12, 10 uCi" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    }
+  }//for( loop over texts )
+}//BOOST_AUTO_TEST_CASE( source_from_title_dash_after_at )
+
+
+// Before the nuclide there may be a distance, serial number, label, time, or temperature that looks like a nuclide
+BOOST_AUTO_TEST_CASE( source_from_title_label_before_nuclide )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi, year = PhysicalUnits::year;
+
+  for( const char * const text : { "HPGe at 200 cm, Cs137, 10 uCi, Age=20 y", "SN 123, 137Cs, 10 uCi, Age=20 y", "2022-08-12 C hall, Cs137, 10 uCi, Age=20 y",
+                                   "HPGe 250 cm, Cs137, 10 uCi, Age=20 y", "Room B12, 137Cs, 10 uCi, Age=20 y", "30 s, Cs137, 10 uCi, Age=20 y",
+                                   "Live 35 s, Cs137, 10 uCi, Age=20 y", "22 C, Cs137, 10 uCi, Age=20 y",
+                                   "Det B12 @ 25 cm Cs137, 10 uCi, Age=20 y", "C12_run Cs137, 10 uCi, Age=20 y",
+                                   // These are read already
+                                   "HPGe at 25 cm, Cs137, 10 uCi, Age=20 y", "SN 1234, 137Cs, 10 uCi, Age=20 y", "300 s, Cs137, 10 uCi, Age=20 y",
+                                   "HPGe at 200 cm Cs137, 10 uCi, Age=20 y" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, false );
+    BOOST_CHECK_MESSAGE( src.has_value(), "'" << text << "' is not taken to be of Cs137" );
+    if( !src )
+      continue;
+    BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK_CLOSE( src->spec.ageAtReference, 20.0*year, 1.0E-6 );
+  }//for( loop over texts )
+
+  // If the nuclide is the source, it is found, also if it could be something else
+  const vector<pair<string,string>> sources{ { "At 211, 10 uCi", "At211" }, { "SN 113, 10 uCi", "Sn113" }, { "SN113, 10 uCi", "Sn113" },
+                                             { "C14, 10 uCi", "C14" }, { "35 S, 10 uCi", "S35" } };
+  for( const pair<string,string> &text : sources )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, nuclide(text.second), false );
+    BOOST_REQUIRE_MESSAGE( src.has_value(), "'" << text.first << "' is not taken to be of " << text.second );
+    BOOST_CHECK_CLOSE( src->spec.activity, 10.0*uCi, 1.0E-6 );
+  }
+
+  // The first of two sources is not one of these, so the second does not get the activity
+  const std::optional<MakeDrfCalc::TitleSource> second = MakeDrfCalc::sourceFromTitle( "Co60, Cs137, 10 uCi", cs137, false );
+  BOOST_CHECK( !second || (second->spec.activity <= 0.0) );
+}//BOOST_AUTO_TEST_CASE( source_from_title_label_before_nuclide )
+
+
+// The first comma of the text may be the decimal one of the activity, and not one that is after the nuclide
+BOOST_AUTO_TEST_CASE( source_from_title_first_comma_is_decimal )
+{
+  set_data_dir();
+  const double uCi = PhysicalUnits::microCi;
+
+  // The digits after the comma are not the activity, which is said, as it is for "137Cs, 2,5 uCi"
+  for( const char * const text : { "137Cs 2,5 uCi", "137Cs 25 cm 2,5 uCi", "137Cs 2,55 uCi", "137Cs 37,5 kBq", "Cs137 2,5 uCi", "Cs-137 2,5 uCi",
+                                   "Cs 137 2,5 uCi", "Cs137: 2,5 uCi", "137Cs (2,5 uCi)", "137Cs A=2,5 uCi", "137Cs @ 25 cm 2,5 uCi",
+                                   "137Cs at 1 m 2,5 uCi", "137Cs 300 s 2,5 uCi", "137Cs 2,5uCi{26,10}", "137Cs 2,5 uCi Age=2 y",
+                                   "137Cs 2,5 uCi, 25 cm", "137Cs 25,10 uCi", "137Cs 10 +- 2,5 uCi", "137CS_A12 2,5 uCi",
+                                   "2,5 uCi 137Cs", "2,5 uCi Cs-137, 25 cm", "1,50 uCi 137Cs", "137Cs 1.250,5 uCi",
+                                   // After a word that does not need a number, the comma may be either
+                                   "137Cs about 2,5 uCi", "137Cs, about 2,5 uCi", "137Cs ca. 2,5 uCi", "137Cs source 2,5 uCi", "137Cs at 210,5 kBq", "137Cs, ca 40,5 kBq",
+                                   "137Cs act-1,5 uCi", "137Cs ACT-1,5 uCi", "137CS ACT-125,5 KBQ", "137Cs source-2,5 uCi", "137Cs HPGe det 2,5 uCi",
+                                   "137Cs 3x3 NaI detector 2,5 uCi", "137Cs 2x2,5 uCi", "137Cs sources 2x2,5 uCi", "137Cs AB-1234 2,5 uCi",
+                                   // The word before the dash is the unit of a value, and not of a serial number
+                                   "137Cs, 25 cm-125,5 kBq", "137Cs, 1 m-125,5 kBq", "137Cs, 300 s-125,5 kBq", "137Cs, 25 mm-125,5 kBq", "137Cs, 5 g-125,5 kBq",
+                                   "137Cs, 662 keV-125,5 kBq", "137Cs, 25 CM-2,5 uCi", "137Cs, 1 M-2,5 uCi", "137Cs, 22 C-2,5 uCi", "137Cs 25 cm-125,5 kBq",
+                                   "Cs137-25 cm-125,5 kBq", "137Cs @ 25 cm-125,5 kBq", "137Cs, 25cm-125,5 kBq", "137CS, 25 CM-125,5 KBQ", "137Cs, 22 deg C-125,5 kBq",
+                                   "137Cs, 5 uR/h-125,5 kBq", "137Cs, 5 g/cm2-125,5 kBq", "137Cs 10 uCi-125,5 kBq", "137Cs, pos 25cm-125,5 kBq", "137Cs, det 25 cm-125,5 kBq",
+                                   "137Cs 2022_08_25_25 cm-125,5 kBq",
+                                   // Or it is of what the value is of
+                                   "137Cs, 2 mm Pb-125,5 kBq", "137Cs, 25 cm away-125,5 kBq", "137Cs, Aug 25 cm away-125,5 kBq", "137Cs, 2022-08-25 12:30 pm 25 cm away-125,5 kBq",
+                                   // The nuclide is only found from the whole text
+                                   "Cs (137) 2,5 uCi", "Cs source 137 2,5 uCi", "Cesium source 137 2,5 uCi", "Cs source 137 1,50 uCi",
+                                   "Cs source 137 @ 25 cm 2,5 uCi", "Cs source 137 @ 200 cm 2,5 uCi", "2,5 uCi Cs source 137",
+                                   // These are not read already
+                                   "137Cs 0,5 uCi", "137Cs 1,50 uCi", "137Cs 25 cm 1,50 uCi", "137Cs, 2,5 uCi", "137Cs,2,5 uCi", "137Cs @ 1 m, 2,5 uCi" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, nuclide("Cs137"), is_remark );
+      BOOST_REQUIRE_MESSAGE( src, "'" << text << "' is not taken to be of Cs137" );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+      BOOST_CHECK_MESSAGE( !src->unreadActivity.empty(), "The activity of '" << text << "' is not the unread text" );
+    }
+  }//for( loop over texts )
+
+  // The comma is after the nuclide, a name, a date, or another value; these are read already
+  const vector<tuple<string,string,double>> texts{ { "137Cs,5 uCi", "Cs137", 5.0 }, { "137Cs, 5 uCi", "Cs137", 5.0 }, { "Cs137,5 uCi", "Cs137", 5.0 },
+    { "Cs-137,5 uCi", "Cs137", 5.0 }, { "Cs 137,5 uCi", "Cs137", 5.0 }, { "Cs_137,5 uCi", "Cs137", 5.0 }, { "cesium 137,5 uCi", "Cs137", 5.0 },
+    { "cesium 137,500 uCi", "Cs137", 500.0 }, { "Cs source 137,5 uCi", "Cs137", 5.0 }, { "Hf178m2,5 uCi", "Hf178m2", 5.0 }, { "Ho166m,5 uCi", "Ho166m", 5.0 },
+    { "Run 2 137Cs,5 uCi", "Cs137", 5.0 }, { "Run 12 Cs137,5 uCi", "Cs137", 5.0 }, { "2022-08-25 Cs-137,5 uCi", "Cs137", 5.0 },
+    { "137Cs 25 cm,10 uCi", "Cs137", 10.0 }, { "137Cs @ 25 cm,10 uCi", "Cs137", 10.0 }, { "137Cs run 12,10 uCi", "Cs137", 10.0 }, { "137Cs SN 12,10 uCi", "Cs137", 10.0 },
+    { "137Cs 2022-08-25,10 uCi", "Cs137", 10.0 }, { "137Cs 10:24,10 uCi", "Cs137", 10.0 }, { "137Cs #3,5 uCi", "Cs137", 5.0 }, { "137Cs A3,5 uCi", "Cs137", 5.0 },
+    { "137CS_A12,5 uCi", "Cs137", 5.0 }, { "Cs137_3,5 uCi", "Cs137", 5.0 }, { "137Cs 25, 10 uCi", "Cs137", 10.0 }, { "137Cs run 12, 10 uCi", "Cs137", 10.0 },
+    { "137Cs 25,5 cm, 10 uCi", "Cs137", 10.0 }, { "137Cs @ 25,5 cm, 10 uCi", "Cs137", 10.0 }, { "137Cs 2,5 mm Pb, 10 uCi", "Cs137", 10.0 },
+    { "run 12,137Cs,5 uCi", "Cs137", 5.0 }, { "det 3,137Cs,5 uCi", "Cs137", 5.0 }, { "run 12,100 uCi 137Cs", "Cs137", 100.0 }, { "HPGe, Cs-137,10 uCi", "Cs137", 10.0 },
+    { "137Cs @ 25 cm run 12,10 uCi", "Cs137", 10.0 }, { "137Cs, 25 cm run 12,10 uCi", "Cs137", 10.0 }, { "137Cs shelf 3,10 uCi", "Cs137", 10.0 },
+    { "137Cs S/N 12A34,10 uCi", "Cs137", 10.0 }, { "137Cs 25 Aug 2022,10 uCi", "Cs137", 10.0 }, { "137Cs Aug. 25,10 uCi", "Cs137", 10.0 },
+    { "137Cs 25.5,10 uCi", "Cs137", 10.0 }, { "137Cs 25,2.5 uCi", "Cs137", 2.5 },
+    // A serial number with a dash
+    { "137Cs AB-1234,10 uCi", "Cs137", 10.0 }, { "137Cs ABC-123,10 uCi", "Cs137", 10.0 }, { "137Cs, AB-1234,10 uCi", "Cs137", 10.0 }, { "137Cs AB-12,10 uCi", "Cs137", 10.0 },
+    { "137Cs ab-1234,10 uCi", "Cs137", 10.0 }, { "137CS AB-1234,10 UCI", "Cs137", 10.0 }, { "137CS_A-12,10 uCi", "Cs137", 10.0 }, { "137Cs, 25 cm AB-1234,10 uCi", "Cs137", 10.0 },
+    { "137Cs run 12 AB-1234,10 uCi", "Cs137", 10.0 }, { "137Cs run 12 ab-1234,10 uCi", "Cs137", 10.0 }, { "137Cs, 25 cm-AB-1234,10 uCi", "Cs137", 10.0 },
+    { "137Cs, S-1234,10 uCi", "Cs137", 10.0 }, { "137Cs 25 cm C-1234,10 uCi", "Cs137", 10.0 }, { "137Cs 2022-08-25 S-1234,10 uCi", "Cs137", 10.0 },
+    { "137Cs SN 12C-34,10 uCi", "Cs137", 10.0 }, { "137CS 25 CM AB-1234,10 UCI", "Cs137", 10.0 },
+    // The word is the nuclide, and not a unit
+    { "HPGe, 25 C-14,5 uCi", "C14", 5.0 }, { "HPGe, run 12 H-3,5 uCi", "H3", 5.0 },
+    // The number, or size, of a detector
+    { "137Cs det 3,10 uCi", "Cs137", 10.0 }, { "137Cs detector 3,10 uCi", "Cs137", 10.0 }, { "det 3,10 uCi 137Cs", "Cs137", 10.0 }, { "137Cs, det 3,10 uCi", "Cs137", 10.0 },
+    { "137Cs 25 cm det 3,10 uCi", "Cs137", 10.0 }, { "137Cs NaI 3x3,10 uCi", "Cs137", 10.0 }, { "137Cs NaI(Tl) 3 x 3,10 uCi", "Cs137", 10.0 }, { "137Cs, NaI 3x3,10 uCi", "Cs137", 10.0 },
+    { "137Cs NaI 2x4x16,10 uCi", "Cs137", 10.0 }, { "137Cs 2x4x16,10 uCi", "Cs137", 10.0 },
+    // The nuclide is only found from the whole text
+    { "HPGe, Cs source 137,10 uCi", "Cs137", 10.0 }, { "Cs source (137),5 uCi", "Cs137", 5.0 }, { "Cs source 137 run 12,10 uCi", "Cs137", 10.0 }, { "Hf source 178m2,5 uCi", "Hf178m2", 5.0 } };
+  for( const tuple<string,string,double> &text : texts )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( get<0>(text), nuclide(get<1>(text)), is_remark );
+      BOOST_REQUIRE_MESSAGE( src, "'" << get<0>(text) << "' is not taken to be of " << get<1>(text) );
+      BOOST_CHECK_MESSAGE( fabs(src->spec.activity - get<2>(text)*uCi) < 1.0E-6*uCi, "'" << get<0>(text) << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.empty(), "'" << get<0>(text) << "' is said to be unread" );
+    }
+  }//for( loop over texts )
+}//BOOST_AUTO_TEST_CASE( source_from_title_first_comma_is_decimal )
+
+
+// A comma that separates thousands is part of the number, as a title is from a file, where the language of the user does not matter
+BOOST_AUTO_TEST_CASE( source_from_title_thousands_separator )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi, cm = PhysicalUnits::cm;
+
+  const vector<pair<string,double>> activities{ { "137Cs, 1,500 uCi", 1500.0 }, { "137Cs,1,500 uCi", 1500.0 }, { "137Cs 1,500 uCi", 1500.0 },
+    { "Cs-137 1,500 uCi", 1500.0 }, { "137Cs (1,500 uCi)", 1500.0 }, { "137Cs, about 1,500 uCi", 1500.0 }, { "137Cs, ~1,500 uCi", 1500.0 },
+    { "137Cs,+1,500 uCi", 1500.0 }, { "137Cs, 12,500.5 uCi", 12500.5 }, { "137Cs, 1,234,567 uCi", 1234567.0 }, { "137Cs, 37,000 kBq", 1000.0 },
+    { "137Cs, 25 cm, 1,500 uCi", 1500.0 }, { "137Cs, 25 cm 1,500 uCi", 1500.0 }, { "137Cs 25 cm 1,500 uCi", 1500.0 },
+    { "137Cs @ 1 m, about 1,500 uCi", 1500.0 }, { "137Cs, run 12, 1,500 uCi", 1500.0 }, { "137Cs,1,000uC{26,10}", 1000.0 },
+    { "137Cs, 1,500 uCi, red", 1500.0 }, { "1,500 uCi 137Cs", 1500.0 }, { "137Cs, 1,000 s, 1,500 uCi", 1500.0 } };
+  for( const pair<string,double> &text : activities )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, cs137, is_remark );
+      BOOST_REQUIRE_MESSAGE( src, "'" << text.first << "' is not taken to be of Cs137" );
+      BOOST_CHECK_MESSAGE( fabs(src->spec.activity - text.second*uCi) < 1.0E-6*text.second*uCi, "'" << text.first << "' gave "
+                           << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.empty(), "'" << text.first << "' is said to be unread" );
+    }
+  }//for( loop over texts )
+
+  // The same goes for the distance and age
+  std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( "137Cs,10uCi Age=1,000 d Distance=1,500 cm", cs137, true );
+  BOOST_REQUIRE( src );
+  BOOST_CHECK_CLOSE( src->spec.activity, 10.0*uCi, 1.0E-6 );
+  BOOST_CHECK_CLOSE( src->spec.distance, 1500.0*cm, 1.0E-6 );
+  BOOST_CHECK_CLOSE( src->spec.ageAtReference, 1000.0*PhysicalUnits::day, 1.0E-6 );
+  BOOST_CHECK( src->unread.empty() );
+  BOOST_CHECK_CLOSE( MakeDrfCalc::distanceFromSpectrumTitle( "Cs137 @ 1,500 cm, 300 s" ), 1500.0*cm, 1.0E-6 );
+}//BOOST_AUTO_TEST_CASE( source_from_title_thousands_separator )
+
+
+// But the comma does not separate thousands if the number before it may be of something else, like a run or serial number; nor if the
+//  digits are not in groups of three
+BOOST_AUTO_TEST_CASE( source_from_title_comma_may_not_be_thousands )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi, cm = PhysicalUnits::cm;
+
+  for( const char * const text : { // 100 uCi of run 12, or 12100 uCi
+                                   "137Cs run 12,100 uCi", "137Cs, run 12,100 uCi", "137Cs, run 1,500 uCi", "137Cs SN 12,500 uCi", "137Cs, shelf 3,500 uCi",
+                                   "137Cs det 3,500 uCi", "137Cs B12,100 uCi", "137Cs NaI 3x3,100 uCi", "137Cs Aug 25,100 uCi", "137Cs, 2022-08-25,100 uCi",
+                                   // Only the comma, and only in groups of three
+                                   "137Cs, 2,5 uCi", "137Cs, 1,50 uCi", "137Cs, 0,500 uCi", "137Cs, 01,500 uCi", "137Cs, 1,5000 uCi", "137Cs, 1,500,5 uCi",
+                                   "137Cs, 1'500 uCi", "137Cs, 1_500 uCi", "137Cs, 1 500 uCi",
+                                   // A range, an uncertainty, and after another nuclide
+                                   "137Cs, 10 - 1,500 uCi", "137Cs, 1,500 +- 10 uCi", "137Cs, 2 x 1,500 uCi", "137Cs, Co60, 1,500 uCi" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE_MESSAGE( src, "'" << text << "' is not taken to be of Cs137" );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+    }
+  }//for( loop over texts )
+
+  // Here it is clear that the comma separates two values
+  const vector<pair<string,double>> separate{ { "Cs137,500 uCi", 500.0 }, { "Cs 137,500 uCi", 500.0 }, { "137Cs 25 cm,100 uCi", 100.0 }, { "137Cs, 25 cm,100 uCi", 100.0 },
+    { "137Cs, SN 1234,500 uCi", 500.0 }, { "137CS_A12,100 uCi", 100.0 }, { "137Cs, 100, 10 uCi", 10.0 }, { "137Cs, 12, 100 uCi", 100.0 }, { "run 12,100 uCi 137Cs", 100.0 } };
+  for( const pair<string,double> &text : separate )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, cs137, false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( fabs(src->spec.activity - text.second*uCi) < 1.0E-6*uCi, "'" << text.first << "' gave " << src->spec.activity/uCi << " uCi" );
+  }
+
+  for( const char * const value : { "Distance=2,5 cm", "Distance=1,50 cm", "Distance=0,500 cm", "Age=2,5 y", "Age=1,5000 d" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( string("137Cs,10uCi ") + value, cs137, true );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_CLOSE( src->spec.activity, 10.0*uCi, 1.0E-6 );
+    BOOST_CHECK_MESSAGE( (src->spec.distance < 0.0) && (src->spec.ageAtReference < 0.0) && (src->unread.size() == 1), "'" << value << "' was read" );
+  }
+  BOOST_CHECK_CLOSE( MakeDrfCalc::distanceFromSpectrumTitle( "Cs137 @ 25 cm,100 s" ), 25.0*cm, 1.0E-6 );
+  BOOST_CHECK_EQUAL( MakeDrfCalc::distanceFromSpectrumTitle( "Cs137 @ 25,5 cm" ), -1.0 );
+}//BOOST_AUTO_TEST_CASE( source_from_title_comma_may_not_be_thousands )
+
+
+// If the number before the comma follows a value and a dash or underscore, the comma may be a decimal one, whatever the unit of the value is
+BOOST_AUTO_TEST_CASE( source_from_title_dash_after_any_unit )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi;
+
+  for( const char * const text : { "137Cs, 25_cm-125,5 kBq", "137Cs, 300_s-125,5 kBq", "137Cs, 22_C-2,5 uCi", "137Cs_25_cm-125,5 kBq", "137Cs_@_25_cm-125,5 kBq",
+                                   "137Cs, 5 \xC2\xB5""Sv/h-125,5 kBq", "137Cs, 5 \xCE\xBC""Sv/h-125,5 kBq", "137Cs, 5 \xC2\xB5""R/h-125,5 kBq",
+                                   "137Cs, 3000 V-125,5 kBq", "137Cs 3000 V-125,5 kBq", "137Cs, 3 kV-125,5 kBq", "137Cs, 3000 volts-125,5 kBq", "137Cs, 77 K-125,5 kBq",
+                                   "137Cs, 5 kcps-125,5 kBq", "137Cs, 500 mL-125,5 kBq", "137Cs, 1 L-125,5 kBq", "137Cs, 5 oz-125,5 kBq", "137Cs, 5 grams-125,5 kBq",
+                                   "137Cs, 5 mGy-125,5 kBq", "137Cs, 5 ms-125,5 kBq", "137Cs, 5 percent-125,5 kBq", "137Cs, 4096 ch-125,5 kBq", "137Cs, 2 yd-125,5 kBq",
+                                   // Not in any list so far
+                                   "137Cs, 5 psi-125,5 kBq", "137Cs, 60 Hz-125,5 kBq", "137Cs, 5 torr-125,5 kBq", "137Cs, 20 kohm-125,5 kBq", "137Cs, 5 pcs-125,5 kBq",
+                                   "137Cs, HV 3000 V-12,5 kBq", "137Cs, 3000-V-125,5 kBq", "137Cs, run 12, 3000 V-125,5 kBq",
+                                   // An underscore instead of the dash
+                                   "137Cs, 25 cm_125,5 kBq", "137Cs, 3000 V_125,5 kBq",
+                                   // Another word after the unit
+                                   "137Cs, 25_cm away-125,5 kBq", "137Cs, 25_cm_away-125,5 kBq", "137Cs, 25_cm_away_125,5 kBq", "137Cs, 25 cm away_125,5 kBq",
+                                   "137Cs, 2_mm Pb-125,5 kBq", "137Cs, 3000 V bias-125,5 kBq", "137Cs, 3 kV bias-125,5 kBq", "137Cs, 5 kcps bkg-125,5 kBq",
+                                   "137Cs, 500 mL beaker-125,5 kBq", "137Cs, 5 oz lead-125,5 kBq", "137Cs, 5 \xC2\xB5""Sv/h bkg-125,5 kBq",
+                                   "137Cs, 5 percent dead time-125,5 kBq", "137Cs, 5 half lives-125,5 kBq", "137Cs, run 12, 3000 V bias-125,5 kBq",
+                                   "137Cs, run 12 cm away-125,5 kBq", "137Cs, 2022-08-25 3000 V bias-125,5 kBq",
+                                   // These numbers may be of a ratio, or a value, instead of a time
+                                   "137Cs, 1:10 dilution-125,5 kBq", "137Cs, 2022-08-25 1500 psi-125,5 kBq",
+                                   "137Cs_20220825_1200s_125,5 kBq", "Cs137_20220825_1200s_12,5 kBq", "137Cs_2022-08-25_1200_s_125,5 kBq", "137Cs_25-Aug-2022_1200s_125,5 kBq",
+                                   "137Cs_20220825_1800_s-125,5 kBq", "137Cs_20220825_1500V_125,5 kBq", "137Cs_2022-08-25_1500_V_125,5 kBq", "137Cs_20220825_2500V_125,5 kBq",
+                                   "137Cs_20220825_1000mm_125,5 kBq", "137Cs, 2022-08-25_1500 psi-125,5 kBq", "137Cs_20220825_600s_125,5 kBq", "137Cs_20220825_100cm_125,5 kBq",
+                                   "137Cs_20220825_1500V_bias_125,5 kBq", "137Cs_20220825_1500_V_bias_125,5 kBq", "137Cs_20220825_1200_sec_125,5 kBq",
+                                   "137Cs_20220825_1200_sec_live_125,5 kBq", "137Cs_20220825_1200_SEC_125,5 kBq", "137Cs_20220825_120000s_125,5 kBq",
+                                   "137Cs_20220825_1200_\xC2\xB5""R/h_125,5 kBq", "137Cs_20220825_1000_mL_beaker_125,5 kBq", "137CS_20220825_1200S_125,5 KBQ",
+                                   "HPGe, 137Cs_20220825_1500V_125,5 kBq",
+                                   // Or instead of the day or year after a month
+                                   "137Cs_Aug_25cm_125,5 kBq", "137Cs, Aug 25 psi-125,5 kBq", "137Cs_25Aug_2000V_125,5 kBq", "137Cs, 25 Aug 2000 V bias-125,5 kBq",
+                                   "137Cs_08_25_1200s_125,5 kBq",
+                                   // The unit is not a month
+                                   "137Cs_300_sec_125,5 kBq", "137Cs, 300-sec-125,5 kBq", "137Cs_3000_volts_12,5 kBq", "137Cs_25_inch_125,5 kBq", "137Cs_2_disks_125,5 kBq" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE_MESSAGE( src, "'" << text << "' is not taken to be of Cs137" );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+    }
+  }//for( loop over texts )
+}//BOOST_AUTO_TEST_CASE( source_from_title_dash_after_any_unit )
+
+
+// A serial number after a value, label, or date is still not the start of the activity; and a comma directly after a value still separates it
+BOOST_AUTO_TEST_CASE( source_from_title_serial_number_after_value )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi;
+
+  for( const char * const text : { "137Cs, 25 cm AB-1234,10 uCi", "137Cs, 25_cm AB-1234,10 uCi", "137Cs, 25 cm, AB-1234,10 uCi", "137Cs run 12 AB-1234,10 uCi",
+                                   "137Cs, SN 12 AB-1234,10 uCi", "137Cs, room 3 AB-1234,10 uCi", "137Cs 2022-08-25 S-1234,10 uCi", "137CS_A12_B-1234,10 uCi",
+                                   "137Cs, 3000 V, 10 uCi", "137Cs, 3000 V,10 uCi", "137Cs, 25_cm,10 uCi", "137Cs, 5 \xC2\xB5""Sv/h,10 uCi", "137Cs, 5 psi,10 uCi",
+                                   "137Cs, 25_cm, 10 uCi",
+                                   // Dates in words, or with a time
+                                   "137Cs, 25 Aug 2022 AB-1234,10 uCi", "137Cs, Aug 25 2022 AB-1234,10 uCi", "137Cs, Aug 25 AB-1234,10 uCi",
+                                   "137Cs, Aug. 25 AB-1234,10 uCi", "137Cs, August 2022 AB-1234,10 uCi", "137Cs, 20220825 AB-1234,10 uCi",
+                                   "137Cs, 20220825_123015 AB-1234,10 uCi", "137Cs, 2022-08-25 12:30 AB-1234,10 uCi", "137Cs, 2022-08-25 12:30:15 AB-1234,10 uCi",
+                                   "137Cs, 2022-08-25T12:30:15 AB-1234,10 uCi", "137Cs, 2022-08-25_12-30-15 AB-1234,10 uCi", "137Cs, 8/25/22 9:30 AB-1234,10 uCi",
+                                   "137Cs, 12:30 AB-1234,10 uCi", "137Cs, 2022-08-25 12:30 ab-1234,10 uCi", "137Cs, 25 cm, 25 Aug 2022 AB-1234,10 uCi",
+                                   "137Cs_20220825_1230 AB-1234,10 uCi", "137Cs_20220825_1230_S-1234,10 uCi", "137Cs_20220825_S_12,10 uCi", "137Cs_20220825_1230_disk_12,10 uCi",
+                                   "137Cs_20220825_1230_ab-1234,10 uCi", "137Cs_20220825_0930am_12,10 uCi", "137Cs_20220825T1230Z_disk_12,10 uCi",
+                                   "137Cs, 2022-08-25 V-1234,10 uCi", "137Cs, Aug 25th disk_12,10 uCi", "137Cs, 25-Okt-22 disk_12,10 uCi", "137Cs 25-Okt-2022,10 uCi",
+                                   "137Cs, 2022-08-25 12:30:15.123 disk_12,10 uCi",
+                                   // What is after a date or time may look like a unit
+                                   "137Cs 8/25/2022 2:05 PM disk_12,10 uCi", "137Cs 8/25/2022 2:05:33 PM Eckert-1234,10 uCi", "137Cs, 2022-08-25 12:30pm disk_12,10 uCi",
+                                   "137Cs, Aug 25 2022 2:05 PM Falcon_12,10 uCi", "137Cs_20220825_0930am_disk_12,10 uCi", "137Cs, 2022-08-25 in holder_3,10 uCi",
+                                   "137Cs, 2022-08-25 12:30 in holder_3,10 uCi", "137Cs, 2022-08-25 F disk_12,10 uCi",
+                                   // A value before the serial number
+                                   "137Cs_20220825_1200s_AB-1234,10 uCi", "137Cs_20220825_1200s,10 uCi", "137Cs_20220825_1500V_run_3,10 uCi",
+                                   // The number is of the nuclide
+                                   "HPGe, Cs-137 AB-1234,10 uCi", "HPGe, Cs-137 ab-1234,10 uCi", "HPGe, Cs-137_AB-1234,10 uCi",
+                                   "HPGe, Cs-137 disk_12,10 uCi", "HPGe, 137Cs disk_12,10 uCi", "HPGe, 137Cs_Falcon_12,10 uCi", "HPGe, 137Cs Eckert-1234,10 uCi",
+                                   "HPGe, 137Cs ab-1234,10 uCi", "HPGe, 137-Cs disk_12,10 uCi", "HPGe, 137 Cs disk_12,10 uCi", "2022-08-25, 137Cs disk_12,10 uCi",
+                                   "run 5, 137Cs disk_12,10 uCi", "137Cs disk_12,10 uCi", "foo, 137Cs_12,10 uCi", "137Cs_12,10 uCi", "foo, Cs-137_12,10 uCi",
+                                   "HPGe @ 25 cm, 137Cs_12,10 uCi", "HPGe_20220825_1500V, 137Cs_12,10 uCi",
+                                   // The word is a label
+                                   "137Cs, 25_cm_run_3,10 uCi", "137Cs, 1230 run-5,10 uCi", "137Cs, day 2 shelf_3,10 uCi" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE_MESSAGE( src, "'" << text << "' is not taken to be of Cs137" );
+      BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.empty(), "'" << text << "' is said to be unread" );
+    }
+  }//for( loop over texts )
+
+  // Other nuclides with the mass number first; the letters of some may also be a unit, or have an "m" with them
+  const vector<pair<string,string>> others{ { "foo, 60Co Disk-1234,10 uCi", "Co60" }, { "foo, 60Co_3,10 uCi", "Co60" }, { "foo, 152Eu disk_12,10 uCi", "Eu152" },
+    { "foo, 110mAg disk_12,10 uCi", "Ag110m" }, { "foo, Ag-110m disk_12,10 uCi", "Ag110m" }, { "foo, 14C disk_12,10 uCi", "C14" }, { "foo, 35S_12,10 uCi", "S35" } };
+  for( const pair<string,string> &text : others )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, nuclide(text.second), false );
+    BOOST_REQUIRE_MESSAGE( src, "'" << text.first << "' is not taken to be of " << text.second );
+    BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text.first << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK_MESSAGE( src->unread.empty(), "'" << text.first << "' is said to be unread" );
+  }//for( loop over texts )
+}//BOOST_AUTO_TEST_CASE( source_from_title_serial_number_after_value )
+
+
+// Before the nuclide, "22C" is a temperature, wherever the first comma is
+BOOST_AUTO_TEST_CASE( source_from_title_temperature_before_nuclide )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi, Ci = PhysicalUnits::curie;
+
+  const vector<pair<string,double>> texts{ { "HPGe at 25 cm, 22C, Cs137, 10 uCi", 10.0*uCi }, { "HPGe, 22C, Cs137, 10 uCi", 10.0*uCi },
+    { "HPGe @ 25 cm, 22C, Cs137, 10 uCi", 10.0*uCi }, { "2022-08-25, 22C, Cs137, 10 uCi", 10.0*uCi }, { "HPGe, 22.5C, Cs137, 10 uCi", 10.0*uCi },
+    { "HPGe, at 22C, Cs137, 10 uCi", 10.0*uCi }, { "HPGe, T=22C, Cs137, 10 uCi", 10.0*uCi }, { "HPGe, -5C, Cs137, 10 uCi", 10.0*uCi },
+    { "HPGe, 22C Cs137, 10 uCi", 10.0*uCi }, { "HPGe, 22c, Cs137, 10 uCi", 10.0*uCi }, { "HPGe, 22C, Cs137", 0.0 }, { "HPGe, 22C Cs137", 0.0 },
+    // These are read already: other ways to write a temperature,
+    { "HPGe at 25 cm, 22 C, Cs137, 10 uCi", 10.0*uCi }, { "HPGe 22C, Cs137, 10 uCi", 10.0*uCi }, { "22C, Cs137, 10 uCi", 10.0*uCi },
+    { "HPGe, 25 cm, 22C, Cs137, 10 uCi", 10.0*uCi }, { "HPGe, 72F, Cs137, 10 uCi", 10.0*uCi },
+    // an activity before the nuclide, whose unit can not be a temperature,
+    { "HPGe, 10 uCi, Cs137", 10.0*uCi }, { "HPGe, 100uC, Cs137", 100.0*uCi }, { "HPGe, 22mC, Cs137", 0.022*Ci }, { "HPGe, 22Ci, Cs137", 22.0*Ci },
+    // and directly after the nuclide, where "C" is curie, as GADRAS writes it
+    { "137Cs,1C{26,10}", 1.0*Ci }, { "137Cs,1.5C", 1.5*Ci }, { "Cs137, 22C", 22.0*Ci }, { "137Cs,1C, 60Co, 5 uCi", 1.0*Ci },
+    { "137Cs,1C{26,10}+60Co,5uC{13,5}", 1.0*Ci }, { "137Cs,14C{26,10}", 14.0*Ci }, { "137Cs, 14C, 25 cm", 14.0*Ci },
+    // But not if there is an activity too
+    { "137Cs, 22C, 10 uCi", 10.0*uCi }, { "137Cs, 13C, 10 uCi", 10.0*uCi }, { "137Cs, 22C 10 uCi", 10.0*uCi }, { "137Cs @ 25 cm, 22C, 10 uCi", 10.0*uCi }, { "137Cs, at 22C, 10 uCi", 10.0*uCi } };
+  for( const pair<string,double> &text : texts )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text.first, cs137, false );
+    BOOST_REQUIRE_MESSAGE( src, "'" << text.first << "' is not taken to be of Cs137" );
+    BOOST_CHECK_MESSAGE( fabs( std::max( src->spec.activity, 0.0 ) - text.second ) <= 1.0E-6*text.second,
+                         "'" << text.first << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK_MESSAGE( src->unread.empty(), "'" << text.first << "' is said to be unread" );
+  }//for( loop over texts )
+
+  // "14C" is also a nuclide, and "64Cu" too, so it is not known what the activity after it is of, which is said, as it is for "14 C"
+  for( const char * const text : { "137Cs, 14C, 10 uCi", "137Cs, 14C 10 uCi", "137Cs, 14C, 25 cm, 10 uCi", "137Cs, 14C hall, 10 uCi", "137Cs, 14C, 1,500 uCi",
+                                   "137Cs @ 25 cm, 14C, 10 uCi", "137Cs, 64Cu, 10 uCi", "137Cs, 14 C, 10 uCi" } )
+  {
+    for( const bool is_remark : { true, false } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, is_remark );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+      BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+    }
+  }//for( loop over texts )
+
+  // After something else it is not known which it is, which is said
+  for( const char * const text : { "137Cs @ 25 cm, 22C", "137Cs at 1 m, 22C", "137Cs, at 22C", "137Cs, T=22C", "137Cs, -5C", "137Cs, 22C, 1,50 uCi" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    BOOST_CHECK_MESSAGE( src->unread.size() == 1, "The activity of '" << text << "' is not said to be unread" );
+  }//for( loop over texts )
+}//BOOST_AUTO_TEST_CASE( source_from_title_temperature_before_nuclide )
+
+
+// Neither is a distance in capital letters another nuclide
+BOOST_AUTO_TEST_CASE( source_from_title_capital_distance )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const double uCi = PhysicalUnits::microCi;
+
+  for( const char * const text : { "CS137 250 CM, 10 uCi", "CS137 250 CM, 10 UCI", "CS-137 250 CM, 10 UCI", "137CS 250 CM, 10 UCI", "CS137 240 CM, 10 UCI",
+                                   "CS137 H=250 CM, 10 UCI", "HPGE 250 CM, CS137, 10 UCI",
+                                   // Nor is a time
+                                   "CS137 35 S, 10 UCI", "CS137 3 H, 10 UCI", "CS137 90 Y, 10 UCI", "137CS, 35 S, 10 UCI",
+                                   // These are read already
+                                   "Cs137 250 cm, 10 uCi", "CS137 25 CM, 10 UCI", "CS137 AT 250 CM, 10 UCI", "CS137 DIST 250 CM, 10 UCI" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, cs137, false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( fabs(src->spec.activity - 10.0*uCi) < 1.0E-6*uCi, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+  }
+
+  // Curium is, and so are other nuclides
+  for( const char * const text : { "SR 90 Y 90, 10 UCI", "SR90/90 Y, 10 UCI" } )
+  {
+    const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, nuclide("Sr90"), false );
+    BOOST_REQUIRE( src );
+    BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+  }
+  for( const char * const text : { "Cs137 and 244Cm, 10 uCi", "CS137 AND 244CM, 10 UCI", "CS137 + CM244, 10 UCI" } )
+  {
+    for( const SandiaDecay::Nuclide * const nuc : { cs137, nuclide("Cm244") } )
+    {
+      const std::optional<MakeDrfCalc::TitleSource> src = MakeDrfCalc::sourceFromTitle( text, nuc, false );
+      BOOST_REQUIRE( src );
+      BOOST_CHECK_MESSAGE( src->spec.activity <= 0.0, "'" << text << "' gave " << src->spec.activity/uCi << " uCi" );
+    }
+  }
+  const std::optional<MakeDrfCalc::TitleSource> curium = MakeDrfCalc::sourceFromTitle( "244 CM, 10 UCI", nuclide("Cm244"), false );
+  BOOST_REQUIRE( curium );
+  BOOST_CHECK_CLOSE( curium->spec.activity, 10.0*uCi, 1.0E-6 );
+}//BOOST_AUTO_TEST_CASE( source_from_title_capital_distance )
+
+
+// The distance in the title of a spectrum that is saved to a characterization file
+BOOST_AUTO_TEST_CASE( cal_file_title_distance )
+{
+  const string dist25 = PhysicalUnits::printToBestLengthUnits( 25.0*PhysicalUnits::cm );
+  const string spaces( 40, ' ' );
+
+  const vector<pair<string,string>> titles{
+    { "Cs137 @ 10 cm H=100 cm", "Cs137 @ " + dist25 + " H=100 cm" },
+    { "Cs137@1m 50cm", "Cs137 @ " + dist25 },
+    { "Cs137 @ 10 cm 30 min", "Cs137 @ " + dist25 + " 30 min" },
+    { "Cs137", "Cs137 @ " + dist25 },
+    { "Cs137 @ the bench", "Cs137 @ the bench" },  //not a distance, so left alone
+    { "Cs137 @" + spaces + "x", "Cs137 @" + spaces + "x" }  //this threw an exception, and no file was made
+  };
+
+  for( const pair<string,string> &title : titles )
+  {
+    MakeDrfCalc::CalFileInput input;
+    input.samples.emplace_back();
+    input.samples.back().spectrum = make_spectrum( title.first, 600.0f, 610.0f, 3 );
+    input.samples.back().titleDistance = 25.0 * PhysicalUnits::cm;
+
+    shared_ptr<SpecMeas> file;
+    BOOST_REQUIRE_NO_THROW( file = MakeDrfCalc::assembleCalFile( input ) );
+    BOOST_REQUIRE( file && (file->num_measurements() == 1) );
+    BOOST_CHECK_EQUAL( file->measurements()[0]->title(), title.second );
+  }
+}//BOOST_AUTO_TEST_CASE( cal_file_title_distance )
 
 
 BOOST_AUTO_TEST_CASE( cal_file_sources )
@@ -1245,6 +2419,61 @@ BOOST_AUTO_TEST_CASE( csv_summary )
       BOOST_CHECK_CLOSE( reread->farFieldIntrinsicEfficiency( energy ), input.drf->farFieldIntrinsicEfficiency( energy ), 1.0E-3 );
     BOOST_CHECK_CLOSE( reread->lowerEnergy(), 59.5, 1.0E-3 );
     BOOST_CHECK_CLOSE( reread->upperEnergy(), 1332.5, 1.0E-3 );
+
+    // It is not a table with a detector on each row, although the rows of coefficients look like that
+    instrm.clear();
+    instrm.seekg( 0 );
+    vector<string> credits;
+    vector<shared_ptr<DetectorPeakResponse>> drfs;
+    DetectorPeakResponse::parseMultipleRelEffDrfCsv( instrm, credits, drfs );
+    BOOST_CHECK( drfs.empty() );
+
+    // Also not when a spreadsheet program has saved it again, which pads all rows to the width of the widest one
+    vector<string> lines;
+    SpecUtils::split_no_delim_compress( lines, csv, "\n" );
+    string padded;
+    for( string line : lines )
+    {
+      SpecUtils::trim( line );
+      const size_t ncells = 1 + std::count( begin(line), end(line), ',' );
+      padded += line + string( (ncells < 24) ? (24 - ncells) : size_t(0), ',' ) + "\r\n";
+    }
+    std::istringstream padded_strm( padded );
+    DetectorPeakResponse::parseMultipleRelEffDrfCsv( padded_strm, credits, drfs );
+    BOOST_CHECK( drfs.empty() );
+
+    padded_strm.clear();
+    padded_strm.seekg( 0 );
+    const shared_ptr<DetectorPeakResponse> padded_drf = DetectorPeakResponse::parseInterSpecRelEffCsv( padded_strm );
+    BOOST_REQUIRE( padded_drf );
+    BOOST_CHECK_CLOSE( padded_drf->farFieldIntrinsicEfficiency( 661.7f ), input.drf->farFieldIntrinsicEfficiency( 661.7f ), 1.0E-3 );
+    BOOST_CHECK_EQUAL( padded_drf->resolutionFcnCoefficients().size(), 3u );
+    BOOST_CHECK_CLOSE( padded_drf->upperEnergy(), 1332.5, 1.0E-3 );
+  }
+
+  // Rounding the covariance of an equation in keV would change the uncertainty of the efficiency a lot
+  {
+    MakeDrfCalc::CsvSummaryInput in_keV = input;
+    const vector<MakeDrfFit::EffFitPoint> keV_points = MakeDrfCalc::intrinsicFitPoints( input.measured, geom, false );
+    BOOST_REQUIRE_NO_THROW( in_keV.fit.eff = MakeDrfFit::performEfficiencyFit( keV_points, 5, 1000.0 ) );
+    in_keV.fit.effInMeV = false;
+    in_keV.drf = MakeDrfCalc::assembleDrf( "Test DRF", "", input.measured, geom, in_keV.fit, nullptr );
+    std::ostringstream keV_strm;
+    MakeDrfCalc::writeCsvSummary( keV_strm, in_keV );
+
+    std::istringstream instrm( keV_strm.str() );
+    const shared_ptr<DetectorPeakResponse> reread = DetectorPeakResponse::parseInterSpecRelEffCsv( instrm );
+    BOOST_REQUIRE( reread && in_keV.drf );
+    const vector<double> energies{ 60.0, 122.0, 344.0, 661.7, 1332.5 };
+    const vector<double> expected = in_keV.drf->efficiencyCurve()->fracUncertainties( energies );
+    const vector<double> uncerts = reread->efficiencyCurve()->fracUncertainties( energies );
+    BOOST_REQUIRE_EQUAL( expected.size(), energies.size() );
+    BOOST_REQUIRE_EQUAL( uncerts.size(), energies.size() );
+    for( size_t i = 0; i < energies.size(); ++i )
+    {
+      BOOST_CHECK_GT( expected[i], 0.0 );
+      BOOST_CHECK_CLOSE( uncerts[i], expected[i], 0.1 );
+    }
   }
 
   // The name and description fields are quoted where a CSV needs it
@@ -1257,6 +2486,44 @@ BOOST_AUTO_TEST_CASE( csv_summary )
     BOOST_CHECK( has_line( quoted_strm.str(), "# Name,\"Test, \"\"DRF\"\"\"" ) );
     BOOST_CHECK( has_line( quoted_strm.str(), "# Description,\"With, a comma\"" ) );
   }
+
+  // ...so the file can be read back, whatever the name is
+  for( const string name : { "HPGe 40%, shielded", "2\" NaI", "3\"x3\" NaI", "Test, \"DRF\"", "a\tb", "\"", "plain" } )
+  {
+    MakeDrfCalc::CsvSummaryInput named = input;
+    named.name = name;
+    std::ostringstream named_strm;
+    MakeDrfCalc::writeCsvSummary( named_strm, named );
+    const string named_csv = named_strm.str();
+
+    // Previous versions did not quote the name on the rows with the coefficients
+    string prev_csv = named_csv;
+    for( const string row : { " Intrinsic", " Absolute" } )
+    {
+      const size_t pos = prev_csv.find( row + "\"," );
+      if( pos == string::npos )
+        continue;
+      const size_t start = prev_csv.rfind( '\n', pos ) + 1;
+      prev_csv.replace( start, pos + row.size() + 1 - start, name + row );
+    }
+    BOOST_CHECK( prev_csv.find( "\r\n" + name + " Intrinsic," ) != string::npos );
+
+    for( const string &text : { named_csv, prev_csv } )
+    {
+      std::istringstream instrm( text );
+      const shared_ptr<DetectorPeakResponse> reread = DetectorPeakResponse::parseInterSpecRelEffCsv( instrm );
+      BOOST_REQUIRE_MESSAGE( reread && reread->isValid(), "The file for '" << name << "' was not read" );
+      BOOST_CHECK_EQUAL( reread->name(), name );
+      BOOST_CHECK_CLOSE( reread->farFieldIntrinsicEfficiency( 661.7f ), input.drf->farFieldIntrinsicEfficiency( 661.7f ), 1.0E-3 );
+
+      instrm.clear();
+      instrm.seekg( 0 );
+      vector<string> credits;
+      vector<shared_ptr<DetectorPeakResponse>> drfs;
+      DetectorPeakResponse::parseMultipleRelEffDrfCsv( instrm, credits, drfs );
+      BOOST_CHECK( drfs.empty() );
+    }
+  }//for( loop over names )
 
   // A user's time zone offset is applied, and then the time is not called UTC
   {
@@ -1424,3 +2691,28 @@ BOOST_AUTO_TEST_CASE( more_points_than_covariance_nodes )
   BOOST_REQUIRE_NO_THROW( reread.fromXml( doc.first_node() ) );
   BOOST_CHECK( reread.isValid() );
 }//BOOST_AUTO_TEST_CASE( more_points_than_covariance_nodes )
+
+
+// A zero in the title of a spectrum that is saved to a characterization file: it is a distance with or without a unit, but not if
+//  it is a number of something else
+BOOST_AUTO_TEST_CASE( cal_file_title_zero )
+{
+  const string dist25 = PhysicalUnits::printToBestLengthUnits( 25.0*PhysicalUnits::cm );
+  const vector<pair<string,string>> titles{
+    { "Cs137 @ 0 cm", "Cs137 @ " + dist25 }, { "Cs137 @ 0cm", "Cs137 @ " + dist25 }, { "Cs137 @ 0 in", "Cs137 @ " + dist25 },
+    { "Cs137 @ 0", "Cs137 @ " + dist25 }, { "Cs137 @ 0 cm 30 min", "Cs137 @ " + dist25 + " 30 min" },
+    { "Cs137 @ 90 deg", "Cs137 @ 90 deg" }, { "Cs137 @ 0 deg", "Cs137 @ 0 deg" }, { "Cs137 @ 0 degrees, shelf 2", "Cs137 @ 0 degrees, shelf 2" },
+    { "Cs137 @ 0 deg @ 50 cm", "Cs137 @ 0 deg @ " + dist25 }, { "Cs137 @ 0 H=100 cm", "Cs137 @ " + dist25 + " H=100 cm" } };
+
+  for( const pair<string,string> &title : titles )
+  {
+    MakeDrfCalc::CalFileInput input;
+    input.samples.emplace_back();
+    input.samples.back().spectrum = make_spectrum( title.first, 600.0f, 610.0f, 3 );
+    input.samples.back().titleDistance = 25.0 * PhysicalUnits::cm;
+
+    const shared_ptr<SpecMeas> file = MakeDrfCalc::assembleCalFile( input );
+    BOOST_REQUIRE( file && (file->num_measurements() == 1) );
+    BOOST_CHECK_EQUAL( file->measurements()[0]->title(), title.second );
+  }
+}//BOOST_AUTO_TEST_CASE( cal_file_title_zero )

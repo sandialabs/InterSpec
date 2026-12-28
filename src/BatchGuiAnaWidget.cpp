@@ -189,6 +189,29 @@ namespace
     dialog->addButton( WString::tr( "Okay" ), WidgetUtils::ButtonRole::Affirm );
   }
 
+
+  /** The message, to show as plain text, for a detector or configuration file that can not be used; `path` is where its upload
+   was kept, which may be in `error`, but does not mean anything to the user. */
+  WString file_not_used_msg( const std::string &display_name, const std::string &path, std::string error )
+  {
+    SpecUtils::ireplace_all( error, path.c_str(), display_name.c_str() );
+    return WString::tr( "bgw-file-not-used" ).arg( WString::fromUTF8( display_name ) ).arg( WString::fromUTF8( error ) );
+  }//file_not_used_msg(...)
+
+
+  /** Tells the user what could not be used of the files they gave; does nothing if there are no messages. */
+  void show_file_warnings( const std::vector<WString> &messages )
+  {
+    if( messages.empty() )
+      return;
+
+    SimpleDialog *dialog = SimpleDialog::make( WString::tr( "bgw-warning-title" ) );
+    dialog->addStyleClass( "BatchAnalysisWarningDialog" );
+    for( const WString &msg : messages )
+      dialog->contents()->addNew<WText>( msg, TextFormat::Plain )->setInline( false );
+    dialog->addButton( WString::tr( "Okay" ), WidgetUtils::ButtonRole::Affirm );
+  }//show_file_warnings(...)
+
 }// namespace
 
 
@@ -810,7 +833,6 @@ void BatchGuiPeakFitWidget::optionsChanged()
   m_refit_energy_cal->setHidden( fit_all_peaks );
   m_exemplar_input->setHidden( fit_all_peaks && !m_use_exemplar_energy_cal->isChecked() );
   // m_use_exemplar_energy_cal->setHidden( fit_all_peaks );
-  m_background_input->setHidden( fit_all_peaks );
   m_show_nonfit_peaks->setHidden( fit_all_peaks );
   m_use_existing_background_peaks->setHidden( fit_all_peaks );
   m_use_exemplar_energy_cal_for_background->setHidden( fit_all_peaks );
@@ -1142,7 +1164,8 @@ BatchPeak::BatchPeakFitOptions BatchGuiPeakFitWidget::getPeakFitOptions() const
     answer.background_subtract_file = get<1>( background_info );
     answer.background_subtract_samples = get<2>( background_info );
     answer.use_existing_background_peaks = m_use_existing_background_peaks->isChecked();
-    answer.use_exemplar_energy_cal_for_background = m_use_exemplar_energy_cal_for_background->isChecked();
+    // (the option is not shown when fitting all peaks, and there may not be an exemplar then)
+    answer.use_exemplar_energy_cal_for_background = (!answer.fit_all_peaks && m_use_exemplar_energy_cal_for_background->isChecked());
   }
 
   answer.create_csv_output = m_create_csv_output->isChecked();
@@ -1480,6 +1503,7 @@ BatchGuiActShieldAnaWidget::BatchGuiActShieldAnaWidget()
   m_distance_edit->setWidth( 100 );
 
   m_distance_edit->setValidator( std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex ) );
+  WidgetUtils::acceptThousandsCommas( m_distance_edit );
   m_distance_edit->changed().connect( this, &BatchGuiActShieldAnaWidget::distanceValueChanged );
   m_distance_edit->enterPressed().connect( this, &BatchGuiActShieldAnaWidget::distanceValueChanged );
 
@@ -1720,6 +1744,7 @@ void BatchGuiActShieldAnaWidget::useDetectorOverrideChanged()
     const size_t num_kids = m_detector_file_drop->children().size();
     if( num_kids )
       m_detector_file_drop->clear();
+    m_uploaded_detector.reset();
     const bool has_drop_class = m_detector_file_drop->hasStyleClass( "EmptyDetectorUpload" );
     if( !has_drop_class )
       m_detector_file_drop->addStyleClass( "EmptyDetectorUpload" );
@@ -1768,6 +1793,7 @@ void BatchGuiActShieldAnaWidget::detectorUploaded( const std::string &, const st
   // Clear any existing detector files
   m_detector_file_drop->clear();
   m_uploaded_detector = nullptr;
+  vector<WString> warnings;
 
   for( const auto &file : spooled )
   {
@@ -1778,10 +1804,15 @@ void BatchGuiActShieldAnaWidget::detectorUploaded( const std::string &, const st
     try
     {
       // Try to load the detector response function
-      m_uploaded_detector = BatchActivity::init_drf_from_name( path_to_file, "" );
+      vector<string> notes;
+      m_uploaded_detector = BatchActivity::init_drf_from_name( path_to_file, "", &notes );
 
       if( m_uploaded_detector )
       {
+        for( const string &note : notes )
+          warnings.push_back( WString::tr( "bgw-file-partly-used" ).arg( WString::fromUTF8( display_name ) )
+                                                                   .arg( WString::fromUTF8( note ) ) );
+
         BatchGuiInputFile *input =
           m_detector_file_drop->addNew<BatchGuiInputFile>( display_name, path_to_file, should_delete );
         input->remove_self_request().connect(
@@ -1796,6 +1827,8 @@ void BatchGuiActShieldAnaWidget::detectorUploaded( const std::string &, const st
       }
     } catch( std::exception &e )
     {
+      warnings.push_back( file_not_used_msg( display_name, path_to_file, e.what() ) );
+
       // Clean up file if it couldn't be loaded as a DRF
       if( should_delete )
         SpecUtils::remove_file( path_to_file );
@@ -1820,6 +1853,7 @@ void BatchGuiActShieldAnaWidget::detectorUploaded( const std::string &, const st
   else if( ( num_kids > 0 ) && has_drop_class )
     m_detector_file_drop->removeStyleClass( "EmptyDetectorUpload" );
 
+  show_file_warnings( warnings );
   optionsChanged();
 }
 
@@ -2114,6 +2148,7 @@ void BatchGuiIsotopicsByNuclidesWidget::detectorUploaded( const std::string &, c
 
   m_detector_file_drop->clear();
   m_uploaded_detector.reset();
+  vector<WString> warnings;
 
   for( const auto &file : spooled )
   {
@@ -2121,19 +2156,29 @@ void BatchGuiIsotopicsByNuclidesWidget::detectorUploaded( const std::string &, c
     const string &path_to_file = std::get<1>( file );
     const bool should_delete = std::get<2>( file );
 
+    string error;
+    vector<string> notes;
     shared_ptr<DetectorPeakResponse> drf;
     try
     {
-      drf = BatchActivity::init_drf_from_name( path_to_file, "" );
-    }catch( std::exception & )
+      drf = BatchActivity::init_drf_from_name( path_to_file, "", &notes );
+    }catch( std::exception &e )
     {
       // Fall through to DRF-XML parser below.
+      error = e.what();
     }
     if( !drf )
       drf = try_parse_drf_xml_file( path_to_file );
 
+    if( !drf )
+      warnings.push_back( file_not_used_msg( display_name, path_to_file, error ) );
+
     if( drf )
     {
+      for( const string &note : notes )
+        warnings.push_back( WString::tr( "bgw-file-partly-used" ).arg( WString::fromUTF8( display_name ) )
+                                                                 .arg( WString::fromUTF8( note ) ) );
+
       m_uploaded_detector = drf;
       BatchGuiInputFile *input
           = m_detector_file_drop->addNew<BatchGuiInputFile>( display_name, path_to_file, should_delete );
@@ -2159,6 +2204,7 @@ void BatchGuiIsotopicsByNuclidesWidget::detectorUploaded( const std::string &, c
   else if( !empty && m_detector_file_drop->hasStyleClass( "EmptyDetectorUpload" ) )
     m_detector_file_drop->removeStyleClass( "EmptyDetectorUpload" );
 
+  show_file_warnings( warnings );
   optionsChanged();
 }
 
@@ -2171,6 +2217,7 @@ void BatchGuiIsotopicsByNuclidesWidget::relEffConfigUploaded( const std::string 
 
   m_rel_eff_config_file_drop->clear();
   m_uploaded_rel_eff_config.reset();
+  vector<WString> warnings;
 
   for( const auto &file : spooled )
   {
@@ -2182,9 +2229,10 @@ void BatchGuiIsotopicsByNuclidesWidget::relEffConfigUploaded( const std::string 
     try
     {
       state = BatchRelActAuto::load_state_from_xml_file( path_to_file );
-    }catch( std::exception & )
+    }catch( std::exception &e )
     {
       // Will fall through and clean up below.
+      warnings.push_back( file_not_used_msg( display_name, path_to_file, e.what() ) );
     }
 
     if( state )
@@ -2213,6 +2261,7 @@ void BatchGuiIsotopicsByNuclidesWidget::relEffConfigUploaded( const std::string 
   else if( !empty && m_rel_eff_config_file_drop->hasStyleClass( "EmptyDetectorUpload" ) )
     m_rel_eff_config_file_drop->removeStyleClass( "EmptyDetectorUpload" );
 
+  show_file_warnings( warnings );
   optionsChanged();
 }
 
@@ -2289,9 +2338,13 @@ BatchRelActAuto::Options BatchGuiIsotopicsByNuclidesWidget::getIsotopicsOptions(
     const shared_ptr<const SpecMeas> &bg_meas = std::get<0>( bg );
     if( bg_meas )
     {
+      // A copy, as the user can change the file displayed during the analysis
+      const shared_ptr<SpecMeas> bg_copy = make_shared<SpecMeas>();
+      bg_copy->uniqueCopyContents( *bg_meas );
+      
       options.background_subtract_file = std::get<1>( bg );
       options.background_subtract_samples = std::get<2>( bg );
-      options.cached_background_subtract_spec = std::const_pointer_cast<SpecMeas>( bg_meas );
+      options.cached_background_subtract_spec = bg_copy;
       options.background_subtract = true;
     }
     // else: leave both unset → defer to exemplar/state

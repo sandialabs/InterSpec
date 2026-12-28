@@ -4,7 +4,7 @@
         </h1>
     <hr />
     </div>
-        <div style="padding-top: 10px">The <b>Math/Command Terminal</b> tool features the ability to compute complex calculations on the fly with a simple, common syntax. Powered by <b>MuParserX</b>, the tool comes built-in with various pre-defined operators and functions, and are listed in the following. Function calls along with  combinations with different operators can be evaluated directly into the <b>Terminal</b> and outputted on the history of text. The syntax for executing functions and operations are listed as so: </div>
+        <div style="padding-top: 10px">The <b>Math/Command Terminal</b> tool features the ability to compute complex calculations on the fly with a simple, common syntax. The tool comes built-in with various pre-defined operators and functions, which are listed in the following. Function calls along with  combinations with different operators can be evaluated directly into the <b>Terminal</b> and outputted on the history of text. The syntax for executing functions and operations are listed as so: </div>
         <div style="padding-top: 7px"><pre><code><i>Binary Operator</i>:	[operand 1] <span style="color:blue;">(operator)</span> [operand 2]<br></br><i>Ternary Operator</i>:	[operand 1] <span style="color:blue;">(operator 1)</span> [operand 2] <span style="color:blue;">(operator 2)</span> [operand 3]<br></br><i>Functions</i>:		<span style="color:blue;">function_name(</span> [arg 1], [arg 2], [arg 3], ... <span style="color:blue;">)</span>
         </code></pre></div>
         <div style="padding-top: 10px">
@@ -36,13 +36,17 @@
                 <tr><td><span style="color:navy"><b>sinh(x)</b></span></td><td>Hyperbolic sine. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>hyperbolic sine of <i>x</i></td></tr>
                 <tr><td><span style="color:navy"><b>cosh(x)</b></span></td><td>Hyperbolic cosine. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>hyperbolic cosine of <i>x</i></td></tr>
                 <tr><td><span style="color:navy"><b>tanh(x)</b></span></td><td>Hyperbolic tangent. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>hyperbolic tangent of <i>x</i></td></tr>
+                <tr><td><span style="color:navy"><b>asin(x), acos(x), atan(x)</b></span></td><td>Inverse sine, cosine, and tangent. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>angle, in radians</td></tr>
+                <tr><td><span style="color:navy"><b>atan2(y,x)</b></span></td><td>Angle of the point (x,y). <span style="color:green; font-size: 10px;">(Takes 2 arguments)</span></td><td>angle, in radians, from -&#960; to &#960;</td></tr>
+                <tr><td><span style="color:navy"><b>asinh(x), acosh(x), atanh(x)</b></span></td><td>Inverse hyperbolic sine, cosine, and tangent. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>inverse hyperbolic sine, cosine, or tangent of <i>x</i></td></tr>
 
                 <tr><td colspan="3"></td></tr>
                 <tr><td><span style="color:navy"><b>log10(x)</b></span></td><td>Log base 10. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>log base-10 of <i>x</i></td></tr>
-                <tr><td><span style="color:navy"><b>log(x)</b></span></td><td>Log base 10. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>log base-10 of <i>x</i></td></tr>
+                <tr><td><span style="color:navy"><b>log(x)</b></span></td><td>Natural log (log base e); same as <b>ln(x)</b>. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>natural log of <i>x</i></td></tr>
                 <tr><td><span style="color:navy"><b>ln(x)</b></span></td><td>Natural log (log base e). <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>natural log of <i>x</i></td></tr>
                 <tr><td><span style="color:navy"><b>exp(x)</b></span></td><td>e to the power of x. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>e^<i>x</i></td></tr>
                 <tr><td><span style="color:navy"><b>sqrt(x)</b></span></td><td>Square root of x. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>√<i>x</i></td></tr>
+                <tr><td><span style="color:navy"><b>pow(x,y)</b></span></td><td>x to the power of y; same as x^y. <span style="color:green; font-size: 10px;">(Takes 2 arguments)</span></td><td><i>x</i><sup><i>y</i></sup></td></tr>
 
                 <tr><td colspan="3"></td></tr>
                 <tr><td><span style="color:navy"><b>abs(x)</b></span></td><td>Absolute value. <span style="color:green; font-size: 10px;">(Takes 1 argument)</span></td><td>|<i>x</i>|</td></tr>
@@ -51,7 +55,7 @@
                 <tr><td><span style="color:navy"><b>sum(x,y,...)</b></span></td><td>Sum function. <span style="color:green; font-size: 10px;">(Takes <u><b>at least</b></u> 1 argument)</span></td><td>Sum of all arguments.</td></tr>
 
                 <tr><td colspan="3" align="center" style="text-align:center"><b>Unary Operators</b></td></tr>
-                <tr><td>x<span style="color:navy"><b>!</b></span></td><td>Factorial operator</td><td>Factorial of <i>x</i>.</td></tr>
+                <tr><td>x<span style="color:navy"><b>!</b></span></td><td>Factorial operator; <i>x</i> must be a whole number.</td><td>Factorial of <i>x</i>.</td></tr>
 
                 <tr><td colspan="3" align="center" style="text-align:center"><b>Binary Operators</b></td></tr>
                 <tr><td>x <span style="color:navy"><b>&#61;</b></span> ...</td><td>Variable assignment on x.</td><td>N/A</td></tr>
@@ -59,8 +63,8 @@
                 <tr><td colspan="3"></td></tr>
                 <tr><td>x <span style="color:navy"><b>&amp;&amp;</b></span> y</td><td>Logical and.</td><td>0 if false, 1 if true</td></tr>
                 <tr><td>x <span style="color:navy"><b>||</b></span> y</td><td>Logical or.</td><td>0 if false, 1 if true</td></tr>
-                <tr><td>x <span style="color:navy"><b>&gt;&#61;</b></span> y</td><td>Less than or equal to.</td><td>0 if false, 1 if true</td></tr>
-                <tr><td>x <span style="color:navy"><b>&lt;&#61;</b></span> y</td><td>Greater than or equal to.</td><td>0 if false, 1 if true</td></tr>
+                <tr><td>x <span style="color:navy"><b>&gt;&#61;</b></span> y</td><td>Greater than or equal to.</td><td>0 if false, 1 if true</td></tr>
+                <tr><td>x <span style="color:navy"><b>&lt;&#61;</b></span> y</td><td>Less than or equal to.</td><td>0 if false, 1 if true</td></tr>
                 <tr><td>x <span style="color:navy"><b>&#33;&#61;</b></span> y</td><td>Not equal to.</td><td>0 if false, 1 if true</td></tr>
                 <tr><td>x <span style="color:navy"><b>&#61;&#61;</b></span> y</td><td>Equal to.</td><td>0 if false, 1 if true</td></tr>
                 <tr><td>x <span style="color:navy"><b>&gt;</b></span> y</td><td>Greater than.</td><td>0 if false, 1 if true</td></tr>
@@ -71,9 +75,9 @@
                 <tr><td>x <span style="color:navy"><b>-</b></span> y</td><td>Subtraction.</td><td><i>x</i> - <i>y</i></td></tr>
                 <tr><td>x <span style="color:navy"><b>*</b></span> y</td><td>Multiplication.</td><td><i>x</i> ∙ <i>y</i></td></tr>
                 <tr><td>x <span style="color:navy"><b>/</b></span> y</td><td>Division.</td><td><i>x</i> &divide; <i>y</i></td></tr>
-                <tr><td>x <span style="color:navy"><b>//</b></span> y,<br></br>x <span style="color:navy"><b>div</b></span> y</td><td>Integer division.</td><td><i>x</i> div <i>y</i></td></tr>
-                <tr><td>x <span style="color:navy"><b>%</b></span> y,<br></br>x <span style="color:navy"><b>mod</b></span> y</td><td>Modulus operator.</td><td><i>x</i> mod <i>y</i></td></tr>
-                <tr><td>x <span style="color:navy"><b>^</b></span> y</td><td>Exponent.</td><td><i>x</i><sup><i>y</i></sup></td></tr>
+                <tr><td>x <span style="color:navy"><b>//</b></span> y,<br></br>x <span style="color:navy"><b>div</b></span> y</td><td>Integer division, of whole numbers.</td><td><i>x</i> div <i>y</i></td></tr>
+                <tr><td>x <span style="color:navy"><b>%</b></span> y,<br></br>x <span style="color:navy"><b>mod</b></span> y</td><td>Modulus operator, for whole numbers.</td><td><i>x</i> mod <i>y</i></td></tr>
+                <tr><td>x <span style="color:navy"><b>^</b></span> y,<br></br>x <span style="color:navy"><b>**</b></span> y</td><td>Exponent; done before a minus sign, so -2^2 is -4.</td><td><i>x</i><sup><i>y</i></sup></td></tr>
 
                 <tr><td colspan="3" align="center" style="text-align:center"><b>Ternary Operators</b></td></tr>
                 <tr><td>x <span style="color:navy"><b>?</b></span> y <span style="color:navy"><b>:</b></span> z</td><td>If, then, else operator. <span style="color:green; font-size: 10px;">(C++ syntax)</span></td><td>If <i>x</i> is true, <i>y</i>, else, <i>z</i></td></tr>

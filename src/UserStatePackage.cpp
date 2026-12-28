@@ -195,6 +195,8 @@ namespace
 
     const SpecUtils::time_point_t tp
                = std::chrono::time_point_cast<std::chrono::microseconds>( t.toTimePoint() );
+    if( SpecUtils::is_special( tp ) )  //spectrum files without a measurement time used to be stored as from 1970
+      return "";
     return SpecUtils::to_extended_iso_string( tp ) + "Z";
   }//time_to_str(...)
 
@@ -207,6 +209,9 @@ namespace
 
     if( (s.back() == 'Z') || (s.back() == 'z') )
       s.pop_back();
+
+    if( s == "not-a-date-time" )  //what InterSpec used to write for a spectrum file without a measurement time
+      return Wt::WDateTime();
 
     const SpecUtils::time_point_t tp = SpecUtils::time_from_string( s );
     if( SpecUtils::is_special( tp ) )
@@ -580,6 +585,7 @@ namespace
   void check_xml_depth( const string &xml, const char *what )
   {
     int depth = 0;
+    size_t close = 0;  //the next '>' (or npos), only looked for again once passed, so the time taken stays linear
     for( size_t i = 0; (i + 1) < xml.size(); ++i )
     {
       if( xml[i] != '<' )
@@ -589,7 +595,8 @@ namespace
         depth -= 1;
       else if( (next != '!') && (next != '?') )
       {
-        const size_t close = xml.find( '>', i );
+        if( close <= i )
+          close = xml.find( '>', i );
         const bool self_closing = (close != string::npos) && (close > i) && (xml[close - 1] == '/');
         if( !self_closing && (++depth > 64) )
           throw runtime_error( "Invalid " + string( what ) + ": nested too deeply." );

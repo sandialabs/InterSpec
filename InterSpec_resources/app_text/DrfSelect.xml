@@ -106,6 +106,7 @@
   <message id="dsi-building">Building the detector response...</message>
   <message id="dsi-need-diameter">Enter the detector diameter.</message>
   <message id="dsi-need-distance">Enter the source-to-detector-face distance the efficiencies are for.</message>
+  <message id="dsi-bad-setback">The setback is not a valid distance (e.g. 0.5 cm); correct it, or leave it blank.</message>
   <message id="dsi-geometry-only">This file describes the detector, but not its efficiency; characterize it with Monte Carlo to use it.</message>
   <message id="dsi-parse-error">Could not use '{1}' as a detector efficiency file: {2}</message>
   <message id="dsi-build-error">Could not create the detector response: {1}</message>
@@ -181,6 +182,7 @@
   <message id="dsl-pv-kids-1">You have 1 customized copy of this detector, listed under it.</message>
   <message id="dsl-pv-kids-n">You have {1} customized copies of this detector, listed under it.</message>
   <message id="dsl-pv-review-due">From the package “{1}”, whose authors asked for it to be reviewed by {2}: check with them for a newer version.</message>
+  <message id="dsl-pv-file-notes">Warning from reading its file: {1}</message>
   <message id="dsl-pv-empty-title">Nothing picked yet</message>
   <message id="dsl-pv-empty-text">Pick a detector on the left to see its efficiency curve and what it includes.</message>
   <message id="dsl-pv-empty-import-title">Nothing to preview yet</message>
@@ -260,9 +262,14 @@
   <message id="dsl-f-formula-placeholder">Example: exp(-9.8 - 8.1*log(x) + 0.0462*log(x)^2)</message>
   <message id="dsl-f-coefs-placeholder">Example: -4.21 1.37 -0.218 0.0102</message>
   <message id="dsl-f-check-ok">Looks good: efficiency at 662 keV is {1}</message>
+  <message id="dsl-f-err-blank-coef">There is a blank cell between the coefficients, or before the first one.  Enter 0 there if the term is not used, or remove the extra separator.</message>
   <message id="dsl-f-err-coefs">These are not a list of numbers.</message>
   <message id="dsl-f-err-eval">The efficiency at 662 keV is not a positive number; check the formula and the energy units.</message>
   <message id="dsl-f-err-energy">The energy range must be numbers in keV.</message>
+  <message id="dsl-f-err-range">The highest valid energy must be given, and be above the lowest.</message>
+  <message id="dsl-f-err-cell">The pasted text has “{1}” where a positive number (the size of the detector, a distance, or an energy) is expected.</message>
+  <message id="dsl-f-err-row">The numbers before the energy unit (keV or MeV) do not match the cells for the size of the detector, the distances, and the energies.  Paste the complete row with its blank cells, or only the unit and the coefficients.</message>
+  <message id="dsl-f-err-several">The text is for more than one detector.  Paste only one row, or one column, at a time.</message>
   <message id="dsl-f-err-setback">The setback must be a distance, like “0.5 cm”.</message>
   <message id="dsl-f-units">Energy x is in</message>
   <message id="dsl-f-diam">Crystal diameter</message>

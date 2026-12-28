@@ -1,0 +1,8 @@
+# requires: peakFileIo
+# A Gaussian peak, and a region peak, that share a region with 7014 counts, 2000 of which are the continuum
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/region_peak.spe","name":"region.spe","type":"FOREGROUND"},"expectPeakCount":2}
+# Changing the continuum type from the Gaussian peak changes the area of the region peak, and does not fit
+{"method":"setContinuumType","params":{"energy":1048,"type":0},"expectPeakValues":[{"mean":1050,"fwhm":15,"area":4500},{"mean":1060,"fwhm":0,"area":7014}]}
+{"method":"setContinuumType","params":{"energy":1048,"type":1},"expectPeakCount":2}
+# The fit is of the Gaussian peak; the region peak then gets the continuum of the fit
+{"method":"refitRoi","params":{"energy":1048},"expectPeakValues":[{"mean":1050,"fwhm":13.985,"area":5013.7},{"mean":1060,"fwhm":0,"area":5013.7}]}

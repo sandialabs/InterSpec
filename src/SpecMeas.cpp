@@ -42,6 +42,7 @@
 
 #include <Wt/WServer.h>
 #include <Wt/WIOService.h>
+#include <Wt/WApplication.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -202,6 +203,26 @@ namespace
     XML_FOREACH_CHILD( group, parent, "CharacteristicGroup" )
       read_characteristics( group, characteristics );
   }//read_characteristics(...)
+
+
+#if( USE_LLM_INTERFACE )
+  /** Returns independent copies of the conversations, of what is written to files; made by writing and reading them.
+   The user's images are always kept, as `LlmConversationHistory::saveUserImages()` is for when a file is written.
+   */
+  std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> copy_conversations(
+                          const std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> &conversations )
+  {
+    if( !conversations )
+      return nullptr;
+
+    rapidxml::xml_document<char> doc;
+    LlmConversationHistory::toXml( *conversations, &doc, &doc, !BUILD_AS_MCP_HTTP_SERVER, true );
+
+    auto copies = std::make_shared<std::vector<std::shared_ptr<LlmInteraction>>>();
+    LlmConversationHistory::fromXml( &doc, *copies );
+    return copies;
+  }//copy_conversations(...)
+#endif //#if( USE_LLM_INTERFACE )
 
 }//namespace
 
@@ -654,6 +675,9 @@ void SpecMeas::uniqueCopyContents( const SpecMeas &rhs )
 
 #if( USE_LLM_INTERFACE )
   m_llmConversationHistory = rhs.m_llmConversationHistory;
+  m_llmHistoryCopies = rhs.m_llmHistoryCopies;
+  if( WApplication::instance() )
+    updateLlmHistoryCopies();  //`*this` may be for another thread, like that of a batch analysis
 #endif
   
   m_radItems = rhs.m_radItems;
@@ -705,15 +729,36 @@ std::shared_ptr<std::atomic<bool>> SpecMeas::peak_search_cancel_flag() const
 }//peak_search_cancel_flag()
 
 
+void SpecMeas::cancel_with_peak_search( const std::shared_ptr<std::atomic<bool>> &flag ) const
+{
+  if( !flag )
+    return;
+
+  const std::shared_ptr<std::atomic<bool>> search_flag = peak_search_cancel_flag();
+
+  std::lock_guard<std::mutex> lock( m_peakSearchCanceledMutex );
+  if( search_flag->load() )
+    flag->store( true );
+
+  // Work that has ended has let go of its flag
+  m_cancelWithPeakSearch.erase( std::remove_if( begin(m_cancelWithPeakSearch), end(m_cancelWithPeakSearch),
+    []( const std::weak_ptr<std::atomic<bool>> &f ){ return f.expired(); } ), end(m_cancelWithPeakSearch) );
+  m_cancelWithPeakSearch.push_back( flag );
+}//cancel_with_peak_search(...)
+
+
 void SpecMeas::cancel_in_progress_peak_search()
 {
-  std::shared_ptr<std::atomic<bool>> flag;
+  std::lock_guard<std::mutex> lock( m_peakSearchCanceledMutex );
+  if( m_peakSearchCanceled )
+    m_peakSearchCanceled->store( true, std::memory_order_release );
+
+  for( const std::weak_ptr<std::atomic<bool>> &weak_flag : m_cancelWithPeakSearch )
   {
-    std::lock_guard<std::mutex> lock( m_peakSearchCanceledMutex );
-    flag = m_peakSearchCanceled;
+    if( const std::shared_ptr<std::atomic<bool>> flag = weak_flag.lock() )
+      flag->store( true, std::memory_order_release );
   }
-  if( flag )
-    flag->store( true, std::memory_order_release );
+  m_cancelWithPeakSearch.clear();
 }//cancel_in_progress_peak_search()
 
 
@@ -729,8 +774,22 @@ void SpecMeas::save2012N42FileInClientThread( std::shared_ptr<SpecMeas> info,
     return;
   }//if( !info )
   
-  std::function<void()> worker = [info, filename, error_callback, success_callback](){
-    if( info->save2012N42File( filename, error_callback ) && success_callback )
+  const std::shared_ptr<SampleNumsToPeakMap> peaks = std::make_shared<SampleNumsToPeakMap>();
+  if( info->m_peaks )
+  {
+    for( const SampleNumsToPeakMap::value_type &samples_peaks : *info->m_peaks )
+    {
+      if( samples_peaks.second )
+        (*peaks)[samples_peaks.first] = std::make_shared<PeakDeque>( *samples_peaks.second );
+    }
+  }//if( info->m_peaks )
+  
+#if( USE_LLM_INTERFACE )
+  info->updateLlmHistoryCopies();
+#endif
+  
+  std::function<void()> worker = [info, peaks, filename, error_callback, success_callback](){
+    if( info->save2012N42File( filename, error_callback, peaks ) && success_callback )
       success_callback();
   };
 
@@ -766,19 +825,27 @@ bool SpecMeas::save2012N42File( const std::string &filename )
 
 
 bool SpecMeas::save2012N42File( const std::string &filename,
-                              std::function<void()> error_callback )
+                              std::function<void()> error_callback,
+                              std::shared_ptr<const SampleNumsToPeakMap> peaks )
 {
   bool status = false;
   
-  try
   {
-    status = save2012N42File( filename );
-  }catch( const std::exception &e )
-  {
-    cerr << "SpecMeas::save2012N42File(...)\n\tCaught: " << e.what() << endl;
-  }catch( ... )
-  {
-    cerr << "SpecMeas::save2012N42File(...)\n\tCaught unknown exception" << endl;
+    std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+    m_peaksToWrite = peaks;
+    
+    try
+    {
+      status = save2012N42File( filename );
+    }catch( const std::exception &e )
+    {
+      cerr << "SpecMeas::save2012N42File(...)\n\tCaught: " << e.what() << endl;
+    }catch( ... )
+    {
+      cerr << "SpecMeas::save2012N42File(...)\n\tCaught unknown exception" << endl;
+    }
+    
+    m_peaksToWrite = nullptr;
   }
   
   // `mutex_` must not be locked here; `SpectraFileHeader` locks its own mutex, and then ours, so its callback
@@ -899,11 +966,20 @@ void SpecMeas::addPeaksToXmlHelper( const SpecMeas::SampleNumsToPeakMap &inpeaks
 }//void addPeaksToXmlHelper(...)
 
 
+std::shared_ptr<const SpecMeas::SampleNumsToPeakMap> SpecMeas::peaksToWrite() const
+{
+  if( m_peaksToWrite )
+    return m_peaksToWrite;
+  return m_peaks;
+}
+
+
 void SpecMeas::addPeaksToXml( rapidxml::xml_node<char> *peaksnode ) const
 {
   std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
   
-  if( !m_peaks )
+  const std::shared_ptr<const SampleNumsToPeakMap> user_peaks = peaksToWrite();
+  if( !user_peaks )
     return;
   
   rapidxml::xml_document<char> *doc = peaksnode->document();
@@ -925,7 +1001,7 @@ void SpecMeas::addPeaksToXml( rapidxml::xml_node<char> *peaksnode ) const
   
   std::map<std::shared_ptr<const PeakDef>,int> peakids;
   std::map<std::shared_ptr<PeakContinuum>,int> continuumids;
-  addPeaksToXmlHelper( *m_peaks, UserPeaks, peaksnode, continuumids, peakids );
+  addPeaksToXmlHelper( *user_peaks, UserPeaks, peaksnode, continuumids, peakids );
   addPeaksToXmlHelper( m_autoSearchPeaks, AutomatedSearchPeaks, peaksnode, continuumids, peakids );
 //  addPeaksToXmlHelper( m_autoSearchInitialPeaks, AutomatedSearchInitialPeaks, peaksnode, continuumids, peakids );
 }//void addPeaksToXml(...)
@@ -950,15 +1026,31 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
            << versionstr << "' is not an integer.  Assuming version 1" << endl;
   }//if( versionstr.size() )
   
+  // A peak, or continuum, that can not be read (e.g., of a type added by a newer InterSpec) is left out, so
+  //  the other peaks are still loaded.
+  size_t num_unread_peaks = 0;
+  string first_error;
+  vector<string> source_updates;
+  const auto note_error = [&first_error]( const std::exception &e ){
+    if( first_error.empty() )
+      first_error = e.what();
+  };//note_error lambda
+  
   std::map<int,std::shared_ptr<PeakContinuum> > continuums;
   for( const xml_node<char> *node = peaksnode->first_node("PeakContinuum",13);
       node; node = node->next_sibling("PeakContinuum",13) )
   {
-    std::shared_ptr<PeakContinuum> continuum( new PeakContinuum() );
-    int contId;
-    continuum->fromXml( node, contId );
-    continuums[contId] = continuum;
-  }//for( loop over PeakSet nodes )
+    try
+    {
+      std::shared_ptr<PeakContinuum> continuum( new PeakContinuum() );
+      int contId;
+      continuum->fromXml( node, contId );
+      continuums[contId] = continuum;
+    }catch( std::exception &e )
+    {
+      note_error( e );  //reading its peaks will fail, as they wont have a continuum
+    }
+  }//for( loop over PeakContinuum nodes )
   
   if( version < 2 )
   {
@@ -973,28 +1065,26 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
       if( !samples_node || !samples_node->value() )
         throw runtime_error( "Did not find SampleNumbers under PeakSet" );
     
-      //We'll assume a perfect convertion of int<-->float, which if the input
-      //  data is well formed, should be true
-      std::vector<float> contents;
-      SpecUtils::split_to_floats( samples_node->value(), samples_node->value_size(), contents );
-      set<int> samplenums;
-      for( const float t : contents )
-      {
-        if( !std::isfinite(t)
-           || (t < static_cast<float>(std::numeric_limits<int>::min()))
-           || (t > static_cast<float>(std::numeric_limits<int>::max())) )
-          throw runtime_error( "PeakSet samples contains a non-finite or out-of-range value." );
-        samplenums.insert( samplenums.end(), static_cast<int>(t) );
-      }
+      std::vector<int> samplenumvec;
+      if( !SpecUtils::split_to_ints( samples_node->value(), samples_node->value_size(), samplenumvec ) )
+        throw runtime_error( "PeakSet has invalid SampleNumbers" );
+      const set<int> samplenums( begin(samplenumvec), end(samplenumvec) );
     
       PeakDequeShrdPtr peaks = std::make_shared<PeakDeque>();
     
       for( const xml_node<char> *peak_node = node->first_node("Peak",4);
           peak_node; peak_node = peak_node->next_sibling("Peak",4) )
       {
-        std::shared_ptr<PeakDef> peak( new PeakDef() );
-        peak->fromXml( peak_node, continuums );
-        peaks->push_back( peak );
+        try
+        {
+          std::shared_ptr<PeakDef> peak( new PeakDef() );
+          peak->fromXml( peak_node, continuums, &source_updates );
+          peaks->push_back( peak );
+        }catch( std::exception &e )
+        {
+          num_unread_peaks += 1;
+          note_error( e );
+        }
       }//for( loop over Peak nodes )
     
       (*m_peaks)[samplenums] = peaks;
@@ -1007,23 +1097,30 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
     for( const xml_node<char> *peak_node = peaksnode->first_node("Peak",4);
         peak_node; peak_node = peak_node->next_sibling("Peak",4) )
     {
-      std::shared_ptr<PeakDef> peak( new PeakDef() );
-      peak->fromXml( peak_node, continuums );
+      try
+      {
+        std::shared_ptr<PeakDef> peak( new PeakDef() );
+        peak->fromXml( peak_node, continuums, &source_updates );
       
-      const xml_attribute<char> *idatt = peak_node->first_attribute( "id" );
-      const string peakidstr = SpecUtils::xml_value_str( idatt );
+        const xml_attribute<char> *idatt = peak_node->first_attribute( "id" );
+        const string peakidstr = SpecUtils::xml_value_str( idatt );
       
-      if( peakidstr.empty() )
-        throw runtime_error( "Peak elements must have a \"id\" attribute." );
+        if( peakidstr.empty() )
+          throw runtime_error( "Peak elements must have a \"id\" attribute." );
       
-      int peakid;
-      if( !(stringstream(peakidstr) >> peakid) )
-        throw runtime_error( "Peak \"id\" attribute must be numerical: '"
-                             + peakidstr + "' invalid" );
-      if( id_to_peak.count(peakid) )
-        throw runtime_error( "Peak elements \"id\" attribute must have a unique value: " + peakidstr );
+        int peakid;
+        if( !(stringstream(peakidstr) >> peakid) )
+          throw runtime_error( "Peak \"id\" attribute must be numerical: '"
+                               + peakidstr + "' invalid" );
+        if( id_to_peak.count(peakid) )
+          throw runtime_error( "Peak elements \"id\" attribute must have a unique value: " + peakidstr );
       
-      id_to_peak[peakid] = peak;
+        id_to_peak[peakid] = peak;
+      }catch( std::exception &e )
+      {
+        num_unread_peaks += 1;
+        note_error( e );
+      }
     }//for( loop over Peak nodes )
     
     
@@ -1045,20 +1142,19 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
       std::vector<int> samplenumvec, peakids;
       SpecUtils::split_to_ints( samples_node->value(), samples_node->value_size(), samplenumvec );
       SpecUtils::split_to_ints( peakid_node->value(), peakid_node->value_size(), peakids );
-      set<int> samplenums;
-      for( const float t : samplenumvec )
-        samplenums.insert( samplenums.end(), static_cast<int>(t) );
+      const set<int> samplenums( begin(samplenumvec), end(samplenumvec) );
       
       for( const int peakid : peakids )
       {
         const map<int,std::shared_ptr<const PeakDef> >::const_iterator iter
                                                     = id_to_peak.find( peakid );
-        if( iter == id_to_peak.end() )
+        if( iter != id_to_peak.end() )
+          peaks->push_back( iter->second );
+        else if( !num_unread_peaks )
           throw runtime_error( "Could not find peak with id '"
                                + std::to_string(peakid)
                                + "' in the XML for sample numbers '"
                                + SpecUtils::xml_value_str(samples_node) );
-        peaks->push_back( iter->second );
       }//for( const int peakid : peakids )
       
       //The problem here is that the sample numbers can change; what we need to
@@ -1073,7 +1169,9 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
         break;
           
         case AutomatedSearchPeaks:
-          m_autoSearchPeaks[samplenums] = peaks;
+          // Without an entry, the search will be done again
+          if( peaks->size() == peakids.size() )
+            m_autoSearchPeaks[samplenums] = peaks;
         break;
           
 //        case AutomatedSearchInitialPeaks:
@@ -1086,6 +1184,28 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
   {
     throw runtime_error( "Invalid version attribute for the Peak element" );
   }
+  
+  if( num_unread_peaks )
+    parse_warnings_.push_back( std::to_string(num_unread_peaks) + " of the InterSpec peaks in the N42 file could not"
+                               " be read, and will not be shown: " + first_error );
+  
+  // The message of an earlier time is saved with the file
+  const string updates_msg_start = "The gammas listed for some reactions have been corrected since the peaks in this file were"
+                                   " saved, so the sources of some peaks were updated: ";
+  parse_warnings_.erase( std::remove_if( begin(parse_warnings_), end(parse_warnings_),
+                                         [&updates_msg_start]( const string &msg ) -> bool {
+                                           return SpecUtils::starts_with( msg, updates_msg_start.c_str() );
+                                         } ), end(parse_warnings_) );
+  
+  if( !source_updates.empty() )
+  {
+    // Peaks of different samples usually share their sources; say each update once
+    const set<string> unique_updates( begin(source_updates), end(source_updates) );
+    string msg = updates_msg_start;
+    for( const string &update : unique_updates )
+      msg += ((update == *begin(unique_updates)) ? "" : "; ") + update;
+    parse_warnings_.push_back( msg + "." );
+  }//if( !source_updates.empty() )
 }//void addPeaksFromXml( ::rapidxml::xml_node<char> *peaksnode );
 
 
@@ -1260,6 +1380,7 @@ void SpecMeas::setLlmConversationHistory( const std::set<int> &samplenums, std::
   }
   
   m_llmConversationHistory[samplenums] = history;
+  m_llmHistoryCopies[samplenums] = copy_conversations( history );
   
   if( is_diff )
     modified_ = modifiedSinceDecode_ = true;
@@ -1274,6 +1395,7 @@ void SpecMeas::removeLlmConversationHistory( const std::set<int> &samplenums )
   if( pos != m_llmConversationHistory.end() )
   {
     m_llmConversationHistory.erase( pos );
+    m_llmHistoryCopies.erase( samplenums );
     modified_ = modifiedSinceDecode_ = true;
   }
 }
@@ -1298,10 +1420,20 @@ void SpecMeas::removeAllLlmConversationHistory()
   if( !m_llmConversationHistory.empty() )
   {
     m_llmConversationHistory.clear();
+    m_llmHistoryCopies.clear();
     modified_ = modifiedSinceDecode_ = true;
   }
 }
 
+
+void SpecMeas::updateLlmHistoryCopies()
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+  
+  m_llmHistoryCopies.clear();
+  for( const SampleNumsToLlmHistoryMap::value_type &samples_history : m_llmConversationHistory )
+    m_llmHistoryCopies[samples_history.first] = copy_conversations( samples_history.second );
+}//void updateLlmHistoryCopies()
 #endif //#if( USE_LLM_INTERFACE )
 
 bool SpecMeas::write_2006_N42( std::ostream &ostr ) const
@@ -1634,17 +1766,15 @@ void SpecMeas::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
     cout << "Got shape cal: [";  //[0.872247, 0.0260896, 0, 0, ]
     try
     {
+      // The FWHM is `B0 + B1*sqrt(energy)`; the third and fourth values are for the peaks low tail
       vector<float> coeffs = reader.GetShapeCalibration();
+      if( coeffs.size() > 2 )
+        coeffs.resize( 2 );
       while( !coeffs.empty() && (coeffs.back() == 0.0f) )
         coeffs.pop_back();
 
       if( coeffs.size() == 2 )
-      {
         det->setFwhmCoefficients( coeffs, DetectorPeakResponse::ResolutionFnctForm::kConstantPlusSqrtEnergy );
-      }else if( coeffs.size() > 2 )
-      {
-        det->setFwhmCoefficients( coeffs, DetectorPeakResponse::ResolutionFnctForm::kSqrtPolynomial );
-      }
     }catch( std::exception & )
     {
       cout << "none";
@@ -2029,6 +2159,7 @@ void SpecMeas::decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *int
 #if( USE_LLM_INTERFACE )
   // Clear any existing LLM history
   m_llmConversationHistory.clear();
+  m_llmHistoryCopies.clear();
   
   // Look for all LlmConversationHistory nodes
   XML_FOREACH_CHILD(node, interspecnode, "LlmConversationHistory")
@@ -2188,14 +2319,15 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
   }
   
   
-  if( !!m_peaks && m_peaks->size() )
+  const std::shared_ptr<const SampleNumsToPeakMap> user_peaks = peaksToWrite();
+  if( user_peaks && user_peaks->size() )
   {
     std::map<std::shared_ptr<PeakContinuum>,int> continuums;
     xml_node<char> *peaksnode = doc->allocate_node( node_element, "Peaks" );
     interspec_node->append_node( peaksnode );
     
     addPeaksToXml( peaksnode );
-  }//if( !!m_peaks )
+  }//if( there are user peaks )
   
   if( !!m_detector && m_detector->isValid() )
     m_detector->toXml( interspec_node, doc );
@@ -2214,7 +2346,12 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
     for( const auto &entry : m_llmConversationHistory )
     {
       const std::set<int> &samplenums = entry.first;
-      const std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> &conversations = entry.second;
+      std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> conversations = entry.second;
+
+      // Without the session, the conversations may be changing while they are written; see `m_llmHistoryCopies`
+      const auto copy_pos = m_llmHistoryCopies.find( samplenums );
+      if( (copy_pos != end(m_llmHistoryCopies)) && !WApplication::instance() )
+        conversations = copy_pos->second;
 
       if( conversations->empty() )
         continue;
@@ -3256,6 +3393,8 @@ void SpecMeas::displayedSpectrumChangedCallback( SpecUtils::SpectrumType type,
   if( measurment.get() != this )
     return;
 
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );  //another thread may be writing this file
+  
   if( ((*m_displayType) == type)
       && (((*m_displayedSampleNumbers) != sample_numbers) || (*m_displayedDetectors != detectors)) )
   {
@@ -3753,6 +3892,7 @@ void SpecMeas::transformSampleKeyedInfo(
   
 #if( USE_LLM_INTERFACE )
   transform_map( m_llmConversationHistory );
+  transform_map( m_llmHistoryCopies );
 #endif
 
   for( SampleKeyedToolStates &states : m_toolStates )

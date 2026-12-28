@@ -156,6 +156,11 @@ class LlmConfig
   static const int sm_xmlSerializationVersion = 0;
 
 public:
+  /** Reads text that is true or false, however it is written: true/false, yes/no, y/n, t/f, on/off, 1/0, or enabled/disabled, in any
+   case, and with spaces or quotes around it.  Returns empty if it is anything else.  For settings, and the arguments LLMs give tools.
+   */
+  static std::optional<bool> boolFromText( std::string text );
+
 
   /** Configuration for a specific agent (MainAgent, NuclideId, ActivityFit, etc.) */
   struct AgentConfig
@@ -202,7 +207,7 @@ public:
 
      Purely an input to the Inja instruction-template rendering (see LlmPromptTemplate); it is never
      sent on the wire.  Exposed to templates as `model.tier` ("small"/"medium"/"frontier").  `Auto`
-     uses the tier llm_model_presets.xml gives the model (see `LlmModelPresets::tierFor`), else Medium.
+     uses the tier llm_model_presets.xml gives the model, or a guess (see `LlmModelPresets::tierFor`).
      */
     enum class ModelTier
     {
@@ -270,7 +275,7 @@ public:
     /** The canonical attribute string for a HttpBackend (returns a static literal). */
     static const char *httpBackendToString( HttpBackend backend );
 
-    /** Parse a `reasoning` attribute value: "true"/"1"/"yes", "false"/"0"/"no", or an effort level
+    /** Parse a `reasoning` attribute value: true or false (see #boolFromText), or an effort level
      "low"/"medium"/"high" (case-insensitive).  Returns an empty optional if not recognized.
      */
     static std::optional<std::variant<bool,ReasoningEffort>> parseReasoning( std::string str );
@@ -542,8 +547,8 @@ public:
     struct AgentServer
     {
       size_t maxSessions = 8;
-      int sessionIdleTimeoutSeconds = 1800;
-      int sessionMaxLifetimeSeconds = 14400;
+      int sessionIdleTimeoutSeconds = 1800;   ///< Zero for no limit.
+      int sessionMaxLifetimeSeconds = 14400;  ///< Zero for no limit.
 
       /** Root that holds one `<YYYY-MM-DD>_<session>/{input,output,logs}` directory per session. */
       std::string exchangeDirectory = "/exchange";
@@ -598,11 +603,20 @@ public:
    Only a value that is entirely such a reference (ignoring surrounding whitespace) is resolved; any
    other value is returned unchanged, with `wasReference` set false.  NAME must start with
    "INTERSPEC_" (so a shared config file can not read unrelated secrets from the environment).
+   Whitespace around the value of the variable (e.g., a newline at its end) is not part of the result.
 
    @throws std::runtime_error if the reference names a disallowed variable, or the variable is unset
            and no default is given.
    */
   static std::string resolveEnvReference( const std::string &value, bool &wasReference );
+
+  /** Reads a number of tokens: an integer, or a number of thousands ("128k") or millions ("1M", or "1.5 M"), in either case.
+
+   Commas that separate thousands have to be removed first, as whether they may be there depends on where the text is from.
+
+   @returns std::nullopt if the text is anything else, is not a whole number of tokens (e.g., "1.2345k"), or does not fit in an int.
+   */
+  static std::optional<int> tokenCountFromText( const std::string &text );
 
   /** Returns the path to use for an LLM-related config/data file: the copy in `configDirectory()`
    if one is set and has the file, else the copy in InterSpec::writableDataDirectory() if one

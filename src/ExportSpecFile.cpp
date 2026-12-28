@@ -138,7 +138,7 @@ std::string clean_uuid( string uuid )
   SpecUtils::trim(uuid);
   for( size_t i = 0; i < uuid.size(); ++i )
   {
-    if( !std::isalpha( (int)uuid[i] ) && !std::isalnum( (int)uuid[i] ) )
+    if( !std::isalnum( static_cast<unsigned char>(uuid[i]) ) )
       uuid[i] = ' ';
   }
   
@@ -146,7 +146,7 @@ std::string clean_uuid( string uuid )
   
   for( size_t i = 0; i < uuid.size(); ++i )
   {
-    if( !std::isalpha( (int)uuid[i] ) && !std::isalnum( (int)uuid[i] ) )
+    if( !std::isalnum( static_cast<unsigned char>(uuid[i]) ) )
       uuid[i] = '-';
   }
   
@@ -1913,7 +1913,7 @@ pair<set<int>,string> ExportSpecFileTool::sampleNumbersFromTxtRange( string full
         continue;
       
       std::smatch matches;
-      std::regex range_expression( "(\\d+)\\s*(\\-|to|through)\\s*(\\d+)",
+      std::regex range_expression( "(\\-?\\d+)\\s*(\\-|to|through)\\s*(\\-?\\d+)",
                                   std::regex::ECMAScript | std::regex::icase );
       if( std::regex_match( textStr, matches, range_expression ) )
       {
@@ -1938,6 +1938,9 @@ pair<set<int>,string> ExportSpecFileTool::sampleNumbersFromTxtRange( string full
         answer.insert( firstPos, lastPos );
       }else
       {
+        if( !std::regex_match( textStr, std::regex("\\-?\\d+") ) )
+          throw runtime_error( WString::tr("esf-err-sample-num-txt").arg(textStr).toUTF8() );
+        
         const int sample = std::stoi( textStr );
         
         if( !samples.count(sample) )
@@ -4085,7 +4088,7 @@ void ExportSpecFileTool::handleAppUrl( std::string query_str )
   {
     m_customSamples->setChecked( true );
     const string txt = parts["SAMPLES"];
-    const pair<set<int>,string> samplenums = sampleNumbersFromTxtRange( txt, spec, true );
+    const pair<set<int>,string> samplenums = sampleNumbersFromTxtRange( txt, spec, false );
     m_customSamplesEdit->setText( samplenums.second );
   }else if( m_customSamples )
   {
@@ -4334,13 +4337,14 @@ ExportSpecFileWindow::ExportSpecFileWindow( InterSpec *viewer )
   const bool isPhone = (w > 100) ? (w < ns_min_screen_width_for_wide_layout) : (viewer && viewer->isPhone());
 
   // Height: as tall as the window allows, but no more than 400px - which is enough for the File
-  //  Format list, and lets that list scroll rather than the dialog growing to fit it.  On phone the
+  //  Format list, and lets that list scroll rather than the dialog growing to fit it.  The narrow
+  //  layout has a row of tabs, so gets 20px more, to show all the file information.  On phone the
   //  dialog has no title bar or footer of its own, just 10px margins top and bottom.  This is done
   //  from C++ rather than in ExportSpecFile.css because Wt 4 lays the dialog out with a flex layout
   //  that overwrites any height a stylesheet sets on the body - see
   //  SimpleDialog::updateBodySizeForWindow(), which also redoes this when the window is resized.
   setBodyChromeHeight( (viewer && viewer->isPhone()) ? 20 : 90 );
-  setBodyPreferredHeight( 400.0 );
+  setBodyPreferredHeight( isPhone ? 420.0 : 400.0 );
 
   if( isPhone )
   {

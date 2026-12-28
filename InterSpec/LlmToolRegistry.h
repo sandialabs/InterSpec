@@ -32,6 +32,7 @@
 #include <vector>
 #include <cstdint>
 #include <variant>
+#include <optional>
 
 // Forward declarations
 class InterSpec;
@@ -133,6 +134,63 @@ struct SharedTool {
 InterSpec_API nlohmann::json compact_rate( const double value );
 
 
+/** Throws if `obj` has a field that is not one of `allowed` - so a misspelled name is said to be,
+ rather than its value quietly not used.  `what` says what `obj` is ("drf_fit", "a source", ...).
+ Names starting with an underscore are a client's own, and are let be, as are fields that are null. */
+void check_fields( const nlohmann::json &obj, const std::vector<const char *> &allowed, const std::string &what );
+
+
+/** Parses JSON written by an LLM, an MCP client, or in a file, like `nlohmann::json::parse(...)` does, but also refuses any with
+ arrays or objects nested more than 100 deep: a `json` is copied, and written, by recursion, so a few kB of "[[[[..." would
+ otherwise overflow the stack.
+
+ If not valid, throws a `nlohmann::json::parse_error`, or if `allow_exceptions` is false, returns a discarded value.
+ */
+nlohmann::json parse_json( const std::string &text, const bool allow_exceptions = true );
+
+
+/** If a field has a value: LLMs sometimes give null, or an empty string, for fields they do not use. */
+bool is_given( const nlohmann::json &parent, const std::string &name );
+
+/** Returns a field that is an array of objects; empty if not given.
+ Some LLMs give a single object, or a string holding the JSON, instead of an array.
+ */
+nlohmann::json get_object_array( const nlohmann::json &parent, const std::string &name );
+
+/** Returns the value of a (trimmed) string that is entirely a number, like "5", "1.2E3", or "1,460"; empty if it is anything else.
+ A comma may only separate thousands (see PhysicalUnits::removeThousandsCommas), whatever the language of the user. */
+std::optional<double> plain_number( const std::string &str );
+
+/** Returns the value of a number that some LLMs give as text; empty if the text has anything else in it, so that "661,7" is not
+ quietly taken as 661.  Only the units that numbers for the tools are in (keV, g/cm2, and seconds) may follow it, or MeV, which is
+ converted to keV.
+ */
+std::optional<double> number_from_text( const std::string &text );
+
+/** Returns the value, in PhysicalUnits, of a distance, thickness, or other length, that is text with units (e.g., "100 cm", "3 ft").
+ Zero is the same in all units, so needs none.  Throws, with `name` being what it is the value of, if it is a number without units, which
+ could be in cm as well as in mm, or if it is anything else, or negative.
+ */
+double parse_length( const nlohmann::json &value, const std::string &name );
+
+/** Returns a length field, see #parse_length; empty if not given. */
+std::optional<double> get_length( const nlohmann::json &parent, const std::string &name );
+
+/** Returns a value that is true or false, which some LLMs give as text, or as 1 or 0, see #LlmConfig::boolFromText.
+ Throws, with `name` being what it is the value of, if it is anything else.
+ */
+bool parse_boolean( const nlohmann::json &value, const std::string &name );
+
+/** Returns a field that is true or false, see #parse_boolean, or `default_value` if it is not given. */
+bool get_bool( const nlohmann::json &parent, const std::string &name, const bool default_value );
+
+/** Changes text in `value` that can only mean one of the values its schema lists (as "enum", or as "const" in a "oneOf") to that value, as
+ LLMs may give it in another case, with spaces around it, or with "_", "-", and spaces in place of each other.  Anything else is left as it
+ is, as a tool may know more values than the ones listed, and has its own error for those it does not.
+ */
+void use_listed_values( nlohmann::json &value, const nlohmann::json &schema );
+
+
 /** `val` rounded to `n` significant figures, as a double that serializes to JSON without spurious
  trailing digits (e.g., "1.66", not "1.6600000000000001"); zero stays zero.
  */
@@ -187,6 +245,16 @@ std::string async_timeout_error_message( const std::string &toolName, const int 
  @throws std::runtime_error, with a generic message, if the path is not allowed.
  */
 std::string resolve_client_file_path( const std::string &path );
+
+/** Decodes the `base64Data` parameter of an MCP tool.
+
+ Accepts the standard and the URL-safe alphabet, with or without the `=` padding, line breaks and
+ spaces, and a "data:<type>;base64," prefix.
+
+ @throws std::runtime_error if `text` is not base64, or has no data.  (Wt::Utils::base64Decode()
+         instead skips what it does not know, which corrupts everything after it.)
+ */
+std::string decode_base64_param( const std::string &text );
 
 /** Reads the `images` parameter of an MCP prompt: an array of `{path | base64Data, mimeType,
  caption}`, where `path` is resolved with `resolve_client_file_path`.  Images must be PNG, JPEG, GIF,
@@ -250,6 +318,12 @@ public:
    */
   const SharedTool* getTool(const std::string& name) const;
   
+  /** For an error message, when an LLM calls a tool that does not exist: "  Did you mean 'x', or 'y'?".
+   @param conversation If not null, only the tools of its agent are suggested.
+   */
+  std::string similarToolNames( const std::string &toolName,
+                                const std::shared_ptr<LlmInteraction> &conversation ) const;
+
   /** Execute a tool by name with the given parameters and InterSpec context.
    @param toolName The name of the tool to execute.
    @param parameters JSON parameters for the tool.
@@ -383,14 +457,17 @@ public:
    @param sourceHint Source hint for where to search
    @param interspec InterSpec instance (may be null for some sources)
    @param loadedFrom Output parameter indicating where detector was loaded from
-   @returns Shared pointer to loaded detector, or nullptr if not found
+   @param notes If not null, messages about the parts of a file, or URI, that could not be used are added to this
+   @returns Shared pointer to loaded detector, or nullptr if not found.  Throws if the identifier is a file
+            with several detectors, and detectorName is not one of them; the message has their names.
    */
   static std::shared_ptr<DetectorPeakResponse> findDetectorByIdentifier(
     const std::string& identifier,
     const std::string& detectorName,
     const std::string& sourceHint,
     InterSpec* interspec,
-    std::string& loadedFrom
+    std::string& loadedFrom,
+    std::vector<std::string> *notes = nullptr
   );
 
 };

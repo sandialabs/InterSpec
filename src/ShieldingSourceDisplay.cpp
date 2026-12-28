@@ -87,8 +87,10 @@
 
 #include "external_libs/SpecUtils/3rdparty/inja/inja.hpp"
 
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/PeakFit.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PopupDiv.h"
@@ -293,6 +295,10 @@ rapidxml::xml_node<char> *ShieldingSourceDisplay::ShieldingSourceDisplayState::s
     
     for( const Chi2EvalPoint &point : chi2Elements->evalPoints )
     {
+      // E.g., a peak predicted to have no counts has an infinite scale; before 20261224, reading such a value failed.
+      if( IsInf(point.chi) || IsNan(point.chi) || IsInf(point.scale) || IsNan(point.scale) )
+        continue;
+      
       rapidxml::xml_node<char> *point_node = doc->allocate_node( rapidxml::node_element, "EvalPoint" );
       eval_node->append_node( point_node );
       
@@ -315,10 +321,13 @@ rapidxml::xml_node<char> *ShieldingSourceDisplay::ShieldingSourceDisplayState::s
       rapidxml::xml_node<char> *color_node = doc->allocate_node( rapidxml::node_element, "Color", color_value );
       point_node->append_node( color_node );
       
-      const std::string scale_uncert_str = std::to_string( point.scaleUncert );
-      char *scale_uncert_value = doc->allocate_string( scale_uncert_str.c_str() );
-      rapidxml::xml_node<char> *scale_uncert_node = doc->allocate_node( rapidxml::node_element, "ScaleUncert", scale_uncert_value );
-      point_node->append_node( scale_uncert_node );
+      if( !IsInf(point.scaleUncert) && !IsNan(point.scaleUncert) )
+      {
+        const std::string scale_uncert_str = std::to_string( point.scaleUncert );
+        char *scale_uncert_value = doc->allocate_string( scale_uncert_str.c_str() );
+        rapidxml::xml_node<char> *scale_uncert_node = doc->allocate_node( rapidxml::node_element, "ScaleUncert", scale_uncert_value );
+        point_node->append_node( scale_uncert_node );
+      }
     }
   }
   
@@ -420,80 +429,35 @@ void ShieldingSourceDisplay::ShieldingSourceDisplayState::deSerialize( const rap
   chi2Elements.reset();
   if( const rapidxml::xml_node<char> *chi2_node = base_node->first_node( "Chi2Elements", 12 ) )
   {
+    // These values are only informational, so ones that can not be read (before 20261224, "inf" was written for a peak
+    //  predicted to have no counts) are left out, rather than not loading the model.
+    const auto read_value = []( const rapidxml::xml_node<char> * const node, auto &value ) -> bool {
+      return node && (std::stringstream( SpecUtils::xml_value_str(node) ) >> value);
+    };
+    
     Chi2Elements info;
-    
-    const rapidxml::xml_node<char> *chi2_value_node = chi2_node->first_node( "Chi2", 4 );
-    const rapidxml::xml_node<char> *num_param_node = chi2_node->first_node( "NumParamFit", 11 );
-    if( !chi2_value_node || !chi2_value_node->value()
-       || !num_param_node || !num_param_node->value() )
-      throw runtime_error( "Invalid Chi2Elements node" );
-    
-    std::stringstream chi2_stream;
-    chi2_stream.write( chi2_value_node->value(), chi2_value_node->value_size() );
-    if( !(chi2_stream >> info.chi2) )
-      throw runtime_error( "Invalid Chi2 value in Chi2Elements node" );
-    
-    std::stringstream num_param_stream;
-    num_param_stream.write( num_param_node->value(), num_param_node->value_size() );
-    if( !(num_param_stream >> info.numParametersFit) )
-      throw runtime_error( "Invalid NumParamFit value in Chi2Elements node" );
-    
-    info.evalPoints.clear();
     if( const rapidxml::xml_node<char> *eval_node = chi2_node->first_node( "EvaluatedEnergies", 17 ) )
     {
       for( const rapidxml::xml_node<char> *point_node = eval_node->first_node( "EvalPoint", 9 );
           point_node; point_node = point_node->next_sibling( "EvalPoint", 9 ) )
       {
         Chi2EvalPoint point{};
+        if( !read_value( point_node->first_node( "Energy", 6 ), point.energy )
+           || !read_value( point_node->first_node( "Chi", 3 ), point.chi )
+           || !read_value( point_node->first_node( "Scale", 5 ), point.scale ) )
+          continue;
         
-        const rapidxml::xml_node<char> *energy_node = point_node->first_node( "Energy", 6 );
-        const rapidxml::xml_node<char> *chi_node = point_node->first_node( "Chi", 3 );
-        const rapidxml::xml_node<char> *scale_node = point_node->first_node( "Scale", 5 );
-        const rapidxml::xml_node<char> *color_node = point_node->first_node( "Color", 5 );
-        const rapidxml::xml_node<char> *scale_uncert_node = point_node->first_node( "ScaleUncert", 11 );
-        
-        if( !energy_node || !energy_node->value()
-           || !chi_node || !chi_node->value()
-           || !scale_node || !scale_node->value() )
-        {
-          throw runtime_error( "Invalid EvalPoint entry in Chi2Elements node" );
-        }
-
-        std::stringstream energy_stream;
-        energy_stream.write( energy_node->value(), energy_node->value_size() );
-        if( !(energy_stream >> point.energy) )
-          throw runtime_error( "Invalid energy in EvalPoint" );
-        
-        std::stringstream chi_stream;
-        chi_stream.write( chi_node->value(), chi_node->value_size() );
-        if( !(chi_stream >> point.chi) )
-          throw runtime_error( "Invalid chi value in EvalPoint" );
-        
-        std::stringstream scale_stream;
-        scale_stream.write( scale_node->value(), scale_node->value_size() );
-        if( !(scale_stream >> point.scale) )
-          throw runtime_error( "Invalid scale value in EvalPoint" );
-        
-        point.colorCss.clear();
-        if( color_node && color_node->value() )
-          point.colorCss.assign( color_node->value(), color_node->value() + color_node->value_size() );
-
-        if( scale_uncert_node && scale_uncert_node->value() )
-        {
-          std::stringstream scale_uncert_stream;
-          scale_uncert_stream.write( scale_uncert_node->value(), scale_uncert_node->value_size() );
-          if( !(scale_uncert_stream >> point.scaleUncert) )
-            throw runtime_error( "Invalid ScaleUncert value in EvalPoint" );
-        }else
-        {
+        if( !read_value( point_node->first_node( "ScaleUncert", 11 ), point.scaleUncert ) )
           point.scaleUncert = -1.0;
-        }//if( scale_uncert_node && scale_uncert_node->value() ) / else
-
+        
+        point.colorCss = SpecUtils::xml_value_str( point_node->first_node( "Color", 5 ) );
         info.evalPoints.push_back( point );
       }
     }
     
-    chi2Elements = std::move( info );
+    if( read_value( chi2_node->first_node( "Chi2", 4 ), info.chi2 )
+       && read_value( chi2_node->first_node( "NumParamFit", 11 ), info.numParametersFit ) )
+      chi2Elements = std::move( info );
   }
 }
 
@@ -1249,6 +1213,8 @@ void SourceFitModel::setUnderlyingData( const std::vector<ShieldingSourceFitCalc
       data.push_back( in );
   }//for( const ShieldingSourceFitCalc::SourceFitDef &in : input_data )
   
+  ShieldingSourceFitCalc::reassign_age_definers( data, input_data );
+  
   std::sort( begin(data), end(data),
              [this]( const ShieldingSourceFitCalc::SourceFitDef &lhs,
                      const ShieldingSourceFitCalc::SourceFitDef &rhs ){
@@ -1555,7 +1521,7 @@ std::optional<double> SourceFitModel::ageLowerLimit( int row ) const
   if( (row < 0) || (row >= static_cast<int>(m_nuclides.size())) )
     throw std::runtime_error( "SourceFitModel: called with invalid index" );
 
-  const int def_row = nuclideIndex( ShieldingSourceFitCalc::age_definer( m_nuclides[row] ) );
+  const int def_row = this->row( ShieldingSourceFitCalc::age_definer( m_nuclides[row] ) );
   return (def_row >= 0) ? m_nuclides[def_row].ageLowerLimit : m_nuclides[row].ageLowerLimit;
 }//std::optional<double> ageLowerLimit( int row ) const
 
@@ -1688,6 +1654,12 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
     return;
   }//if( !m_sameAgeForIsotopes )
   
+  shareAgesOfIsotopes();
+}//void setUseSameAgeForIsotopes( bool useSame )
+
+
+void SourceFitModel::shareAgesOfIsotopes()
+{
   //construct map from element number to isotopes being fit for
   //if there is more than one isotope, choose the youngest age to assign to
   //all of the isotopes.  Do the assignment and update the chart
@@ -1711,7 +1683,7 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
     }
     
     bool fitAgeWanted = false;
-    size_t minIndex = 0, numSharingAge = 0;
+    size_t minIndex = 0, numSharingAge = 0, numAges = 0;
     double minAge = std::numeric_limits<double>::infinity();
     for( size_t i = 0; i < nucs.size(); ++i )
     {
@@ -1721,7 +1693,12 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
         setSharedAgeNuclide( nuc, nullptr ); // jic, I guess, but not really needed, probably
         continue;
       }
-        
+      
+      numSharingAge += 1;
+      if( ageDefiningNuclide( nuc ) != nuc )
+        continue;  //It has the age of another one of `nucs`
+      
+      numAges += 1;
       const int ind = nuclideIndex( nuc );
       const double thisage = age( ind );
       if( thisage < minAge )
@@ -1730,9 +1707,11 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
         minAge = thisage;
       }//if( age < minAge )
       
-      numSharingAge += 1;
       fitAgeWanted = (fitAgeWanted || fitAge(ind));
     }//for( const SandiaDecay::Nuclide *nuc : nucs )
+    
+    if( (numSharingAge > 1) && (numAges == 1) )
+      continue;  //They already share an age
     
     for( size_t i = 0; i < nucs.size(); ++i )
     {
@@ -1756,7 +1735,7 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
       }//if( i == 0 )
     }//for( const SandiaDecay::Nuclide *nuc : nucs )
   }//for( const ElToNucMap_t::value_type &vt : elToNucMap )
-}//void setUseSameAgeForIsotopes( bool useSame )
+}//void shareAgesOfIsotopes()
 
 
 void SourceFitModel::insertPeak( const PeakShrdPtr peak )
@@ -1872,6 +1851,20 @@ void SourceFitModel::peakModelRowsInsertedCallback( Wt::WModelIndex /*parent*/,
 }//void peakModelRowsInsertedCallback(...)
 
 
+void SourceFitModel::removeNuclideRow( const int row )
+{
+  const ShieldingSourceFitCalc::SourceFitDef removed = m_nuclides.at( row );
+  m_previousResults[removed.nuclide] = removed;
+  
+  beginRemoveRows( WModelIndex(), row, row );
+  m_nuclides.erase( begin(m_nuclides) + row );
+  
+  // Before telling the views, as they get the age of a nuclide from the one that defines it
+  ShieldingSourceFitCalc::reassign_age_definers( m_nuclides, {removed} );
+  endRemoveRows();
+}//void removeNuclideRow( const int row )
+
+
 void SourceFitModel::peakModelRowsRemovedCallback( Wt::WModelIndex /*index*/,
                                                     int firstRow, int lastRow )
 {
@@ -1898,7 +1891,6 @@ void SourceFitModel::peakModelRowsRemovedCallback( Wt::WModelIndex /*index*/,
     livingPeaks.push_back( peak );
   }//for( int row = firstRow; row <= lastRow; ++row )
   
-  vector<int> removedRows;
   vector<const SandiaDecay::Nuclide *> removed;
   
   for( int row = firstRow; row <= lastRow; ++row )
@@ -1910,17 +1902,18 @@ void SourceFitModel::peakModelRowsRemovedCallback( Wt::WModelIndex /*index*/,
 
     const SandiaDecay::Nuclide *nuc = peak->parentNuclide();
 
-    if( !nuc )
+    // Only nuclides with a peak used for the fit are in this model
+    if( !nuc || !peak->useForShieldingSourceFit() )
       continue;
 
     bool shouldRemove = true;
     for( PeakShrdPtr p : livingPeaks )
     {
-      if( (p != peak) && (p->parentNuclide() == nuc) )
+      if( (p != peak) && (p->parentNuclide() == nuc) && p->useForShieldingSourceFit() )
       {
         shouldRemove = false;
         break;
-      }//if( (p != peak) && (p->parentNuclide() == nuc) )
+      }//if( another peak of the nuclide is used )
     }//for( PeakShrdPtr p : livingPeaks )
 
     if( !shouldRemove )
@@ -1944,47 +1937,8 @@ void SourceFitModel::peakModelRowsRemovedCallback( Wt::WModelIndex /*index*/,
     }//if( index == m_nuclides.size() )
 
     removed.push_back( nuc );
-    
-    m_previousResults[nuc] = m_nuclides[index];
-    
-    const int iindex = static_cast<int>(index);
-    removedRows.push_back( iindex );
-    beginRemoveRows( WModelIndex(), iindex, iindex );
-    m_nuclides.erase( m_nuclides.begin() + iindex );
-    endRemoveRows();
+    removeNuclideRow( static_cast<int>(index) );
   }//for( int row = firstRow; row <= lastRow; ++row )
-  
-  //Now we have to go back through and make sure the removed nuclides werent
-  //  actually the age defining for an existing nuclide
-  for( const SandiaDecay::Nuclide *nuc : removed )
-  {
-    const SandiaDecay::Nuclide *newDefining = nullptr;
-    double minage = std::numeric_limits<double>::infinity();
-    vector<const SandiaDecay::Nuclide *> nucstochange;
-    
-    for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
-    {
-      if( ifs.ageDefiningNuc == nuc )
-      {
-        nucstochange.push_back( ifs.nuclide );
-        if( ifs.age < minage )
-        {
-          minage = ifs.age;
-          newDefining = ifs.nuclide;
-        }
-      }//if( ifs.ageDefiningNuc == nuc )
-    }//for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
-    
-    for( const SandiaDecay::Nuclide *nuc : nucstochange )
-      setSharedAgeNuclide( nuc, newDefining );
-  }//for( const SandiaDecay::Nuclide *nuc : removed )
-  
-//  for( const int iindex : removedRows )
-//  {
-//    beginRemoveRows( WModelIndex(), iindex, iindex );
-//    m_nuclides.erase( m_nuclides.begin() + iindex );
-//    endRemoveRows();
-//  }//for( const int iindex : removeRows )
 
   // Removing a peak can change whether the age of the remaining nuclides can be fit
   emitAgeColumnsChanged();
@@ -2063,52 +2017,25 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
   
   if( m_sameAgeForIsotopes && (prenucs != postnucs) )
   {
-    vector<const SandiaDecay::Nuclide *> removednucs, addednucs;
-    for( const SandiaDecay::Nuclide *nuc : preisotopes )
-    {
-      if( !std::count(postisotopes.begin(),postisotopes.end(),nuc) )
-        removednucs.push_back( nuc );
-    }
-    
+    vector<const SandiaDecay::Nuclide *> addednucs;
     for( const SandiaDecay::Nuclide *nuc : postisotopes )
     {
       if( !std::count(preisotopes.begin(),preisotopes.end(),nuc) )
         addednucs.push_back( nuc );
     }
     
-    for( const SandiaDecay::Nuclide *nuc : removednucs )
-    {
-      bool removedADefining = false;
-      const SandiaDecay::Nuclide *defining = NULL;
-      double minage = std::numeric_limits<double>::infinity();
-      
-      for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
-      {
-        if( ageIsSettable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
-        {
-          if( ifs.age < minage )
-          {
-            minage = ifs.age;
-            defining = ifs.nuclide;
-          }
-          removedADefining = (removedADefining || (ifs.ageDefiningNuc==nuc));
-        }//if( ifs.nuclide->atomicNumber == nuc->atomicNumber )
-      }//for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
-      
-      if( removedADefining )
-      {
-        for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
-        {
-          if( ageIsSettable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
-            setSharedAgeNuclide( ifs.nuclide, defining );
-        }//for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
-      }//if( removedADefining )
-    }//for( const SandiaDecay::Nuclide *nuc : removednucs )
-    
     for( const SandiaDecay::Nuclide *nuc : addednucs )
     {
       if( PeakDef::ageSetNotAllowed( nuc ) )
         continue;
+      
+      // The youngest age is used, but not a default instead of what the user may have entered: if there already were nuclides of
+      //  the element, only theirs count, and of these only the ones that are shown (i.e., not of ones that share another age).
+      const auto was_used = [&]( const ShieldingSourceFitCalc::SourceFitDef &ifs ) -> bool {
+        return ageIsSettable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) && prenucs.count(ifs.nuclide)
+               && (ShieldingSourceFitCalc::age_definer(ifs) == ifs.nuclide);
+      };
+      const bool any_were_used = std::any_of( begin(m_nuclides), end(m_nuclides), was_used );
       
       const SandiaDecay::Nuclide *defining = NULL;
       double minage = std::numeric_limits<double>::infinity();
@@ -2117,7 +2044,8 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
       {
         if( ageIsSettable(ifs)
            && (ifs.age < minage)
-           && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
+           && (ifs.nuclide->atomicNumber == nuc->atomicNumber)
+           && (!any_were_used || was_used(ifs)) )
         {
           minage = ifs.age;
           defining = ifs.nuclide;
@@ -2190,10 +2118,7 @@ void SourceFitModel::repopulateIsotopes()
     }//for( loop over peaks)
     
     if( numSourcePeaks == 0 )
-    {
-      m_previousResults[isof.nuclide] = isof;
       indexs_to_remove.push_back( ison );
-    }
   }//for( const ShieldingSourceFitCalc::SourceFitDef &isof : m_nuclides )
 
 //  cerr << "indexs_to_remove.size()=" << indexs_to_remove.size() << endl;
@@ -2201,10 +2126,7 @@ void SourceFitModel::repopulateIsotopes()
   for( vector<int>::reverse_iterator iter = indexs_to_remove.rbegin();
        iter != indexs_to_remove.rend(); ++iter )
   {
-    const int iindex = *iter;
-    beginRemoveRows( WModelIndex(), iindex, iindex );
-    m_nuclides.erase( m_nuclides.begin() + iindex );
-    endRemoveRows();
+    removeNuclideRow( *iter );
   }//if( found != m_peakModel->rowCount() )
 
 
@@ -2459,7 +2381,7 @@ Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataR
         return Wt::cpp17::any( WString::tr("sfm-tt-aging-not-allowed") );
 
       const SandiaDecay::Nuclide * const definer = ShieldingSourceFitCalc::age_definer( isof );
-      const int def_row = nuclideIndex( definer );
+      const int def_row = this->row( definer );
       if( def_row < 0 )
         return Wt::cpp17::any();
       const ShieldingSourceFitCalc::SourceFitDef &def_iso = m_nuclides[def_row];
@@ -2572,7 +2494,7 @@ Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataR
       std::optional<double> lower_limit;
       if( isof.ageDefiningNuc && (isof.ageDefiningNuc != isof.nuclide) )
       {
-        const int ind = nuclideIndex( isof.ageDefiningNuc );
+        const int ind = this->row( isof.ageDefiningNuc );
         if( ind >= 0 )
         {
           nuc = isof.ageDefiningNuc;
@@ -2865,17 +2787,20 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const Wt::cpp17::any
               
               if( (m_nuclides[i].ageDefiningNuc == ageNuc) || (m_nuclides[i].nuclide == ageNuc) )
               {
+                const bool had_uncert = m_nuclides[i].ageUncertainty.has_value();
                 m_nuclides[i].age = iso.age;
+                m_nuclides[i].ageUncertainty.reset();
+                m_nuclides[i].ageLowerLimit.reset();
                 
                 WModelIndex ind = createIndex( thisrow, kAge, (void *)0 );
                 if( thisrow != row )  // We'll emit for 'row' later on
                   dataChanged().emit( ind, ind );
                 
-                if( iso.ageUncertainty && (iso.ageUncertainty.value() > 0.0) )
+                if( had_uncert )
                 {
                   ind = createIndex( thisrow, kAgeUncertainty, (void *)0 );
                   dataChanged().emit( ind, ind );
-                }//if( iso.ageUncertainty >= 0.0 )
+                }//if( had_uncert )
               }//if( nuc.ageDefiningNuc == iso.nuclide )
             }//for( ShieldingSourceFitCalc::SourceFitDef *nuc : m_nuclides )
           }//if( m_sameAgeForIsotopes )
@@ -3559,7 +3484,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   
   setLayoutSizeAware( true );
   const bool isotopesHaveSameAge = true;
-  m_sourceModel = new SourceFitModel( m_peakModel, isotopesHaveSameAge );
+  m_sourceModel = addChild( std::make_unique<SourceFitModel>( m_peakModel, isotopesHaveSameAge ) );
   m_peakView = new RowStretchTreeView();
   m_peakView->setRootIsDecorated	(	false); //makes the tree look like a table! :)
   
@@ -3586,7 +3511,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
     }//switch( col )
   }//for( loop over peak columns )
 
-  auto dblDelagate = std::make_shared<WItemDelegate>();
+  auto dblDelagate = std::make_shared<SaveChangedOnBlurDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
   m_peakView->setItemDelegateForColumn( PeakModel::kMean, dblDelagate );
 
@@ -3628,6 +3553,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
 
   m_distanceLabel->setBuddy( m_distanceEdit );
   m_distanceEdit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_distanceEdit );
   HelpSystem::attachToolTipOn( m_distanceEdit, WString::tr("ssd-tt-distance"), showToolTips );
 
   // Off-axis source offsets; like distances, but may be negative
@@ -3656,6 +3582,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
 #endif
     edit->setTextSize( 5 );
     edit->setValidator( distValidator );
+    WidgetUtils::acceptThousandsCommas( edit );
   }//for( both offset edits )
 
   m_offsetLabel1->setBuddy( m_offsetEdit1 );
@@ -3949,8 +3876,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   //lineDiv->setToolTip( WString::tr("ssd-tt-same-el-same-age") );
   HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-same-el-same-age"),
                                 showToolTips );
-  bool account_for_decay_during_meas = false;
-  m_sameIsotopesAge->setChecked( account_for_decay_during_meas );
+  m_sameIsotopesAge->setChecked( isotopesHaveSameAge );
   m_sameIsotopesAge->checked().connect( this, &ShieldingSourceDisplay::sameIsotopesAgeChanged );
   m_sameIsotopesAge->unChecked().connect( this, &ShieldingSourceDisplay::sameIsotopesAgeChanged );
 
@@ -4038,6 +3964,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   m_randomSumTimeEdit = lineDiv->addNew<WLineEdit>();
   m_randomSumTimeEdit->addStyleClass( "RandomSumTimeEdit" );
   m_randomSumTimeEdit->setAutoComplete( false );
+  WidgetUtils::acceptThousandsCommas( m_randomSumTimeEdit );
   m_randomSumTimeEdit->setPlaceholderText( WString::tr("ssd-random-sum-time-placeholder") );
   m_randomSumTimeEdit->changed().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
   m_randomSumTimeEdit->enterPressed().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
@@ -4108,6 +4035,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   m_backDecayEdit = lineDiv->addNew<WLineEdit>();
   m_backDecayEdit->addStyleClass( "BackDecayEdit" );
   m_backDecayEdit->setAutoComplete( false );
+  WidgetUtils::acceptThousandsCommas( m_backDecayEdit );
   m_backDecayEdit->changed().connect( this, &ShieldingSourceDisplay::backDecayInputChanged );
   m_backDecayEdit->enterPressed().connect( this, &ShieldingSourceDisplay::backDecayInputChanged );
 
@@ -4543,7 +4471,7 @@ CeeLoUtils::McUseNeeds ShieldingSourceDisplay::detectorUseNeeds() const
     const ShieldingSelect *select = dynamic_cast<const ShieldingSelect *>( widget );
     if( !select )
       continue;
-    const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+    const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo( true );
     if( info.m_isGenericMaterial || !info.m_material )
       continue;
     for( int i = 0; i < 3; ++i )
@@ -4915,6 +4843,7 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         value->setAttributeValue( "spellcheck", "off" );
 #endif
         setFieldValue( value, SourceFitModel::Columns::kTruthActivity );
+        WidgetUtils::acceptThousandsCommas( value );
         
         auto valueUpdate = [fieldUpdate,value](){
           fieldUpdate( value, SourceFitModel::Columns::kTruthActivity );
@@ -4932,6 +4861,7 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
         setFieldValue( tolerance, SourceFitModel::Columns::kTruthActivityTolerance );
+        WidgetUtils::acceptThousandsCommas( tolerance );
         auto toleranceUpdate = [fieldUpdate,tolerance](){
           fieldUpdate( tolerance, SourceFitModel::Columns::kTruthActivityTolerance );
         };
@@ -4953,6 +4883,7 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         value->setAttributeValue( "spellcheck", "off" );
 #endif
         setFieldValue( value, SourceFitModel::Columns::kTruthAge );
+        WidgetUtils::acceptThousandsCommas( value );
         
         auto valueUpdate = [fieldUpdate,value](){
           fieldUpdate( value, SourceFitModel::Columns::kTruthAge );
@@ -4970,6 +4901,7 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
         setFieldValue( tolerance, SourceFitModel::Columns::kTruthAgeTolerance );
+        WidgetUtils::acceptThousandsCommas( tolerance );
         auto toleranceUpdate = [fieldUpdate,tolerance](){
           fieldUpdate( tolerance, SourceFitModel::Columns::kTruthAgeTolerance );
         };
@@ -5218,9 +5150,11 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           value->setAttributeValue( "autocorrect", "off" );
           value->setAttributeValue( "spellcheck", "off" );
 #endif
-          auto validator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+          auto validator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
           validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
           value->setValidator( validator );
+          WidgetUtils::acceptThousandsCommas( value );
+          WidgetUtils::addMissingDistanceUnit( value );
           label->setBuddy( value );
           
           if( *thicknessVal )
@@ -5259,9 +5193,11 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
 
-          auto tolValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+          auto tolValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
           tolValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
           tolerance->setValidator( tolValidator );
+          WidgetUtils::acceptThousandsCommas( tolerance );
+          WidgetUtils::addMissingDistanceUnit( tolerance );
           
           auto updateTolerance = [tolerance,toleranceVal](){
             const string txt = tolerance->text().toUTF8();
@@ -6485,7 +6421,7 @@ std::string ShieldingSourceDisplay::fixedGeomMcBlockReason() const
     if( select->isGenericMaterial() )
       return "ssd-fixed-geom-mc-blocked-fitting";
 
-    const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+    const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo( true );
     if( info.m_fitDimensions[0] || info.m_fitDimensions[1] || info.m_fitDimensions[2] )
       return "ssd-fixed-geom-mc-blocked-fitting";
 
@@ -6840,7 +6776,7 @@ void ShieldingSourceDisplay::backDecayInputChanged()
     }
   }else
   {
-    const SpecUtils::time_point_t date = SpecUtils::time_from_string( txt );
+    const SpecUtils::time_point_t date = AppUtils::time_from_user_text( txt );
     if( SpecUtils::is_special(date) )
       m_backDecayInputError = WString::tr( "ssd-back-decay-err-date" ).arg( txt );
     else
@@ -7135,9 +7071,16 @@ void ShieldingSourceDisplay::computeFixedGeomDrfRequested()
       continue;
 
     // Nothing is fit against an embedded scene; don't let stale fit flags ride along in the blob.
-    ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
-    info.m_fitDimensions[0] = info.m_fitDimensions[1] = info.m_fitDimensions[2] = false;
-    setup.shieldings.push_back( info );
+    try
+    {
+      ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+      info.m_fitDimensions[0] = info.m_fitDimensions[1] = info.m_fitDimensions[2] = false;
+      setup.shieldings.push_back( info );
+    }catch( std::exception &e )
+    {
+      passMessage( WString::fromUTF8( Wt::Utils::htmlEncode( string(e.what()) ) ), WarningWidget::WarningMsgHigh );
+      return;
+    }
   }
 
   string why;
@@ -8652,13 +8595,16 @@ void ShieldingSourceDisplay::showCalcLog()
           peak.setPeakAreaUncert( peak.peakAreaUncert() / back_norm );
           back_peaks_deque.push_back( make_shared<const PeakDef>(peak) );
         }//for( PeakDef peak : m_lastFitResults->background_peaks )
-      }//if( back_norm_valid )
+      }else
+      {
+        // No background peaks were subtracted, so use the live times (without them, the background is drawn as it is)
+        const float fore_lt = foreground ? foreground->live_time() : 0.0f;
+        const float back_lt = background->live_time();
+        back_norm = ((fore_lt > 0.0f) && (back_lt > 0.0f)) ? (fore_lt / back_lt) : 1.0f;
+      }//if( back_norm_valid ) / else
 
       BatchInfoLog::add_hist_to_json( spec_obj, true, back_norm, background, back_file,
                                        background_samples, back_filename, &back_peaks_deque );
-
-      if( !back_norm_valid )
-        back_norm = foreground->live_time() / background->live_time();
 
       data["background"]["Normalization"] = back_norm;
     }//if( background )
@@ -8757,35 +8703,10 @@ void ShieldingSourceDisplay::showCalcLog()
       const string tmplts_dir = SpecUtils::parent_path( item.found.path );
       const string tmplts_dir_inja = (!tmplts_dir.empty() && (tmplts_dir.back() == path_sep)) ? tmplts_dir : (tmplts_dir + path_sep);
 
-      string outname = filename;
-      string tmplt_ext = SpecUtils::file_extension(filename);
-
-      size_t pos = SpecUtils::ifind_substr_ascii(outname, "tmplt");
-      if( pos == string::npos )
-        pos = SpecUtils::ifind_substr_ascii(outname, "template");
-      if( pos != string::npos )
-        outname = outname.substr(0, pos);
-
-      while( !outname.empty()
-            && (SpecUtils::iends_with(outname, "_")
-                || SpecUtils::iends_with(outname, ".")
-                || SpecUtils::iends_with(outname, "-")) )
-      {
-        outname = outname.substr(0, outname.size() - 1);
-      }
-
-      if( tmplt_ext.empty()
-         || SpecUtils::iequals_ascii(tmplt_ext, "tmplt" )
-         || SpecUtils::iequals_ascii(tmplt_ext, "template" ) )
-        tmplt_ext = SpecUtils::file_extension(outname);
-
-      if( tmplt_ext.empty() )
-        tmplt_ext = ".txt";
-
-      outname += tmplt_ext;
+      const string outname = BatchInfoLog::report_name_from_template( filename );
 
       InjaLogDialog::LogType rpt_type = InjaLogDialog::LogType::Text;
-      if( SpecUtils::icontains(tmplt_ext, "html") )
+      if( SpecUtils::icontains( SpecUtils::file_extension(outname), "html") )
         rpt_type = InjaLogDialog::LogType::Html;
 
       WString label = WString::fromUTF8( outname );
@@ -8901,7 +8822,7 @@ void ShieldingSourceDisplay::closeModelUploadWindow()
 
 void ShieldingSourceDisplay::finishModelUpload( WFileUpload *upload )
 {
-  const std::string filename = upload->spoolFileName();
+  const std::string filename = AppUtils::utf8_spool_path( upload->spoolFileName() );
   if( SpecUtils::file_size( filename ) > 50 * 1024 * 1024 )
   {
     passMessage( WString::tr("ssd-err-opening-import-model").arg( "Uploaded file is too large (max 50 MB)." ),
@@ -9338,12 +9259,19 @@ void ShieldingSourceDisplay::removeModelFromDb( WSelectionBox *selec1,
     return;
   }
 
+  try
   {
     std::shared_ptr<DataBaseUtils::DbSession> sql = m_specViewer->sql();
     DataBaseUtils::DbTransaction transaction( *sql );
     shieldmodel.remove();
     transaction.commit();
+    if( shieldmodel == m_modelInDb )
+      setModelInDb( {} );  //so saving the setup again stores a new entry
     querymodel->reload();
+  }catch( std::exception & )
+  {
+    DataBaseUtils::forgetChanges( shieldmodel );
+    passMessage( WString::tr("ssd-err-saving-to-db"), WarningWidget::WarningMsgHigh );
   }
   
   
@@ -9362,6 +9290,7 @@ bool ShieldingSourceDisplay::loadModelFromDb( Dbo::ptr<ShieldingSourceModel> shi
   if( !shieldmodel )
     return false;
   
+  const Dbo::ptr<ShieldingSourceModel> original_entry = m_modelInDb;
   rapidxml::xml_document<char> original_doc;
   try
   {
@@ -9374,6 +9303,8 @@ bool ShieldingSourceDisplay::loadModelFromDb( Dbo::ptr<ShieldingSourceModel> shi
       new_doc.parse<flags>( &(data[0]) );
     
     deSerialize( new_doc.first_node(), DeserializeOptions::UpdatePeaksUseForFittingFromState );
+    if( shieldmodel == original_entry )
+      setModelInDb( original_entry );  //still the same setup, only as it was stored
   }catch( std::exception &e )
   {
     passMessage( WString::tr("ssd-err-opening-db-model").arg(e.what()), 
@@ -9381,7 +9312,8 @@ bool ShieldingSourceDisplay::loadModelFromDb( Dbo::ptr<ShieldingSourceModel> shi
     
     try
     {
-      deSerialize( &original_doc, DeserializeOptions::UpdatePeaksUseForFittingFromState );
+      deSerialize( original_doc.first_node(), DeserializeOptions::UpdatePeaksUseForFittingFromState );
+      setModelInDb( original_entry );
     }catch( std::exception & )
     {
       passMessage( "Even worse, there was an error trying to recover",
@@ -9728,12 +9660,37 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
 {
   if( m_modelInDb && !prompt )
   {
-    finishGuiSaveModelToDatabase( nullptr, nullptr );
+    // It is stored with the name it already has, so there is no window for it
+    if( finishSaveModelToDatabase( "", "" ) )
+    {
+      passMessage( WString::tr("ssd-saved-to-db").arg( Wt::Utils::htmlEncode( m_modelInDb->name ) ), WarningWidget::WarningMsgInfo );
+    }else
+    {
+      passMessage( WString::tr("ssd-err-saving-to-db"), WarningWidget::WarningMsgHigh );
+    }
     return;
   }//if( m_modelInDb && !prompt )
   
   if( m_modelDbSaveWindow )
     return;
+  
+  WString name, description;
+  if( m_modelInDb )
+  {
+    try
+    {
+      // After a failed save, the entry is read from the database again here, which must be in a transaction
+      std::shared_ptr<DataBaseUtils::DbSession> sql = m_specViewer->sql();
+      DataBaseUtils::DbTransaction transaction( *sql );
+      name = m_modelInDb->name;
+      description = m_modelInDb->description;
+      transaction.commit();
+    }catch( std::exception &e )
+    {
+      passMessage( WString::tr("ssd-err-opening-db-model").arg(e.what()), WarningWidget::WarningMsgHigh );
+      return;
+    }//try / catch
+  }//if( m_modelInDb )
   
   m_modelDbSaveWindow = AuxWindow::make( WString::tr("ssd-save-model-to-db-window-title"),
                   (AuxWindowProperties::IsModal
@@ -9751,8 +9708,7 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
 
   WLineEdit *nameEdit = contents->addNew<WLineEdit>();
   nameEdit->setInline( false );
-  if( m_modelInDb )
-    nameEdit->setValueText( m_modelInDb->name );
+  nameEdit->setValueText( name );
 
   if( nameEdit->valueText().empty() )
     nameEdit->setValueText( defaultModelName() );
@@ -9762,8 +9718,7 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
 
   WLineEdit *descEdit = contents->addNew<WLineEdit>();
   descEdit->setInline( false );
-  if( m_modelInDb )
-    descEdit->setValueText( m_modelInDb->description );
+  descEdit->setValueText( description );
   
   if( descEdit->valueText().empty() )
     descEdit->setValueText( defaultModelDescription() );
@@ -9792,10 +9747,10 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
         shieldSourceFit->closeSaveModelToDatabaseWindow();
     };
     
-    auto redo = [prompt](){
+    auto redo = [](){
       ShieldingSourceDisplay *shieldSourceFit = InterSpec::instance()->shieldingSourceFit();
       if( shieldSourceFit )
-        shieldSourceFit->startSaveModelToDatabase(prompt);
+        shieldSourceFit->startSaveModelToDatabase( true );  //the setup may be stored by now, but this step only shows the dialog
     };
     
     undoRedo->addUndoRedoStep( undo, redo, "Show model save to database dialog." );
@@ -9850,10 +9805,22 @@ void ShieldingSourceDisplay::finishGuiSaveModelToDatabase( WLineEdit *name_edit,
   if( desc_edit )
     description = desc_edit->valueText();
   
-  finishSaveModelToDatabase( name, description );
+  if( !finishSaveModelToDatabase( name, description ) )
+  {
+    passMessage( WString::tr("ssd-err-saving-to-db"), WarningWidget::WarningMsgHigh );
+    return;  //keep what was entered, so the user can try again
+  }
   
   closeSaveModelToDatabaseWindow();
 }//finishGuiSaveModelToDatabase(...)
+
+
+void ShieldingSourceDisplay::setModelInDb( const Dbo::ptr<ShieldingSourceModel> &entry )
+{
+  m_modelInDb = entry;
+  if( m_saveAsNewModelInDb )
+    m_saveAsNewModelInDb->setDisabled( !m_modelInDb );
+}//void setModelInDb( const Dbo::ptr<ShieldingSourceModel> &entry )
 
 
 bool ShieldingSourceDisplay::finishSaveModelToDatabase( const Wt::WString &name,
@@ -9902,16 +9869,25 @@ bool ShieldingSourceDisplay::finishSaveModelToDatabase( const Wt::WString &name,
     {
     }
     
-    if( dbmeas )
+    // Adding a link that is already stored would make the database refuse the whole save
+    if( dbmeas && !model->filesUsedWith.count( dbmeas ) )
       model->filesUsedWith.insert( dbmeas );
     
     transaction.commit();
     if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->enable();
-  }catch( std::exception & )
+  }catch( std::exception &e )
   {
-    m_modelInDb.reset();
-    if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
     transaction.rollback();
+    DataBaseUtils::forgetChanges( m_modelInDb );
+    
+    // An entry that was stored before is kept, so trying again changes it, and does not add another one
+    const bool was_stored = (m_modelInDb.id() != Dbo::dbo_traits<ShieldingSourceModel>::invalidId());
+    const bool is_gone = !!dynamic_cast<const Dbo::ObjectNotFoundException *>( &e );
+    if( !was_stored || is_gone )
+    {
+      m_modelInDb.reset();
+      if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
+    }
     return false;
   }//try / catch
   
@@ -9924,6 +9900,7 @@ void ShieldingSourceDisplay::saveCloneModelToDatabase()
   if( !m_modelInDb )
     return;
   
+  const Dbo::ptr<ShieldingSourceModel> original = m_modelInDb;
   std::shared_ptr<DataBaseUtils::DbSession> sql = m_specViewer->sql();
   DataBaseUtils::DbTransaction transaction( *sql );
 
@@ -9956,11 +9933,16 @@ void ShieldingSourceDisplay::saveCloneModelToDatabase()
     transaction.commit();
   }catch( std::exception &e )
   {
-    m_modelInDb.reset();
-    if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
+    transaction.rollback();
+    DataBaseUtils::forgetChanges( m_modelInDb );
+    m_modelInDb = original;  //so the user can try again
+    if( dynamic_cast<const Dbo::ObjectNotFoundException *>( &e ) )  //the original is gone
+    {
+      m_modelInDb.reset();
+      if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
+    }
     cerr << "\n\nException caught in ShieldingSourceDisplay::saveCloneModelToDatabase(): "
          << e.what() << endl;
-    transaction.rollback();
     passMessage( WString::tr("ssd-err-saving-to-db"), WarningWidget::WarningMsgHigh );
     return;
   }//try / catch
@@ -10061,9 +10043,17 @@ void ShieldingSourceDisplay::deSerializeSourcesToFitFor( const std::vector<Shiel
   std::vector<ShieldingSourceFitCalc::SourceFitDef> &model_isos = m_sourceModel->m_nuclides;
   std::vector<bool> model_row_modded( model_isos.size(), false );
 
-  for( const auto &src : sources )
+  // The state may be from when there were peaks of other nuclides
+  std::vector<ShieldingSourceFitCalc::SourceFitDef> sources_with_peaks;
+  for( const ShieldingSourceFitCalc::SourceFitDef &src : sources )
   {
-    ShieldingSourceFitCalc::SourceFitDef row = src;
+    if( m_sourceModel->row( src.nuclide ) >= 0 )
+      sources_with_peaks.push_back( src );
+  }
+  ShieldingSourceFitCalc::reassign_age_definers( sources_with_peaks, sources );
+
+  for( const ShieldingSourceFitCalc::SourceFitDef &row : sources_with_peaks )
+  {
     for( size_t i = 0; i < model_isos.size(); ++i )
     {
       ShieldingSourceFitCalc::SourceFitDef &cand = model_isos[i];
@@ -10075,6 +10065,24 @@ void ShieldingSourceDisplay::deSerializeSourcesToFitFor( const std::vector<Shiel
     }
   }
 
+  // And there may now be peaks of nuclides that are not in the state.  If isotopes should have the same age, these get the age
+  //  of the ones in the state, the same as if their peaks were added after opening it (see `insertPeak(...)`).
+  for( size_t i = 0; m_sourceModel->m_sameAgeForIsotopes && (i < model_isos.size()); ++i )
+  {
+    ShieldingSourceFitCalc::SourceFitDef &added = model_isos[i];
+    if( model_row_modded[i] || !m_sourceModel->ageIsSettable(added) )
+      continue;
+
+    for( size_t j = 0; j < model_isos.size(); ++j )
+    {
+      const ShieldingSourceFitCalc::SourceFitDef &iso = model_isos[j];
+      if( model_row_modded[j] && m_sourceModel->ageIsSettable(iso)
+         && (iso.nuclide->atomicNumber == added.nuclide->atomicNumber)
+         && (ShieldingSourceFitCalc::age_definer(iso) == iso.nuclide) )
+        added.ageDefiningNuc = iso.nuclide;
+    }
+  }//for( loop over nuclides that may not be in the state )
+
   if( m_sourceModel->rowCount() )
   {
     WModelIndex topLeft = m_sourceModel->index( 0, 0 );
@@ -10083,6 +10091,39 @@ void ShieldingSourceDisplay::deSerializeSourcesToFitFor( const std::vector<Shiel
     m_sourceModel->dataChanged().emit( topLeft, bottomRight );
   }
 }//void deSerializeSourcesToFitFor(...)
+
+
+void ShieldingSourceDisplay::restoreSourceValues( const std::vector<ShieldingSourceFitCalc::SourceFitDef> &sources )
+{
+  for( ShieldingSourceFitCalc::SourceFitDef &current : m_sourceModel->m_nuclides )
+  {
+    for( ShieldingSourceFitCalc::SourceFitDef src : sources )
+    {
+      // If the types differ, the state was not consistent, and what the shieldings say is used
+      if( (src.nuclide != current.nuclide) || (src.sourceType != current.sourceType) )
+        continue;
+      
+      if( src.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace )
+      {
+        // The layer defines the activity of a trace source.  If it is given there per volume, mass, or area, then the total can
+        //  be a little different than what was saved, as the dimensions are saved rounded.
+        src.fitActivity = current.fitActivity;
+        if( fabs(src.activity - current.activity) > 1.0E-5*std::max(src.activity, current.activity) )
+        {
+          if( src.activityUncertainty && (src.activity > 0.0) )
+            src.activityUncertainty = (*src.activityUncertainty) * current.activity / src.activity;
+          src.activity = current.activity;
+        }
+      }//if( a trace source )
+      
+      current = src;
+    }//for( ShieldingSourceFitCalc::SourceFitDef src : sources )
+  }//for( ShieldingSourceFitCalc::SourceFitDef &current : m_sourceModel->m_nuclides )
+  
+  if( m_sourceModel->rowCount() )
+    m_sourceModel->dataChanged().emit( m_sourceModel->index( 0, 0 ),
+                                       m_sourceModel->index( m_sourceModel->rowCount()-1, m_sourceModel->columnCount()-1 ) );
+}//void restoreSourceValues(...)
 
 
 void ShieldingSourceDisplay::deSerializeShieldings( const std::vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings )
@@ -10110,6 +10151,11 @@ void ShieldingSourceDisplay::deSerializeShieldings( const std::vector<ShieldingS
     }else
     {
       select->fromShieldingInfo( info );
+
+      for( const pair<const SandiaDecay::Element * const,double> &el_sum : info.m_scaledFractionSums )
+        passMessage( WString::tr("ssd-warn-fractions-scaled").arg( el_sum.first->symbol )
+                       .arg( Wt::Utils::htmlEncode(info.m_material->name) ).arg( SpecUtils::printCompact(100.0*el_sum.second, 4) ),
+                     WarningWidget::WarningMsgMedium );
     }
 
     select->handleUserChangeForUndoRedoWorker( false );
@@ -10124,7 +10170,7 @@ void ShieldingSourceDisplay::deSerializeShieldings( const std::vector<ShieldingS
 
       const double modelActivity = m_sourceModel->activity(nucIndex);
       const double guiActivity = select->traceSourceTotalActivity(nuc);
-      assert( fabs(modelActivity - guiActivity) < 0.0001*std::max(modelActivity, guiActivity) );
+      assert( fabs(modelActivity - guiActivity) <= 0.0001*std::max(modelActivity, guiActivity) );  //both may be zero
     }
 #endif
   }
@@ -10194,6 +10240,11 @@ void ShieldingSourceDisplay::deSerialize( const rapidxml::xml_node<char> *base_n
   state.deSerialize( base_node );
   
   deSerialize( state, flags );
+  
+#if( USE_DB_TO_STORE_SPECTRA )
+  // This is another setup now, so saving it, or closing this tool, must not change the database entry of the previous one
+  setModelInDb( {} );
+#endif
 }//void deSerialize( const rapidxml::xml_node<char> *base_node )
 
 
@@ -10235,6 +10286,7 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   m_attenForAir->setChecked( options.attenuate_for_air );
   m_backgroundPeakSub->setChecked( options.background_peak_subtract );
   m_sameIsotopesAge->setChecked( options.same_age_isotopes );
+  m_sourceModel->setUseSameAgeForIsotopes( options.same_age_isotopes );
   m_decayCorrect->setChecked( options.account_for_decay_during_meas );
 
   // Restore the detector-efficiency-uncertainty method (a restore is authoritative - mark the
@@ -10276,7 +10328,9 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
     deSerializePeaksToUse( state.peaks );
   m_sourceModel->repopulateIsotopes();
   deSerializeSourcesToFitFor( state.config->sources );
+  const vector<ShieldingSourceFitCalc::SourceFitDef> sources = m_sourceModel->m_nuclides;
   deSerializeShieldings( state.config->shieldings );
+  restoreSourceValues( sources );
   
   m_stateNeedsSaving = true;
 
@@ -10338,7 +10392,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplayState ShieldingSourceDisplay::seri
   {
     const ShieldingSelect *select = dynamic_cast<ShieldingSelect *>( child );
     if( select )
-      config->shieldings.push_back( select->toShieldingInfo() );
+      config->shieldings.push_back( select->toShieldingInfo( true ) );
   }
 
   config->sources = m_sourceModel->underlyingData();
@@ -10719,7 +10773,7 @@ void ShieldingSourceDisplay::updateActivityOfShieldingIsotope( ShieldingSelect *
       if( get<0>(nuc_frac) == nuc )
       {
         foundNucInMaterial = true;
-        weight *= get<1>(nuc_frac);
+        weight *= get<1>(nuc_frac) * material->massFractionOfElementInMaterial( el_nucs.first );
         break;
       }
     }//for( const auto &nuc_frac : srcNucFracs )
@@ -10811,20 +10865,6 @@ void ShieldingSourceDisplay::isotopeIsBecomingVolumetricSourceCallback(
       break;
     }
   }//switch( type )
-  
-  // Reset the age to something reasonable.
-  //  TODO: do we really want to do this?  Maybe not.
-  string agestr = "";
-  if( nuc )  //nuc should always be non-NULL, but just incase
-  {
-    PeakDef::defaultDecayTime( nuc, &agestr );
-    WModelIndex index = m_sourceModel->index( nuc, SourceFitModel::kAge );
-    m_sourceModel->setData( index, agestr );
-  }//if( nuc )
-
-  WModelIndex fitAgeIndex = m_sourceModel->index( nuc, SourceFitModel::kFitAge );
-  m_sourceModel->setData( fitAgeIndex, false );
-
   
   // Update if other shieldings can have add trace source menu item enabled
   for( WWidget *widget : children )
@@ -10932,6 +10972,7 @@ void ShieldingSourceDisplay::handleShieldingUndoRedoPoint( const ShieldingSelect
       
       const vector<const SandiaDecay::Nuclide *> pre_trace_nucs = select->traceSourceNuclides();
       const vector<const SandiaDecay::Nuclide *> pre_self_att_nucs = select->selfAttenNuclides();
+      const vector<ShieldingSourceFitCalc::SourceFitDef> sources = display->m_sourceModel->m_nuclides;
       
       string xml_state_cpy = *xml_state;
       
@@ -10939,6 +10980,7 @@ void ShieldingSourceDisplay::handleShieldingUndoRedoPoint( const ShieldingSelect
       const int flags = rapidxml::parse_normalize_whitespace | rapidxml::parse_trim_whitespace;
       doc.parse<flags>( &(xml_state_cpy[0]) );
       select->deSerialize( doc.first_node(), is_fixed_geom );
+      display->restoreSourceValues( sources );  //`handleShieldingChange()` below updates the activities of sources in layers
       
       const vector<const SandiaDecay::Nuclide *> post_trace_nucs = select->traceSourceNuclides();
       const vector<const SandiaDecay::Nuclide *> post_self_att_nucs = select->selfAttenNuclides();
@@ -11002,6 +11044,9 @@ void ShieldingSourceDisplay::removeShielding( ShieldingSelect *select )
     return;
 
   ShieldSourceChange state_undo_creator( this, "Remove Shielding" );
+  
+  // Only now that the state for undo has been kept, so that it still has these sources in the shielding
+  select->releaseSources();
   
   m_stateNeedsSaving = true;
   
@@ -11083,6 +11128,12 @@ void ShieldingSourceDisplay::clearFitMessage()
   m_fitMessage->setText( "" );
   m_fitMessage->hide();
 }//void clearFitMessage()
+
+
+Wt::WString ShieldingSourceDisplay::fitMessage() const
+{
+  return m_fitMessage ? m_fitMessage->text() : WString();
+}//WString fitMessage() const
 
 
 bool ShieldingSourceDisplay::autoFitEnabled() const
@@ -11512,7 +11563,7 @@ void ShieldingSourceDisplay::setWidgetStateForFitBeingDone()
   if( m_presetSelect ) m_presetSelect->enable();
 #if( USE_DB_TO_STORE_SPECTRA )
   if( m_dbButton ) m_dbButton->enable();
-  if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->enable();
+  if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->setDisabled( !m_modelInDb );
 #endif
 }//void setWidgetStateForFitBeingDone();
 
@@ -11685,6 +11736,7 @@ void ShieldingSourceDisplay::showProvisionalFitValues( const std::shared_ptr<con
         row.age = src.age;
         row.activityUncertainty.reset();
         row.ageUncertainty.reset();
+        row.ageLowerLimit.reset();
       }
     }//for( loop over source rows )
 
@@ -11827,6 +11879,7 @@ void ShieldingSourceDisplay::restorePreFitValues()
       row.activityUncertainty = orig->activityUncertainty;
       row.age = orig->age;
       row.ageUncertainty = orig->ageUncertainty;
+      row.ageLowerLimit = orig->ageLowerLimit;
       changed = true;
     }//for( loop over source rows )
 
@@ -12865,7 +12918,7 @@ void ShieldingSourceDisplay::showShieldSourceDiagram()
   {
     ShieldingSelect *select = dynamic_cast<ShieldingSelect *>( widget );
     if( select )
-      shieldings.push_back( select->toShieldingInfo() );
+      shieldings.push_back( select->toShieldingInfo( true ) );
   }
 
   string distanceStr = m_distanceEdit->text().toUTF8();

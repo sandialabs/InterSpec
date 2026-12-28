@@ -115,6 +115,9 @@ public:
   RestRidImp::ExternalRidWidget *exeRidTool();
 #endif
   
+  /** Starts the analysis of what is displayed, if the user has asked for this (see #external_rid_call_pref).  The result is
+   ignored if the foreground is not displayed anymore when it arrives, or if another analysis was started by this function since.
+   */
   static void startAutomatedOnLoadAnalysis( InterSpec *interspec,
                                             const Wt::WFlags<AnaFileOptions> flags = {} );
   

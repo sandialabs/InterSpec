@@ -6,11 +6,13 @@
   <message id="gcd-lower-energy-label">下限エネルギー</message>
   <message id="gcd-upper-energy-label">上限エネルギー</message>
   <message id="gcd-shift-alt-drag">Shift-Alt-ドラッグ</message>
-  <message id="gcd-shift-option-drag">Shift-⌘-ドラッグ</message>
+  <message id="gcd-shift-option-drag">Shift-⌥-ドラッグ</message>
   <message id="gcd-select-shortcut">チャート上で<b>{1}</b>してエネルギー範囲を選択することもできます</message>
   <message id="gcd-foreground-counts-label">フォアグラウンドカウント:</message>
   <message id="gcd-secondary-counts-label">セカンダリカウント:</message>
   <message id="gcd-background-counts-label">バックグラウンドカウント:</message>
+  <message id="gcd-net-counts-label">正味カウント:</message>
+  <message id="gcd-tt-scaled">表示されているカウントと不確かさには、チャート上でのこのスペクトルのスケール係数 {1} が掛けられています。</message>
   <message id="gcd-tt-n-sigma">
     シグマ差の数は、フォアグラウンドと（スケールされた）バックグラウンドの
     差を不確かさで割ることで計算されます。不確かさは
@@ -19,9 +21,6 @@
   </message>
   <message id="gcd-qr-window-title">エネルギー範囲合計状態</message>
   <message id="gcd-qr-window-text">エネルギー範囲合計ツールの現在の状態。</message>
-  <message id="gcd-background-scale-note">バックグラウンドは{1}でスケールされています</message>
-  <message id="gcd-and-secondary-scaled"> およびセカンダリは </message>
-  <message id="gcd-secondary-scale-note">セカンダリバックグラウンドは次でスケールされています </message>
   <message id="gcd-foreground-above-background">フォアグラウンドはバックグラウンドより{1} σ上です。</message>
   <message id="gcd-foreground-below-background">フォアグラウンドはバックグラウンドより{1} σ下です。</message>
 </messages>

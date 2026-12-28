@@ -31,6 +31,7 @@
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <iterator>
 #include <algorithm>
 #include <stdexcept>
 
@@ -95,6 +96,93 @@ namespace
     
     return val;
   }//parse_data_float(...)
+  
+  
+  /** Adds `text` to `result`, unless it is empty or is already there. */
+  void append_text( string &result, const string &text )
+  {
+    if( !text.empty() && (result.find( text ) == string::npos) )
+      result += (result.empty() ? "" : "; ") + text;
+  }//append_text(...)
+  
+  
+  /** Makes one reaction of all the targets of an element whose yields are for the natural element.
+   
+   They share a yield scale, and a name, so whoever looks a reaction up by its name would otherwise
+   get only some of its lines.  The shipped data already has a single target per element, but a
+   user's own data file may be from before it did.
+   What a target said about its lines - the isotope and the sources - is moved to the lines.
+   */
+  void merge_element_targets( vector<const ReactionGamma::Reaction *> &reactions )
+  {
+    typedef ReactionGamma::Reaction Reaction;
+    
+    for( size_t index = 0; index < reactions.size(); ++index )
+    {
+      const Reaction * const first = reactions[index];
+      const auto same_element = [first]( const Reaction * const rctn ) -> bool {
+        return !rctn->isotopic && (rctn->targetElement == first->targetElement);
+      };
+      
+      vector<const Reaction *> parts;
+      if( !first->isotopic && first->targetElement )
+        std::copy_if( begin(reactions) + index, end(reactions), back_inserter(parts), same_element );
+      
+      if( parts.size() < 2 )
+        continue;
+      
+      unique_ptr<Reaction> merged = make_unique<Reaction>( *first );
+      merged->gammas.clear();
+      
+      bool same_sources = true, all_have_sources = true;
+      for( const Reaction * const part : parts )
+      {
+        if( part->targetNuclide != merged->targetNuclide )
+          merged->targetNuclide = nullptr;
+        if( part->productNuclide != merged->productNuclide )
+          merged->productNuclide = nullptr;
+        if( part->yield_100_cross_section != merged->yield_100_cross_section )
+          merged->yield_100_cross_section = 0.0f;
+        
+        append_text( merged->remark, part->remark );
+        append_text( merged->conditions, part->conditions );
+        
+        same_sources = (same_sources && (part->sources == first->sources));
+        all_have_sources = (all_have_sources && !part->sources.empty());
+        for( const ReactionGamma::DataSource * const src : part->sources )
+        {
+          if( std::find( begin(merged->sources), end(merged->sources), src ) == end(merged->sources) )
+            merged->sources.push_back( src );
+        }
+      }//for( const Reaction * const part : parts )
+      
+      if( !all_have_sources )  //so lines without a source dont get that of the other targets
+        merged->sources.clear();
+      
+      for( const Reaction * const part : parts )
+      {
+        for( const Reaction::EnergyYield &line : part->gammas )
+        {
+          merged->gammas.push_back( line );
+          Reaction::EnergyYield &merged_line = merged->gammas.back();
+          if( !merged_line.isotope && (part->targetNuclide != merged->targetNuclide) )
+            merged_line.isotope = part->targetNuclide;
+          if( !same_sources && merged_line.sources.empty() )
+            merged_line.sources = part->sources;
+        }//for( const Reaction::EnergyYield &line : part->gammas )
+      }//for( const Reaction * const part : parts )
+      
+      std::stable_sort( begin(merged->gammas), end(merged->gammas),
+        []( const Reaction::EnergyYield &lhs, const Reaction::EnergyYield &rhs ) -> bool {
+          return lhs.energy < rhs.energy;
+      } );
+      
+      reactions.erase( std::remove_if( begin(reactions) + index, end(reactions), same_element ), end(reactions) );
+      reactions.insert( begin(reactions) + index, merged.release() );
+      for( const Reaction * const part : parts )
+        delete part;
+    }//for( size_t index = 0; index < reactions.size(); ++index )
+  }//merge_element_targets(...)
 }//namespace
 
 
@@ -848,6 +936,8 @@ void ReactionGamma::populate_reaction( const rapidxml::xml_node<char> *parent,
 
       results.push_back( rctn.release() );
     }//for( loop over targets )
+    
+    merge_element_targets( results );
   }catch( exception &e )
   {
     cerr << e.what() << endl;

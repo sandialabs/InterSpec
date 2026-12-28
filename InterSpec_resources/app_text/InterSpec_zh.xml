@@ -121,6 +121,7 @@
   <message id="units-labels-minute">分钟|分|min|m</message>
   <message id="units-labels-hours">小时|时|hrs|h</message>
   <message id="units-labels-days">天|日|d</message>
+  <message id="units-labels-weeks">周|星期|weeks|week|wks|wk</message>
   <message id="units-labels-year">年|yr|y</message>
   <message id="units-labels-half-lives">hl|半衰期|halflives|half-life|half-lives|half lives|half life</message>
   <!-- Units to use when writing a time duration out -->

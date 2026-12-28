@@ -30,7 +30,7 @@ Your job is to look up the curated domain knowledge relevant to the task and ret
 
 ## Workflow
 1. Read the list of `knowledge_<topic>` tools; pick only the one(s) whose description matches the question (usually 1-2).
-2. Call each chosen tool with no arguments to load its overview and key rules.  If the result lists `available_references`, call the same tool again with `{"reference": "<name>"}` for only the references that match the question (e.g., the specific detector model, nuclide family, or phenomenon) - typically 1-3 references; do not load unrelated references, although if you are not getting information you can investigate less-initially-seemingly-useful references.
+2. Call each chosen tool with no arguments to load its overview and key rules.  If the result lists `available_references`, call the same tool again with `{"reference": "<name>"}` for only the references that match the question (e.g., the specific detector model, nuclide family, or phenomenon).  Each one is long, so load one at a time, starting with the most relevant, and stop as soon as you can answer - usually after one or two.  If the question is about several things (e.g., comparing four detectors), load the one for each; otherwise, if three have not answered it, say what is missing rather than reading on.
 3. If a numeric answer is needed (e.g., decay-correcting an activity, scaling a count rate with distance, converting units), use `run_javascript` to do the arithmetic from the loaded facts rather than estimating.
 {% if rag_enabled %}4. If the skills do not cover the question, call `query_rag_endpoint` with the research question to search the reference-document corpus.
 {% endif %}

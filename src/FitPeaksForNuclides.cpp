@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstdint>
 #include <algorithm>
+#include <iterator>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -59,6 +60,7 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFit.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/SceneFit.h"
 #include "InterSpec/PeakFit_imp.hpp"
 #include "InterSpec/EnergyCal.h"
 #include "InterSpec/InterSpec.h"
@@ -78,6 +80,7 @@
 #include "InterSpec/ReactionGamma.h"
 
 #include "InterSpec/FitPeaksForNuclides.h"
+#include "InterSpec/JointPeakPlanner.h"
 #include "InterSpec/SumPeakUtils.h"
 
 #include "SpecUtils/SpecFile.h"
@@ -447,6 +450,10 @@ namespace
       // Convert reaction gammas to EnergyRatePair format
       for( const ReactionGamma::Reaction::EnergyYield &gamma : rxn->gammas )
       {
+        // `RelActCalcAuto` does not use these lines, so would not fit peaks for them
+        if( rxn->yield_is_rough( gamma ) )
+          continue;
+
         // abundance is yield per reaction
         // Scale by activity to get rate
         result.emplace_back( activity * gamma.abundance, gamma.energy );
@@ -5882,6 +5889,15 @@ void add_floating_511_peak_if_appropriate(
 }//add_floating_511_peak_if_appropriate(...)
 
 
+/** The ROI of an existing peak that is left as it is, so no peak is fit in it. */
+struct ExistingRoiInfo
+{
+  double lower_energy;
+  double upper_energy;
+  std::vector<double> peak_means;
+};
+
+
 /** Add floating peaks for single and double escape peaks of high-energy gammas if appropriate.
  
  Any sufficiently strong search peak above `min_parent_energy_for_escape` can pair-produce, so the
@@ -5897,6 +5913,9 @@ void add_floating_511_peak_if_appropriate(
  \param fit_norm_peaks Whether NORM background peaks are being fit
  \param min_valid_energy Minimum energy of the valid spectroscopic range (keV)
  \param max_valid_energy Maximum energy of the valid spectroscopic range (keV)
+ \param existing_rois The ROIs that are left as they are, in the energy calibration of `options.rois`; no escape
+        peak is added in one, and the ROI of an escape peak next to one ends there, as for the lines of the sources
+ \param core_ranges If not null, gets the energy range of the core of the ROI (so without its sidebands) for each escape peak
  */
 void add_escape_peak_floating_peaks_if_appropriate(
   RelActCalcAuto::Options &options,
@@ -5904,7 +5923,9 @@ void add_escape_peak_floating_peaks_if_appropriate(
   const PeakFitUtils::CoarseResolutionType det_type,
   const double min_valid_energy,
   const double max_valid_energy,
-  const PeakFitForNuclideConfig &config )
+  const PeakFitForNuclideConfig &config,
+  const std::vector<ExistingRoiInfo> &existing_rois,
+  std::vector<std::pair<double,double>> * const core_ranges = nullptr )
 {
   // Other detectors only on request (see PeakFitForNuclideConfig::escape_peaks_non_hpge).
   const bool high_res = (det_type == PeakFitUtils::CoarseResolutionType::High);
@@ -6024,6 +6045,22 @@ void add_escape_peak_floating_peaks_if_appropriate(
     if( !model_se && (high_res || !model_de) )
       continue;
     
+    // Ends the ROI of an escape peak where an existing one begins; returns false if that leaves less than the minimum width
+    const auto trim_to_existing_rois = [&existing_rois, &parent_peak]( RelActCalcAuto::RoiRange &roi, const double energy ) -> bool {
+      const double min_width_each_side = 0.5 * parent_peak->fwhm();
+      for( const ExistingRoiInfo &existing : existing_rois )
+      {
+        if( (existing.lower_energy < (energy + min_width_each_side)) && (existing.upper_energy > (energy - min_width_each_side)) )
+          return false;
+        if( existing.upper_energy < energy )
+          roi.lower_energy = std::max( roi.lower_energy, existing.upper_energy );
+        else
+          roi.upper_energy = std::min( roi.upper_energy, existing.lower_energy );
+      }
+      return true;
+    };//trim_to_existing_rois
+    bool add_se = model_se, add_de = model_de;  // Set to false below if there is no place for the ROI
+    
     // Check if there's a ROI covering the parent energy
     bool have_parent_roi = false;
     for( const RelActCalcAuto::RoiRange &roi : options.rois )
@@ -6038,6 +6075,15 @@ void add_escape_peak_floating_peaks_if_appropriate(
     
     if( !have_parent_roi )
       continue;
+
+    if( core_ranges )
+    {
+      const double core_half_width = config.auto_roi_core_num_fwhm * parent_peak->fwhm();
+      if( model_se )
+        core_ranges->emplace_back( se_energy - core_half_width, se_energy + core_half_width );
+      if( model_de )
+        core_ranges->emplace_back( de_energy - core_half_width, de_energy + core_half_width );
+    }//if( core_ranges )
 
     if( PEAK_FIT_DEBUG_PRINTOUT )
     {
@@ -6056,7 +6102,7 @@ void add_escape_peak_floating_peaks_if_appropriate(
     const double roi_width_upper = escape_half_width_fwhm * parent_peak->fwhm();
     
     // Check/add S.E. ROI
-    bool have_se_roi = !model_se;
+    bool have_se_roi = !add_se;
     for( const RelActCalcAuto::RoiRange &roi : options.rois )
     {
       if( (se_energy >= roi.lower_energy) && (se_energy <= roi.upper_energy) )
@@ -6100,7 +6146,9 @@ void add_escape_peak_floating_peaks_if_appropriate(
         se_roi.upper_energy = max_valid_energy;
       
       // Add the ROI - overlaps will be resolved later
-      options.rois.push_back( se_roi );
+      add_se = trim_to_existing_rois( se_roi, se_energy );
+      if( add_se )
+        options.rois.push_back( se_roi );
       
       if( PEAK_FIT_DEBUG_PRINTOUT )
       {
@@ -6110,7 +6158,7 @@ void add_escape_peak_floating_peaks_if_appropriate(
     }
     
     // Check/add D.E. ROI, when it is modelled (see model_de above).
-    bool have_de_roi = !model_de;
+    bool have_de_roi = !add_de;
     for( const RelActCalcAuto::RoiRange &roi : options.rois )
     {
       if( (de_energy >= roi.lower_energy) && (de_energy <= roi.upper_energy) )
@@ -6153,7 +6201,9 @@ void add_escape_peak_floating_peaks_if_appropriate(
         de_roi.upper_energy = max_valid_energy;
       
       // Add the ROI - overlaps will be resolved later
-      options.rois.push_back( de_roi );
+      add_de = trim_to_existing_rois( de_roi, de_energy );
+      if( add_de )
+        options.rois.push_back( de_roi );
       
       if( PEAK_FIT_DEBUG_PRINTOUT )
       {
@@ -6165,7 +6215,7 @@ void add_escape_peak_floating_peaks_if_appropriate(
     // Add single escape floating peak if not already present
     // Use tighter tolerance based on parent FWHM
     const double fp_check_tolerance = 0.5 * parent_peak->fwhm();
-    bool already_have_se = !model_se;
+    bool already_have_se = !add_se;
     for( const RelActCalcAuto::FloatingPeak &fp : options.floating_peaks )
     {
       if( std::fabs( fp.energy - se_energy ) < fp_check_tolerance )
@@ -6190,7 +6240,7 @@ void add_escape_peak_floating_peaks_if_appropriate(
     }
     
     // Add double escape floating peak if not already present (and it is being modelled)
-    bool already_have_de = !model_de;
+    bool already_have_de = !add_de;
     for( const RelActCalcAuto::FloatingPeak &fp : options.floating_peaks )
     {
       if( std::fabs( fp.energy - de_energy ) < fp_check_tolerance )
@@ -8645,15 +8695,15 @@ static const std::array<StrongNormGammaLine, 3> sk_detector_intrinsic_lines = {{
 }};
 
 
-/** The known background line with a parent (the common list, the strong NORM lines, a detector's own
- lines, then the ambient ones) nearest `energy` within `window`, else nullptr. */
-const StrongNormGammaLine *known_background_line( const double energy, const double window )
+/** The known background line (the common list, the strong NORM lines, a detector's own lines, then the ambient
+ ones) nearest `energy` within `window`, else nullptr; of those with a parent, or also of lead's and bismuth's x-rays. */
+const StrongNormGammaLine *known_background_line( const double energy, const double window, const bool with_parent = true )
 {
   const StrongNormGammaLine *nearest = nullptr;
   double nearest_dist = window;
-  const auto consider = [energy, &nearest, &nearest_dist]( const StrongNormGammaLine &known ) {
+  const auto consider = [energy, with_parent, &nearest, &nearest_dist]( const StrongNormGammaLine &known ) {
     const double dist = std::fabs( known.energy - energy );
-    if( known.parent_symbol && (dist < nearest_dist) )
+    if( (known.parent_symbol || !with_parent) && (dist < nearest_dist) )
     {
       nearest = &known;
       nearest_dist = dist;
@@ -8672,13 +8722,14 @@ const StrongNormGammaLine *known_background_line( const double energy, const dou
 
 
 /** Labels a delivered background line with the parent of the nearest known background line within half
- its FWHM (see known_background_line), and gives it `color_css`. */
-void label_background_line( PeakDef &line, const std::string &color_css )
+ its FWHM (see known_background_line), and gives it `color_css`.  With `leave_xrays`, one that is rather the shield's x-rays
+ gets no nuclide. */
+void label_background_line( PeakDef &line, const std::string &color_css, const bool leave_xrays = false )
 {
-  const StrongNormGammaLine * const nearest = known_background_line( line.mean(), 0.5*line.fwhm() );
+  const StrongNormGammaLine * const nearest = known_background_line( line.mean(), 0.5*line.fwhm(), !leave_xrays );
 
   const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-  const SandiaDecay::Nuclide * const nuclide = (nearest && db) ? db->nuclide( nearest->parent_symbol ) : nullptr;
+  const SandiaDecay::Nuclide * const nuclide = (nearest && nearest->parent_symbol && db) ? db->nuclide( nearest->parent_symbol ) : nullptr;
   if( nuclide )
   {
     const SandiaDecay::Transition *transition = nullptr;
@@ -17092,10 +17143,22 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
 
   assert( !(do_not_use_existing_rois && existing_peaks_as_free) );
 
+  // Helper: returns true if a user peak is a region peak (one without a shape), or shares its ROI with one.  These
+  // ROIs cant be fit again, so all of their peaks are kept as they are.
+  const auto in_roi_with_region_peak = [&user_peaks]( const std::shared_ptr<const PeakDef> &peak ) -> bool {
+    return std::any_of( std::begin(user_peaks), std::end(user_peaks),
+      [&peak]( const std::shared_ptr<const PeakDef> &p ) {
+        return p && !p->gausPeak() && (p->continuum() == peak->continuum());
+      } );
+  };// in_roi_with_region_peak
+
   // Helper: returns true if a peak's assigned source matches any of the input sources (or NORM nuclides
   // when fit_norm_peaks is requested).  Used by ExistingPeaksAsFreePeak to decide whether an existing
   // peak is "owned" by this fit or is an unrelated bystander.
   const auto peak_source_is_in_fit = [&]( const std::shared_ptr<const PeakDef> &peak ) -> bool {
+    if( in_roi_with_region_peak( peak ) )
+      return false;
+
     const SandiaDecay::Nuclide    *peak_nuc  = peak->parentNuclide();
     const SandiaDecay::Element    *peak_el   = peak->xrayElement();
     const ReactionGamma::Reaction *peak_rxn  = peak->reaction();
@@ -17139,15 +17202,66 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
   // Each entry stores the ROI bounds plus the peak means within each ROI, so that the
   // trimming logic can enforce FWHM-based margins from existing peak means.
   // Populated in both DoNotUseExistingRois mode (all user ROIs) and default mode (other-source ROIs only).
-  struct ExistingRoiInfo
-  {
-    double lower_energy;
-    double upper_energy;
-    vector<double> peak_means;
-  };
-
   vector<ExistingRoiInfo> existing_roi_ranges;
   std::vector<RelActCalcAuto::RoiRange> protected_mixed_rois;
+
+  // The energies of the lines in the fit, to decide what to do near existing peaks.  The background nuclides must have the
+  //  ages they are fit with, as nearly all of their lines are of their progeny.
+  std::vector<double> source_line_energies, norm_line_energies;
+
+  // The escape peaks that the fit adds later, the ROIs it adds for them, and the core range of each.
+  std::vector<double> escape_energies;
+  std::vector<RelActCalcAuto::RoiRange> escape_rois;
+  std::vector<std::pair<double,double>> escape_core_ranges;
+
+  // Existing peaks that are fit again, and whose ROI may have no other line in it than an escape peak.
+  std::vector<double> bystanders_near_escape;
+
+  if( !user_peaks.empty() )
+  {
+    const auto add_lines = []( const std::vector<RelActCalcAuto::NucInputInfo> &nucs, std::vector<double> &energies ) {
+      for( const RelActCalcAuto::NucInputInfo &nuc : nucs )
+      {
+        assert( !RelActCalcAuto::is_null( nuc.source ) );
+        if( RelActCalcAuto::is_null( nuc.source ) )
+          continue;
+        for( const SandiaDecay::EnergyRatePair &photon : get_source_photons( nuc.source, 1.0, get_source_age( nuc.source, nuc.age ) ) )
+        {
+          if( photon.numPerSecond > std::numeric_limits<float>::epsilon() )
+            energies.push_back( photon.energy );
+        }
+      }
+    };//add_lines
+    add_lines( sources, source_line_energies );
+    if( fit_norm_peaks )
+      add_lines( get_norm_sources( sources ), norm_line_energies );
+
+    RelActCalcAuto::Options with_escapes = options;
+    add_escape_peak_floating_peaks_if_appropriate( with_escapes, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, {}, &escape_core_ranges );
+    escape_rois.assign( std::begin(with_escapes.rois) + options.rois.size(), std::end(with_escapes.rois) );
+    for( const RelActCalcAuto::FloatingPeak &peak : with_escapes.floating_peaks )
+      escape_energies.push_back( peak.energy );
+  }//if( !user_peaks.empty() )
+
+  // Returns true if one of these ROIs has the energy in it
+  const auto in_a_roi = []( const std::vector<RelActCalcAuto::RoiRange> &rois, const double energy ) -> bool {
+    return std::any_of( std::begin(rois), std::end(rois), [energy]( const RelActCalcAuto::RoiRange &roi ) {
+      return (energy >= roi.lower_energy) && (energy <= roi.upper_energy);
+    } );
+  };//in_a_roi
+
+  // Returns true if there is something to fit in the ROI, so it is kept if it was cut because of an existing one.  Besides the
+  //  lines, it can be an accepted automatic (R6) nuisance line, which is part of the fitted model even though it is not a
+  //  requested source, or an existing peak that shares the ROI of an escape peak.
+  const auto has_line_in_fit = [&]( const RelActCalcAuto::RoiRange &roi ) -> bool {
+    for( const std::vector<double> *energies : { &source_line_energies, &norm_line_energies, &auto_interferer_lines, &bystanders_near_escape } )
+    {
+      if( std::any_of( std::begin(*energies), std::end(*energies), [&roi]( const double energy ) {
+            return (energy >= roi.lower_energy) && (energy <= roi.upper_energy); } ) )
+        return true;
+    }
+    return false;
+  };//has_line_in_fit
 
   // In default mode, tracks bystander peaks from mixed ROIs (existing ROIs containing both
   // same-source and other-source peaks). After the fit, these bystanders are updated with
@@ -17229,6 +17343,11 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
 
               default_mode_bystander_peaks.emplace_back( p, p->mean() );
               carried_bystander_float_energies.push_back( p->mean() );
+              const bool with_escape = std::any_of( std::begin(escape_energies), std::end(escape_energies), [&p]( const double energy ) {
+                return (energy >= p->lowerX()) && (energy <= p->upperX());
+              } );
+              if( with_escape || in_a_roi( escape_rois, p->mean() ) )
+                bystanders_near_escape.push_back( p->mean() );
             }
           }
 
@@ -17286,39 +17405,25 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         double best_dist = std::numeric_limits<double>::max();
         const double ref = near_lower ? lo : hi;
 
-        const auto check_photons = [&]( const vector<SandiaDecay::EnergyRatePair> &photons )
+        const auto check_lines = [&]( const vector<double> &energies )
         {
-          for( const SandiaDecay::EnergyRatePair &ph : photons )
+          for( const double energy : energies )
           {
-            if( (ph.energy >= lo) && (ph.energy <= hi)
-               && (ph.numPerSecond > std::numeric_limits<float>::epsilon()) )
+            if( (energy >= lo) && (energy <= hi) )
             {
-              const double dist = std::fabs( ph.energy - ref );
+              const double dist = std::fabs( energy - ref );
               if( dist < best_dist )
               {
                 best_dist = dist;
-                best_energy = ph.energy;
+                best_energy = energy;
               }
             }
           }
         };
 
-        for( const RelActCalcAuto::NucInputInfo &src : sources )
-        {
-          if( RelActCalcAuto::is_null( src.source ) )
-            continue;
-          check_photons( get_source_photons( src.source, 1.0, src.age ) );
-        }
-
-        if( (best_energy <= 0.0) && fit_norm_peaks )
-        {
-          const std::vector<const SandiaDecay::Nuclide *> norm_nucs = norm_nuclides();
-          for( const SandiaDecay::Nuclide *norm_nuc : norm_nucs )
-          {
-            if( norm_nuc )
-              check_photons( get_source_photons( norm_nuc, 1.0, 0.0 ) );
-          }
-        }
+        check_lines( source_line_energies );
+        if( best_energy <= 0.0 )
+          check_lines( norm_line_energies );
 
         return best_energy;
       };
@@ -17443,53 +17548,8 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         if( (upper_channel - lower_channel) < min_roi_channels )
           continue;
 
-        // Check if any source/NORM gamma is still present in the reduced ROI
-        bool has_source_gamma = false;
-
-        // Check source gammas
-        for( size_t src_index = 0; !has_source_gamma && (src_index < sources.size()); ++src_index )
-        {
-          const RelActCalcAuto::NucInputInfo &src = sources[src_index];
-          assert( !RelActCalcAuto::is_null(src.source) );
-
-          if( RelActCalcAuto::is_null( src.source ) )
-            continue;
-
-          const vector<SandiaDecay::EnergyRatePair> photons = get_source_photons( src.source, 1.0, src.age );
-          for( size_t photon_index = 0; !has_source_gamma && (photon_index < photons.size()); ++photon_index )
-          {
-            const SandiaDecay::EnergyRatePair &photon = photons[photon_index];
-            has_source_gamma = ( (photon.energy >= roi.lower_energy)
-                                && (photon.energy <= roi.upper_energy)
-                                && (photon.numPerSecond > std::numeric_limits<float>::epsilon()) );
-          }
-        }//for( const RelActCalcAuto::NucInputInfo &src : sources )
-
-        // Check NORM gammas if fitting NORM peaks
-        if( !has_source_gamma && fit_norm_peaks )
-        {
-          const std::vector<const SandiaDecay::Nuclide *> norm_nucs = norm_nuclides();
-
-          for( size_t norm_index = 0; norm_index < norm_nucs.size(); ++norm_index )
-          {
-            const SandiaDecay::Nuclide *norm_nuc = norm_nucs[norm_index];
-            assert( norm_nuc );
-            if( !norm_nuc )
-              continue;
-
-            const std::vector<SandiaDecay::EnergyRatePair> photons = get_source_photons( norm_nuc, 1.0, 0.0 );
-            for( size_t photon_index = 0; !has_source_gamma && (photon_index < photons.size()); ++photon_index )
-            {
-              const SandiaDecay::EnergyRatePair &photon = photons[photon_index];
-              has_source_gamma = ((photon.energy >= roi.lower_energy)
-                                  && (photon.energy <= roi.upper_energy)
-                                  && (photon.numPerSecond > std::numeric_limits<float>::epsilon()) );
-            }
-          }//for( size_t norm_index = 0; norm_index < norm_nucs.size(); ++norm_index )
-        }//if( !has_source_gamma && fit_norm_peaks )
-
         // Only keep ROI if it still contains a source/NORM gamma
-        if( has_source_gamma )
+        if( has_line_in_fit( roi ) )
           filtered_rois.push_back( roi );
       }//for( RelActCalcAuto::RoiRange roi : options.rois )
 
@@ -17514,22 +17574,13 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
     }//if( !existing_roi_ranges.empty() )
   }// if( !existing_peaks_as_free && !user_peaks.empty() )
 
-  // Lambda to filter a set of ROIs against existing_roi_ranges (populated in DoNotUseExistingRois
-  // mode with all user ROIs, or in default mode with other-source-only ROIs).  Used for each
-  // iteration of the refinement loop, so that refined ROIs also avoid existing user ROIs.
-  const auto filter_rois_for_existing = [&](
-      std::vector<RelActCalcAuto::RoiRange> rois,
-      const std::shared_ptr<const SpecUtils::Measurement> &working_foreground )
-    -> std::vector<RelActCalcAuto::RoiRange>
+  // Gives existing_roi_ranges, which are in the energy calibration of the original spectrum, in another one.
+  const auto existing_rois_in_cal = [&]( const std::shared_ptr<const SpecUtils::EnergyCalibration> &working_cal )
+    -> std::vector<ExistingRoiInfo>
   {
-    if( existing_roi_ranges.empty() )
-      return rois;
-
     std::vector<ExistingRoiInfo> working_existing_roi_ranges = existing_roi_ranges;
     const std::shared_ptr<const SpecUtils::EnergyCalibration> original_cal
       = orig_foreground->energy_calibration();
-    const std::shared_ptr<const SpecUtils::EnergyCalibration> working_cal
-      = working_foreground ? working_foreground->energy_calibration() : original_cal;
     if( original_cal && working_cal && (original_cal != working_cal) )
     {
       for( ExistingRoiInfo &existing : working_existing_roi_ranges )
@@ -17543,10 +17594,26 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
               original_cal->channel_for_energy(peak_mean) );
       }
     }
+    return working_existing_roi_ranges;
+  };//existing_rois_in_cal lambda
+
+  // Lambda to filter a set of ROIs against existing_roi_ranges (populated in DoNotUseExistingRois
+  // mode with all user ROIs, or in default mode with other-source-only ROIs).  Used for each
+  // iteration of the refinement loop, so that refined ROIs also avoid existing user ROIs.
+  const auto filter_rois_for_existing = [&](
+      std::vector<RelActCalcAuto::RoiRange> rois,
+      const std::shared_ptr<const SpecUtils::Measurement> &working_foreground )
+    -> std::vector<RelActCalcAuto::RoiRange>
+  {
+    if( existing_roi_ranges.empty() )
+      return rois;
+
+    const std::shared_ptr<const SpecUtils::EnergyCalibration> energy_cal
+      = working_foreground ? working_foreground->energy_calibration() : orig_foreground->energy_calibration();
+    const std::vector<ExistingRoiInfo> working_existing_roi_ranges = existing_rois_in_cal( energy_cal );
 
     const double overlap_buffer_kev = 1.0;
     const double min_roi_channels = 5.0;
-    const std::shared_ptr<const SpecUtils::EnergyCalibration> energy_cal = working_cal;
 
     std::vector<RelActCalcAuto::RoiRange> result_rois;
     result_rois.reserve( rois.size() );
@@ -17619,62 +17686,9 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
           continue;
       }
 
-      // Only keep if it still contains a source gamma
-      bool has_source_gamma = false;
-      for( size_t src_idx = 0; !has_source_gamma && (src_idx < sources.size()); ++src_idx )
-      {
-        const vector<SandiaDecay::EnergyRatePair> photons
-          = get_source_photons( sources[src_idx].source, 1.0, sources[src_idx].age );
-        for( const SandiaDecay::EnergyRatePair &ph : photons )
-        {
-          if( (ph.energy >= roi.lower_energy) && (ph.energy <= roi.upper_energy)
-             && (ph.numPerSecond > std::numeric_limits<float>::epsilon()) )
-          {
-            has_source_gamma = true;
-            break;
-          }
-        }
-      }
-
-      if( !has_source_gamma && fit_norm_peaks )
-      {
-        const std::vector<const SandiaDecay::Nuclide *> norm_nucs = norm_nuclides();
-        for( const SandiaDecay::Nuclide *norm_nuc : norm_nucs )
-        {
-          if( !norm_nuc )
-            continue;
-          const vector<SandiaDecay::EnergyRatePair> photons = get_source_photons( norm_nuc, 1.0, 0.0 );
-          for( const SandiaDecay::EnergyRatePair &ph : photons )
-          {
-            if( (ph.energy >= roi.lower_energy) && (ph.energy <= roi.upper_energy)
-               && (ph.numPerSecond > std::numeric_limits<float>::epsilon()) )
-            {
-              has_source_gamma = true;
-              break;
-            }
-          }
-          if( has_source_gamma )
-            break;
-        }
-      }
-
-      // A transactionally accepted R6 nuisance line is part of the fitted model even though it is
-      // not a requested source and will be hidden from the public peak vectors.  Preserve its ROI
-      // during later existing-ROI filtering; the initial R6 transaction has already rejected any
+      // Only keep if it still contains something to fit; the initial R6 transaction has already rejected any
       // new coverage window that conflicts with a protected user ROI.
-      if( !has_source_gamma )
-      {
-        for( const double energy : auto_interferer_lines )
-        {
-          if( (energy >= roi.lower_energy) && (energy <= roi.upper_energy) )
-          {
-            has_source_gamma = true;
-            break;
-          }
-        }
-      }
-
-      if( has_source_gamma )
+      if( has_line_in_fit( roi ) )
         result_rois.push_back( roi );
     }//for( roi : rois )
 
@@ -17688,6 +17702,10 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
   // result.original_peaks_to_remove based on whether the ROI ended up in the solution.
   std::vector<std::pair<std::shared_ptr<const PeakDef>, double>> existing_peaks_added_as_floating;
 
+  // The peaks in `existing_peaks_added_as_floating` whose ROI has an escape peak of the sources, or a peak of them that is
+  // only near an escape peak.  Such a peak of the sources is not lost if the fit finds nothing at its energy.
+  std::set<const PeakDef *> peaks_with_earlier_escape;
+
   if( existing_peaks_as_free && !user_peaks.empty() )
   {
     assert( !do_not_use_existing_rois );
@@ -17696,17 +17714,32 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
     // mixed ROI; enrolling that peak alone would resize the continuum out from under its sibling.
     assert( std::all_of( std::begin(user_peaks), std::end(user_peaks),
                          []( const std::shared_ptr<const PeakDef> &peak ){ return !!peak; } ) );
-    for( const auto &roi_group : group_peaks_by_roi( user_peaks ) )
+
+    // The groups that no ROI of a line touches are looked at once more after all others, for the ROIs of the escape peaks,
+    // which are not in `options.rois` yet.
+    std::vector<std::pair<const PeakContinuum *, std::vector<std::shared_ptr<const PeakDef>>>> groups = group_peaks_by_roi( user_peaks );
+    const size_t num_groups = groups.size();
+    for( size_t group_index = 0; group_index < groups.size(); ++group_index )
     {
-      const std::vector<std::shared_ptr<const PeakDef>> &peaks = roi_group.second;
+      const bool second_look = (group_index >= num_groups);
+      const std::vector<std::shared_ptr<const PeakDef>> &peaks = groups[group_index].second;
       assert( !peaks.empty() );
-      const bool touched = std::any_of( std::begin(peaks), std::end(peaks),
-        [&options]( const std::shared_ptr<const PeakDef> &peak ) {
-          return std::any_of( std::begin(options.rois), std::end(options.rois),
-            [&peak]( const RelActCalcAuto::RoiRange &roi ) {
-              return (peak->mean() >= roi.lower_energy) && (peak->mean() <= roi.upper_energy);
-            } );
+
+      // An escape peak would be cut into, or would not be fit at all, if this ROI was left as it is
+      const bool blocks_escape = second_look && std::any_of( std::begin(escape_core_ranges), std::end(escape_core_ranges),
+        [&peaks]( const std::pair<double,double> &range ) {
+          return (peaks.front()->lowerX() < range.second) && (peaks.front()->upperX() > range.first);
         } );
+      const bool touched = !in_roi_with_region_peak( peaks.front() ) && (blocks_escape || std::any_of( std::begin(peaks), std::end(peaks),
+        [&]( const std::shared_ptr<const PeakDef> &peak ) {
+          return in_a_roi( second_look ? escape_rois : options.rois, peak->mean() );
+        } ));
+
+      if( !touched && !second_look )
+      {
+        groups.push_back( groups[group_index] );
+        continue;
+      }
 
       if( !touched )
       {
@@ -17718,6 +17751,12 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         existing_roi_ranges.push_back( info );
         continue;
       }
+
+      const bool has_earlier_escape = std::any_of( std::begin(peaks), std::end(peaks), [&]( const std::shared_ptr<const PeakDef> &peak ) {
+        return peak_source_is_in_fit( peak )
+               && (second_look || (peak->sourceGammaType() == PeakDef::SingleEscapeGamma)
+                   || (peak->sourceGammaType() == PeakDef::DoubleEscapeGamma));
+      } );
 
       bool has_bystander = false;
       for( const std::shared_ptr<const PeakDef> &peak : peaks )
@@ -17734,7 +17773,11 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
           fp.energy_origin = RelActCalcAuto::FloatingPeak::EnergyType::Known;
           options.floating_peaks.push_back( fp );
           carried_bystander_float_energies.push_back( peak_energy );
+          if( second_look )
+            bystanders_near_escape.push_back( peak_energy );
         }
+        if( has_earlier_escape )
+          peaks_with_earlier_escape.insert( peak.get() );
         existing_peaks_added_as_floating.emplace_back( peak, peak_energy );
       }
 
@@ -17745,15 +17788,32 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         protected_roi.upper_energy = peaks.front()->upperX();
         protected_roi.continuum_type = peaks.front()->continuum()->type();
         protected_roi.range_limits_type = RelActCalcAuto::RoiRange::RangeLimitsType::Fixed;
-        options.rois.erase( std::remove_if( std::begin(options.rois), std::end(options.rois),
-          [&protected_roi]( const RelActCalcAuto::RoiRange &roi ) {
-            return (roi.lower_energy < protected_roi.upper_energy)
-                && (roi.upper_energy > protected_roi.lower_energy);
-          } ), std::end(options.rois) );
+        const auto overlaps = [&protected_roi]( const RelActCalcAuto::RoiRange &roi ) {
+          return (roi.lower_energy < protected_roi.upper_energy)
+              && (roi.upper_energy > protected_roi.lower_energy);
+        };
+        if( second_look )
+        {
+          // One ROI for the existing peaks, the escape peak, and whatever else either of them overlaps
+          for( const std::vector<RelActCalcAuto::RoiRange> *rois : { &escape_rois, &options.rois } )
+          {
+            for( const RelActCalcAuto::RoiRange &roi : *rois )
+            {
+              if( overlaps( roi ) )
+              {
+                protected_roi.lower_energy = std::min( protected_roi.lower_energy, roi.lower_energy );
+                protected_roi.upper_energy = std::max( protected_roi.upper_energy, roi.upper_energy );
+              }
+            }
+          }
+          protected_mixed_rois.erase( std::remove_if( std::begin(protected_mixed_rois), std::end(protected_mixed_rois),
+                                                      overlaps ), std::end(protected_mixed_rois) );
+        }//if( second_look )
+        options.rois.erase( std::remove_if( std::begin(options.rois), std::end(options.rois), overlaps ), std::end(options.rois) );
         options.rois.push_back( protected_roi );
         protected_mixed_rois.push_back( protected_roi );
       }
-    }//for( roi_groups )
+    }//for( loop over groups )
 
     std::sort( existing_roi_ranges.begin(), existing_roi_ranges.end(),
       []( const ExistingRoiInfo &a, const ExistingRoiInfo &b ) {
@@ -17947,7 +18007,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
   add_floating_511_peak_if_appropriate( options, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
 
   // Add floating peaks for escape peaks of high-energy gammas if appropriate
-  add_escape_peak_floating_peaks_if_appropriate( options, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+  add_escape_peak_floating_peaks_if_appropriate( options, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, existing_roi_ranges );
 
   // Compute auto-search peaks that don't correspond to user peaks -- these are peaks in the
   // auto-search that may interfere with our source/NORM ROIs.  Used during the iterative
@@ -18111,7 +18171,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
       no_ecal_opts.energy_cal_type = RelActCalcAuto::EnergyCalFitType::NoFit;
 
       add_floating_511_peak_if_appropriate( no_ecal_opts, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
-      add_escape_peak_floating_peaks_if_appropriate( no_ecal_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+      add_escape_peak_floating_peaks_if_appropriate( no_ecal_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, existing_roi_ranges );
       resolve_automatic_overlapping_rois( no_ecal_opts.rois, no_ecal_opts.floating_peaks,
           orig_foreground, global_cont.valid() ? &global_cont : nullptr, global_fwhm_at,
           unfit_auto_peaks, config, "no-ecal escape/overlap finalization",
@@ -18184,7 +18244,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
                             ? RelActCalc::PhysModelCorrFcn::Hoerl : RelActCalc::PhysModelCorrFcn::None;
         
         add_floating_511_peak_if_appropriate( desperation_opts, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
-        add_escape_peak_floating_peaks_if_appropriate( desperation_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+        add_escape_peak_floating_peaks_if_appropriate( desperation_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, existing_roi_ranges );
 
         resolve_automatic_overlapping_rois( desperation_opts.rois, desperation_opts.floating_peaks,
             orig_foreground, global_cont.valid() ? &global_cont : nullptr, global_fwhm_at,
@@ -20282,7 +20342,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
                             ? RelActCalc::PhysModelCorrFcn::Hoerl : RelActCalc::PhysModelCorrFcn::None;
 
             add_floating_511_peak_if_appropriate( desperation_opts, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
-            add_escape_peak_floating_peaks_if_appropriate( desperation_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+            add_escape_peak_floating_peaks_if_appropriate( desperation_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, existing_rois_in_cal( foreground->energy_calibration() ) );
 
             if( auto_interferer_lines.empty() )
             {
@@ -20394,7 +20454,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         refined_options.rois = filter_rois_for_existing( refined_rois, foreground );
 
         add_floating_511_peak_if_appropriate( refined_options, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
-        add_escape_peak_floating_peaks_if_appropriate( refined_options, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+        add_escape_peak_floating_peaks_if_appropriate( refined_options, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, existing_rois_in_cal( foreground->energy_calibration() ) );
         cap_rel_eff_order_by_evidence( refined_options, foreground, solution_fwhm_at_energy, config.rel_eff_order_strong_roi_margin,
                                        auto_search_peaks, config.rel_eff_order_count_found_peaks );
 
@@ -21887,10 +21947,19 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
     }
 #endif
 
+    // Helper: returns true for an escape peak of the sources, which are only assigned to them at the end.
+    const auto is_escape_peak = [&escape_energies]( const PeakDef &peak ) -> bool {
+      return !peak.parentNuclide() && !peak.xrayElement() && !peak.reaction()
+             && std::any_of( std::begin(escape_energies), std::end(escape_energies), [&peak]( const double energy ) {
+                  return std::fabs( peak.mean() - energy ) < 0.5*peak.fwhm();
+                } );
+    };//is_escape_peak
+
     // Populate original_peaks_to_remove for ExistingPeaksAsFreePeak.
     //
     // Source-matched peaks (assigned to one of our fit sources) are unconditionally removed
-    // since the fit produced a replacement.
+    // since the fit produced a replacement.  Escape peaks, and other ones only near an escape peak, are
+    // kept if no observable peak's ROI covers their energy, as in default mode.
     //
     // Bystander peaks (assigned to a different source) were added as FloatingPeaks so the
     // RelActAuto fit could account for their signal.  We reconstruct updated bystander PeakDefs
@@ -21919,6 +21988,8 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         const SandiaDecay::Element *fp_el = fp.xrayElement();
         const ReactionGamma::Reaction *fp_rxn = fp.reaction();
 
+        if( is_escape_peak( fp ) )
+          return true;
         if( !fp_nuc && !fp_el && !fp_rxn )
           continue;
 
@@ -21960,6 +22031,62 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
                                                  consumed_floating_results, bystander_energy );
     };//find_floating_peak_result
 
+    // Helpers for an existing peak near an escape peak: it shares an ROI with the fit peaks whatever the fit makes of it, or
+    //  there would be ROIs on top of each other.  If there is no signal at its energy, the fit may have cut the ROI so it
+    //  does not reach to the existing peak; it is widened then, but not over the next one.
+    const auto rois_overlap = []( const PeakContinuum &continuum, const PeakDef &peak ) -> bool {
+      return (continuum.lowerEnergy() < peak.upperX()) && (continuum.upperEnergy() > peak.lowerX());
+    };
+
+    // Gives the ROI the existing peak is in, or else the closest one that its own ROI overlaps, or null if there is none.
+    const auto closest_overlapping_roi = [&]( const PeakDef &peak ) -> std::shared_ptr<PeakContinuum>
+    {
+      std::shared_ptr<PeakContinuum> closest;
+      double closest_distance = std::numeric_limits<double>::max();
+      for( PeakDef &obs_peak : result.observable_peaks )
+      {
+        const std::shared_ptr<PeakContinuum> continuum = obs_peak.continuum();
+        const double distance = std::max( {0.0, continuum->lowerEnergy() - peak.mean(), peak.mean() - continuum->upperEnergy()} );
+        if( (distance < closest_distance) && rois_overlap( *continuum, peak ) )
+        {
+          closest = continuum;
+          closest_distance = distance;
+        }
+      }
+      return closest;
+    };//closest_overlapping_roi
+
+    const auto widen_roi_to_existing_peak = [&]( PeakContinuum &continuum, const PeakDef &peak )
+    {
+      if( (peak.mean() >= continuum.lowerEnergy()) && (peak.mean() <= continuum.upperEnergy()) )
+        return;
+
+      double lower = std::min( continuum.lowerEnergy(), peak.mean() - peak.fwhm() );
+      double upper = std::max( continuum.upperEnergy(), peak.mean() + peak.fwhm() );
+      const double inner_lower = std::min( continuum.lowerEnergy(), peak.mean() );
+      const double inner_upper = std::max( continuum.upperEnergy(), peak.mean() );
+
+      const auto end_at = [&]( const PeakDef &other ) {
+        if( (other.continuum().get() == &continuum) || (other.continuum() == peak.continuum()) )
+          return;
+        if( other.upperX() <= inner_lower )
+          lower = std::max( lower, other.upperX() );
+        else if( other.lowerX() >= inner_upper )
+          upper = std::min( upper, other.lowerX() );
+      };//end_at
+
+      for( const PeakDef &obs_peak : result.observable_peaks )
+        end_at( obs_peak );
+      for( const std::shared_ptr<const PeakDef> &user_peak : user_peaks )
+      {
+        if( std::find( std::begin(result.original_peaks_to_remove), std::end(result.original_peaks_to_remove), user_peak )
+            == std::end(result.original_peaks_to_remove) )
+          end_at( *user_peak );
+      }
+
+      continuum.setRange( lower, upper );
+    };//widen_roi_to_existing_peak
+
     if( existing_peaks_as_free
        && !existing_peaks_added_as_floating.empty()
        && RelActCalcAuto::RelActAutoSolution::is_usable_status(result.status) )
@@ -21983,7 +22110,9 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         const shared_ptr<const PeakDef> &orig_peak = orig_and_energy.first;
         const double orig_energy = orig_and_energy.second;
 
-        if( peak_source_is_in_fit( orig_peak ) )
+        const bool source_in_fit = peak_source_is_in_fit( orig_peak );
+        const bool with_earlier_escape = (peaks_with_earlier_escape.count( orig_peak.get() ) > 0);
+        if( source_in_fit && !with_earlier_escape )
         {
           // Source-matched peak: always remove (fit produced replacement)
           result.original_peaks_to_remove.push_back( orig_peak );
@@ -22004,6 +22133,33 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
               roi_lower = obs_peak.continuum()->lowerEnergy();
               roi_upper = obs_peak.continuum()->upperEnergy();
               break;
+            }
+          }
+
+          if( source_in_fit && roi_continuum )
+          {
+            result.original_peaks_to_remove.push_back( orig_peak );  // An earlier escape peak, that the fit replaced
+            continue;
+          }
+
+          // It shares an ROI with an escape peak that its own ROI overlaps.  If it was only fit again because of an escape
+          //  peak, then also if the fit did not find that one.
+          bool near_escape = with_earlier_escape
+            || (std::find( std::begin(bystanders_near_escape), std::end(bystanders_near_escape), orig_energy ) != std::end(bystanders_near_escape));
+          const bool overlaps_escape = std::any_of( std::begin(result.observable_peaks), std::end(result.observable_peaks),
+            [&]( const PeakDef &p ) {
+              return rois_overlap( *p.continuum(), *orig_peak )
+                     && (is_escape_peak( p ) || (near_escape && std::any_of( std::begin(escape_energies), std::end(escape_energies),
+                          [&p]( const double energy ){ return (energy > p.lowerX()) && (energy < p.upperX()); } )));
+            } );
+          near_escape = near_escape || overlaps_escape;
+          if( !roi_continuum && (overlaps_escape || with_earlier_escape) )
+          {
+            roi_continuum = closest_overlapping_roi( *orig_peak );
+            if( roi_continuum )
+            {
+              roi_lower = roi_continuum->lowerEnergy();
+              roi_upper = roi_continuum->upperEnergy();
             }
           }
 
@@ -22042,9 +22198,10 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
           // Step 3: Reconstruct updated bystander from FloatingPeakResult.
           //  The fit updated the bystander's amplitude/fwhm to account for the influence
           //  of the new source's gammas.  We preserve the original source attribution.
-          const RelActCalcAuto::FloatingPeakResult *fpr = find_floating_peak_result( orig_energy );
+          const RelActCalcAuto::FloatingPeakResult *fpr
+              = source_in_fit ? nullptr : find_floating_peak_result( orig_energy );
 
-          if( !fpr )
+          if( !fpr && !near_escape )
           {
 #if( PERFORM_DEVELOPER_CHECKS )
             std::cerr << "WARNING: ExistingPeaksAsFreePeak: bystander at " << orig_energy
@@ -22056,19 +22213,26 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
           // Recorded before the retain-original bail-outs below: a retained bystander stays in the
           //  peak list, so the de-duplication pass needs its fitted energy just as much as an
           //  updated one does - more so, since that is the case that would otherwise show twice.
-          bystander_fit_energies[orig_peak.get()] = fpr->original_spectrum_cal_energy;
+          if( fpr )
+            bystander_fit_energies[orig_peak.get()] = fpr->original_spectrum_cal_energy;
 
           // Shared with the default-mode block below so the two cannot drift apart; returns
           //  nothing when the fit did not actually determine this peak, in which case we retain
           //  the user's original untouched (it keeps its own ROI) - the same conservative choice
           //  we make above when the fit produced no source peaks in the bystander's ROI.
-          const std::optional<PeakDef> updated_bystander
-              = detail::update_bystander_from_float_result( *orig_peak, orig_energy, *fpr,
+          std::optional<PeakDef> updated_bystander;
+          if( fpr )
+            updated_bystander = detail::update_bystander_from_float_result( *orig_peak, orig_energy, *fpr,
                                                     roi_continuum, "ExistingPeaksAsFreePeak" );
-          if( !updated_bystander )
+          if( !updated_bystander && !near_escape )
             continue;
 
-          result.observable_peaks.push_back( *updated_bystander );
+          if( near_escape )
+            widen_roi_to_existing_peak( *roi_continuum, *orig_peak );
+
+          PeakDef bystander = updated_bystander ? *updated_bystander : PeakDef( *orig_peak );
+          bystander.setContinuum( roi_continuum );
+          result.observable_peaks.push_back( bystander );
           result.original_peaks_to_remove.push_back( orig_peak );
         }
       }// for( existing_peaks_added_as_floating )
@@ -22363,8 +22527,18 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
 
           if( replacement_it != continuum_replacement_map.end() )
           {
+            std::shared_ptr<PeakContinuum> new_continuum = replacement_it->second;
+            if( std::find( std::begin(bystanders_near_escape), std::end(bystanders_near_escape), peak->mean() )
+                != std::end(bystanders_near_escape) )
+            {
+              const std::shared_ptr<PeakContinuum> closest = closest_overlapping_roi( *peak );
+              if( closest )
+                new_continuum = closest;
+              widen_roi_to_existing_peak( *new_continuum, *peak );
+            }
+
             PeakDef sibling_copy( *peak );
-            sibling_copy.setContinuum( replacement_it->second );
+            sibling_copy.setContinuum( new_continuum );
             result.observable_peaks.push_back( sibling_copy );
           }else
           {
@@ -22450,6 +22624,28 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
 }//fit_peaks_for_nuclide_relactauto
 
 
+bool PeakFitForNuclideConfig::scene_fit_is_default( const PeakFitUtils::CoarseResolutionType det_type )
+{
+  switch( det_type )
+  {
+    case PeakFitUtils::CoarseResolutionType::Low:
+    case PeakFitUtils::CoarseResolutionType::LaBr:
+    // A scintillator, or a CZT not recognized as one: both measured better than with the standard fit
+    case PeakFitUtils::CoarseResolutionType::MedRes:
+    case PeakFitUtils::CoarseResolutionType::LowOrMedRes:
+      return true;
+
+    // CZT peaks have tails neither fit models; the scene fit finds more of the peaks, but leaves out ~10 % of their area
+    case PeakFitUtils::CoarseResolutionType::CZT:
+    case PeakFitUtils::CoarseResolutionType::Unknown:
+    case PeakFitUtils::CoarseResolutionType::High:
+      break;
+  }//switch( det_type )
+
+  return false;
+}//scene_fit_is_default(...)
+
+
 const PeakFitForNuclideConfig &PeakFitForNuclideConfig::default_config( const PeakFitUtils::CoarseResolutionType det_type )
 {
   static const PeakFitForNuclideConfig s_default_hpge_config;
@@ -22461,10 +22657,14 @@ const PeakFitForNuclideConfig &PeakFitForNuclideConfig::default_config( const Pe
   static std::mutex s_have_inited_non_hpge_config_mutex;
   static bool s_have_inited_non_hpge_config = false;
   static PeakFitForNuclideConfig s_default_non_hpge_config;
+  static PeakFitForNuclideConfig s_default_scene_fit_config;  // the same, but with `use_scene_fit`
+
+  const PeakFitForNuclideConfig &answer = scene_fit_is_default( det_type ) ? s_default_scene_fit_config
+                                                                           : s_default_non_hpge_config;
 
   std::unique_lock<std::mutex> lock( s_have_inited_non_hpge_config_mutex );
   if( s_have_inited_non_hpge_config )
-    return s_default_non_hpge_config;
+    return answer;
 
   // Settings from a single Genetic Algorithm optimization, using only 50 individuals, and 8 sources - so could be a lot better!
   s_default_non_hpge_config.fwhm_functional_form = DetectorPeakResponse::ResolutionFnctForm::kSqrtPolynomial;
@@ -22620,9 +22820,12 @@ const PeakFitForNuclideConfig &PeakFitForNuclideConfig::default_config( const Pe
   // step-trial parameterization (the former step_cont_left_right_nsigma gene it replaces was
   // tuned against the old probe-window test).
 
+  s_default_scene_fit_config = s_default_non_hpge_config;
+  s_default_scene_fit_config.use_scene_fit = true;
+
   s_have_inited_non_hpge_config = true;
 
-  return s_default_non_hpge_config;
+  return answer;
 }
 
 namespace
@@ -22836,6 +23039,8 @@ namespace
       FPN_DOUBLE_FIELD( auto_rel_eff_sol_max_fwhm );
       FPN_DOUBLE_FIELD( auto_rel_eff_sol_min_fwhm_roi );
       FPN_BOOL_FIELD( stop_after_plan );
+      FPN_BOOL_FIELD( use_joint_planner );
+      FPN_BOOL_FIELD( use_scene_fit );
       FPN_BOOL_FIELD( auto_roi_partition_overwide );
       FPN_BOOL_FIELD( auto_roi_final_fitted_partition );
       FPN_DOUBLE_FIELD( auto_roi_partition_min_gap_fwhm );
@@ -23619,6 +23824,8 @@ void fit_fwhm_function_robust( const std::vector<std::shared_ptr<const PeakDef>>
  search peaks are detection tests - as they were tuned, on the search's conditional uncertainties before
  2026-10 - rather than tests of the larger, marginal, uncertainty the search reports.  The copies of one ROI
  keep sharing its continuum.  None of these copies is delivered.
+
+ Region peaks (ones without a shape; callers include the user's peaks) are left out, as they have no width or amplitude.
  */
 static std::vector<std::shared_ptr<const PeakDef>> detection_evidence_peaks(
                                       const std::vector<std::shared_ptr<const PeakDef>> &peaks,
@@ -23631,7 +23838,10 @@ static std::vector<std::shared_ptr<const PeakDef>> detection_evidence_peaks(
   answer.reserve( peaks.size() );
   for( const std::shared_ptr<const PeakDef> &p : peaks )
   {
-    if( !p || !p->gausPeak() || !(p->amplitude() > 0.0) )
+    if( p && !p->gausPeak() )
+      continue;
+
+    if( !p || !(p->amplitude() > 0.0) )
     {
       answer.push_back( p );
       continue;
@@ -23678,6 +23888,419 @@ PeakFitResult fit_peaks_for_nuclides(
 }
   
   
+
+/** `peaks` moved from calibration `from` to `to`, in the order given: `EnergyCal::translatePeaksForCalibrationChange`
+ returns them in continuum-address order, which differs from process to process.  Each ROI is moved as one. */
+static std::vector<std::shared_ptr<const PeakDef>> translate_peaks_in_order(
+                                         const std::vector<std::shared_ptr<const PeakDef>> &peaks,
+                                         const std::shared_ptr<const SpecUtils::EnergyCalibration> &from,
+                                         const std::shared_ptr<const SpecUtils::EnergyCalibration> &to )
+{
+  std::vector<std::shared_ptr<const PeakDef>> answer( peaks.size() );
+  std::vector<bool> done( peaks.size(), false );
+  for( size_t i = 0; i < peaks.size(); ++i )
+  {
+    if( done[i] )
+      continue;
+    std::deque<std::shared_ptr<const PeakDef>> roi;
+    std::vector<size_t> index;
+    for( size_t j = i; j < peaks.size(); ++j )
+    {
+      if( !done[j] && (peaks[j]->continuum() == peaks[i]->continuum()) )
+      {
+        roi.push_back( peaks[j] );
+        index.push_back( j );
+        done[j] = true;
+      }
+    }
+    const std::deque<std::shared_ptr<const PeakDef>> moved = EnergyCal::translatePeaksForCalibrationChange( roi, from, to );
+    if( moved.size() != index.size() )
+      throw std::logic_error( "translate_peaks_in_order: peak count changed" );
+    for( size_t k = 0; k < index.size(); ++k )
+      answer[index[k]] = moved[k];
+  }
+  return answer;
+}//translate_peaks_in_order(...)
+
+
+/** The scintillator path (PeakFitForNuclideConfig::use_joint_planner): JointPeakPlanner plans and sizes the
+ peaks on the whole spectrum, JointPeakPlanner::refit_in_policy_rois fits them in PeakRoiPolicy ROIs.
+
+ Existing peaks: a user ROI whose peaks are all of the fit's sources is replaced (default mode) when a delivered
+ ROI overlaps it; every other user ROI, and any with a data-defined peak (which has no width, so can not be refit or
+ compared to a new one), is kept as it is - the new ROIs stay clear of its extent, and no new peak is delivered within
+ a FWHM of one of its Gaussian peaks.  DoNotUseExistingRois keeps every user ROI that way.  With
+ ExistingPeaksAsFreePeak, a kept ROI of Gaussian peaks that a new peak falls in or beside joins that peak's refit,
+ and its refit replaces it when delivered.  An existing peak removed with no delivered peak in its place gets a
+ warning.  Delivered: each ROI with at least one peak of a requested source (or NORM, with FitNormBkgrndPeaks),
+ with all its peaks; ROIs of only background or unexplained peaks are not.  Search peaks go to the planner as the
+ search reports them (not `detection_evidence_peaks`): its z thresholds were set on those. */
+PeakFitResult fit_peaks_for_nuclides_joint(
+  const std::vector<std::shared_ptr<const PeakDef>> &input_auto_search_peaks,
+  const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+  const std::vector<RelActCalcAuto::NucInputInfo> &sources,
+  const std::vector<std::shared_ptr<const PeakDef>> &user_peaks,
+  const std::shared_ptr<const SpecUtils::Measurement> &long_background,
+  const std::shared_ptr<const DetectorPeakResponse> &drf,
+  const Wt::WFlags<FitSrcPeaksOptions> options,
+  const PeakFitForNuclideConfig &config,
+  const std::shared_ptr<const PeakFitDetPrefs> &peak_fit_prefs,
+  const PeakFitUtils::CoarseResolutionType det_type,
+  const std::shared_ptr<std::atomic_bool> cancel_calc )
+{
+  PeakFitResult result;
+
+  // The search peaks can be the user's own, some of which may be data-defined
+  std::vector<std::shared_ptr<const PeakDef>> auto_search_peaks;
+  std::copy_if( begin(input_auto_search_peaks), end(input_auto_search_peaks), std::back_inserter(auto_search_peaks),
+                []( const std::shared_ptr<const PeakDef> &p ){ return p && p->gausPeak(); } );
+
+  const bool fit_norm = options.test( FitSrcPeaksOptions::FitNormBkgrndPeaks );
+  const bool use_norm = fit_norm || options.test( FitSrcPeaksOptions::FitNormBkgrndPeaksDontUse );
+  const bool keep_user_rois = options.test( FitSrcPeaksOptions::DoNotUseExistingRois );
+  const bool free_existing = options.test( FitSrcPeaksOptions::ExistingPeaksAsFreePeak ) && !keep_user_rois;
+  const bool vary_cal = !options.test( FitSrcPeaksOptions::DoNotVaryEnergyCal );
+  const bool prepass_cal = vary_cal && !options.test( FitSrcPeaksOptions::DoNotRefineEnergyCal );
+
+  const auto cancelled = [&cancel_calc]() -> bool { return cancel_calc && cancel_calc->load(); };
+
+  // The planner's sources: the requested ones, then NORM (fit on the gross spectrum, as the older path does)
+  std::vector<RelActCalcAuto::SrcVariant> planner_sources;
+  std::vector<std::string> source_colors;  // each planner source's peak colour, as the older path gives them
+  for( const RelActCalcAuto::NucInputInfo &src : sources )
+  {
+    planner_sources.push_back( src.source );
+    source_colors.push_back( src.peak_color_css );
+  }
+  const size_t num_requested = planner_sources.size();
+  if( use_norm )
+  {
+    for( const RelActCalcAuto::NucInputInfo &src : get_norm_sources( sources, config.norm_css_color ) )
+    {
+      if( std::find( begin(planner_sources), end(planner_sources), src.source ) == end(planner_sources) )
+      {
+        planner_sources.push_back( src.source );
+        source_colors.push_back( src.peak_color_css );
+      }
+    }
+  }
+  const size_t num_delivered_sources = fit_norm ? planner_sources.size() : num_requested;
+  const std::shared_ptr<const SpecUtils::Measurement> background = use_norm ? nullptr : long_background;
+
+  const auto source_index = [&planner_sources]( const PeakDef &p ) -> size_t {
+    for( size_t i = 0; i < planner_sources.size(); ++i )
+    {
+      const RelActCalcAuto::SrcVariant &src = planner_sources[i];
+      if( (p.parentNuclide() && (RelActCalcAuto::nuclide( src ) == p.parentNuclide()))
+          || (p.xrayElement() && (RelActCalcAuto::element( src ) == p.xrayElement()))
+          || (p.reaction() && (RelActCalcAuto::reaction( src ) == p.reaction())) )
+        return i;
+    }
+    return planner_sources.size();
+  };
+
+  // User ROIs, in the order their first peak is given: replaceable (all of its peaks of a requested source;
+  //  default mode only) or kept
+  std::vector<std::vector<std::shared_ptr<const PeakDef>>> user_rois;
+  for( const std::shared_ptr<const PeakDef> &p : user_peaks )
+  {
+    if( !p )
+      continue;
+    const auto same_roi = [&p]( const std::vector<std::shared_ptr<const PeakDef>> &roi ){
+      return roi.front()->continuum() == p->continuum();
+    };
+    const auto pos = std::find_if( begin(user_rois), end(user_rois), same_roi );
+    if( pos == end(user_rois) )
+      user_rois.push_back( { p } );
+    else
+      pos->push_back( p );
+  }
+  std::vector<std::shared_ptr<const PeakDef>> kept_user_peaks;
+  std::vector<std::vector<std::shared_ptr<const PeakDef>>> replaceable_rois;
+  for( const std::vector<std::shared_ptr<const PeakDef>> &roi : user_rois )
+  {
+    bool replaceable = !keep_user_rois;
+    for( const std::shared_ptr<const PeakDef> &p : roi )
+      replaceable = replaceable && p->gausPeak() && (source_index( *p ) < num_requested);
+    if( replaceable )
+      replaceable_rois.push_back( roi );
+    else
+      kept_user_peaks.insert( end(kept_user_peaks), begin(roi), end(roi) );
+  }
+
+  try
+  {
+    if( cancelled() )
+      throw std::runtime_error( "cancelled" );
+
+    // A calibration several percent off: the fit runs on the corrected one; peaks are returned on the original
+    std::shared_ptr<const SpecUtils::Measurement> fit_fg = foreground, fit_bkg = background;
+    std::vector<std::shared_ptr<const PeakDef>> fit_search_peaks = auto_search_peaks, fit_kept = kept_user_peaks;
+    if( prepass_cal )
+    {
+      const JointPeakPlanner::CalibrationCorrection cal
+                  = JointPeakPlanner::calibration_prepass( foreground, planner_sources, auto_search_peaks, det_type, drf );
+      result.roi_plan_trace.insert( end(result.roi_plan_trace), begin(cal.trace), end(cal.trace) );
+      if( cal.applied )
+      {
+        fit_fg = JointPeakPlanner::recalibrated( foreground, cal.offset, cal.gain );
+        // A background on the foreground's calibration shares its error, and gets the same correction; one on a
+        //  calibration of its own (another detector or day) is taken as calibrated - the planner rebins it by energy
+        const std::shared_ptr<const SpecUtils::EnergyCalibration> fg_cal = foreground->energy_calibration();
+        const std::shared_ptr<const SpecUtils::EnergyCalibration> bg_cal = background ? background->energy_calibration() : nullptr;
+        if( bg_cal && fg_cal && ((bg_cal == fg_cal) || (*bg_cal == *fg_cal)) )
+          fit_bkg = JointPeakPlanner::recalibrated( background, cal.offset, cal.gain );
+        fit_search_peaks = translate_peaks_in_order( auto_search_peaks, foreground->energy_calibration(),
+                                                     fit_fg->energy_calibration() );
+        // In the order of `kept_user_peaks`, which `joined` below indexes both by
+        fit_kept = translate_peaks_in_order( kept_user_peaks, foreground->energy_calibration(),
+                                             fit_fg->energy_calibration() );
+        char buffer[256];
+        snprintf( buffer, sizeof(buffer), "The energy calibration appears off by %+.1f keV and %+.1f %% gain (from %zu"
+                  " peaks); peaks were fit on a corrected calibration and are returned on the spectrum's.",
+                  cal.offset, 100.0 * cal.gain, cal.num_anchors );
+        if( (std::fabs( cal.gain ) > 0.03) || (std::fabs( cal.offset ) > 5.0) )
+          result.warnings.push_back( buffer );
+        else
+          result.roi_plan_trace.push_back( buffer );
+      }
+    }//if( prepass_cal )
+
+    // The planner, unless the scene fit is asked for and can do it (not, say, for lines above 3 MeV)
+    JointPeakPlanner::Result planned;
+    bool scene_fit_planned = false;
+    if( config.use_scene_fit )
+    {
+      SceneFit::Options scene_options;
+      scene_options.fit_energy_scale = vary_cal;
+      scene_options.cancel_flag = cancel_calc;
+      planned = SceneFit::fit( fit_fg, fit_bkg, planner_sources, fit_search_peaks, det_type, drf, scene_options );
+      if( cancelled() )
+        throw std::runtime_error( "cancelled" );
+      scene_fit_planned = planned.ok;
+    }
+    if( !planned.ok )
+    {
+      if( config.use_scene_fit )
+      {
+        const string prefix = "SceneFit: ";
+        const string why = SpecUtils::starts_with( planned.error, prefix.c_str() ) ? planned.error.substr( prefix.size() ) : planned.error;
+        result.warnings.push_back( "The whole-nuclide fit could not be used (" + why + "); the standard fit was used instead." );
+      }
+      result.roi_plan_trace.insert( end(result.roi_plan_trace), begin(planned.trace), end(planned.trace) );
+      JointPeakPlanner::Options planner_options;
+      planner_options.fit_centroid_shifts = vary_cal;
+      planner_options.cancel_flag = cancel_calc;
+      planned = JointPeakPlanner::fit( fit_fg, fit_bkg, planner_sources, fit_search_peaks, det_type, drf, planner_options );
+    }
+    result.roi_plan_trace.insert( end(result.roi_plan_trace), begin(planned.trace), end(planned.trace) );
+    if( !planned.ok )
+      throw std::runtime_error( "the spectrum model failed: " + planned.error );
+    result.warnings.insert( end(result.warnings), begin(planned.notes), end(planned.notes) );
+    std::string absent;    // of the user's sources, not of those only fit for the background
+    for( size_t i = 0; i < num_requested; ++i )
+    {
+      const std::string name = RelActCalcAuto::to_name( planner_sources[i] );
+      if( std::find( begin(planned.absent_sources), end(planned.absent_sources), name ) != end(planned.absent_sources) )
+        absent += (absent.empty() ? "" : ", ") + name;
+    }
+    if( !absent.empty() )
+      result.warnings.push_back( "No peaks are given for " + absent + ": the spectrum is described as well without." );
+    if( cancelled() )
+      throw std::runtime_error( "cancelled" );
+
+    // ExistingPeaksAsFreePeak: a user ROI a new peak falls in or beside (within its FWHM) joins that peak's refit,
+    //  its peaks refit with it (widths held, as the planned ones) and replacing the originals when delivered
+    assert( fit_kept.size() == kept_user_peaks.size() );
+    std::vector<bool> joined( fit_kept.size(), false );
+    if( free_existing )
+    {
+      std::map<const PeakContinuum *,std::vector<size_t>> kept_rois;
+      for( size_t i = 0; i < fit_kept.size(); ++i )
+        kept_rois[fit_kept[i]->continuum().get()].push_back( i );
+      for( const auto &roi : kept_rois )
+      {
+        const PeakContinuum * const cont = roi.first;
+        const bool touched = cont && std::any_of( begin(planned.peaks), end(planned.peaks), [cont]( const PeakDef &p ){
+          return (p.mean() >= (cont->lowerEnergy() - p.fwhm())) && (p.mean() <= (cont->upperEnergy() + p.fwhm()));
+        } );
+        // A data-defined peak can not be refit as a Gaussian: its ROI stays as it is
+        const bool all_gaussian = std::all_of( begin(roi.second), end(roi.second), [&fit_kept]( const size_t i ){
+          return fit_kept[i]->gausPeak();
+        } );
+        for( const size_t i : roi.second )
+          joined[i] = touched && all_gaussian;
+      }
+    }
+
+    // No new peak where the user already has one; the kept user ROIs bound the new ones
+    std::vector<PeakDef> to_refit;
+    std::vector<std::shared_ptr<const PeakDef>> obstacles;
+    std::vector<std::pair<double,double>> kept_ranges;
+    for( size_t i = 0; i < fit_kept.size(); ++i )
+    {
+      if( joined[i] )
+      {
+        to_refit.push_back( *fit_kept[i] );
+        continue;
+      }
+      if( fit_kept[i]->gausPeak() )  // for the others, `kept_ranges` does it
+        obstacles.push_back( fit_kept[i] );
+      const std::shared_ptr<const PeakContinuum> cont = fit_kept[i]->continuum();
+      if( cont && cont->energyRangeDefined() )
+        kept_ranges.emplace_back( cont->lowerEnergy(), cont->upperEnergy() );
+    }
+    for( const PeakDef &p : planned.peaks )
+    {
+      const bool on_user_peak = std::any_of( begin(fit_kept), end(fit_kept), [&p]( const std::shared_ptr<const PeakDef> &u ){
+        return u && u->gausPeak() && (std::fabs( u->mean() - p.mean() ) < p.fwhm());
+      } );
+      if( !on_user_peak )
+        to_refit.push_back( p );
+    }
+    std::vector<std::shared_ptr<const PeakDef>> context = fit_search_peaks;
+    context.insert( end(context), begin(obstacles), end(obstacles) );
+    // (the areas of the user's own peaks that join are not)
+    const auto is_known = [&]( const PeakDef &p ) -> bool {
+      for( size_t i = 0; i < fit_kept.size(); ++i )
+      {
+        if( joined[i] && (fit_kept[i]->mean() == p.mean()) && (fit_kept[i]->amplitude() == p.amplitude()) )
+          return false;
+      }
+      return scene_fit_planned;
+    };
+    std::vector<std::shared_ptr<const PeakDef>> fit = JointPeakPlanner::refit_in_policy_rois( to_refit, fit_fg, context,
+                                                        peak_fit_prefs, det_type, planned.turn_on_energy, cancel_calc, result.roi_plan_trace,
+                                                        kept_ranges, is_known, planned.widths_are_known );
+    if( scene_fit_planned )
+    {
+      // The peaks of other sources it handed over were held for this refit only, also beside a joined peak of the user's
+      for( std::shared_ptr<const PeakDef> &p : fit )
+      {
+        const bool was_held = std::any_of( begin(planned.peaks), end(planned.peaks), [&p]( const PeakDef &q ){
+          return !q.fitFor( PeakDef::Mean ) && (std::fabs( q.mean() - p->mean() ) < 1.0E-3);
+        } );
+        if( !was_held )
+          continue;
+        auto freed = std::make_shared<PeakDef>( *p );
+        freed->setFitFor( PeakDef::Mean, true );
+        freed->setFitFor( PeakDef::GaussAmplitude, true );
+        p = freed;
+      }
+    }//if( scene_fit_planned )
+    if( fit_fg != foreground )
+      fit = translate_peaks_in_order( fit, fit_fg->energy_calibration(), foreground->energy_calibration() );
+
+    // Delivery: whole ROIs with a peak of a delivered source
+    std::map<const PeakContinuum *,std::vector<std::shared_ptr<const PeakDef>>> rois;
+    for( const std::shared_ptr<const PeakDef> &p : fit )
+      rois[p->continuum().get()].push_back( p );
+    for( const auto &roi : rois )
+    {
+      const bool deliver = std::any_of( begin(roi.second), end(roi.second), [&]( const std::shared_ptr<const PeakDef> &p ){
+        return (source_index( *p ) < num_delivered_sources)
+               && (p->userLabel() != "background") && (p->userLabel() != "unidentified");
+      } );
+      if( !deliver )
+        continue;
+      for( const std::shared_ptr<const PeakDef> &p : roi.second )
+      {
+        result.observable_peaks.push_back( *p );
+        const size_t index = source_index( *p );
+        if( (index < source_colors.size()) && !source_colors[index].empty() )
+          result.observable_peaks.back().setLineColor( Wt::WColor( Wt::WString::fromUTF8( source_colors[index] ) ) );
+        if( scene_fit_planned && (p->userLabel() == "background") )
+        {
+          PeakDef &line = result.observable_peaks.back();
+          if( !p->parentNuclide() )
+            label_background_line( line, config.norm_css_color, true );
+          else if( !config.norm_css_color.empty() )   // the crystal's own La138: no line of the room's
+            line.setLineColor( Wt::WColor( Wt::WString::fromUTF8( config.norm_css_color ) ) );
+          // Its nuclide may be one the user has in a source as well: this peak is not of that
+          line.useForShieldingSourceFit( false );
+          line.useForManualRelEff( false );
+        }
+      }
+    }
+    std::sort( begin(result.observable_peaks), end(result.observable_peaks), &PeakDef::lessThanByMean );
+    if( scene_fit_planned )
+    {
+      // Peaks nobody asked for, fit since they are in a delivered ROI
+      std::string background, unidentified;
+      for( const PeakDef &p : result.observable_peaks )
+      {
+        const std::string where = SpecUtils::printCompact( p.mean(), 4 ) + " keV";
+        if( p.userLabel() == "background" )
+          background += (background.empty() ? "" : ", ") + (p.parentNuclide() ? (p.parentNuclide()->symbol + " ") : std::string()) + where;
+        else if( p.userLabel() == "unidentified" )
+          unidentified += (unidentified.empty() ? "" : ", ") + where;
+      }
+      if( !background.empty() )
+        result.warnings.push_back( "Also fit, because they share a region with the source's peaks: background at " + background + "." );
+      if( !unidentified.empty() )
+        result.warnings.push_back( "Also fit, beside the source's peaks: something else at " + unidentified + "; is a source missing from the list?" );
+    }//if( scene_fit_planned )
+    result.fit_peaks = result.observable_peaks;
+    result.uncombined_fit_peaks = result.observable_peaks;
+
+    // The user ROIs a delivered ROI overlaps are replaced (so no two ROIs overlap) ...
+    std::vector<double> removed_without_replacement;
+    const auto remove_original = [&]( const std::shared_ptr<const PeakDef> &u ){
+      result.original_peaks_to_remove.push_back( u );
+      const bool replaced = std::any_of( begin(result.observable_peaks), end(result.observable_peaks), [&u]( const PeakDef &p ){
+        return std::fabs( p.mean() - u->mean() ) < std::max( u->fwhm(), p.fwhm() );
+      } );
+      if( !replaced )
+        removed_without_replacement.push_back( u->mean() );
+    };
+    for( const std::vector<std::shared_ptr<const PeakDef>> &roi : replaceable_rois )
+    {
+      const double lower = roi.front()->lowerX(), upper = roi.front()->upperX();
+      const bool overlapped = std::any_of( begin(result.observable_peaks), end(result.observable_peaks), [=]( const PeakDef &p ){
+        return p.continuum() && (p.continuum()->lowerEnergy() < upper) && (p.continuum()->upperEnergy() > lower);
+      } );
+      if( overlapped )
+      {
+        for( const std::shared_ptr<const PeakDef> &u : roi )
+          remove_original( u );
+      }
+    }//for( const std::vector<std::shared_ptr<const PeakDef>> &roi : replaceable_rois )
+    // ... as are the joined ones (ExistingPeaksAsFreePeak) whose refit ROI is delivered
+    for( size_t i = 0; i < kept_user_peaks.size(); ++i )
+    {
+      const std::shared_ptr<const PeakDef> &u = kept_user_peaks[i];
+      const bool delivered = joined[i] && std::any_of( begin(result.observable_peaks), end(result.observable_peaks), [&u]( const PeakDef &p ){
+        return p.continuum() && (u->mean() >= p.continuum()->lowerEnergy()) && (u->mean() <= p.continuum()->upperEnergy());
+      } );
+      if( delivered )
+        remove_original( u );
+    }
+    if( !removed_without_replacement.empty() )
+    {
+      std::sort( begin(removed_without_replacement), end(removed_without_replacement) );
+      std::string energies;
+      for( const double e : removed_without_replacement )
+        energies += (energies.empty() ? "" : ", ") + SpecUtils::printCompact( e, 5 );
+      result.warnings.push_back( "Existing peaks at " + energies + " keV were in ROIs the fit replaced, and the fit"
+                                 " delivered no peak there." );
+    }
+
+    result.status = RelActCalcAuto::RelActAutoSolution::Status::Success;
+  }catch( const std::exception &e )
+  {
+    result.observable_peaks.clear();
+    result.fit_peaks.clear();
+    result.uncombined_fit_peaks.clear();
+    result.original_peaks_to_remove.clear();
+    result.status = cancelled() ? RelActCalcAuto::RelActAutoSolution::Status::UserCanceled
+                                : RelActCalcAuto::RelActAutoSolution::Status::FailToSolveProblem;
+    result.error_message = e.what();
+  }
+
+  return result;
+}//fit_peaks_for_nuclides_joint(...)
+
+
 PeakFitResult fit_peaks_for_nuclides(
   const std::vector<std::shared_ptr<const PeakDef>> &input_auto_search_peaks,
   const std::shared_ptr<const SpecUtils::Measurement> &foreground,
@@ -23738,6 +24361,15 @@ PeakFitResult fit_peaks_for_nuclides(
       result.error_message = "Null source in sources vector";
       return result;
     }
+  }
+
+  if( config.use_joint_planner && !config.stop_after_plan && (det_type != PeakFitUtils::CoarseResolutionType::High) )
+  {
+    result = fit_peaks_for_nuclides_joint( input_auto_search_peaks, foreground, sources, user_peaks, long_background,
+                                           drf_input, options, config, peak_fit_prefs, det_type, cancel_calc );
+    for( const std::string &failure : take_dev_check_failures() )
+      result.warnings.push_back( "DevCheck: " + failure );
+    return result;
   }
 
   // Use input DRF or create a copy we can modify

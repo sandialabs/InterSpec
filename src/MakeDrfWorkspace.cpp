@@ -1382,7 +1382,7 @@ void MakeDrfWorkspace::fitEfficiency( Fit &fit ) const
   // The efficiency
   const int npoints = static_cast<int>( fit_points.size() );
   const int nterms = (options.efficiencyTerms > 0) ? options.efficiencyTerms
-                                                   : MakeDrfCalc::defaultEquationTerms( npoints, 7 );
+                                                   : MakeDrfCalc::defaultEfficiencyTerms( fit_points, 7 );
   if( nterms > 8 )
     throw runtime_error( "The efficiency equation can have at most 8 terms." );
   if( nterms > npoints )
@@ -1390,7 +1390,7 @@ void MakeDrfWorkspace::fitEfficiency( Fit &fit ) const
                          + ") than there are points to fit to (" + std::to_string(npoints) + ")." );
 
   MakeDrfCalc::FitResults &results = fit.results;
-  results.eff = MakeDrfFit::performEfficiencyFit( fit_points, nterms );
+  results.eff = MakeDrfFit::performEfficiencyFit( fit_points, nterms, (in_mev ? 1.0 : 1000.0) );
   results.effInMeV = in_mev;
   results.lowerEnergy = lower_energy;
   results.upperEnergy = upper_energy;

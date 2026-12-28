@@ -125,7 +125,8 @@ public:
   //startSearch():  starts a job (in a thread outside of the event loop) that
   //  updates the IsotopeSearchByEnergyModel results with the displayed
   //  SearchEnergy widgets, min BR, and min HL.
-  void startSearch( const bool refreshBr );
+  //  The reference lines are cleared once the results arrive, unless keepRefLines is specified.
+  void startSearch( const bool refreshBr, const bool keepRefLines = false );
   
   //addNewSearchEnergy(): adds a SearchEnergy widget; iniatial energy 0.0, and
   //  returns created widget
@@ -152,7 +153,8 @@ public:
   
   //loadSearchEnergiesToClient(): sets the search energies to the client canvas
   //  for dragging (e.g. the spectrum) will show the bands representing the
-  //  search range
+  //  search range.  Called when this tool is shown, so also starts the search of
+  //  a state that was loaded while it was not showing.
   void loadSearchEnergiesToClient();
   
   //clearSearchEnergiesOnClient(): clears the search energies displayed on the
@@ -212,7 +214,8 @@ public:
   
   //deSerialize(): de-serializes search eneries from the xml passed in
   //  If renderOnChart is specified, the search energies/ranges will be
-  //  loaded to the chart, and search performed.
+  //  loaded to the chart, and search performed; if not, the search is performed
+  //  once the tool is shown.  The reference lines are left as they are.
   void deSerialize( std::string &xml_data, const bool renderOnChart );
   
   //searches(): returns the current search widgets
@@ -264,7 +267,8 @@ public:
     /** Sets the information from an XML element.
      
      The passed-in xml node must have name "NucSearchCategory".
-     Throws exception on error.
+     Throws exception on error, including if there are elements, nuclides, or reactions listed, but
+     none of them are valid.
      
      <NucSearchCategory>
        <Name>My Fav Nucs</Name>
@@ -315,7 +319,8 @@ public:
   static void init_category_info( std::vector<NucSearchCategory> &results );
 
   /** The categories in one "NuclideSearchCatagories.xml"-format file; categories that can't be read
-   are skipped (with a message to stderr).  Throws if the file can't be read or parsed.
+   are skipped (with a message to stderr).  Throws if the file can't be read or parsed, or if none of
+   its categories can be read.
    */
   static std::vector<NucSearchCategory> categories_in_file( const std::string &xml_file );
 
@@ -373,6 +378,11 @@ protected:
   //  text.
   void hideSearchingTxt( const int searchNum );
   
+  /** Empties the results table (and drops the results of a search that is still running), leaving the
+   reference lines as they are.
+   */
+  void clearResults();
+  
   InterSpec *m_viewer;
   D3SpectrumDisplayDiv *m_chart;
   Wt::WContainerWidget *m_searchConditionsColumn;
@@ -399,6 +409,12 @@ protected:
   size_t m_nextSearchEnergy;
   double m_minRelativeBr, m_minHl;
   
+  /** If a state was loaded while this tool wasnt showing, so its search is still to be done. */
+  bool m_searchWhenShown;
+  
+  /** True while results are removed, or updated, without this changing the reference lines. */
+  bool m_keepRefLines;
+  
   /** A struct that represents the GUI state, using basic types.
    
    We will use this struct as an intermediary to/from XML, as well as for undo/redo state.
@@ -421,7 +437,7 @@ protected:
   };//struct WidgetState
 
   WidgetState guiState() const;
-  void setGuiState( const WidgetState &state, const bool renderOnChart );
+  void setGuiState( const WidgetState &state, const bool renderOnChart, const bool keepRefLines );
   
   /** Updates #m_state (based on actual GUI), and adds a undo/redo point, if necassary and appropriate. */
   void addUndoRedoPoint();

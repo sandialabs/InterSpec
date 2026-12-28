@@ -130,7 +130,8 @@ function BatchInputDropUploadSetup( target, uploadURL, multiple )
       }
 
       let files_to_upload = [];
-      if( evt.dataTransfer && evt.dataTransfer.files )
+      const was_dropped = !!(evt.dataTransfer && evt.dataTransfer.files);
+      if( was_dropped )
       {
         for( const file of evt.dataTransfer.files )
           files_to_upload.push( file );
@@ -178,17 +179,18 @@ function BatchInputDropUploadSetup( target, uploadURL, multiple )
           if( (typeof file.path === "string") && file.path.length > 3 ){
             fspath = file.path;
           }else{
-            const fns = window._IS && window._IS.dragOverFilePaths;
+            // (The paths are of the files last dragged over the window, so not for files the user browsed to.)
+            const fns = was_dropped && window._IS && window._IS.dragOverFilePaths;
             if( fns && Array.isArray(fns.filenames) && fns.time && (Math.abs(fns.time - (new Date())) < 30000) ){
               for( let i = 0; i < fns.filenames.length; ++i ) {
-                if( encodeURIComponent(fns.filenames[i]).endsWith(filename_uri) ){
+                if( fns.filenames[i].endsWith('/' + file.name) ){
                   fspath = fns.filenames[i];
                   //remove this filename from the array, incase there are multiple files with same leaf-name, but diff paths
                   fns.filenames.splice(i,1);
                   if( fns.filenames.length === 0 )
                     if( window._IS ) window._IS.dragOverFilePaths = null;
                   break;
-                }//if( native fn ends with browsers fn )
+                }//if( leaf-name of native fn is browsers fn )
               }//for( loop over fns.filenames.length )
             }//if( we have 'dragOverFilePaths' object, and its valid )
           }//if( we have `file.path` available ) else if( we have 'dragOverFilePaths' avaiable )

@@ -23,10 +23,14 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
+#include <regex>
 #include <memory>
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <algorithm>
+#include <functional>
 
 #define BOOST_TEST_MODULE test_ChartImageRender
 #include <boost/test/included/unit_test.hpp>
@@ -49,7 +53,10 @@
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/EnergyCalibration.h"
 
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/SpecMeas.h"
+#include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/SpectrumChartImage.h"
 #include "InterSpec/ClientImageRasterizer.h"
 
@@ -234,11 +241,24 @@ BOOST_AUTO_TEST_CASE( RasterOutput )
   // A small, compact chart, and an arbitrary painter on a colored background.
   check_png( SpectrumChartImage::renderImage( 200, 120, "png", paint_spectrum ), 200, 120 );
 
-  const string blank = SpectrumChartImage::renderImage( 64, 48, "png", []( Wt::WPaintDevice &device ){
-    Wt::WPainter p( &device );
-    p.fillRect( Wt::WRectF( 8, 8, 16, 16 ), Wt::WBrush( Wt::WColor( 0, 0, 255 ) ) );
-  }, Wt::WColor( 255, 0, 0 ) );
+  const auto square = []( const Wt::WColor &color, const Wt::WColor &background ) -> string {
+    return SpectrumChartImage::renderImage( 64, 48, "png", [&color]( Wt::WPaintDevice &device ){
+      Wt::WPainter p( &device );
+      p.fillRect( Wt::WRectF( 8, 8, 16, 16 ), Wt::WBrush( color ) );
+    }, background );
+  };//square
+
+  const string blank = square( Wt::WColor( 0, 0, 255 ), Wt::WColor( 255, 0, 0 ) );
   check_png( blank, 64, 48 );
+
+  // A background given by name is not drawn as black.
+  BOOST_CHECK( square( Wt::WColor( 0, 0, 255 ), Wt::WColor( "red" ) ) == blank );
+
+#if( !INTERSPEC_RASTER_NATIVE || defined(__APPLE__) )
+  // Nor is a painter's color given by name, or as hsl(...), by InterSpec's own paint devices.  (Wt's
+  //  WRasterImage does draw these black, so painters must not give it any; see ColorsHaveRgb.)
+  BOOST_CHECK( square( Wt::WColor( "hsl(240, 100%, 50%)" ), Wt::WColor( "red" ) ) == blank );
+#endif
 
   const string jpeg = SpectrumChartImage::renderImage( 640, 320, "jpeg", paint_spectrum );
   BOOST_REQUIRE_GT( jpeg.size(), size_t(4) );
@@ -248,6 +268,135 @@ BOOST_AUTO_TEST_CASE( RasterOutput )
   BOOST_CHECK_THROW( SpectrumChartImage::renderImage( 64, 48, "gif", paint_spectrum ), std::exception );
   BOOST_CHECK_THROW( SpectrumChartImage::renderImage( 0, 48, "png", paint_spectrum ), std::exception );
 }//BOOST_AUTO_TEST_CASE( RasterOutput )
+
+
+// Wt's WRasterImage (used on Windows) draws a color given by name, or as hsl(...), black, so these have
+//  to be converted before they get to it.
+BOOST_AUTO_TEST_CASE( ColorsHaveRgb )
+{
+  // The background, whatever the backend
+  Wt::WColor background;
+  SpectrumChartImage::setRasterRenderer( [&background]( int, int, const string &, const Wt::WColor &color,
+                                              const function<void( Wt::WPaintDevice & )> & ) -> string {
+    background = color;
+    return "";
+  } );
+  SpectrumChartImage::renderImage( 64, 48, "png", paint_spectrum, Wt::WColor( "yellow" ) );
+  SpectrumChartImage::setRasterRenderer( nullptr );
+  BOOST_CHECK_EQUAL( background.cssText( true ), "rgb(255,255,0)" );
+
+  // Reference lines, including the "?" over those of unknown amplitude.  An SVG has the text of the
+  //  colors the painter used, so shows if one was not converted.
+  auto lines = make_shared<ReferenceLineInfo>();
+  lines->m_validity = ReferenceLineInfo::InputValidity::Valid;
+  lines->m_input.m_color = Wt::WColor( "yellow" );
+  ReferenceLineInfo::RefLine line;
+  line.m_energy = 800.0;
+  line.m_normalized_intensity = line.m_uncorrected_intensity = 1.0;
+  lines->m_ref_lines.push_back( line );
+  line.m_energy = 1000.0;
+  line.m_normalized_intensity = ReferenceLineInfo::RefLine::sm_unknown_intensity_height;
+  line.m_intensity_unknown = true;
+  lines->m_ref_lines.push_back( line );
+  line.m_energy = 1200.0;
+  line.m_color = Wt::WColor( "hsl(240, 100%, 50%)" );
+  lines->m_ref_lines.push_back( line );
+
+  SpectrumChartImage::SpectrumOptions options;
+  options.foreground = make_spectrum();
+  options.reference_lines.push_back( lines );
+  const string svg = SpectrumChartImage::renderImage( 800, 400, "svg", [&options]( Wt::WPaintDevice &device ){
+    BOOST_REQUIRE( SpectrumChartImage::paintSpectrum( device, options ) );
+  } );
+  BOOST_CHECK( svg.find( "?</" ) != string::npos );
+  BOOST_CHECK( svg.find( "rgb(255,255,0)" ) != string::npos );
+  BOOST_CHECK( svg.find( "rgb(0,0,255)" ) != string::npos );
+  BOOST_CHECK( svg.find( "yellow" ) == string::npos );
+  BOOST_CHECK( svg.find( "hsl(" ) == string::npos );
+}//BOOST_AUTO_TEST_CASE( ColorsHaveRgb )
+
+
+// Colors written in other ways that browsers know are drawn as such, and not black, in the images InterSpec draws itself.
+BOOST_AUTO_TEST_CASE( OtherColorNotations )
+{
+  Wt::WColor background;
+  SpectrumChartImage::setRasterRenderer( [&background]( int, int, const string &, const Wt::WColor &color,
+                                              const function<void( Wt::WPaintDevice & )> & ) -> string {
+    background = color;
+    return "";
+  } );
+
+  for( const string color : { "rgb(255, 255, 0)", "RGB(255,255,0)", "rgb(255 255 0)", "Rgba(255, 255, 0, 1)" } )
+  {
+    SpectrumChartImage::renderImage( 64, 48, "png", paint_spectrum, Wt::WColor( color ) );
+    BOOST_CHECK_MESSAGE( (background.red() == 255) && (background.green() == 255) && (background.blue() == 0)
+                         && (background.alpha() == 255), "'" << color << "' is drawn as (" << background.red() << ","
+                         << background.green() << "," << background.blue() << "), alpha " << background.alpha() );
+  }
+
+  SpectrumChartImage::renderImage( 64, 48, "png", paint_spectrum, Wt::WColor( "transparent" ) );
+  const bool is_black = !background.red() && !background.green() && !background.blue() && (background.alpha() == 255);
+  BOOST_CHECK_MESSAGE( !is_black, "'transparent' is drawn black" );
+
+  SpectrumChartImage::setRasterRenderer( nullptr );
+
+  // The same for the areas of the chart: the painters would draw "transparent" black, and an SVG shows if they are given it
+  const auto theme = make_shared<ColorTheme>();
+  theme->spectrumChartMargins = theme->spectrumChartBackground = Wt::WColor( "transparent" );
+  SpectrumChartImage::SpectrumOptions options;
+  options.foreground = make_spectrum();
+  options.theme = theme;
+  const string svg = SpectrumChartImage::renderImage( 800, 400, "svg", [&options]( Wt::WPaintDevice &device ){
+    BOOST_REQUIRE( SpectrumChartImage::paintSpectrum( device, options ) );
+  } );
+  BOOST_CHECK( svg.find( "transparent" ) == string::npos );
+}//BOOST_AUTO_TEST_CASE( OtherColorNotations )
+
+
+// Lines and text that a theme has as "transparent" are not drawn, as in the browser; they were drawn black
+BOOST_AUTO_TEST_CASE( TransparentLinesAndText )
+{
+  const auto peak = make_shared<PeakDef>( 500.3, 5.0, 2.0E4 );
+  peak->getContinuum()->setType( PeakContinuum::Linear );
+  peak->getContinuum()->setParameters( 480.0, vector<double>{ 100.0, 0.0 }, vector<double>{} );
+  peak->getContinuum()->setRange( 480.0, 520.0 );
+
+  const auto image = [&peak]( const string &format, const string &field, const string &color ) -> string {
+    const string value = "\"" + field + "\":\"" + color + "\"";
+    const auto theme = make_shared<ColorTheme>();
+    ColorTheme::fromJson( "{\"name\":\"x\"," + value + ",\"spectrum\":{" + value + "}}", *theme );
+
+    SpectrumChartImage::SpectrumOptions options;
+    options.foreground = options.background = options.secondary = make_spectrum();
+    options.background_scale = 0.5;
+    options.secondary_scale = 0.25;
+    options.peaks = make_shared<const deque<shared_ptr<const PeakDef>>>( 1, peak );
+    options.energy_range = make_pair( 400.0, 600.0 );
+    options.theme = theme;
+    const string data = SpectrumChartImage::renderImage( 800, 400, format, [&options]( Wt::WPaintDevice &device ){
+      BOOST_REQUIRE( SpectrumChartImage::paintSpectrum( device, options ) );
+    } );
+    // (Wt numbers the clip paths of all SVGs it makes)
+    return (format == "svg") ? regex_replace( data, regex( "clip[0-9]+" ), "clip" ) : data;
+  };//image
+
+  vector<string> formats{ "svg" };
+  SpectrumChartImage::setDefaultRasterRenderer();
+  if( SpectrumChartImage::canRenderRaster() )
+    formats.push_back( "png" );
+
+  for( const string field : { "foregroundColor", "backgroundColor", "secondaryColor", "axisLines", "chartText", "defaultPeakLineColor" } )
+  {
+    for( const string &format : formats )
+    {
+      const string transparent = image( format, field, "transparent" );
+      BOOST_CHECK_MESSAGE( transparent == image( format, field, "rgba(0,0,0,0)" ), field << " is not transparent in a " << format );
+      BOOST_CHECK_MESSAGE( transparent != image( format, field, "#000000" ), field << " is drawn black in a " << format );
+    }
+  }//for( loop over colors of a theme )
+
+  SpectrumChartImage::setRasterRenderer( nullptr );
+}//BOOST_AUTO_TEST_CASE( TransparentLinesAndText )
 
 
 BOOST_AUTO_TEST_CASE( TextWidth )
@@ -360,6 +509,74 @@ BOOST_AUTO_TEST_CASE( CGPaintDeviceEncode )
   BOOST_CHECK_THROW( device.encode( "bmp" ), std::exception );
 }//BOOST_AUTO_TEST_CASE( CGPaintDeviceEncode )
 #endif
+
+
+// A sample with only neutron data still takes time, and has its neutron counts drawn.
+BOOST_AUTO_TEST_CASE( TimeSeriesWithNeutronOnlySamples )
+{
+  // Gives the text on the axes: time, then gamma count rate, then neutron count rate
+  const auto labels = []( const bool separate_neutron_detector, const set<int> &no_gamma_samples ) -> vector<string> {
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( 64, { 0.0f, 47.0f }, {} );
+
+    auto file = make_shared<SpecMeas>();
+    for( int sample = 1; sample <= 40; ++sample )
+    {
+      auto neutron = make_shared<SpecUtils::Measurement>();
+      neutron->set_detector_name( separate_neutron_detector ? "Aa1N" : "Aa1" );
+      neutron->set_sample_number( sample );
+      neutron->set_gamma_counts( make_shared<vector<float>>(), 1.0f, 1.0f );  // for the real time
+
+      if( !no_gamma_samples.count( sample ) )
+      {
+        auto gamma = separate_neutron_detector ? make_shared<SpecUtils::Measurement>() : neutron;
+        gamma->set_detector_name( "Aa1" );
+        gamma->set_sample_number( sample );
+        gamma->set_gamma_counts( make_shared<vector<float>>( 64, 1.0f ), 1.0f, 1.0f );
+        gamma->set_energy_calibration( cal );
+        if( separate_neutron_detector )
+          file->add_measurement( gamma, false );
+      }
+
+      neutron->set_neutron_counts( { 2.0f }, 1.0f );
+      file->add_measurement( neutron, false );
+    }//for( loop over samples )
+    file->cleanup_after_load( SpecUtils::SpecFile::DontChangeOrReorderSamples );
+
+    SpectrumChartImage::TimeSeriesOptions options;
+    options.meas = file;
+    const string svg = SpectrumChartImage::renderImage( 800, 200, "svg", [&options]( Wt::WPaintDevice &device ){
+      BOOST_CHECK( SpectrumChartImage::paintTimeSeries( device, options ) );
+    } );
+
+    vector<string> answer;
+    const regex label( ">([^<>]+)</text>" );
+    for( sregex_iterator iter( begin(svg), end(svg), label ); iter != sregex_iterator(); ++iter )
+      answer.push_back( (*iter)[1].str() );
+    return answer;
+  };//labels
+
+  // 40 samples of one second, whichever detector measured what
+  const vector<string> all_gamma = labels( false, {} );
+  const auto time_end = std::find( begin(all_gamma), end(all_gamma), "Time (s)" );
+  BOOST_REQUIRE( (time_end != begin(all_gamma)) && (time_end != end(all_gamma)) );
+  BOOST_CHECK_EQUAL( *(time_end - 1), "40" );
+  BOOST_CHECK( labels( true, {} ) == all_gamma );
+
+  for( const set<int> &no_gamma : { set<int>{1}, set<int>{20}, set<int>{40}, set<int>{5,6,7} } )
+  {
+    vector<string> same_detector, separate_detectors;
+    BOOST_REQUIRE_NO_THROW( same_detector = labels( false, no_gamma ) );
+    BOOST_REQUIRE_NO_THROW( separate_detectors = labels( true, no_gamma ) );
+    BOOST_CHECK( same_detector == separate_detectors );
+
+    // Same time; the gamma rate now goes down to zero, while the neutron rate is still constant
+    BOOST_REQUIRE_EQUAL( same_detector.size(), all_gamma.size() );
+    BOOST_CHECK( std::equal( begin(all_gamma), time_end, begin(same_detector) ) );
+    BOOST_CHECK( same_detector != all_gamma );
+    BOOST_CHECK( std::equal( all_gamma.rbegin(), all_gamma.rbegin() + 3, same_detector.rbegin() ) );
+  }
+}//BOOST_AUTO_TEST_CASE( TimeSeriesWithNeutronOnlySamples )
 
 
 BOOST_AUTO_TEST_CASE( NoBrowserNoClientImage )

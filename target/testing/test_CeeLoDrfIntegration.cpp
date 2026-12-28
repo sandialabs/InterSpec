@@ -62,7 +62,9 @@
 #include <iomanip>
 #include <utility>
 #include <iostream>
+#include <iterator>
 #include <algorithm>
+#include <functional>
 
 #include <nlohmann/json.hpp>
 
@@ -99,6 +101,7 @@
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/MakeMcResponseForDrf.h"
+#include "InterSpec/MakeFixedGeomResponse.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
 
 using namespace std;
@@ -3834,7 +3837,7 @@ BOOST_AUTO_TEST_CASE( curve_anchor_covariance_flows_to_drf )
   auto uncert = make_shared<DetectorEfficiencyUncert>();
   uncert->setCoefficientCovariance( { 4.0E-3f, -1.0E-3f, 1.0E-4f,
                                      -1.0E-3f,  3.0E-4f, -3.0E-5f,
-                                      1.0E-4f, -3.0E-5f, 4.0E-6f } );
+                                      1.0E-4f, -3.0E-5f, 4.0E-6f }, PhysicalUnits::keV );
   det->setEfficiencyUncert( uncert );
 
   vector<MeasuredEffPoint> pts;
@@ -5902,3 +5905,251 @@ BOOST_AUTO_TEST_CASE( legacy_curve_from_response_restates_total )
     BOOST_CHECK_CLOSE( far_after, far_before, 0.01 );
   }
 }//legacy_curve_from_response_restates_total
+
+
+/** A response whose tables are damaged - cut short, out of order, or missing - is refused when it is read, instead of
+ loading, and then reading past the end of a table, or giving a wrong efficiency.
+ */
+BOOST_AUTO_TEST_CASE( damaged_response_is_refused )
+{
+  // A response with every kind of table
+  const shared_ptr<ceelo::DetectorResponse> good
+              = ceelo::DetectorResponse::from_xml_string( read_file( fixture_path( "hpge_coax_response.xml" ) ) );
+  good->grounding.knot_ln_energies = { 4.0, 5.0, 7.0 };
+  good->grounding.ln_k = { 0.01, 0.02, 0.03 };
+  good->grounding.cov = { 1.0e-4, 0.0, 0.0,  0.0, 1.0e-4, 0.0,  0.0, 0.0, 1.0e-4 };
+  const string xml = good->to_xml_string();
+  BOOST_CHECK_EQUAL( ceelo::DetectorResponse::from_xml_string( xml )->to_xml_string(), xml );
+
+  typedef vector<string> Tokens;
+  typedef function<void(Tokens &)> Edit;
+
+  // `xml` with the numbers of the first `element` after the first `parent` changed
+  const auto with_edit = [&xml]( const string &parent, const string &element, const Edit &edit ) -> string {
+    const size_t parent_pos = xml.find( "<" + parent );
+    const size_t start = xml.find( "<" + element + ">", parent_pos ) + element.size() + 2;
+    const size_t end = xml.find( "</" + element + ">", start );
+    BOOST_REQUIRE( (parent_pos != string::npos) && (start < end) && (end != string::npos) );
+
+    Tokens tokens;
+    SpecUtils::split( tokens, xml.substr( start, end - start ), " " );
+    BOOST_REQUIRE_GE( tokens.size(), 2u );
+    edit( tokens );
+    string joined;
+    for( const string &token : tokens )
+      joined += (joined.empty() ? "" : " ") + token;
+    return xml.substr( 0, start ) + joined + xml.substr( end );
+  };
+
+  const auto with_attribute = [&xml]( const string &name, const string &value ) -> string {
+    const size_t start = xml.find( " " + name + "=\"" ) + name.size() + 3;
+    BOOST_REQUIRE_GT( start, name.size() + 3 );
+    return xml.substr( 0, start ) + value + xml.substr( xml.find( '"', start ) );
+  };
+
+  const auto without = [&xml]( const string &element ) -> string {
+    const size_t start = xml.find( "<" + element + ">" );
+    const size_t end = xml.find( "</" + element + ">", start );
+    BOOST_REQUIRE( (start != string::npos) && (end != string::npos) );
+    return xml.substr( 0, start ) + xml.substr( end + element.size() + 3 );
+  };
+
+  const Edit comma = []( Tokens &t ){ SpecUtils::ireplace_all( t[t.size()/3], ".", "," ); };
+  const Edit letter = []( Tokens &t ){ t[1][0] = 'x'; };
+  const Edit drop_last = []( Tokens &t ){ t.pop_back(); };
+  const Edit reverse = []( Tokens &t ){ std::reverse( begin(t), end(t) ); };
+  const Edit negate = []( Tokens &t ){ for( string &v : t ) v = "-" + v; };
+  const Edit negate_reversed = [=]( Tokens &t ){ negate( t ); reverse( t ); };
+  const Edit last_nan = []( Tokens &t ){ t.back() = "nan"; };
+  const Edit clear = []( Tokens &t ){ t.clear(); };
+
+  string nan_edge = xml;
+  nan_edge.insert( nan_edge.find( "<LnEta>" ), "<Edges>11.1 nan</Edges>" );
+
+  const vector<pair<string,string>> damaged{
+    { "a comma in MuPE", with_edit( "MuTable ", "MuPE", comma ) },
+    { "a letter in MuPE", with_edit( "MuTable ", "MuPE", letter ) },
+    { "a short MuRS", with_edit( "MuTable ", "MuRS", drop_last ) },
+    { "no MuCS", without( "MuCS" ) },
+    { "reversed MuTable energies", with_edit( "MuTable ", "Energies", reverse ) },
+    { "nan in MuTable energies", with_edit( "MuTable ", "Energies", last_nan ) },
+    { "a short LnK", with_edit( "Grounding", "LnK", drop_last ) },
+    { "a short Cov", with_edit( "Grounding", "Cov", drop_last ) },
+    { "nan in KnotLnEnergies", with_edit( "Grounding", "KnotLnEnergies", last_nan ) },
+    { "reversed EtaFep energies", with_edit( "EtaFep", "Energies", reverse ) },
+    { "reversed EtaFep CosThetas", with_edit( "EtaFep", "CosThetas", reverse ) },
+    { "nan in EtaFep Edges", nan_edge },
+    { "no EtaFep", without( "EtaFep" ) },
+    { "negative NearField energies", with_edit( "NearField", "Energies", negate ) },
+    { "negative, but ascending, NearField energies", with_edit( "NearField", "Energies", negate_reversed ) },
+    { "reversed NearField energies", with_edit( "NearField", "Energies", reverse ) },
+    { "nan in NearField energies", with_edit( "NearField", "Energies", last_nan ) },
+    { "reversed NearField CosThetas", with_edit( "NearField", "CosThetas", reverse ) },
+    { "nan in BreakCosThetas", with_edit( "NearField", "BreakCosThetas", last_nan ) },
+    { "a short BreakCosThetas", with_edit( "NearField", "BreakCosThetas", drop_last ) },
+    { "an empty BreakCosThetas", with_edit( "NearField", "BreakCosThetas", clear ) },
+    { "no BreakCosThetas", without( "BreakCosThetas" ) },
+    { "a short BreakDistCm", with_edit( "NearField", "BreakDistCm", drop_last ) },
+    { "an empty BreakDistCm", with_edit( "NearField", "BreakDistCm", clear ) },
+    { "nan in BreakDistCm", with_edit( "NearField", "BreakDistCm", last_nan ) },
+    { "a negative BreakDistCm", with_edit( "NearField", "BreakDistCm", negate ) },
+    { "no EtaTot", without( "EtaTot" ) },
+    { "kernelNRays of 0", with_attribute( "kernelNRays", "0" ) },
+    { "kernelNRays of -5", with_attribute( "kernelNRays", "-5" ) },
+    { "kernelNRays of 2000000000", with_attribute( "kernelNRays", "2000000000" ) },
+    { "kernelNRays of 2,048", with_attribute( "kernelNRays", "2,048" ) },
+    { "crystalMaterial of 1e99", with_attribute( "crystalMaterial", "1e99" ) },
+    { "Z of 300", with_attribute( "Z", "300" ) }
+  };
+
+  // A limit of 0, where the near-field correction is not needed, is not damage: early files have it
+  BOOST_CHECK_NO_THROW( ceelo::DetectorResponse::from_xml_string(
+                    with_edit( "NearField", "BreakDistCm", []( Tokens &t ){ t.back() = "0"; } ) ) );
+
+  for( const pair<string,string> &d : damaged )
+  {
+    BOOST_CHECK( d.second != xml );
+    bool refused = false;
+    try
+    {
+      ceelo::DetectorResponse::from_xml_string( d.second );
+    }catch( std::exception & )
+    {
+      refused = true;
+    }
+    BOOST_CHECK_MESSAGE( refused, "A response with " << d.first << " was not refused" );
+  }
+
+  // Also as part of a detector's XML, which is then refused
+  const shared_ptr<DetectorPeakResponse> drf = drf_with_golden( "hpge_coax" );
+  rapidxml::xml_document<char> doc;
+  drf->toXml( &doc, &doc );
+  string drf_xml;
+  rapidxml::print( std::back_inserter(drf_xml), doc, 0 );
+  for( const bool damage : { false, true } )
+  {
+    if( damage )
+    {
+      const size_t pos = drf_xml.find( '.', drf_xml.find( "<MuPE>" ) + 200 );
+      BOOST_REQUIRE( pos < drf_xml.find( "</MuPE>" ) );
+      drf_xml[pos] = ',';
+    }
+
+    vector<char> buffer( begin(drf_xml), end(drf_xml) );
+    buffer.push_back( '\0' );
+    rapidxml::xml_document<char> read_doc;
+    read_doc.parse<rapidxml::parse_trim_whitespace>( buffer.data() );
+    DetectorPeakResponse read;
+    if( damage )
+      BOOST_CHECK_THROW( read.fromXml( read_doc.first_node() ), std::exception );
+    else
+      BOOST_CHECK_NO_THROW( read.fromXml( read_doc.first_node() ) );
+  }//for( const bool damage : { false, true } )
+
+  // A response with an aperture plate says it needs a reader that knows of them; others are as they were
+  BOOST_CHECK( xml.find( "<CeeLoResponse version=\"1\">" ) != string::npos );
+  good->descriptor.materials.push_back( good->descriptor.materials.back() );
+  good->mu_tables.push_back( good->mu_tables.back() );
+  good->mu_tables.back().material_index = static_cast<int>( good->descriptor.materials.size() ) - 1;
+  good->descriptor.aperture_plates.push_back( { good->mu_tables.back().material_index, 0.5, 5.0, -5.0, -4.0 } );
+  const string plated = good->to_xml_string();
+  BOOST_CHECK( plated.find( "<CeeLoResponse version=\"6\">" ) != string::npos );
+  BOOST_CHECK_EQUAL( ceelo::DetectorResponse::from_xml_string( plated )->to_xml_string(), plated );
+}//damaged_response_is_refused
+
+
+/** Every peak used in the fit gets its own Monte Carlo energy, and there may be many of them (Eu152 alone can give seventy). */
+BOOST_AUTO_TEST_CASE( fixed_geometry_mc_many_peaks )
+{
+  MakeFixedGeomResponse::Setup setup;  //a bare point source
+  setup.geometry = GammaInteractionCalc::GeometryType::Spherical;
+  setup.distance = 10.0*PhysicalUnits::cm;
+
+  const shared_ptr<DetectorPeakResponse> base = drf_with_golden( "nai3x3" );
+  base->setEnergyRange( 45.0, 3000.0 );
+
+  vector<double> peak_energies;
+  for( size_t i = 0; i < 70; ++i )
+    peak_energies.push_back( 101.3 + 37.1*i );
+
+  shared_ptr<DetectorPeakResponse> drf;
+  string error;
+  try
+  {
+    drf = MakeFixedGeomResponse::computeFixedGeomDrf( base, setup, peak_energies, {}, 0.5, nullptr, nullptr );
+  }catch( std::exception &e )
+  {
+    error = e.what();
+  }
+  BOOST_CHECK_EQUAL( error, "" );
+  BOOST_REQUIRE( drf && drf->isValid() );
+
+  // All of the energies are kept in the curve, and it has an uncertainty
+  BOOST_CHECK_EQUAL( drf->efficiencyCurve()->energyEfficiencies().size(), 36 + peak_energies.size() );
+  BOOST_CHECK( drf->efficiencyUncert() );
+}//fixed_geometry_mc_many_peaks
+
+
+/** The curve of a fixed-geometry Monte Carlo is what was computed: per gram of source it can be far above one, and the
+ detector can go above 8 MeV, or only be for low energies.
+ */
+BOOST_AUTO_TEST_CASE( fixed_geometry_mc_curve )
+{
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  const shared_ptr<const Material> soil = MaterialDB::instance()->material( "soil" );
+  BOOST_REQUIRE( soil );
+
+  ShieldingSourceFitCalc::TraceSourceInfo trace;
+  trace.m_type = GammaInteractionCalc::TraceActivityType::ActivityPerGram;
+  trace.m_fitActivity = true;
+  trace.m_nuclide = DecayDataBaseServer::database()->nuclide( "Cs137" );
+  trace.m_activity = 1.0*PhysicalUnits::becquerel;
+  trace.m_relaxationDistance = 0.0f;
+
+  ShieldingSourceFitCalc::ShieldingInfo host;
+  host.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+  host.m_isGenericMaterial = false;
+  host.m_forFitting = true;
+  host.m_material = soil;
+  host.m_dimensions[0] = 6.0*PhysicalUnits::cm;
+  host.m_dimensions[1] = host.m_dimensions[2] = 0.0;
+  host.m_fitDimensions[0] = host.m_fitDimensions[1] = host.m_fitDimensions[2] = false;
+  host.m_traceSources = { trace };
+
+  MakeFixedGeomResponse::Setup setup;
+  setup.geometry = host.m_geometry;
+  setup.distance = 7.0*PhysicalUnits::cm;
+  setup.shieldings = { host };
+
+  for( const pair<double,double> &range : { make_pair( 45.0, 10000.0 ), make_pair( 30.0, 70.0 ) } )
+  {
+    const shared_ptr<DetectorPeakResponse> base = drf_with_golden( "nai3x3" );
+    base->setEnergyRange( range.first, range.second );
+
+    shared_ptr<DetectorPeakResponse> drf;
+    BOOST_REQUIRE_NO_THROW( drf = MakeFixedGeomResponse::computeFixedGeomDrf( base, setup, {}, {}, 0.5, nullptr, nullptr ) );
+    BOOST_REQUIRE( drf && drf->isValid() );
+    BOOST_CHECK( drf->geometryType() == DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram );
+    BOOST_CHECK( drf->drfSource() == DetectorPeakResponse::DrfSource::UserImportedIntrisicEfficiencyDrf );
+    BOOST_CHECK_CLOSE( drf->lowerEnergy(), range.first, 1.0E-3 );
+    BOOST_CHECK_CLOSE( drf->upperEnergy(), range.second, 1.0E-3 );
+
+    const double mass = 4.0/3.0*PhysicalUnits::pi*std::pow( host.m_dimensions[0], 3.0 ) * soil->density / PhysicalUnits::gram;
+    BOOST_CHECK_CLOSE( MakeFixedGeomResponse::perDecayFepScale( *drf ), mass, 1.0E-3 );
+
+    // Of the gammas that leave the source, not all are detected with their full energy
+    const float energy = static_cast<float>( std::sqrt( range.first*range.second ) );
+    const float eff = drf->efficiencyCurve()->efficiency( energy ), total = drf->totalEfficiencyCurve()->efficiency( energy );
+    BOOST_CHECK_GT( eff, 1.2f );
+    BOOST_CHECK_LT( eff/mass, total );
+    BOOST_CHECK_GT( eff/mass, 0.001 );
+
+    // The uncertainty is that of the Monte Carlo, relative to the efficiency
+    BOOST_REQUIRE( drf->efficiencyUncert() );
+    const vector<double> uncert = drf->efficiencyUncert()->fracUncertainties( { static_cast<double>(energy) } );
+    BOOST_REQUIRE_EQUAL( uncert.size(), 1 );
+    BOOST_TEST_MESSAGE( "Fixed geometry MC at " << energy << " keV: " << eff << " per gram, +- " << 100.0*uncert[0] << "%" );
+    BOOST_CHECK_GT( uncert[0], 0.001 );
+    BOOST_CHECK_LT( uncert[0], 0.2 );
+  }//for( loop over energy ranges )
+}//fixed_geometry_mc_curve

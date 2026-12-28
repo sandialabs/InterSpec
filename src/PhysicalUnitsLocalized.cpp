@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
 #include <string>
 #include <array>
 #include <regex>
@@ -30,6 +31,7 @@
 
 #include <Wt/WLocale.h>
 #include <Wt/WApplication.h>
+#include <Wt/WEnvironment.h>
 #include <Wt/WMessageResourceBundle.h>
 
 #include "SpecUtils/StringAlgo.h"
@@ -48,6 +50,46 @@ namespace
       result = ls.value;
     return ls.success;
   }
+
+
+  /** If decimals are written with a point in the language, and region, of a locale (e.g., "en-US", "ja", or "de-CH"), according to the
+   Unicode CLDR.  Returns false for the ones not known here.
+   */
+  bool has_decimal_point( std::string locale )
+  {
+    SpecUtils::to_lower_ascii( locale );
+    std::vector<std::string> parts;
+    SpecUtils::split( parts, locale, "-_" );
+    if( parts.empty() )
+      return false;
+
+    // The region is after the language, and the script if there is one ("zh-Hant-TW")
+    std::string region;
+    for( size_t i = 1; region.empty() && (i < parts.size()); ++i )
+    {
+      if( (parts[i].size() == 2) || (parts[i].size() == 3) )
+        region = parts[i];
+    }
+
+    const std::string &language = parts[0];
+    const auto region_is_in = [&region]( const std::set<std::string> &regions ) -> bool { return (regions.count(region) > 0); };
+
+    if( (language == "de") || (language == "it") )
+      return region_is_in( {"ch", "li"} );
+
+    if( language == "es" )
+      return region_is_in( {"419", "bz", "cu", "do", "gt", "hn", "mx", "ni", "pa", "pe", "pr", "sv", "us"} );
+
+    static const std::set<std::string> point_languages{ "bn", "cy", "en", "fil", "ga", "gu", "he", "hi", "ja", "kn", "ko", "ml", "mr", "ms",
+                                                        "pa", "ta", "te", "th", "ur", "zh" };
+    if( !point_languages.count(language) )
+      return false;
+
+    // For example, "en-DE" is somebody in Germany who prefers English
+    return !region_is_in( {"150", "ar", "at", "be", "bg", "bn", "br", "by", "cl", "co", "cr", "cz", "de", "dk", "ec", "ee", "es", "fi", "fr", "gr", "hr", "hu",
+                           "id", "is", "it", "kz", "lt", "lu", "lv", "nl", "no", "pl", "pt", "py", "ro", "rs", "ru", "se", "si", "sk", "tr", "ua", "uy",
+                           "ve", "vn", "za"} );
+  }//bool has_decimal_point( std::string locale )
 }//namespace
 
 using namespace std;
@@ -72,13 +114,14 @@ namespace PhysicalUnitsLocalized
     
     string start_str = regexstr.substr(0,units_end + 3);
     string end_str = regexstr.substr(units_end + 3);
-    regexstr = start_str + "|{1}|{2}|{3}|{4}|{5}" + end_str;
+    regexstr = start_str + "|{1}|{2}|{3}|{4}|{5}|{6}" + end_str;
     
     return Wt::WString(regexstr)
             .arg( Wt::WString::tr("units-labels-second") )
             .arg( Wt::WString::tr("units-labels-minute") )
             .arg( Wt::WString::tr("units-labels-hours") )
             .arg( Wt::WString::tr("units-labels-days") )
+            .arg( Wt::WString::tr("units-labels-weeks") )
             .arg( Wt::WString::tr("units-labels-year") );
   }//Wt::WString timeDurationRegex()
   
@@ -97,7 +140,7 @@ namespace PhysicalUnitsLocalized
     
     string start_str = regexstr.substr(0,units_end + 3);
     string end_str = regexstr.substr(units_end + 3);
-    regexstr = start_str + "|{1}|{2}|{3}|{4}|{5}" + end_str;
+    regexstr = start_str + "|{1}|{2}|{3}|{4}|{5}|{6}" + end_str;
     
     units_start = regexstr.find( "(hl|" );
     units_end = regexstr.find( "|half life)" );
@@ -110,13 +153,14 @@ namespace PhysicalUnitsLocalized
     
     start_str = regexstr.substr(0,units_end + 10);
     end_str = regexstr.substr(units_end + 10);
-    regexstr = start_str + "|{6}" + end_str;
+    regexstr = start_str + "|{7}" + end_str;
     
     return Wt::WString(regexstr)
             .arg( Wt::WString::tr("units-labels-second") )
             .arg( Wt::WString::tr("units-labels-minute") )
             .arg( Wt::WString::tr("units-labels-hours") )
             .arg( Wt::WString::tr("units-labels-days") )
+            .arg( Wt::WString::tr("units-labels-weeks") )
             .arg( Wt::WString::tr("units-labels-year") )
             .arg( Wt::WString::tr("units-labels-half-lives") );
   }
@@ -131,6 +175,36 @@ namespace PhysicalUnitsLocalized
   {
     return modify_hl_regex( PhysicalUnits::sm_timeDurationHalfLiveOptionalPosOrNegRegex );
   }
+  
+  
+  std::string timeUnitsRegex()
+  {
+    string answer;
+    for( const char *key : { "units-labels-second", "units-labels-minute", "units-labels-hours", "units-labels-days", "units-labels-weeks", "units-labels-year" } )
+      answer += (answer.empty() ? "" : "|") + Wt::WString::tr(key).toUTF8();
+    return answer;
+  }//std::string timeUnitsRegex()
+  
+  
+  bool typedCommaMayBeThousands()
+  {
+    const Wt::WApplication * const app = wApp;
+    if( !app )
+      return true;
+    
+    // The locale of the application is the one of the browser, until the user picks a language; it is blank after picking "Default"
+    const string app_locale = app->locale().name(), browser_locale = app->environment().locale().name();
+    return (app_locale.empty() || has_decimal_point(app_locale))
+           && (browser_locale.empty() || has_decimal_point(browser_locale))
+           && !(app_locale.empty() && browser_locale.empty());
+  }//bool typedCommaMayBeThousands()
+  
+  
+  std::string removeTypedThousandsCommas( const std::string &str )
+  {
+    const bool may_have = (str.find(',') != string::npos) && typedCommaMayBeThousands();
+    return may_have ? PhysicalUnits::removeThousandsCommas( str ) : str;
+  }//std::string removeTypedThousandsCommas( const std::string &str )
   
   
   double stringToTimeDuration( std::string str, double second_def )
@@ -151,6 +225,28 @@ namespace PhysicalUnitsLocalized
   }//double stringToTimeDurationPossibleHalfLife(...)
   
   
+  std::string toEnglishTimeDuration( const std::string &str, const double halflife )
+  {
+    try
+    {
+      PhysicalUnits::stringToTimeDurationPossibleHalfLife( str, halflife );
+      return str;
+    }catch( std::exception & )
+    {
+    }
+    
+    try
+    {
+      const double duration = stringToTimeDurationPossibleHalfLife( str, halflife );
+      return PhysicalUnits::printToBestTimeUnits( duration, PhysicalUnits::numDecimalsToKeepTime(duration) );
+    }catch( std::exception & )
+    {
+    }
+    
+    return str;
+  }//std::string toEnglishTimeDuration( const std::string &str, const double halflife )
+  
+  
   std::string printToBestTimeUnits( double time, int maxNpostDecimal, double sec_def  )
   {
     Wt::WApplication *app = wApp;
@@ -163,11 +259,13 @@ namespace PhysicalUnitsLocalized
   }//std::string printToBestTimeUnits( double time, int maxNpostDecimal, double sec_def  )
   
   
-  double stringToTimeDurationPossibleHalfLife( const std::string &str,
+  double stringToTimeDurationPossibleHalfLife( const std::string &orig_str,
                                                const double halflife,
                                                 double sec_def,
                                               Wt::WMessageResourceBundle &bundle )
   {
+    const string str = removeTypedThousandsCommas( orig_str );
+    
     map<string,vector<string>> to_units_from;
     
     auto get_translations = [&]( const string &map_key, const string &val_key ){
@@ -186,6 +284,7 @@ namespace PhysicalUnitsLocalized
     get_translations( "minute", "units-labels-minute" );
     get_translations( "hour", "units-labels-hours" );
     get_translations( "day", "units-labels-days" );
+    get_translations( "week", "units-labels-weeks" );
     get_translations( "year", "units-labels-year" );
     get_translations( "halflives", "units-labels-half-lives" );
 

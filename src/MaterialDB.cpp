@@ -28,9 +28,14 @@
 #include <mutex>
 #include <optional>
 #include <cmath>
+#include <regex>
+#include <cctype>
+#include <limits>
+#include <locale>
 #include <memory>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <fstream>
 #include <utility>
 #include <sstream>
@@ -48,9 +53,7 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/UserLibrary.h"
 #include "InterSpec/XmlUtils.hpp"
-#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
-#include "InterSpec/WarningWidget.h"
 #include "InterSpec/DecayDataBaseServer.h"
 
 #include "SandiaDecay/SandiaDecay.h"
@@ -63,6 +66,72 @@ namespace
   std::mutex sm_mutex;
   std::shared_ptr<const MaterialDB> sm_instance;
   std::string sm_initError;
+
+
+  /** Reads a number that is finite and not negative; returns false if that is not all the text has, as in "7,87". */
+  template<class T>
+  bool read_amount( const std::string &text, T &value )
+  {
+    std::istringstream strm( text );
+    strm.imbue( std::locale::classic() );
+    std::string remaining;
+    return (strm >> value) && !(strm >> remaining) && std::isfinite(value) && (value >= T(0));
+  }//read_amount(...)
+
+
+  /** Returns if the text is a way to write g/cm3, such as "g/cm^3", "g cm-3", "gm/cc", "gr/cm3", "grams per mL", or just
+   "g"; the text may also be empty.
+   */
+  bool is_g_per_cm3( std::string unit )
+  {
+    const std::pair<const char *,const char *> replacements[] = {
+      { "\xC2\xB3", "3" }, { "\xE2\x81\xBB", "-" }, { "\xE2\x88\x92", "-" }, { "\xC2\xB7", "" }, //superscript 3 and -, minus, and dot
+      { "\xD0\xB3\xD1\x80", "g" }, { "\xD0\xB3", "g" }, { "\xD1\x81\xD0\xBC", "cm" }, //Cyrillic, as InterSpec's Russian text has it
+      { "\xD8\xAC\xD8\xB1\xD8\xA7\xD9\x85", "g" }, { "\xD8\xB3\xD9\x85", "cm" }  //Arabic, as InterSpec's Arabic text has it
+    };
+    for( const std::pair<const char *,const char *> &replacement : replacements )
+      SpecUtils::ireplace_all( unit, replacement.first, replacement.second );
+
+    // Leave the "/" in, as "gm/l" is not "g/ml"
+    SpecUtils::to_lower_ascii( unit );
+    SpecUtils::erase_any_character( unit, " \t\r\n.,;^*_()[]" );
+
+    static const std::regex expr( "((g|gms?|grs?|grams?)((/|per)?(cm-?3|cc)|(/|per)(ml|cubic(cm|centimet(er|re))))?)?|kg/(l|dm3)" );
+    return std::regex_match( unit, expr );
+  }//is_g_per_cm3(...)
+
+
+  /** Reads a density, such as "7.87" or "7.87 g/cm3"; throws if there is anything else, as in "7,87" or "7870 kg/m3". */
+  float read_density( const std::string &text )
+  {
+    const std::string::size_type unit_pos = text.find_first_not_of( "0123456789.+-eE \t\r\n" );
+    std::string number = text.substr( 0, unit_pos );
+    number.erase( number.find_last_not_of( ". \t\r\n" ) + 1 );
+    const std::string unit = (unit_pos == std::string::npos) ? std::string() : text.substr( unit_pos );
+
+    double density = 0.0;
+    if( !read_amount( number, density ) || (density > std::numeric_limits<float>::max()) || !is_g_per_cm3( unit ) )
+      throw std::runtime_error( "'" + SpecUtils::trim_copy(text) + "' is not a density in g/cm3" );
+
+    return static_cast<float>(density) * static_cast<float>(PhysicalUnits::g / PhysicalUnits::cm3);
+  }//read_density(...)
+
+
+  /** Throws if the mass fractions of a material do not add up to about one (those of InterSpec's own materials add up
+   to between 0.97 and 1.01), as when fractions are given where percentages are expected.
+   */
+  void check_sum_of_mass_fractions( const Material &material )
+  {
+    double sum = 0.0;
+    for( const Material::ElementFractionPair &el : material.elements )
+      sum += el.second;
+    for( const Material::NuclideFractionPair &nuc : material.nuclides )
+      sum += nuc.second;
+
+    if( (sum < 0.9) || (sum > 1.1) )
+      throw std::runtime_error( "The mass percentages of '" + material.name + "' add up to "
+                                + SpecUtils::printCompact( 100.0*sum, 4 ) + ", and not to 100" );
+  }//check_sum_of_mass_fractions(...)
 }//anonymous namespace
 
 
@@ -107,16 +176,29 @@ string Material::chemicalFormula() const
   stringstream formula;
   const double cm3PerG = PhysicalUnits::cm3 / PhysicalUnits::g;
 
+  // Six significant figures, but never an exponent, as #parseChemicalFormula can not read those.
+  auto amount_str = []( const double amount ) -> string {
+    const int num_decimals = (amount > 0.0) ? std::max( 0, 5 - static_cast<int>( std::floor( std::log10(amount) ) ) ) : 0;
+    char buffer[128];
+    snprintf( buffer, sizeof(buffer), "%.*f", num_decimals, amount );
+    string answer = buffer;
+    if( answer.find('.') != string::npos )
+      answer.erase( answer.find_last_not_of( '0' ) + 1 );
+    if( answer.back() == '.' )
+      answer.pop_back();
+    return answer;
+  };//amount_str
+
   for( const NuclideFractionPair &n : nuclides )
   {
     if( n.second > 0.0f )
-      formula << "'" <<  n.first->symbol << "'" << (n.second * density * cm3PerG);
+      formula << "'" <<  n.first->symbol << "'" << amount_str( n.second * density * cm3PerG );
   }
 
   for( const ElementFractionPair &e : elements )
   {
     if( e.second > 0.0f )
-      formula << e.first->symbol << (e.second * density * cm3PerG);
+      formula << e.first->symbol << amount_str( e.second * density * cm3PerG );
   }
 
   return formula.str();
@@ -150,14 +232,26 @@ void Material::parseChemicalFormula( string text,
   }//if( densitypos != string::npos )
 
   float totalfraction = 0.0;
-  SpecUtils::erase_any_character( text, " \t\n_-,;" );
-
+  const char * const separators = " \t\n_-,;";
   const string numbers = "0123456789.";
   string::size_type pos = 0;
 
   //Could probably use a regex, but the below seems to work okay
   try
   {
+    // Without what separates them, two numbers would be read as one; e.g., "Fe0,5" as "Fe05"
+    string::size_type sep_pos = text.find_first_of( separators );
+    while( sep_pos != string::npos )
+    {
+      const string::size_type next_pos = text.find_first_not_of( separators, sep_pos );
+      if( (sep_pos > 0) && (next_pos != string::npos)
+          && (numbers.find(text[sep_pos-1]) != string::npos) && (numbers.find(text[next_pos]) != string::npos) )
+        throw runtime_error( "'" + text.substr(sep_pos-1, next_pos - sep_pos + 2) + "' in \"" + text + "\" is not a number" );
+      sep_pos = text.find_first_of( separators, next_pos );
+    }//while( sep_pos != string::npos )
+
+    SpecUtils::erase_any_character( text, separators );
+
     while( pos != string::npos && pos != text.size() )
     {
       float fraction = 0.0;
@@ -185,11 +279,17 @@ void Material::parseChemicalFormula( string text,
 
         const string numberstr = text.substr( numstart, numend - numstart );
 
+        // In "'U235'Fe0.5", the amount is the one of the iron
+        const string between = text.substr( quotpos + 1, numstart - quotpos - 1 );
+        if( std::any_of( begin(between), end(between), []( const char c ){
+              return isalpha( static_cast<unsigned char>(c) ) || (c == '\'') || (c == '\"'); } ) )
+          throw runtime_error( "The nuclide '" + isostr + "' has no amount" );
+
         const SandiaDecay::Nuclide *nuc = db->nuclide( isostr );
         if( !nuc )
           throw runtime_error( isostr + " is not a nuclide" );
 
-        if( !(stringstream(numberstr) >> fraction) )
+        if( !read_amount( numberstr, fraction ) )
           throw runtime_error( numberstr + " is not a valid decimal number" );
 
         const pair<const SandiaDecay::Nuclide *, float> thisone( nuc, fraction );
@@ -217,7 +317,18 @@ void Material::parseChemicalFormula( string text,
         if( !el )
           throw runtime_error( elementstr + " is not an element" );
 
-        if( !(stringstream(numberstr) >> fraction) )
+        // Letter case is ignored, so "CO2" would be cobalt; what looks like a common compound, or a part of one, must be
+        //  written as a symbol if the element is meant.  Others are fine, e.g., "cu7zn3" and "CU0.7ZN0.3" are brass.
+        static const set<string> compounds = { "Co2", "Co3", "Cf2", "Cf3", "Cf4", "Cs2", "No2", "No3", "Po3", "Po4", "Bh3", "Bh4" };
+        string letters = elementstr;
+        letters.erase( std::remove_if( begin(letters), end(letters), []( const char c ){
+          return !isalpha( static_cast<unsigned char>(c) );
+        } ), end(letters) );
+        if( (letters.size() == 2) && (letters != el->symbol) && compounds.count( el->symbol + numberstr ) )
+          throw runtime_error( "'" + elementstr + numberstr + "' could be two elements, or " + el->name
+                               + " (which is written '" + el->symbol + "')" );
+
+        if( !read_amount( numberstr, fraction ) )
           throw runtime_error( numberstr + " is not a valid decimal number" );
 
         const pair<const SandiaDecay::Element *, float> thisone( el, fraction );
@@ -232,6 +343,23 @@ void Material::parseChemicalFormula( string text,
 //      passMessage( "Total mass fraction does not add up to 1.0, rescaling all"
 //                   " mass fractions to make this true", WarningWidget::WarningMsgInfo );
 
+    if( !(totalfraction > 0.0f) || !std::isfinite(totalfraction) )
+      throw runtime_error( "No amounts of elements given" );
+
+    // Without "d=", the amounts are densities, so "U235" would be uranium with 235 g/cm3.  But the density can also be
+    //  entered separately, so what can be a mass fraction ("H1"), or a percentage in a compound ("Fe56Cr44"), is fine.
+    const bool only_one = ((elements.size() + nuclides.size()) == 1);
+    for( const Material::ElementFractionPair &el : elements )
+    {
+      const float amount = el.second;
+      if( (densitypos == string::npos) && (amount > (only_one ? 1.0f : 100.0f)) && (amount < 400.0f)
+          && (amount == std::floor(amount)) && db->nuclide( el.first->atomicNumber, static_cast<int>(amount) ) )
+      {
+        const string nuc = el.first->symbol + std::to_string( static_cast<int>(amount) );
+        throw runtime_error( "A nuclide needs quotes, and an amount after it, like \"'" + nuc + "'1 d=10\", and not \"" + nuc + "\"" );
+      }
+    }//for( loop over elements )
+
     density = totalfraction * static_cast<float>(PhysicalUnits::g / PhysicalUnits::cm3);
 
     for( Material::ElementFractionPair &nf : elements )
@@ -240,23 +368,13 @@ void Material::parseChemicalFormula( string text,
     for( Material::NuclideFractionPair &nf : nuclides )
       nf.second /= totalfraction;
 
-    if( densitystr.size() )
-    {
-      try
-      {
-        density = static_cast<float>( std::stod( densitystr ) );
-        density *= static_cast<float>(PhysicalUnits::g / PhysicalUnits::cm3);
-      }catch(...)
-      {
-        passMessage( "Couldnt cast '" + densitystr + "' to a density, sorry,"
-                     " not using is, becareful!", WarningWidget::WarningMsgInfo );
-      }
-    }//if( densitystr.size() )
-  }catch( std::exception &e )
+    if( densitypos != string::npos )
+      density = read_density( densitystr.substr( 0, densitystr.find_last_not_of( separators ) + 1 ) );
+  }catch( std::exception & )
   {
     density = 0.0;
     name = description = "";
-    throw e;
+    throw;
   }//try / catch
 
 }//void parseChemicalFormula(  )
@@ -437,6 +555,8 @@ std::shared_ptr<const Material> Material::fromXml( const rapidxml::xml_node<char
 
   if( answer->elements.empty() && answer->nuclides.empty() )
     throw runtime_error( "Material::fromXml: material '" + answer->name + "' has no components." );
+
+  check_sum_of_mass_fractions( *answer );
 
   return std::shared_ptr<const Material>( answer.release() );
 }//shared_ptr<const Material> fromXml(...)
@@ -665,11 +785,13 @@ void MaterialDB::initialize()
         if( !material )
           continue;
 
-        // Matched as the database matches names (ignoring case, spaces, '-', and '_').
+        // Matched as the database matches names (ignoring case, spaces, '-', and '_'); but names the files
+        //  have exactly are kept apart, as InterSpec has both a "Bone" and a "bone".
         bool replaced = false;
         for( shared_ptr<const Material> &m : db->m_materials )
         {
-          if( equal_by_name( m.get(), material.get() ) )
+          if( equal_by_name( m.get(), material.get() )
+              && ((m->name == name) || !names.count( m->name )) )
           {
             m = material;
             replaced = true;
@@ -679,7 +801,7 @@ void MaterialDB::initialize()
           db->m_materials.push_back( material );
       }//for( loop over names )
 
-      sort( begin(db->m_materials), end(db->m_materials),
+      stable_sort( begin(db->m_materials), end(db->m_materials),
         []( const shared_ptr<const Material> &a, const shared_ptr<const Material> &b ) -> bool {
           return less_than_by_name( a.get(), b.get() );
         } );
@@ -748,6 +870,13 @@ std::shared_ptr<const Material> MaterialDB::material( const std::string &name ) 
 {
   if( name.empty() )
     throw std::runtime_error( "Empty material name" );
+
+  // Some names differ only by case, e.g., "Bone" and "bone", so first look for exactly the name
+  for( const std::shared_ptr<const Material> &m : m_materials )
+  {
+    if( m->name == name )
+      return m;
+  }
 
   for( const std::shared_ptr<const Material> &m : m_materials )
   {
@@ -869,11 +998,14 @@ void MaterialDB::parseGadrasMaterialFile( const std::string &file,
 
 
     string line;
-    bool has_hit_air = !startAtAir;
+    bool has_hit_air = !startAtAir, has_hit_notes = false;
 
-    while( SpecUtils::safe_get_line( is, line ) )
+    while( !has_hit_notes && SpecUtils::safe_get_line( is, line ) )
     {
       ++lineNumber;
+
+      if( (lineNumber == 1) && SpecUtils::starts_with( line, "\xEF\xBB\xBF" ) )
+        line.erase( 0, 3 );  //UTF-8 byte-order mark
 
       SpecUtils::trim( line );
 
@@ -922,12 +1054,7 @@ void MaterialDB::parseGadrasMaterialFile( const std::string &file,
       if( components_something_density.size() != 3 )
         throw runtime_error( "Expected 3 fields in line '" + line + "'" );
 
-      if( !(stringstream(components_something_density[2]) >> (material->density)) )
-        throw runtime_error( "What I expected to be density - '"
-                             + components_something_density[2]
-                             + " was not valid number" );
-
-      material->density *= static_cast<float>(PhysicalUnits::g/PhysicalUnits::cm3);
+      material->density = read_density( components_something_density[2] );
 
       int nexpectedelement, nexpectednuclide;
       if( !(stringstream(components_something_density[0]) >> nexpectedelement) )
@@ -949,7 +1076,12 @@ void MaterialDB::parseGadrasMaterialFile( const std::string &file,
           continue;
 
         if( SpecUtils::starts_with(line, "!") )
+        {
+          // The heading of the notes at the bottom of the file; other comments may have the word in them
+          const string comment = SpecUtils::trim_copy( line.substr(1) );
+          has_hit_notes = ((comment == "Notes") || (comment == "Notes:"));
           break;
+        }
 
         const string symbol = line;
         gotit = !!SpecUtils::safe_get_line( is, line );  //should really test this
@@ -957,13 +1089,15 @@ void MaterialDB::parseGadrasMaterialFile( const std::string &file,
           throw std::runtime_error( "Unexpected formating B" );
         ++lineNumber;
 
-        const string mass_percentage = line;
+        // Text after the number, such as "%" or a comment, is ignored; but "62,5" is not the number 62
+        SpecUtils::trim( line );
+        const string mass_percentage = line.substr( 0, line.find_first_of( " \t%!" ) );
 
         double percentage;
-        if( !(stringstream(mass_percentage) >> percentage) )
-          throw std::runtime_error( "Expected a numberical line following '"
+        if( !read_amount( mass_percentage, percentage ) )
+          throw std::runtime_error( "Expected a mass percentage following '"
                                     + symbol + "', but instead got '"
-                                    + mass_percentage );
+                                    + line + "'" );
         const float mass_fraction = static_cast<float>(percentage / 100.0);
 
         const SandiaDecay::Element *element = NULL;
@@ -998,6 +1132,9 @@ void MaterialDB::parseGadrasMaterialFile( const std::string &file,
       if( (nexpectedelement + nexpectednuclide) != (nelement + nisotope) )
         throw runtime_error( "Expected and found number of elements+nuclides"
                              " didnt match for material " + material->name );
+
+      if( (nelement + nisotope) > 0 )  //a "void" has none
+        check_sum_of_mass_fractions( *material );
 
       //I actually like the description in the GADRAS material library better
       //  as the names
@@ -1037,6 +1174,13 @@ void MaterialDB::parseGadrasMaterialFile( const std::string &file,
         }
       }
 
+      for( const std::shared_ptr<const Material> &other : newMaterials )
+      {
+        if( !alreadyHave && (other->name == material->name)
+            && (!Material::sameComposition( *other, *material ) || (other->density != material->density)) )
+          throw runtime_error( "There are two different materials named '" + material->name + "'" );
+      }
+
       if( !alreadyHave )
         newMaterials.push_back( std::shared_ptr<const Material>( material.release() ) );
     }//while( safe_get_line( is, line ) )
@@ -1052,7 +1196,7 @@ void MaterialDB::parseGadrasMaterialFile( const std::string &file,
   }//try /catch
 
   m_materials.insert( m_materials.end(), newMaterials.begin(), newMaterials.end() );
-  sort( m_materials.begin(), m_materials.end(),
+  stable_sort( m_materials.begin(), m_materials.end(),
     []( const std::shared_ptr<const Material> &a, const std::shared_ptr<const Material> &b ) -> bool {
       return less_than_by_name( a.get(), b.get() );
     } );
@@ -1072,7 +1216,7 @@ void MaterialDB::parseG4MaterialFile( const std::string &file,
   {
 #ifdef _WIN32
     const std::wstring wfile = SpecUtils::convert_from_utf8_to_utf16(file);
-    ifstream is( file.c_str(), ios_base::binary|ios_base::in );
+    ifstream is( wfile.c_str(), ios_base::binary|ios_base::in );
 #else
     ifstream is( file.c_str(), ios_base::binary|ios_base::in );
 #endif
@@ -1222,7 +1366,7 @@ void MaterialDB::parseG4MaterialFile( const std::string &file,
   }//try /catch
 
   m_materials.insert( m_materials.end(), newMaterials.begin(), newMaterials.end() );
-  sort( m_materials.begin(), m_materials.end(),
+  stable_sort( m_materials.begin(), m_materials.end(),
     []( const std::shared_ptr<const Material> &a, const std::shared_ptr<const Material> &b ) -> bool {
       return less_than_by_name( a.get(), b.get() );
     } );

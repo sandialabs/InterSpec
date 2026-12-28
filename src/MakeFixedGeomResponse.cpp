@@ -590,8 +590,7 @@ std::shared_ptr<DetectorPeakResponse> MakeFixedGeomResponse::computeFixedGeomDrf
     fep.energy = static_cast<float>( energies[i] );
     fep.efficiency = static_cast<float>( fep_scale * k_ground * std::max( 0.0, res.full_energy_peak_efficiency ) );
     if( res.full_energy_peak_efficiency > 0.0 )
-      fep.efficiencyUncert = static_cast<float>( res.fep_uncertainty
-                                                 / res.full_energy_peak_efficiency );
+      fep.efficiencyUncert = static_cast<float>( fep_scale * k_ground * res.fep_uncertainty );
     fep_points.push_back( fep );
 
     DetectorPeakResponse::EnergyEfficiencyPair tot;
@@ -607,29 +606,9 @@ std::shared_ptr<DetectorPeakResponse> MakeFixedGeomResponse::computeFixedGeomDrf
   auto drf = make_shared<DetectorPeakResponse>( *base_drf );
   drf->setParentHashValue( base_drf->hashValue() );
 
-  {// FEP curve (+ per-point MC uncertainties -> DRF efficiency uncertainty)
-    stringstream csv;
-    csv << "energy,efficiency\n";
-    for( const DetectorPeakResponse::EnergyEffPoint &p : fep_points )
-      csv << p.energy << "," << p.efficiency << "\n";
-    drf->fromEnergyEfficiencyCsv( csv, base_drf->detectorDiameter(), 0.0,
-                                  static_cast<float>(PhysicalUnits::keV), eff_geom_type );
-  }
-
-  {
-    vector<float> uncert_energies, uncerts;
-    for( const DetectorPeakResponse::EnergyEffPoint &p : fep_points )
-    {
-      if( p.efficiencyUncert.has_value() && (*p.efficiencyUncert > 0.0f) )
-      {
-        uncert_energies.push_back( p.energy );
-        uncerts.push_back( *p.efficiencyUncert );
-      }
-    }
-    if( !uncert_energies.empty() )
-      drf->setEfficiencyUncert( DetectorEfficiencyUncert::fromPointUncerts(
-                                                uncert_energies, uncerts ) );
-  }
+  // FEP curve (+ per-point MC uncertainties -> DRF efficiency uncertainty)
+  drf->setEfficiencyPoints( fep_points, base_drf->detectorDiameter(), 0.0, eff_geom_type );
+  drf->setDrfSource( DetectorPeakResponse::DrfSource::UserImportedIntrisicEfficiencyDrf );
 
   {// Total-efficiency curve (for cascade-summing corrections)
     auto tot_curve = make_shared<DetectorEfficiencyCurve>();

@@ -1,0 +1,5 @@
+# A peak with its ROI going past the end of a spectrum that has its energy calibration given by channel edges
+{"method": "loadFile", "params": {"path": "@REPO@/target/InterSpec_light/tests/data/peak_at_spectrum_end.csv", "name": "end.csv", "type": "FOREGROUND"}, "expectCal": {"type": "LowerChannelEdge", "numChannels": 300}}
+{"method": "fitRoiDrag", "params": {"lower": 813, "upper": 901, "npeaks": 1, "isFinal": true}, "expectPeakCount": 1}
+{"method": "setContinuumType", "params": {"energy": 867, "type": 1}, "expectPeakCount": 1}
+{"method": "setContinuumType", "params": {"energy": 867, "type": 5}, "expectPeakCount": 1}

@@ -58,6 +58,7 @@
 #include "InterSpec/IsotopeId.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/FitPeaksForNuclides.h"
+#include "InterSpec/FitPeaksForNuclidesGui.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/IsotopeSearchByEnergy.h"
 #include "InterSpec/UndoRedoManager.h"
@@ -185,7 +186,7 @@ namespace
   /** Compares only RGB, as `WColor::operator==` also compares the color name. */
   bool same_rgb( const Wt::WColor &lhs, const Wt::WColor &rhs )
   {
-    return (lhs.red() == rhs.red()) && (lhs.green() == rhs.green()) && (lhs.blue() == rhs.blue());
+    return ColorTheme::sameRgb( lhs, rhs );
   }
 
 
@@ -269,11 +270,13 @@ namespace
    @param other_peaks The other peaks in the spectrum, to match the color of.
    @param viewer The session, to pick new colors from; if null, no new color is picked.
    @param pending Source to color picks for peaks not yet added to the PeakModel; updated by this call.
+   @param nsigma_window Lines this many sigma from the peak are considered; see `PeakModel::setNuclideXrayReaction(...)`
    @returns false if `source` is not a valid source string.
    */
   bool assign_source_and_color( PeakDef &peak, const std::string &source,
                                 const std::vector<std::shared_ptr<const PeakDef>> &other_peaks,
-                                InterSpec *viewer, std::map<std::string,Wt::WColor> &pending )
+                                InterSpec *viewer, std::map<std::string,Wt::WColor> &pending,
+                                const double nsigma_window = 4.0 )
   {
     if( source.empty() )
       return true;
@@ -284,7 +287,7 @@ namespace
       return true;
     }
 
-    const PeakModel::SetGammaSource res = PeakModel::setNuclideXrayReaction( peak, source, 4.0 );
+    const PeakModel::SetGammaSource res = PeakModel::setNuclideXrayReaction( peak, source, nsigma_window );
     if( res == PeakModel::SetGammaSource::FailedSourceChange )
       return false;
 
@@ -512,6 +515,11 @@ namespace
              " here regardless of its significance, give the energy as an array, e.g., [" + SpecUtils::printCompact(energy, 5) + "].";
     return msg;
   }//unfit_peak_error_message(...)
+
+
+  using PeakSearchGuiUtils::displayed_peak_fit_prefs;
+  using PeakSearchGuiUtils::is_from_other_detector;
+  using PeakSearchGuiUtils::is_from_other_detector_kind;
 
 
   /** The detector class for expected-FWHM estimates: from the peak-fit preferences (`fit_prefs`, else
@@ -753,7 +761,8 @@ namespace AnalystChecks
       return ChecksDrf{};
 
     const shared_ptr<const DetectorPeakResponse> own_drf = meas->detector();
-    if( (type != SpecUtils::SpectrumType::Foreground) && !(own_drf && own_drf->isValid()) )
+    if( (type != SpecUtils::SpectrumType::Foreground) && !(own_drf && own_drf->isValid())
+       && !is_from_other_detector_kind( interspec, type ) )
     {
       const shared_ptr<SpecMeas> fore = interspec->measurment( SpecUtils::SpectrumType::Foreground );
       const shared_ptr<const DetectorPeakResponse> fore_drf = fore ? fore->detector() : nullptr;
@@ -803,14 +812,41 @@ namespace AnalystChecks
   double elevation_test_uncert( const PeakDef &peak, const vector<shared_ptr<const PeakDef>> &roi_peaks,
                                 const shared_ptr<const SpecUtils::Measurement> &data )
   {
-    if( data && (peak.amplitude() > 0.0) )
+    if( data && (peak.peakArea() > 0.0) )
     {
       const double z = PeakFitLM::peak_detection_significance( peak, roi_peaks, data, /*chi2_weights=*/ true );
       if( z > 0.0 )
-        return peak.amplitude() / z;
+        return peak.peakArea() / z;
     }
     return peak.amplitudeUncert();
   }//elevation_test_uncert(...)
+
+
+  std::shared_ptr<const PeakDef> elevation_test_background_peak( const PeakDef &foreground_peak,
+                                              const std::deque<std::shared_ptr<const PeakDef>> &background_peaks )
+  {
+    const auto width = []( const PeakDef &peak ) -> double {
+      return peak.gausPeak() ? peak.fwhm() : 0.5*peak.roiWidth();
+    };
+
+    shared_ptr<const PeakDef> closest;
+    double smallest_energy_diff = std::numeric_limits<double>::infinity();
+    for( const shared_ptr<const PeakDef> &bg_peak : background_peaks )
+    {
+      if( !bg_peak || (foreground_peak.gausPeak() && !bg_peak->gausPeak()) )
+        continue;
+
+      const double energy_diff = fabs( foreground_peak.mean() - bg_peak->mean() );
+      const double avg_fwhm = 0.75 * (width(foreground_peak) + width(*bg_peak)) / 2.0;
+      if( (energy_diff < avg_fwhm) && (energy_diff < smallest_energy_diff) )
+      {
+        closest = bg_peak;
+        smallest_energy_diff = energy_diff;
+      }
+    }//for( const shared_ptr<const PeakDef> &bg_peak : background_peaks )
+
+    return closest;
+  }//elevation_test_background_peak(...)
 
 
   DetectedPeakStatus detected_peaks( const DetectedPeaksOptions& options, InterSpec *interspec )
@@ -822,11 +858,11 @@ namespace AnalystChecks
     if( options.nonBackgroundPeaksOnly )
     {
       if( options.specType != SpecUtils::SpectrumType::Foreground )
-        throw std::runtime_error("nonBackgroundPeaksOnly may only be specified for Foreground spectrum");
+        throw std::runtime_error( "Only peaks of the Foreground can be asked for as being above background." );
 
       std::shared_ptr<const SpecUtils::Measurement> background = interspec->displayedHistogram(SpecUtils::SpectrumType::Background);
       if( !background )
-        throw std::runtime_error("nonBackgroundPeaksOnly may only be specified when a Background spectrum is loaded");
+        throw std::runtime_error( "No Background spectrum is loaded, so which peaks are above background is not known; get all peaks instead." );
     }
 
     std::shared_ptr<SpecMeas> meas = interspec->measurment(options.specType);
@@ -1052,8 +1088,8 @@ namespace AnalystChecks
         if( background_auto_peaks )
         {
           for( const shared_ptr<const PeakDef> &bp : *background_auto_peaks )
-            cerr << "  bg E=" << bp->mean() << " keV  amp=" << bp->amplitude()
-                 << " cps=" << (bp->amplitude()/background_live_time) << endl;
+            cerr << "  bg E=" << bp->mean() << " keV  amp=" << bp->peakArea()
+                 << " cps=" << (bp->peakArea()/background_live_time) << endl;
         }
         cerr << " Foreground candidate peaks (" << all_peaks.size() << "):" << endl;
       }
@@ -1090,13 +1126,14 @@ namespace AnalystChecks
         FgPeakDecision dec;
         dec.peak = fg_peak;
         dec.mean = fg_peak->mean();
-        dec.fg_cps = fg_peak->amplitude() / foreground_live_time;
+        dec.fg_cps = fg_peak->peakArea() / foreground_live_time;
         dec.is_user = (std::find(user_analysis_peaks.begin(), user_analysis_peaks.end(), fg_peak) != user_analysis_peaks.end());
 
         // Known NORM/background lines are held to a stricter bar (they are expected in any background
         // and fluctuate).  Seed nuclides (Cs-137/Na-22) on low-res detectors get only a significance
         // test (stable background intensity).  Tolerance scales with resolution (peak FWHM).
-        const double norm_tol = std::max( 2.0, 0.5 * fg_peak->fwhm() );
+        const double fg_fwhm = fg_peak->gausPeak() ? fg_peak->fwhm() : 0.5*fg_peak->roiWidth();
+        const double norm_tol = std::max( 2.0, 0.5 * fg_fwhm );
         dec.series = norm_series_for_energy( fg_peak->mean(), norm_tol );
         const bool is_norm = (dec.series != NormSeries::None);
         dec.is_seed = (!isHPGe && is_seed_energy( fg_peak->mean(), norm_tol ));
@@ -1106,24 +1143,14 @@ namespace AnalystChecks
         if( background_auto_peaks )
         {
           // Find the closest matching background peak
-          shared_ptr<const PeakDef> closest_bg_peak;
-          double smallest_energy_diff = std::numeric_limits<double>::infinity();
-          for( const shared_ptr<const PeakDef> &bg_peak : *background_auto_peaks )
-          {
-            assert( fg_peak != bg_peak );
-            const double energy_diff = fabs(fg_peak->mean() - bg_peak->mean());
-            const double avg_fwhm = 0.75 * (fg_peak->fwhm() + bg_peak->fwhm()) / 2.0;
-            if( (energy_diff < avg_fwhm) && (energy_diff < smallest_energy_diff) )
-            {
-              closest_bg_peak = bg_peak;
-              smallest_energy_diff = energy_diff;
-            }
-          }
+          const shared_ptr<const PeakDef> closest_bg_peak
+                                      = elevation_test_background_peak( *fg_peak, *background_auto_peaks );
+          assert( fg_peak != closest_bg_peak );
 
           if( closest_bg_peak )
           {
             const double fg_cps = dec.fg_cps;
-            const double bg_cps = (closest_bg_peak->amplitude() / background_live_time);
+            const double bg_cps = (closest_bg_peak->peakArea() / background_live_time);
             dec.bg_cps = bg_cps;
             const double fg_amp_uncert = elevation_test_uncert( *fg_peak, all_peaks, spectrum );
             const double bg_amp_uncert = elevation_test_uncert( *closest_bg_peak, background_auto_peak_vec,
@@ -1178,9 +1205,9 @@ namespace AnalystChecks
             // the peak region (a weak background NORM line may simply have been too small to fit).
             if( is_norm && !dec.is_seed )
             {
-              const double bg_net = estimate_net_counts_in_hist( background_spectrum, fg_peak->mean(), fg_peak->fwhm() );
+              const double bg_net = estimate_net_counts_in_hist( background_spectrum, fg_peak->mean(), fg_fwhm );
               const double bg_net_cps = std::max( 0.0, bg_net ) / background_live_time;
-              const double fg_net_cps = fg_peak->amplitude() / foreground_live_time;
+              const double fg_net_cps = fg_peak->peakArea() / foreground_live_time;
               const double fg_cps_uncert = elevation_test_uncert( *fg_peak, all_peaks, spectrum ) / foreground_live_time;
               const double bg_net_uncert_cps = sqrt( std::max( fabs(bg_net), 1.0 ) ) / background_live_time;
               const double combined = sqrt( fg_cps_uncert*fg_cps_uncert + bg_net_uncert_cps*bg_net_uncert_cps );
@@ -1230,7 +1257,7 @@ namespace AnalystChecks
       for( const FgPeakDecision &dec : decisions )
       {
 #if( PERFORM_DEVELOPER_CHECKS )
-        cerr << "  fg E=" << dec.mean << " keV  amp=" << dec.peak->amplitude() << " cps=" << dec.fg_cps
+        cerr << "  fg E=" << dec.mean << " keV  amp=" << dec.peak->peakArea() << " cps=" << dec.fg_cps
              << (dec.is_seed ? "  [SEED]" : ((dec.series != NormSeries::None) ? "  [NORM]" : "        "))
              << (dec.borderline_norm ? " (borderline)" : "")
              << "  -> " << (dec.include ? "KEEP" : "drop (background)") << endl;
@@ -1567,7 +1594,7 @@ namespace AnalystChecks
       throw runtime_error( "No spectrum displayed for " + spec_desc + " spectrum" );
 
     setup.drf = meas->detector();
-    setup.fitPrefs = meas->peakFitDetPrefs();
+    setup.fitPrefs = displayed_peak_fit_prefs( interspec, options.specType );
     if( !setup.fitPrefs && setup.drf )
       setup.fitPrefs = setup.drf->peakFitDetPrefs();
     if( !setup.fitPrefs )
@@ -2069,7 +2096,18 @@ namespace AnalystChecks
 
       if( !setup.sources[i].empty() )
       {
-        if( !assign_source_and_color( *peak, setup.sources[i], other_peaks, interspec, pending_colors ) )
+        // A line that is closer to another peak of the ROI belongs to that peak, even if it is much stronger
+        double nsigma_window = 4.0;
+        for( const vector<shared_ptr<const PeakDef>> *roi_peaks : { &fit.requested_peaks, &fit.cofit_peaks } )
+        {
+          for( const shared_ptr<const PeakDef> &p : *roi_peaks )
+          {
+            if( p != fit.requested_peaks[i] )
+              nsigma_window = std::min( nsigma_window, 0.5*fabs( p->mean() - peak->mean() ) / peak->sigma() );
+          }
+        }
+
+        if( !assign_source_and_color( *peak, setup.sources[i], other_peaks, interspec, pending_colors, nsigma_window ) )
           throw runtime_error( "Source '" + setup.sources[i] + "' is not valid." );
       }else
       {
@@ -2304,7 +2342,7 @@ namespace AnalystChecks
 
     shared_ptr<const deque<shared_ptr<const PeakDef>>> auto_search_peaks = meas->automatedSearchPeaks(sample_nums);
 
-    shared_ptr<const PeakFitDetPrefs> fitPrefs = meas->peakFitDetPrefs();
+    const shared_ptr<const PeakFitDetPrefs> fitPrefs = displayed_peak_fit_prefs( interspec, options.specType );
 
     vector<shared_ptr<const PeakDef>> origPeaks;
 
@@ -2546,7 +2584,7 @@ namespace AnalystChecks
         throw runtime_error( "Unexpected error getting existing peak list" );
 
       shared_ptr<const deque<shared_ptr<const PeakDef>>> auto_search_peaks = meas->automatedSearchPeaks( sample_nums );
-      const shared_ptr<const PeakFitDetPrefs> fitPrefs = meas->peakFitDetPrefs();
+      const shared_ptr<const PeakFitDetPrefs> fitPrefs = displayed_peak_fit_prefs( interspec, options.specType );
 
       vector<shared_ptr<const PeakDef>> origPeaks;
       for( const shared_ptr<const PeakDef> &p : *meas_peaks )
@@ -2979,6 +3017,9 @@ namespace AnalystChecks
         }//try / catch
       }//if( !el && !contained_xray )
 
+      if( !el )
+        throw std::runtime_error("No element found for name '" + nuclide + "'");
+
       // For uranium and lead we'll just hard-code the result
       if( el->atomicNumber == 92 ) //Uranium
         return {98.4f};
@@ -3231,14 +3272,8 @@ namespace AnalystChecks
       if( specType == SpecUtils::SpectrumType::Foreground )
         background = interspec->displayedHistogram( SpecUtils::SpectrumType::Background );
       
-      // Peak-fit prefs; a background or secondary spectrum without a DRF uses the foreground's
-      std::shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = meas->peakFitDetPrefs();
-      if( !meas->detector() && !peak_fit_prefs && (specType != SpecUtils::SpectrumType::Foreground) )
-      {
-        const std::shared_ptr<SpecMeas> fg_meas = interspec->measurment( SpecUtils::SpectrumType::Foreground );
-        if( fg_meas )
-          peak_fit_prefs = fg_meas->peakFitDetPrefs();
-      }
+      // Peak-fit prefs; a background or secondary spectrum without its own uses the foreground's, if it is for this kind of detector
+      std::shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = displayed_peak_fit_prefs( interspec, specType );
 
       DetectedPeaksOptions det_peaks_options;
       det_peaks_options.specType = specType;
@@ -3302,12 +3337,17 @@ namespace AnalystChecks
       // The skew type comes from the peak-fit prefs (e.g., a GADRAS detector's peak shape), as in the GUI
       if( peak_fit_prefs )
         fit_config.skew_type = peak_fit_prefs->m_peak_skew_type;
+      fit_config.use_scene_fit = FitPeaksForNuclidesGui::use_scene_fit( FitPeaksForNuclidesGui::fit_method_pref( interspec ), det_type );
 
       // TODO: we will need to update `config` from default in the future
 
+      const std::shared_ptr<std::atomic_bool> cancel_flag = options.cancel ? options.cancel : meas->peak_search_cancel_flag();
+      if( options.cancel )
+        meas->cancel_with_peak_search( options.cancel );
+
       const FitPeaksForNuclides::PeakFitResult fit_results = FitPeaksForNuclides::fit_peaks_for_nuclides(
         auto_search_peaks, target_spectrum, sources, user_peaks, background, drf, fit_options, fit_config, peak_fit_prefs,
-        options.cancel
+        cancel_flag
       );
 
       if( options.cancel && options.cancel->load() )
@@ -3474,14 +3514,8 @@ namespace AnalystChecks
       if( specType == SpecUtils::SpectrumType::Foreground )
         background = interspec->displayedHistogram( SpecUtils::SpectrumType::Background );
 
-      // Peak-fit prefs; a background or secondary spectrum without a DRF uses the foreground's
-      shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = meas->peakFitDetPrefs();
-      if( !meas->detector() && !peak_fit_prefs && (specType != SpecUtils::SpectrumType::Foreground) )
-      {
-        const shared_ptr<SpecMeas> fg_meas = interspec->measurment( SpecUtils::SpectrumType::Foreground );
-        if( fg_meas )
-          peak_fit_prefs = fg_meas->peakFitDetPrefs();
-      }
+      // Peak-fit prefs; a background or secondary spectrum without its own uses the foreground's, if it is for this kind of detector
+      shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = displayed_peak_fit_prefs( interspec, specType );
 
       DetectedPeaksOptions det_peaks_options;
       det_peaks_options.specType = specType;
@@ -3537,6 +3571,7 @@ namespace AnalystChecks
       // The skew type comes from the peak-fit prefs (e.g., a GADRAS detector's peak shape), as in the GUI
       if( peak_fit_prefs )
         fit_config.skew_type = peak_fit_prefs->m_peak_skew_type;
+      fit_config.use_scene_fit = FitPeaksForNuclidesGui::use_scene_fit( FitPeaksForNuclidesGui::fit_method_pref( interspec ), det_type );
 
       // Make copies of spectra for the background thread (same pattern as FitPeaksForNuclidesGui.cpp)
       shared_ptr<SpecUtils::Measurement> target_copy = make_shared<SpecUtils::Measurement>( *target_spectrum );
@@ -3548,6 +3583,11 @@ namespace AnalystChecks
       const bool doNotAddPeaksToUserSession = options.doNotAddPeaksToUserSession;
       const shared_ptr<atomic_bool> cancel = options.cancel;
 
+      // Stops the fit when it is given up on, or the session ends (or the file is closed), so it does not hold up closing InterSpec
+      const shared_ptr<atomic_bool> cancel_flag = cancel ? cancel : meas->peak_search_cancel_flag();
+      if( cancel )
+        meas->cancel_with_peak_search( cancel );
+
       // Stage B (background thread): run the expensive peak fitting
       shared_ptr<FitPeaksForNuclides::PeakFitResult> fit_result
         = make_shared<FitPeaksForNuclides::PeakFitResult>();
@@ -3558,10 +3598,10 @@ namespace AnalystChecks
 
         try
         {
-          if( !cancel || !cancel->load() )
+          if( !cancel_flag->load() )
             *fit_result = FitPeaksForNuclides::fit_peaks_for_nuclides(
               auto_search_peaks, target_copy, sources, user_peaks, bg_copy, drf, fit_options, fit_config, peak_fit_prefs,
-              cancel );
+              cancel_flag );
         }catch( const exception &e )
         {
           fit_result->status = RelActCalcAuto::RelActAutoSolution::Status::FailedToSetupProblem;
@@ -3866,13 +3906,16 @@ namespace AnalystChecks
   }//make_expected_fwhm_fcn(...)
 
 
-  std::function<float(double)> make_expected_fwhm_fcn( InterSpec *interspec, std::string *source )
+  std::function<float(double)> make_expected_fwhm_fcn( InterSpec *interspec, std::string *source,
+                                                       const SpecUtils::SpectrumType specType )
   {
     if( !interspec )
       throw std::runtime_error("No InterSpec session available");
 
-    shared_ptr<SpecMeas> meas = interspec->measurment(SpecUtils::SpectrumType::Foreground);
-    shared_ptr<const SpecUtils::Measurement> spectrum = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
+    const SpecUtils::SpectrumType type = is_from_other_detector_kind( interspec, specType )
+                                            ? specType : SpecUtils::SpectrumType::Foreground;
+    shared_ptr<SpecMeas> meas = interspec->measurment( type );
+    shared_ptr<const SpecUtils::Measurement> spectrum = interspec->displayedHistogram( type );
     if( !meas || !spectrum )
       throw std::runtime_error("No foreground loaded");
 
@@ -3882,7 +3925,7 @@ namespace AnalystChecks
     try
     {
       DetectedPeaksOptions opts;
-      opts.specType = SpecUtils::SpectrumType::Foreground;
+      opts.specType = type;
       opts.nonBackgroundPeaksOnly = false;
       const DetectedPeakStatus peaks = detected_peaks( opts, interspec );
       peak_deque = make_shared<deque<shared_ptr<const PeakDef>>>( begin(peaks.peaks), end(peaks.peaks) );
@@ -3895,12 +3938,13 @@ namespace AnalystChecks
   }//make_expected_fwhm_fcn( InterSpec * )
 
 
-  float get_expected_fwhm( const double energy, InterSpec *interspec, std::string *source )
+  float get_expected_fwhm( const double energy, InterSpec *interspec, std::string *source,
+                           const SpecUtils::SpectrumType specType )
   {
     if( !(energy > 0.0) || IsInf(energy) )
       throw std::runtime_error( "Energy must be positive to get an expected FWHM." );
 
-    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec, source );
+    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec, source, specType );
 
     const float fwhm = fwhm_fcn( energy );
 
@@ -4267,18 +4311,50 @@ namespace AnalystChecks
     if( !interspec )
       throw runtime_error( "edit_analysis_peak: No InterSpec session available" );
 
-    // Get the PeakModel for the specified spectrum type
     const std::shared_ptr<PeakModel> peakModel = interspec->peakModel();
     if( !peakModel )
       throw runtime_error( "edit_analysis_peak: No peak model available" );
 
+    // Most functions of PeakModel are only for the peaks of the foreground, so these are used instead.
+    const auto spectrum_peaks = [&peakModel, &options]() -> shared_ptr<const deque<shared_ptr<const PeakDef>>> {
+      return peakModel->peaks( options.specType );
+    };
+
+    const auto replace_peaks = [&]( const vector<shared_ptr<const PeakDef>> &old_peaks, const vector<PeakDef> &new_peaks ){
+      if( options.specType == SpecUtils::SpectrumType::Foreground )
+      {
+        peakModel->updatePeaks( old_peaks, new_peaks );
+        return;
+      }
+
+      deque<shared_ptr<const PeakDef>> peaks;
+      for( const shared_ptr<const PeakDef> &p : *spectrum_peaks() )
+      {
+        if( std::find( begin(old_peaks), end(old_peaks), p ) == end(old_peaks) )
+          peaks.push_back( p );
+      }
+      for( const PeakDef &p : new_peaks )
+        peaks.push_back( make_shared<const PeakDef>( p ) );
+      std::sort( begin(peaks), end(peaks), &PeakDef::lessThanByMeanShrdPtr );
+      peakModel->setPeaks( peaks, options.specType );
+    };//replace_peaks lambda
+
     // Find nearest peak
-    PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( options.energy );
+    PeakModel::PeakShrdPtr peak;
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> orig_peaks = spectrum_peaks();
+    for( size_t i = 0; orig_peaks && (i < orig_peaks->size()); ++i )
+    {
+      const shared_ptr<const PeakDef> &p = (*orig_peaks)[i];
+      if( !peak || (fabs(p->mean() - options.energy) < fabs(peak->mean() - options.energy)) )
+        peak = p;
+    }
+
     if( !peak )
     {
       return EditAnalysisPeakStatus{
         false,
-        "No peak found near " + std::to_string( options.energy ) + " keV",
+        "No peak found near " + std::to_string( options.energy ) + " keV in the "
+          + string( SpecUtils::descriptionText(options.specType) ) + " spectrum",
         false,
         std::nullopt,
         {}
@@ -4287,7 +4363,8 @@ namespace AnalystChecks
 
     // Validate peak is within 1 FWHM (or 1 keV, for energies given to the nearest keV) of the
     //  requested energy
-    const double max_energy_diff = std::max( 1.0, static_cast<double>( get_expected_fwhm( options.energy, interspec ) ) );
+    const double max_energy_diff = std::max( 1.0, static_cast<double>( get_expected_fwhm( options.energy, interspec,
+                                                                                               nullptr, options.specType ) ) );
     const double energy_diff = std::fabs( peak->mean() - options.energy );
     if( energy_diff > max_energy_diff )
     {
@@ -4309,7 +4386,7 @@ namespace AnalystChecks
 
       if( action == EditPeakStructuralAction::DeletePeak )
       {
-        peakModel->removePeak( peak );
+        replace_peaks( { peak }, {} );
         return EditAnalysisPeakStatus{
           true,
           "Deleted peak at " + std::to_string( peak->mean() ) + " keV",
@@ -4326,7 +4403,7 @@ namespace AnalystChecks
         // Create independent copy with its own continuum; siblings keep original continuum.
         PeakDef modifiedPeak = *peak;
         modifiedPeak.makeUniqueNewContinuum();
-        peakModel->updatePeak( peak, modifiedPeak );
+        replace_peaks( { peak }, { modifiedPeak } );
 
         return EditAnalysisPeakStatus{
           true,
@@ -4339,16 +4416,9 @@ namespace AnalystChecks
 
       // MergeWithLeft / MergeWithRight
       {
-        shared_ptr<const deque<shared_ptr<const PeakDef>>> all_peaks_ptr = peakModel->peaks();
-        if( !all_peaks_ptr )
-          throw runtime_error( "No peaks available in model" );
-
-        const deque<shared_ptr<const PeakDef>> &all_peaks = *all_peaks_ptr;
-
-        assert( std::is_sorted( all_peaks.begin(), all_peaks.end(),
-          []( const shared_ptr<const PeakDef> &a, const shared_ptr<const PeakDef> &b ){
-            return a->mean() < b->mean();
-          } ) );
+        // The PeakModel only keeps the foreground's peaks sorted
+        deque<shared_ptr<const PeakDef>> all_peaks = *orig_peaks;
+        std::sort( begin(all_peaks), end(all_peaks), &PeakDef::lessThanByMeanShrdPtr );
 
         const deque<shared_ptr<const PeakDef>>::const_iterator peak_iter
           = find( all_peaks.begin(), all_peaks.end(), peak );
@@ -4411,7 +4481,7 @@ namespace AnalystChecks
           for( const PeakDef &p : mergedPeaks )
             peaksToFit.push_back( make_shared<const PeakDef>( p ) );
 
-          shared_ptr<const PeakFitDetPrefs> refitPrefs = meas ? meas->peakFitDetPrefs() : nullptr;
+          shared_ptr<const PeakFitDetPrefs> refitPrefs = displayed_peak_fit_prefs( interspec, options.specType );
           if( !refitPrefs && det )
             refitPrefs = det->peakFitDetPrefs();
           const PeakFitUtils::CoarseResolutionType refitDetType
@@ -4430,31 +4500,24 @@ namespace AnalystChecks
           }
         }//if( data )
 
-        peakModel->updatePeaks( oldPeaksToRemove, mergedPeaks );
+        replace_peaks( oldPeaksToRemove, mergedPeaks );
 
         // Collect results
         const std::shared_ptr<const PeakContinuum> resultContinuum
           = mergedPeaks.empty() ? mergedContinuum : mergedPeaks.front().continuum();
 
         vector<shared_ptr<const PeakDef>> peaks_in_roi;
-        shared_ptr<const PeakDef> updated_peak;
-
-        all_peaks_ptr = peakModel->peaks();
-        if( all_peaks_ptr )
+        for( const shared_ptr<const PeakDef> &p : *spectrum_peaks() )
         {
-          for( const shared_ptr<const PeakDef> &p : *all_peaks_ptr )
-          {
-            if( p->continuum() == resultContinuum )
-            {
-              peaks_in_roi.push_back( p );
-              if( !updated_peak && fabs( p->mean() - peak->mean() ) < 0.5 )
-                updated_peak = p;
-            }
-          }
+          if( p->continuum() == resultContinuum )
+            peaks_in_roi.push_back( p );
         }
 
-        if( !updated_peak && !peaks_in_roi.empty() )
-          updated_peak = peaks_in_roi.front();
+        // Both the peaks before, and after, are sorted by mean (the refit may have moved them any amount)
+        const size_t peak_index = std::find( begin(oldPeaksToRemove), end(oldPeaksToRemove), peak ) - begin(oldPeaksToRemove);
+        shared_ptr<const PeakDef> updated_peak;
+        if( peak_index < peaks_in_roi.size() )
+          updated_peak = peaks_in_roi[peak_index];
 
         string msg = "Merged ROIs into combined region [" + std::to_string( newLower )
           + ", " + std::to_string( newUpper ) + "] keV with "
@@ -4492,17 +4555,15 @@ namespace AnalystChecks
       const std::shared_ptr<const PeakContinuum> originalContinuum = peak->continuum();
 
       vector<shared_ptr<const PeakDef>> roiSiblings;
+      for( const shared_ptr<const PeakDef> &p : *orig_peaks )
       {
-        shared_ptr<const deque<shared_ptr<const PeakDef>>> all_peaks_ptr = peakModel->peaks();
-        if( all_peaks_ptr )
-        {
-          for( const shared_ptr<const PeakDef> &p : *all_peaks_ptr )
-          {
-            if( (p != peak) && (p->continuum() == originalContinuum) )
-              roiSiblings.push_back( p );
-          }
-        }
+        if( (p != peak) && (p->continuum() == originalContinuum) )
+          roiSiblings.push_back( p );
       }
+
+      const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram( options.specType );
+      const double spectrum_lower = data ? static_cast<double>(data->gamma_energy_min()) : -std::numeric_limits<double>::infinity();
+      const double spectrum_upper = data ? static_cast<double>(data->gamma_energy_max()) : std::numeric_limits<double>::infinity();
 
       modifiedPeak.makeUniqueNewContinuum();
 
@@ -4526,7 +4587,7 @@ namespace AnalystChecks
         if( skew_type_changed )
         {
           const shared_ptr<const SpecMeas> skew_meas = interspec->measurment( options.specType );
-          const shared_ptr<const PeakFitDetPrefs> meas_prefs = skew_meas ? skew_meas->peakFitDetPrefs() : nullptr;
+          const shared_ptr<const PeakFitDetPrefs> meas_prefs = displayed_peak_fit_prefs( interspec, options.specType );
           const shared_ptr<const DetectorPeakResponse> skew_drf = skew_meas ? skew_meas->detector() : nullptr;
           const shared_ptr<const PeakFitDetPrefs> drf_prefs = skew_drf ? skew_drf->peakFitDetPrefs() : nullptr;
 
@@ -4565,6 +4626,14 @@ namespace AnalystChecks
             throw runtime_error( "skewPar" + std::to_string( i ) + " is not valid for skew type "
               + string( PeakDef::to_string( modifiedPeak.skewType() ) )
               + " (has " + std::to_string( num_skew ) + " parameters)" );
+          }
+          if( !PeakDef::is_valid_skew_value( modifiedPeak.skewType(), skew_coef_types[i], *(*skew_pars[i]) ) )
+          {
+            double lower = 0.0, upper = 0.0, starting = 0.0, step = 0.0;
+            PeakDef::skew_parameter_range( modifiedPeak.skewType(), skew_coef_types[i], lower, upper, starting, step );
+            throw runtime_error( "skewPar" + std::to_string( i ) + " must be from " + SpecUtils::printCompact( lower, 4 )
+              + " to " + SpecUtils::printCompact( upper, 4 ) + " for skew type "
+              + string( PeakDef::to_string( modifiedPeak.skewType() ) ) );
           }
           modifiedPeak.set_coefficient( *(*skew_pars[i]), skew_coef_types[i] );
           shapeValueChanged = true;
@@ -4678,28 +4747,57 @@ namespace AnalystChecks
         const double new_lower = options.roiLowerEnergy.value_or( continuum->lowerEnergy() );
         const double new_upper = options.roiUpperEnergy.value_or( continuum->upperEnergy() );
 
-        if( new_lower >= new_upper )
+        if( !(new_lower < new_upper) )
           throw runtime_error( "ROI lower energy must be less than upper energy" );
+
+        if( (options.roiLowerEnergy.has_value() && (new_lower < spectrum_lower))
+           || (options.roiUpperEnergy.has_value() && (new_upper > spectrum_upper)) )
+          throw runtime_error( "The ROI (" + kev_str(new_lower) + " to " + kev_str(new_upper) + ") extends past the spectrum"
+                               " energy range (" + kev_str(spectrum_lower) + " to " + kev_str(spectrum_upper) + ")." );
+
+        for( const shared_ptr<const PeakDef> &sibling : roiSiblings )
+        {
+          const double mean = sibling->mean();
+          if( (mean > sibling->lowerX()) && (mean < sibling->upperX()) && ((mean <= new_lower) || (mean >= new_upper)) )
+            throw runtime_error( "The peak at " + kev_str(mean) + " shares this ROI, and would be outside of it; use"
+                                 " SplitFromRoi first to change the ROI of just one of the peaks." );
+        }
 
         continuum->setRange( new_lower, new_upper );
         shapeValueChanged = true;
       }
 
+      if( shapeValueChanged || typeChanged )
+        modifiedPeak.setAreaFromData( interspec->displayedHistogram( options.specType ) );  //only for a region peak
+
       // ---- Apply Gaussian properties ----
       if( options.meanEnergy.has_value() )
       {
+        if( !(*options.meanEnergy >= spectrum_lower) || !(*options.meanEnergy <= spectrum_upper) )
+          throw runtime_error( "The mean energy, " + kev_str(*options.meanEnergy) + ", is outside the spectrum energy range ("
+                               + kev_str(spectrum_lower) + " to " + kev_str(spectrum_upper) + ")." );
         modifiedPeak.setMean( *options.meanEnergy );
         shapeValueChanged = true;
       }
 
+      if( (options.meanEnergy.has_value() || options.roiLowerEnergy.has_value() || options.roiUpperEnergy.has_value())
+         && ((modifiedPeak.mean() <= modifiedPeak.lowerX()) || (modifiedPeak.mean() >= modifiedPeak.upperX())) )
+        throw runtime_error( "The mean energy, " + kev_str(modifiedPeak.mean()) + ", would not be inside the ROI ("
+                             + kev_str(modifiedPeak.lowerX()) + " to " + kev_str(modifiedPeak.upperX())
+                             + "); to move both, give the mean energy and the ROI energies together." );
+
       if( options.fwhm.has_value() )
       {
+        if( !(*options.fwhm > 0.0) || IsInf(*options.fwhm) )
+          throw runtime_error( "The FWHM must be greater than zero." );
         modifiedPeak.setSigma( (*options.fwhm) / 2.35482 );
         shapeValueChanged = true;
       }
 
       if( options.amplitude.has_value() )
       {
+        if( !(*options.amplitude >= 0.0) || IsInf(*options.amplitude) )
+          throw runtime_error( "The amplitude can not be negative." );
         modifiedPeak.setAmplitude( *options.amplitude );
         shapeValueChanged = true;
       }
@@ -4713,6 +4811,12 @@ namespace AnalystChecks
         modifiedPeak.setFitFor( PeakDef::CoefficientType::GaussAmplitude, *options.fitForAmplitude );
 
       // ---- Apply uncertainties ----
+      for( const std::optional<double> &uncert : { options.meanUncertainty, options.fwhmUncertainty, options.amplitudeUncertainty } )
+      {
+        if( uncert.has_value() && (!(*uncert >= 0.0) || IsInf(*uncert)) )
+          throw runtime_error( "An uncertainty can not be negative." );
+      }
+
       if( options.meanUncertainty.has_value() )
         modifiedPeak.setMeanUncert( *options.meanUncertainty );
       if( options.fwhmUncertainty.has_value() )
@@ -4737,12 +4841,11 @@ namespace AnalystChecks
         if( !options.color.has_value() && (new_src != old_src) )
         {
           // The distinct colors of the other peaks of a source
-          const shared_ptr<const deque<shared_ptr<const PeakDef>>> all_peaks = peakModel->peaks();
-          const auto other_peak_colors = [&all_peaks, &peak]( const string &src ) -> vector<Wt::WColor> {
+          const auto other_peak_colors = [&orig_peaks, &peak]( const string &src ) -> vector<Wt::WColor> {
             vector<Wt::WColor> colors;
-            for( size_t i = 0; !src.empty() && all_peaks && (i < all_peaks->size()); ++i )
+            for( size_t i = 0; !src.empty() && (i < orig_peaks->size()); ++i )
             {
-              const shared_ptr<const PeakDef> &p = (*all_peaks)[i];
+              const shared_ptr<const PeakDef> &p = (*orig_peaks)[i];
               const Wt::WColor &c = p->lineColor();
               if( (p != peak) && (p->sourceName() == src) && !c.isDefault()
                  && std::none_of( begin(colors), end(colors), [&c]( const Wt::WColor &o ){ return same_rgb( c, o ); } ) )
@@ -4777,7 +4880,12 @@ namespace AnalystChecks
       }
 
       if( options.color.has_value() )
-        modifiedPeak.setLineColor( Wt::WColor( *options.color ) );
+      {
+        const Wt::WColor color = ColorTheme::colorFromText( *options.color );
+        if( color.isDefault() && !options.color->empty() )
+          throw runtime_error( "Invalid color: " + *options.color );
+        modifiedPeak.setLineColor( color );
+      }
 
       if( options.userLabel.has_value() )
         modifiedPeak.setUserLabel( *options.userLabel );
@@ -4801,10 +4909,12 @@ namespace AnalystChecks
       bool refitPerformed = false;
       string refitWarning;
 
+      vector<shared_ptr<const PeakDef>> oldPeaks = roiSiblings;
+      oldPeaks.push_back( peak );
+      vector<PeakDef> newPeaks;  //in place of `oldPeaks`
+
       if( doRefit )
       {
-        const shared_ptr<const SpecUtils::Measurement> data
-          = interspec->displayedHistogram( options.specType );
         shared_ptr<SpecMeas> meas = interspec->measurment( options.specType );
         const shared_ptr<const DetectorPeakResponse> det = meas ? meas->detector() : nullptr;
 
@@ -4823,7 +4933,7 @@ namespace AnalystChecks
           if( !typeChanged && shapeValueChanged )
             fit_options |= PeakFitLM::PeakFitLMOptions::MediumRefinementOnly;
 
-          shared_ptr<const PeakFitDetPrefs> refitPrefs = meas ? meas->peakFitDetPrefs() : nullptr;
+          shared_ptr<const PeakFitDetPrefs> refitPrefs = displayed_peak_fit_prefs( interspec, options.specType );
           if( !refitPrefs && det )
             refitPrefs = det->peakFitDetPrefs();
           const PeakFitUtils::CoarseResolutionType refitDetType
@@ -4834,112 +4944,17 @@ namespace AnalystChecks
 
           if( refitResult.size() == peaksToFit.size() )
           {
-            // Refit succeeded — find the target peak and siblings in the result
             for( const shared_ptr<const PeakDef> &p : refitResult )
-            {
-              if( fabs( p->mean() - modifiedPeak.mean() ) < 0.5 )
-                modifiedPeak = *p;
-            }
+              newPeaks.push_back( *p );
 
-            // Update roiSiblings with refitted versions
-            roiSiblings.clear();
-            for( const shared_ptr<const PeakDef> &p : refitResult )
-            {
-              if( fabs( p->mean() - modifiedPeak.mean() ) >= 0.5 )
-              {
-                // These are siblings — we need shared_ptr<const PeakDef> for updatePeaks
-                // We'll rebuild them below when updating the model
-              }
-            }
+            // The refit may move the peaks by any amount, but keeps their order
+            std::sort( begin(newPeaks), end(newPeaks), &PeakDef::lessThanByMean );
+            size_t peak_index = 0;
+            for( const shared_ptr<const PeakDef> &sibling : roiSiblings )
+              peak_index += (sibling->mean() < modifiedPeak.mean());
 
-            // All refit peaks share the same continuum — use them directly
-            // Rebuild the modified peak and sibling list from refitResult
-            vector<shared_ptr<const PeakDef>> oldPeaks;
-            vector<PeakDef> newPeaks;
-
-            oldPeaks.push_back( peak );
-            // Find our target peak in refitResult
-            bool found_target = false;
-            for( const shared_ptr<const PeakDef> &p : refitResult )
-            {
-              if( !found_target && fabs( p->mean() - peak->mean() ) < 0.5 )
-              {
-                modifiedPeak = *p;
-                newPeaks.push_back( *p );
-                found_target = true;
-              }
-            }
-            if( !found_target )
-            {
-              // Shouldn't happen, but fall back to our un-refit peak
-              newPeaks.push_back( modifiedPeak );
-            }
-
-            // Now handle siblings
-            // Build a map of original sibling peaks to their refit versions
-            shared_ptr<const deque<shared_ptr<const PeakDef>>> all_peaks_ptr = peakModel->peaks();
-            if( all_peaks_ptr )
-            {
-              for( const shared_ptr<const PeakDef> &origSibling : *all_peaks_ptr )
-              {
-                if( (origSibling != peak) && (origSibling->continuum() == originalContinuum) )
-                {
-                  oldPeaks.push_back( origSibling );
-
-                  // Find matching refit peak for this sibling
-                  bool found_sibling = false;
-                  for( const shared_ptr<const PeakDef> &refitPeak : refitResult )
-                  {
-                    if( fabs( refitPeak->mean() - origSibling->mean() ) < 0.5
-                        && fabs( refitPeak->mean() - modifiedPeak.mean() ) >= 0.01 )
-                    {
-                      newPeaks.push_back( *refitPeak );
-                      found_sibling = true;
-                      break;
-                    }
-                  }
-
-                  if( !found_sibling )
-                  {
-                    // Fall back: copy sibling with new continuum (and skew)
-                    newPeaks.push_back( as_roi_sibling( *origSibling ) );
-                  }
-                }
-              }
-            }
-
-            peakModel->updatePeaks( oldPeaks, newPeaks );
+            modifiedPeak = newPeaks[peak_index];
             refitPerformed = true;
-
-            // Build return value
-            vector<shared_ptr<const PeakDef>> peaks_in_roi;
-            shared_ptr<const PeakDef> updated_peak;
-            const std::shared_ptr<const PeakContinuum> resultCont = modifiedPeak.continuum();
-
-            all_peaks_ptr = peakModel->peaks();
-            if( all_peaks_ptr )
-            {
-              for( const shared_ptr<const PeakDef> &p : *all_peaks_ptr )
-              {
-                if( p->continuum() == resultCont )
-                {
-                  peaks_in_roi.push_back( p );
-                  if( !updated_peak && fabs( p->mean() - modifiedPeak.mean() ) < 0.01 )
-                    updated_peak = p;
-                }
-              }
-            }
-
-            if( !updated_peak )
-              updated_peak = make_shared<const PeakDef>( modifiedPeak );
-
-            return EditAnalysisPeakStatus{
-              true,
-              "Edited and refit peak at " + std::to_string( modifiedPeak.mean() ) + " keV" + skewNote,
-              true,
-              updated_peak,
-              peaks_in_roi
-            };
           }
           else
           {
@@ -4955,54 +4970,40 @@ namespace AnalystChecks
       }//if( doRefit )
 
 
-      // ---- Update peaks in model (no refit, or refit failed) ----
-      if( roiSiblings.empty() )
+      // ---- Update peaks in model ----
+      if( !refitPerformed )
       {
-        peakModel->updatePeak( peak, modifiedPeak );
-      }
-      else
-      {
-        vector<shared_ptr<const PeakDef>> oldPeaks;
-        vector<PeakDef> newPeaks;
-
-        oldPeaks.push_back( peak );
         newPeaks.push_back( modifiedPeak );
-
         for( const shared_ptr<const PeakDef> &sibling : roiSiblings )
-        {
-          oldPeaks.push_back( sibling );
           newPeaks.push_back( as_roi_sibling( *sibling ) );
-        }
-
-        peakModel->updatePeaks( oldPeaks, newPeaks );
       }
+
+      replace_peaks( oldPeaks, newPeaks );
 
       // ---- Build return value ----
       vector<shared_ptr<const PeakDef>> peaks_in_roi;
       shared_ptr<const PeakDef> updated_peak;
+      const std::shared_ptr<const PeakContinuum> resultCont = modifiedPeak.continuum();
+      for( const shared_ptr<const PeakDef> &p : *spectrum_peaks() )
       {
-        shared_ptr<const deque<shared_ptr<const PeakDef>>> all_peaks_ptr = peakModel->peaks();
-        if( all_peaks_ptr )
+        if( p->continuum() == resultCont )
         {
-          const std::shared_ptr<const PeakContinuum> resultCont = modifiedPeak.continuum();
-          for( const shared_ptr<const PeakDef> &p : *all_peaks_ptr )
-          {
-            if( p->continuum() == resultCont )
-            {
-              peaks_in_roi.push_back( p );
-              if( !updated_peak && fabs( p->mean() - modifiedPeak.mean() ) < 0.01 )
-                updated_peak = p;
-            }
-          }
+          peaks_in_roi.push_back( p );
+          if( !updated_peak && fabs( p->mean() - modifiedPeak.mean() ) < 0.01 )
+            updated_peak = p;
         }
       }
 
       if( !updated_peak )
         updated_peak = make_shared<const PeakDef>( modifiedPeak );
 
-      string msg = "Edited peak at " + std::to_string( modifiedPeak.mean() ) + " keV" + skewNote;
-      if( !refitWarning.empty() )
-        msg += refitWarning;
+      const bool unusable_for_activity = (options.useForShieldingSourceFit.value_or( false )
+                      && !modifiedPeak.useForShieldingSourceFit() && !modifiedPeak.useForShieldingSourceFitAsSumPeak());
+
+      const string msg = string( refitPerformed ? "Edited and refit" : "Edited" ) + " peak at "
+                         + std::to_string( modifiedPeak.mean() ) + " keV" + skewNote + refitWarning
+                         + (unusable_for_activity ? " Warning: the activity fit will not use this peak: it only uses peaks that have a"
+                                                    " nuclide, and that are not escape peaks." : "");
 
       return EditAnalysisPeakStatus{
         true,
@@ -5054,8 +5055,17 @@ namespace AnalystChecks
                           + " spectrum" );
     }
 
-    // Determine detector type for pair production threshold
-    const bool isHPGe = PeakFitUtils::is_likely_high_res( interspec );
+    // The type of detector this spectrum is from, for the detector x-rays, and the pair production threshold
+    //  (`is_likely_high_res` goes by the foreground).
+    const bool other_detector = is_from_other_detector( interspec, options.specType );
+    shared_ptr<const PeakFitDetPrefs> fit_prefs = other_detector ? meas->peakFitDetPrefs()
+                                                                 : displayed_peak_fit_prefs( interspec, options.specType );
+    if( !fit_prefs && meas->detector() )
+      fit_prefs = meas->detector()->peakFitDetPrefs();
+    const PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::effective_det_type( fit_prefs, spectrum, meas );
+
+    const bool isHPGe = other_detector ? (det_type == PeakFitUtils::CoarseResolutionType::High)
+                                       : PeakFitUtils::is_likely_high_res( interspec );
     const double pair_prod_thresh = isHPGe ? 1255.0 : 2585.0;  // escape peaks are rarely visible below these
 
     // Initialize result
@@ -5079,7 +5089,7 @@ namespace AnalystChecks
 
     // Calculate search windows for each potential energy
     // Window = max(1.0, min(0.5*fwhm, 15.0)) - fairly arbitrary and untested
-    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec );
+    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec, nullptr, options.specType );
     const auto calc_window = [&fwhm_fcn]( const double energy ) -> double {
       if( energy <= 0.0 )
         return 1.0; // If energy is not positive, just use minimum window
@@ -5410,11 +5420,6 @@ namespace AnalystChecks
     const DetXray labr_lines[] = { {"La", "Ka", 33.30, 38.92}, {"La", "Kb", 37.8, 38.92},
                                    {"Br", "Ka", 11.91, 13.47}, {"Br", "Kb", 13.29, 13.47} };
 
-    shared_ptr<const PeakFitDetPrefs> fit_prefs = meas->peakFitDetPrefs();
-    if( !fit_prefs && meas->detector() )
-      fit_prefs = meas->detector()->peakFitDetPrefs();
-    const PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::effective_det_type( fit_prefs, spectrum, meas );
-
     vector<DetXray> xray_lines;
     switch( det_type )
     {
@@ -5535,8 +5540,10 @@ namespace AnalystChecks
                           + " spectrum" );
     }
 
-    // Determine detector type for dead time threshold
-    const bool isHPGe = PeakFitUtils::is_likely_high_res( interspec );
+    // Determine detector type for dead time threshold (`is_likely_high_res` goes by the foreground)
+    const bool isHPGe = is_from_other_detector_kind( interspec, options.specType )
+                          ? (resolve_det_type( interspec, meas, spectrum ) == PeakFitUtils::CoarseResolutionType::High)
+                          : PeakFitUtils::is_likely_high_res( interspec );
     const double dead_time_threshold = isHPGe ? 0.20 : 0.10;
 
     // Calculate dead time fraction
@@ -5555,7 +5562,7 @@ namespace AnalystChecks
     SumPeakCheckStatus result;
 
     // Calculate search window for finding contributing peaks
-    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec );
+    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec, nullptr, options.specType );
     const auto window_at = [&fwhm_fcn]( const double energy ) -> double {
       return std::max( 1.0, std::min( 0.5 * fwhm_fcn( std::max( energy, 1.0 ) ), 15.0 ) );
     };
@@ -5606,13 +5613,18 @@ namespace AnalystChecks
       return pos->second;
     };
 
+    // How far the energy of a line may be from the mean of its peak; a region peak does not have a FWHM.
+    const auto line_tolerance = []( const shared_ptr<const PeakDef> &peak ) -> double {
+      return std::max( 1.0, 0.5*(peak->gausPeak() ? peak->fwhm() : 0.5*peak->roiWidth()) );
+    };
+
     // True if the line of `peak` can be emitted twice in one decay (e.g., two transitions of the
     //  same energy in a cascade), so its self-sum is not necessarily random.
     const auto line_self_coincident = [&]( const shared_ptr<const PeakDef> &peak ) -> bool {
       const SandiaDecay::Nuclide * const nuc = peak->parentNuclide();
       if( !nuc )
         return false;
-      const double tol = std::max( 1.0, 0.5*peak->fwhm() );
+      const double tol = line_tolerance( peak );
       return (SumPeakUtils::cascade_pair_probability( cascades_of( nuc ), peak->mean(), tol, peak->mean(), tol ) > 0.0);
     };
 
@@ -5731,7 +5743,7 @@ namespace AnalystChecks
           {
             if( !nuc || (nuc->symbol == candidate.cascade_nuclide) )
               continue;
-            const double tol1 = std::max( 1.0, 0.5*peak1->fwhm() ), tol2 = std::max( 1.0, 0.5*peak2->fwhm() );
+            const double tol1 = line_tolerance( peak1 ), tol2 = line_tolerance( peak2 );
             string type;
             const double prob = SumPeakUtils::cascade_pair_probability( cascades_of( nuc ), energy1, tol1,
                                                                         energy2, tol2, &type );
@@ -6667,8 +6679,10 @@ namespace AnalystChecks
                                                                           std::end(detectable_peaks.peaks) );
 
     // The detector resolution at the energy, checked against this spectrum's peaks.
+    const shared_ptr<const PeakFitDetPrefs> fit_prefs = is_from_other_detector( interspec, options.specType )
+                                  ? meas->peakFitDetPrefs() : displayed_peak_fit_prefs( interspec, options.specType );
     const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( meas->detector(), all_peaks, spectrum,
-                                                                          resolve_det_type( interspec, meas, spectrum ) );
+                                                                          resolve_det_type( interspec, meas, spectrum, fit_prefs ) );
     const double expected_fwhm = fwhm_fcn( options.energy );
 
     // The candidate: the Gaussian peak nearest the energy.

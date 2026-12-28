@@ -114,11 +114,14 @@ struct SrcLibLineInfo
    for example:
    "22NA_01551910  5.107E+04  25-Aug-2022  West Rad Lab, Distance=50cm, ActivityUncertainty=5.107E+03"
    
+   The activity may also have units, with no space before them; for example "10uCi".
+   
    The comment field can optionally contain both the distance, and activity uncertainty, for example:
     - "Distance=50cm"
-    - "ActivityUncertainty=5.107E+03", where activity uncertainty is in Bq
+    - "ActivityUncertainty=5.107E+03", where activity uncertainty is in Bq; or "0.5uCi", or "3%"
    
-   If any field is not valid  (except comment can be blank), the line wont be included in the results.
+   If any field is not valid  (except comment can be blank), the line wont be included in the results; nor will a line that starts
+   with "#", ";", "!", or "//".
    */
   static std::vector<SrcLibLineInfo> sources_in_lib( std::istream &strm );
   
@@ -130,6 +133,11 @@ struct SrcLibLineInfo
   
   /** Grabs sources in all Source.lib files in user and application data directories. */
   static std::vector<SrcLibLineInfo> sources_in_all_libs();
+  
+  /** Returns the source whose name is in the text (e.g., the title of a spectrum), ignoring case, or nullptr if there is none.
+   The name must be a whole word, so "137CS_A1" is not in "137CS_A12"; if the text has several, the longest is used.
+   */
+  static const SrcLibLineInfo *source_named_in( const std::vector<SrcLibLineInfo> &srcs, const std::string &text );
 };//struct SrcLibLineInfo
 
 
@@ -267,6 +275,13 @@ public:
   void setShielding( const float atomic_number, const float areal_density );
   
   
+  /** Sets the parts of the spectrum's title or remarks, about this source, that could not be read (none, if empty).
+     #validate then gives a warning with them, until the user changes an input of this source.
+     Does not cause the updated() signal to be emitted.
+   */
+  void setUnreadText( const std::vector<std::string> &parts );
+  
+  
   /** Sets geometry type of DRF being made (e.g., hide distance and shielding), or not (default).
    The int passed in is defined by DetectorPeakResponse::EffGeometryType.
    */
@@ -353,6 +368,9 @@ protected:
 
   /** The problems #validate found, shown at the bottom of the widget; hidden when there are none. */
   Wt::WText *m_problemsTxt;
+
+  /** See #setUnreadText. */
+  std::vector<std::string> m_unreadText;
 
   /** The source as #setFromSourceSpec was given it, if it was; see there. */
   std::shared_ptr<const MakeDrfCalc::SourceSpec> m_loadedSpec;

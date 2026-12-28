@@ -26,11 +26,14 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <cstdint>
 #include <utility>
 #include <functional>
+
+#include "SpecUtils/DateTime.h"
 
 
 namespace AppUtils
@@ -89,10 +92,18 @@ namespace AppUtils
    */
   InterSpec_API std::vector<uint8_t> base32_decode( const std::string &input );
   
+  /** Reads a date, or a date and time, that someone typed in (or an LLM gave).
+
+   Like SpecUtils::time_from_string(...), which this uses, any time zone is ignored; but that function gives the start of the day
+   if it can not read the time of day (e.g., "2024-01-15T24:00:00", or "2024-01-15 noon"), while this function then returns
+   `time_point_t{}`, as for anything else that can not be read (see SpecUtils::is_special).
+   */
+  InterSpec_API SpecUtils::time_point_t time_from_user_text( const std::string &text );
+
   /** Sanatizes a string so it can be a CSS class name. */
   //std::string sanitize_css_class_name( const std::string &src_name );
   
-#if( USE_BATCH_CLI_TOOLS || BUILD_AS_LOCAL_SERVER || BUILD_FOR_WEB_DEPLOYMENT )
+#if( USE_BATCH_CLI_TOOLS || BUILD_AS_LOCAL_SERVER || BUILD_FOR_WEB_DEPLOYMENT || BUILD_AS_UNIT_TEST_SUITE )
   /** Returns the terminal character width */
   InterSpec_API unsigned terminal_width();
 #endif
@@ -152,6 +163,14 @@ namespace AppUtils
   
   InterSpec_API std::string file_contents( const std::string &filename );
   
+  /** Returns, as UTF-8, the path of the copy that Wt made of an uploaded file, from `Wt::WFileUpload::spoolFileName()` or
+   `Wt::Http::UploadedFile::spoolFileName()`.
+   
+   On Windows, Wt gives it in the code page of the computer, while InterSpec and SpecUtils take all paths to be UTF-8; these
+   differ if the user's temporary folder has non-English characters.  On other systems, it is returned as it is.
+   */
+  InterSpec_API std::string utf8_spool_path( const std::string &spool_file_name );
+  
   /** Finds a localized XML file based on the current locale.
    
    Given a base resource path like "InterSpec_resources/help/some_help", this function
@@ -196,6 +215,19 @@ namespace AppUtils
    */
   InterSpec_API void run_on_ioservice( std::function<void()> work,
                                        std::function<void()> on_session_complete );
+
+  /** Runs `fcn` in the session `session_id`, after `delay`, and destroys it there too, with the session's lock still held.
+
+   `Wt::WServer::post(...)` and `schedule(...)` destroy the function on one of the server's threads, after the lock was let
+   go; so use this instead if `fcn` captures something that is not safe to let go of while the session is running, such as a
+   `Wt::Dbo::ptr` (its count is a plain number), or an object that has one, as `SpectraFileHeader`.
+
+   If the session has ended, `fcn` is not run, but `fallback` is, if given, by one of the server's threads.
+   */
+  InterSpec_API void post_to_session( const std::string &session_id,
+                                      std::function<void()> fcn,
+                                      const std::chrono::milliseconds delay = std::chrono::milliseconds(0),
+                                      std::function<void()> fallback = std::function<void()>() );
   
 #ifdef _WIN32
 /** Get command line arguments encoded as UTF-8.

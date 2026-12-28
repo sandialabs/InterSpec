@@ -469,14 +469,18 @@ void UserState::addProvenanceEvent( std::string &provenance, const std::string &
 }//void UserState::addProvenanceEvent(...)
 
 
-void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
-                                          DataBaseUtils::DbSession &session )
+namespace
+{
+/** Does the work of #UserState::removeFromDatabase, in the current transaction.  What is removed, or changed, is added to
+ `states` and `files`.
+ */
+void remove_state( Wt::Dbo::ptr<UserState> state, DataBaseUtils::DbSession &session,
+                   vector<Dbo::ptr<UserState>> &states, vector<Dbo::ptr<UserFileInDb>> &files )
 {
   if( !state || (state.id() < 0) || !state->user )
     throw runtime_error( "UserFileInDbData::removeFromDatabase: invalid input." );
   
-  DataBaseUtils::DbTransaction transaction( session );
-  
+  states.push_back( state );
   state.reread();  // probably not necessary?
   
   vector<Dbo::ptr<UserState>> children;
@@ -490,18 +494,10 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
     if( kid == state )
       continue;
     
-    try
-    {
-      UserState::removeFromDatabase( kid, session );
-    }catch( std::exception & )
-    {
-      transaction.rollback();
-      throw;
-    }
+    remove_state( kid, session, states, files );
   }//for( const auto &kid : children )
   
-  try
-  {
+  {//begin remove the files, and the state
     std::set<long long int> file_indices;
     if( state->foregroundId >= 0 )
       file_indices.insert( state->foregroundId );
@@ -531,6 +527,7 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
       // Another session (e.g., the apps, while the "Previous..." window is open) may have written this row
       //  since this session cached it; deleting a stale version would fail.
       dbfile.reread();
+      files.push_back( dbfile );
       
 #if( PERFORM_DEVELOPER_CHECKS )
       if( nother_states != 0 )
@@ -555,6 +552,7 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
         continue; //Already removed above (shouldnt happen)
 
       dbfile.reread(); //(as above, in case another session has written it since)
+      files.push_back( dbfile );
 
       // A row also used by another state (shouldnt happen) is just unlinked from this one.
       if( UserFileInDb::numStatesUsingFile( *session.session(), dbfile.id(), state.id() ) == 0 )
@@ -564,10 +562,32 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
     }//for( const Dbo::ptr<UserFileInDb> &dbfile : otherFiles )
 
     state.remove();
+  }//end remove the files, and the state
+}//void remove_state(...)
+}//namespace
+
+
+void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
+                                          DataBaseUtils::DbSession &session )
+{
+  vector<Dbo::ptr<UserState>> states;
+  vector<Dbo::ptr<UserFileInDb>> files;
+  
+  try
+  {
+    DataBaseUtils::DbTransaction transaction( session );
+    remove_state( state, session, states, files );
+    transaction.commit();
   }catch( std::exception &e )
   {
     cerr << "removeFromDatabase(...) caught error: " << e.what() << endl;
-    transaction.rollback();
+    
+    // The user is told that this failed, so nothing should be removed with whatever is stored next
+    for( const Dbo::ptr<UserFileInDb> &file : files )
+      DataBaseUtils::forgetChanges( file );
+    for( const Dbo::ptr<UserState> &kept : states )
+      DataBaseUtils::forgetChanges( kept );
+    
     throw;
   }//try / catch
 }//removeFromDatabase( Dbo::ptr<UserState> state );
@@ -579,9 +599,9 @@ void UserFileInDbData::setFileData( const std::string &path,
   fileData.clear();
 #ifdef _WIN32
   const std::wstring wpath = SpecUtils::convert_from_utf8_to_utf16(path);
-  std::ifstream file( wpath.c_str() );
+  std::ifstream file( wpath.c_str(), ios::in | ios::binary );
 #else
-  std::ifstream file( path.c_str() );
+  std::ifstream file( path.c_str(), ios::in | ios::binary );
 #endif
   
   if( !file )

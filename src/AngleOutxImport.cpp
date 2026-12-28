@@ -306,15 +306,22 @@ double outward_side( const xml_node<char> * const node, const double unit )
 }//outward_side(...)
 
 
+/** Throws if a thickness is negative: the spec's "float0" means non-negative, and
+ a negative one would survive into the geometry, un-recessing or enlarging the
+ crystal. */
+void check_thickness( const double thickness, const char * const part )
+{
+  if( thickness < 0.0 )
+    throw runtime_error( "ANGLE: negative thickness on the detector's " + string(part) + "." );
+}//check_thickness(...)
+
+
 void add_layer( vector<AngleOutxContents::Layer> &layers, const AngleLayerRole role,
                 const AngleMaterial &material, const double front, const double side,
                 const bool behind = false )
 {
-  // The spec's "float0" means non-negative; a negative thickness would survive
-  //  into the geometry as a layer that un-recesses the crystal.
-  if( (front < 0.0) || (side < 0.0) )
-    throw runtime_error( "ANGLE: negative thickness on the detector's "
-                         + string(to_string(role)) + "." );
+  check_thickness( front, to_string(role) );
+  check_thickness( side, to_string(role) );
 
   if( (front <= 0.0) && (side <= 0.0) )
     return;
@@ -478,12 +485,22 @@ void read_detector( const xml_node<char> * const det_node, const double unit,
   contents.deadLayerSideInner = attr_len( inactive, "sideInnerThickness", unit ).value;
   contents.deadLayerSideOuter = attr_len( inactive, "sideOuterThickness", unit ).value;
 
+  for( const double thickness : { contents.deadLayerFront, contents.deadLayerSide,
+                                  contents.deadLayerBack, contents.deadLayerTopUpper,
+                                  contents.deadLayerTopLower, contents.deadLayerSideInner,
+                                  contents.deadLayerSideOuter } )
+    check_thickness( thickness, "dead layer" );
+
   const xml_node<char> * const contact = child( det_node, "contact" );
   if( contact )
   {
     contents.contact.front = attr_len( contact, "topThickness", unit ).value;
     contents.contact.side = attr_len( contact, "sideThickness", unit ).value;
     contents.contact.material = read_child_material( contact );
+
+    // Checked here since a contact that reads as dead crystal is not added as a layer
+    check_thickness( contents.contact.front, to_string(AngleLayerRole::Contact) );
+    check_thickness( contents.contact.side, to_string(AngleLayerRole::Contact) );
 
     // An implanted or Li-diffused contact is dead crystal, not a separate
     //  attenuator: fold it into the dead layer.  A thick contact of some other

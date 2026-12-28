@@ -127,6 +127,8 @@ A zero or negative value will mean no requirement, and also no 'peak-stat-thresh
   <!-- Detector input strings -->
   <message id="bgw-detector-input-label">Detector Response Function</message>
   <message id="bgw-use-detector-override">Use custom detector</message>
+  <message id="bgw-file-not-used">“{1}” can not be used: {2}</message>
+  <message id="bgw-file-partly-used">A part of “{1}” is not used: {2}</message>
   
   <!-- Distance override strings -->
   <message id="bgw-override-distance">Override Distance</message>

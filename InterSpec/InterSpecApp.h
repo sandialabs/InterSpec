@@ -29,7 +29,9 @@
 #include <set>
 #include <mutex>
 #include <chrono>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
@@ -170,19 +172,65 @@ public:
    */
   bool clientWindowClosed() const;
   
-  /** Get a pointer to the app-instance, using the external token to identify the instance.
+  /** What other threads may know about a running session.
    
-   Returns nullptr on failure.
-   
-   Note that you still need to take an WApplication::UpdateLock before accessing the app instance,
-   and you may need to call WApplication::triggerUpdate() to cause changes to propagate to user.
+   There is deliberately no pointer to the app-instance, as the session may end at any time; to do something in the
+   session, use its id with `Wt::WServer::post(...)`, or #runInSession.
    */
-  static InterSpecApp *instanceFromExtenalToken( const std::string &externalToken );
+  struct RunningSession
+  {
+    std::string session_id;
+    
+    /** See #externalToken; empty if the session was opened without one. */
+    std::string external_token;
+    
+    std::chrono::steady_clock::time_point start_time;
+  };//struct RunningSession
   
+  /** The sessions running now.  Does not wait for any session, so may be called from any thread. */
+  static std::vector<RunningSession> runningSessions();
+  
+  /** Returns the id of the session opened with the external token, or an empty string if there is none.
+   
+   Does not wait for any session, so may be called from any thread.
+   */
+  static std::string sessionIdFromExternalToken( const std::string &externalToken );
+  
+  /** Runs `fcn` in the session, and waits until it is done, however long the session is busy.  Exceptions thrown by `fcn`
+   are passed on.
+   
+   For the threads of the native launchers; must not be called from within a session, as it would wait for itself.
+   
+   @returns false if there is no such session, or if it ended before `fcn` got run.
+   */
+  static bool runInSession( const std::string &session_id, const std::function<void(InterSpecApp *)> &fcn );
 
   bool userOpenFromFileSystem( const std::string &path );
+
+  /** Opens files, and app-urls (e.g., "interspec://..."), that the operating system asked us to open all at once.
+
+   If there are #filesForBatchTool, the rest is opened first, and then the batch tool is opened with them (or they are
+   added to it, if it is already open).  The rest is opened one after the other, using #userOpenFromFileSystem and
+   #handleAppUrl.
+
+   @returns how many of them were opened.
+   */
+  int userOpenAllAtOnce( const std::vector<std::string> &files_and_urls );
+
+  /** Returns which of the files that are opened at once go to the batch tool: the spectrum files, if there are four or
+   more of them; otherwise, or if this build doesnt have the batch tool, none.
+
+   Files are not read; if one is a spectrum file is decided from its name.
+   */
+  static std::vector<std::string> filesForBatchTool( const std::vector<std::string> &files_and_urls );
   
-  static std::set<InterSpecApp *> runningInstances();
+  /** Has the session with this external token store its state, as when a session ends (so only if the user has
+   that option on); the session goes on.  For when the app can be ended without notice from now on, like on
+   Android once it is not visible any more.
+   
+   Does not wait for it to be done, so can be called from any thread.
+   */
+  static void saveStateOfSession( const std::string &externalToken );
   
   //Need put put in a function that will minimize memmorry usage of all cuurently
   //  running sessions.
@@ -288,6 +336,11 @@ public:
       @returns true if the rule was found and removed, false if it didn't exist
    */
   bool removeGlobalCssRule( const std::string &rulename );
+
+  /** The widgets #WidgetUtils::removeWidgetLater and #WidgetUtils::destroyLater have not destroyed yet, which
+   are no longer part of the page.  What is left when the session ends is destroyed by `~InterSpecApp()`.
+   */
+  std::vector<std::unique_ptr<Wt::WWidget>> &widgetsToDestroy();
 
 #if( USING_ELECTRON_NATIVE_MENU )
   /** Registry of menu items that have a counterpart in Electron's native menu, keyed by Wt id.
@@ -445,6 +498,9 @@ protected:
       Used to manage global theme colors that apply to all D3SpectrumDisplayDiv instances.
    */
   std::map<std::string, Wt::WCssTextRule*> m_globalD3SpectrumCssRules;
+
+  /** \sa widgetsToDestroy */
+  std::vector<std::unique_ptr<Wt::WWidget>> m_widgetsToDestroy;
 
 #if( USING_ELECTRON_NATIVE_MENU )
   /** \sa registerElectronMenuItem */

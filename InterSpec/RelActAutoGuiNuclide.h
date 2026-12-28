@@ -26,6 +26,8 @@
 #include "InterSpec_config.h"
 
 #include <string>
+#include <vector>
+#include <optional>
 
 #include <Wt/WColor.h>
 #include <Wt/WContainerWidget.h>
@@ -174,6 +176,11 @@ protected:
   Wt::Signal<RelActAutoGuiNuclide *> m_age_changed;
 
   RelActCalcAuto::SrcVariant m_src_info;
+
+  /** The `NucInputInfo::starting_rel_act` and `NucInputInfo::gammas_to_exclude` that were loaded; there are no inputs for
+   them, but they are kept until the user changes the source (or for the first, the constraint). */
+  std::optional<double> m_starting_rel_act;
+  std::vector<double> m_gammas_to_exclude;
 };//class RelActAutoGuiNuclide
 
 

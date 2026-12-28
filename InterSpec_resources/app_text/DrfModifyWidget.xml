@@ -243,6 +243,8 @@
   <message id="dmw-err-no-formula">The efficiency formula is empty, so nothing was changed.</message>
   <message id="dmw-err-cov-size">The coefficient uncertainties do not match the number of equation
     terms, so nothing was changed.</message>
+  <message id="dmw-err-cov-cell">'{1}' can not be used here, so the previous value was kept.  An
+    uncertainty must be a number that is not negative, and a correlation a number from -1 to 1.</message>
   <message id="dmw-err-cov-not-psd">These uncertainties and correlations cannot describe any real set
     of errors (the matrix is not positive semi-definite).  Left as they are, the analysis would
     quietly fall back to counting statistics alone - so they have to be corrected before this

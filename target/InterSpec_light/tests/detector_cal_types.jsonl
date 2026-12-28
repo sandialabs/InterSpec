@@ -1,0 +1,49 @@
+# Two detectors with different calibrations, and a new calibration that has another type of equation than theirs: the second
+#  detector is changed as the displayed calibration is, and keeps its type
+{"method":"loadFile","params":{"path":"@REPO@/target/testing/test_data/ExportSpecFile/5samples_2dets_peaks_on_3.n42","name":"5samples_2dets_peaks_on_3.n42","type":"FOREGROUND"},"expectCal":{"coefs":[0,3],"numChannels":1024}}
+# Full range fraction, and a CALp file with a polynomial
+{"method":"revertEnergyCal","params":{}}
+{"method":"setDetectors","params":{"shown":["Aa1"]}}
+{"method":"setEnergyCal","params":{"type":"FullRangeFraction","coefs":[0,3100]}}
+{"method":"setDetectors","params":{"shown":["Ba2"]}}
+{"method":"setEnergyCal","params":{"type":"FullRangeFraction","coefs":[0,3050]}}
+{"method":"setDetectors","params":{"shown":["Aa1","Ba2"]},"expectCal":{"type":"FullRangeFraction","coefs":[0,3100]}}
+{"method":"importCALp","params":{"path":"@REPO@/target/InterSpec_light/tests/data/polynomial_3.03.CALp"},"expectCal":{"type":"Polynomial","coefs":[0,3.03]}}
+{"method":"setDetectors","params":{"shown":["Ba2"]},"expectCal":{"type":"FullRangeFraction","coefs":[0,3052.676]}}
+# Polynomials, and full range fraction coefficients typed in
+{"method":"revertEnergyCal","params":{}}
+{"method":"setDetectors","params":{"shown":["Aa1"]}}
+{"method":"setEnergyCal","params":{"type":"Polynomial","coefs":[0,3.1]}}
+{"method":"setDetectors","params":{"shown":["Ba2"]}}
+{"method":"setEnergyCal","params":{"type":"Polynomial","coefs":[0,3.05]}}
+{"method":"setDetectors","params":{"shown":["Aa1","Ba2"]},"expectCal":{"type":"Polynomial","coefs":[0,3.1]}}
+{"method":"setEnergyCal","params":{"type":"FullRangeFraction","coefs":[0,3110]},"expectCal":{"type":"FullRangeFraction","coefs":[0,3110]}}
+{"method":"setDetectors","params":{"shown":["Ba2"]},"expectCal":{"type":"Polynomial","coefs":[0,2.988124]}}
+# Polynomials, and a CALp file with exact energies (1 + 3.05 keV per channel)
+{"method":"revertEnergyCal","params":{}}
+{"method":"setDetectors","params":{"shown":["Aa1"]}}
+{"method":"setEnergyCal","params":{"type":"Polynomial","coefs":[0,3.1]}}
+{"method":"setDetectors","params":{"shown":["Ba2"]}}
+{"method":"setEnergyCal","params":{"type":"Polynomial","coefs":[0,3.05]}}
+{"method":"setDetectors","params":{"shown":["Aa1","Ba2"]},"expectCal":{"type":"Polynomial","coefs":[0,3.1]}}
+{"method":"importCALp","params":{"path":"@REPO@/target/InterSpec_light/tests/data/exact_energies_1024.CALp"},"expectCal":{"type":"LowerChannelEdge"}}
+{"method":"setDetectors","params":{"shown":["Ba2"]},"expectCal":{"type":"Polynomial","coefs":[1,3.000806]}}
+# The same, but with exact energies that are not on a straight line, which the second detector can not follow with a gain and an
+#  offset, so it gets exact energies too
+{"method":"revertEnergyCal","params":{}}
+{"method":"setDetectors","params":{"shown":["Aa1"]}}
+{"method":"setEnergyCal","params":{"type":"Polynomial","coefs":[0,3.1]}}
+{"method":"setDetectors","params":{"shown":["Ba2"]}}
+{"method":"setEnergyCal","params":{"type":"Polynomial","coefs":[0,3.05]}}
+{"method":"setDetectors","params":{"shown":["Aa1","Ba2"]},"expectCal":{"type":"Polynomial","coefs":[0,3.1]}}
+{"method":"importCALp","params":{"path":"@REPO@/target/InterSpec_light/tests/data/curved_energies_1024.CALp"},"expectCal":{"type":"LowerChannelEdge"}}
+{"method":"setDetectors","params":{"shown":["Ba2"]},"expectCal":{"type":"LowerChannelEdge","numChannels":1024}}
+# The same file, but the first detector has exact energies before too, and the second one deviation pairs
+{"method":"revertEnergyCal","params":{}}
+{"method":"setDetectors","params":{"shown":["Aa1"]}}
+{"method":"importCALp","params":{"path":"@REPO@/target/InterSpec_light/tests/data/exact_energies_1024.CALp"},"expectCal":{"type":"LowerChannelEdge"}}
+{"method":"setDetectors","params":{"shown":["Ba2"]}}
+{"method":"importCALp","params":{"path":"@REPO@/target/InterSpec_light/tests/data/peakeasy_dev_pairs.CALp","name":"peakeasy.CALp"},"expectCal":{"coefs":[1.5,3],"numDevPairs":5}}
+{"method":"setDetectors","params":{"shown":["Aa1","Ba2"]},"expectCal":{"type":"LowerChannelEdge"}}
+{"method":"importCALp","params":{"path":"@REPO@/target/InterSpec_light/tests/data/curved_energies_1024.CALp"},"expectCal":{"type":"LowerChannelEdge"}}
+{"method":"setDetectors","params":{"shown":["Ba2"]},"expectCal":{"type":"LowerChannelEdge","numChannels":1024}}

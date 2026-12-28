@@ -28,11 +28,13 @@
 
 #include <map>
 #include <set>
+#include <cmath>
 #include <deque>
 #include <string>
 #include <vector>
 #include <sstream>
 #include <iostream>
+#include <algorithm>
 #include <stdexcept>
 
 #include "rapidxml/rapidxml.hpp"
@@ -48,12 +50,15 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
+#include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/RelActManualGui.h"
 #include "InterSpec/RelActCalcManual.h"
 #include "InterSpec/RelEffShieldWidget.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/ReactionGamma.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
 using namespace std;
@@ -222,6 +227,86 @@ double getDefaultNuclideAge( const SandiaDecay::Nuclide *nuc )
   return 5.0 * halfLife;
 }//getDefaultNuclideAge
 
+
+/** If a field has a value: some LLMs give null, or an empty string, for fields they do not use. */
+bool isGiven( const json &parent, const string &name )
+{
+  return parent.contains(name) && !parent[name].is_null()
+         && (!parent[name].is_string() || !SpecUtils::trim_copy( parent[name].get<string>() ).empty());
+}//isGiven
+
+
+/** Returns a value as a number, which some LLMs give as a string.
+ * @throws runtime_error, starting with `what` it is the value of, if it is not a number
+ */
+double toNumber( const json &val, const string &what )
+{
+  if( val.is_number() )
+    return val.get<double>();
+
+  if( val.is_string() )
+  {
+    const string str = PhysicalUnits::removeThousandsCommas( SpecUtils::trim_copy( val.get<string>() ) );
+    double number = 0.0;
+    stringstream strm( str );
+    if( (strm >> number) && (strm.eof() || (strm.peek() == stringstream::traits_type::eof())) )
+      return number;
+  }//if( val.is_string() )
+
+  throw runtime_error( what + " must be a number (received " + val.dump() + ")." );
+}//toNumber
+
+
+/** Returns if an array field is given, throwing if it has a value that is not an array. */
+bool isArrayGiven( const json &parent, const string &name )
+{
+  if( isGiven( parent, name ) && !parent[name].is_array() )
+    throw runtime_error( "'" + name + "' must be an array (received " + parent[name].dump() + ")." );
+  return isGiven( parent, name );
+}//isArrayGiven
+
+
+/** Returns the names peaks have for a source, for however it is written (e.g., "U235" for "U-235"); this may be a few names
+ for a reaction.
+ * @throws runtime_error if it is not a nuclide or reaction
+ */
+set<string> peakSourceNames( const string &source, const SandiaDecay::SandiaDecayDataBase * const db )
+{
+  const SandiaDecay::Nuclide * const nuc = db->nuclide( source );
+  if( nuc )
+    return { nuc->symbol };
+
+  set<string> names;
+  try
+  {
+    vector<ReactionGamma::ReactionPhotopeak> gammas;
+    const ReactionGamma * const reaction_db = ReactionGammaServer::database();
+    if( reaction_db )
+      reaction_db->gammas( source, gammas );
+    for( const ReactionGamma::ReactionPhotopeak &gamma : gammas )
+      names.insert( gamma.reaction->name() );
+  }catch( std::exception & )
+  {
+    // Not a reaction
+  }
+
+  if( names.empty() )
+    throw runtime_error( "The source '" + source + "' is not a known nuclide or reaction." );
+
+  return names;
+}//peakSourceNames
+
+
+/** Returns the reaction line a peak is of, or nullptr if its source is not a reaction, or it is an escape peak. */
+const ReactionGamma::Reaction::EnergyYield *reactionLine( const PeakDef &peak )
+{
+  const PeakDef::SourceGammaType type = peak.sourceGammaType();
+  if( !peak.reaction() || (type == PeakDef::SingleEscapeGamma) || (type == PeakDef::DoubleEscapeGamma) )
+    return nullptr;
+
+  return peak.reaction()->nearest_line( peak.reactionEnergy() );
+}//reactionLine
+
 }//anonymous namespace
 
 
@@ -249,8 +334,8 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     throw runtime_error( "No foreground histogram available" );
   
   // Parse input parameters
-  const bool has_peak_energies = params.contains("peak_energies") && params["peak_energies"].is_array();
-  const bool has_sources = params.contains("sources") && params["sources"].is_array();
+  const bool has_peak_energies = isArrayGiven( params, "peak_energies" );
+  const bool has_sources = isArrayGiven( params, "sources" );
   
   if( !has_peak_energies && !has_sources )
     throw runtime_error( "Either 'peak_energies' or 'sources' must be specified" );
@@ -258,38 +343,47 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   if( has_peak_energies && has_sources )
     throw runtime_error( "'peak_energies' and 'sources' are mutually exclusive" );
 
-  const bool has_energy_ranges = params.contains( "energy_ranges" ) && params["energy_ranges"].is_array();
+  const bool has_energy_ranges = isArrayGiven( params, "energy_ranges" );
   if( has_energy_ranges && has_peak_energies )
     throw runtime_error( "'energy_ranges' can only be used with 'sources', not with 'peak_energies'" );
 
-  const bool has_exclude_peaks = params.contains( "exclude_peak_energies" ) && params["exclude_peak_energies"].is_array();
+  const bool has_exclude_peaks = isArrayGiven( params, "exclude_peak_energies" );
   if( has_exclude_peaks && has_peak_energies )
     throw runtime_error( "'exclude_peak_energies' can only be used with 'sources', not with 'peak_energies'" );
 
   // Parse optional parameters
   RelActCalc::RelEffEqnForm eqn_form = RelActCalc::RelEffEqnForm::LnY;
-  if( params.contains("eqn_form") && params["eqn_form"].is_string() )
+  if( isGiven( params, "eqn_form" ) )
     eqn_form = parseEqnForm( params["eqn_form"].get<string>() );
   
   size_t eqn_order = 3;
-  if( params.contains("eqn_order") && params["eqn_order"].is_number_integer() )
-    eqn_order = params["eqn_order"].get<size_t>();
+  const bool eqn_order_given = isGiven( params, "eqn_order" );
+  if( eqn_order_given )
+  {
+    const double order = toNumber( params["eqn_order"], "'eqn_order'" );
+    if( !(order >= 0.0) || (order > 8.0) || (order != std::floor(order)) )
+      throw runtime_error( "'eqn_order' must be a whole number, no more than 8 (received " + params["eqn_order"].dump() + ")." );
+    eqn_order = static_cast<size_t>( order );
+  }//if( eqn_order_given )
+
+  if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
+    eqn_order = 0;  //Not used for this form, and the solver requires it to be zero
   
-  double match_tolerance = 1.5;
-  if( params.contains("match_tolerance") && params["match_tolerance"].is_number() )
-    match_tolerance = params["match_tolerance"].get<double>();
+  double match_tolerance = 1.5;  //In sigma of the peak
+  if( isGiven( params, "match_tolerance" ) )
+    match_tolerance = toNumber( params["match_tolerance"], "'match_tolerance'" );
+  if( !(match_tolerance >= 0.0) )
+    throw runtime_error( "'match_tolerance' can not be negative." );
   
-  bool background_subtract = false;
-  if( params.contains("background_subtract") && params["background_subtract"].is_boolean() )
-    background_subtract = params["background_subtract"].get<bool>();
+  const bool background_subtract = LlmTools::get_bool( params, "background_subtract", false );
   
   RelActManualGui::AddUncert add_uncert = RelActManualGui::AddUncert::StatOnly;
-  if( params.contains("additional_uncertainty") && params["additional_uncertainty"].is_string() )
+  if( isGiven( params, "additional_uncertainty" ) )
     add_uncert = parseAddUncert( params["additional_uncertainty"].get<string>() );
   
-  bool save_to_state = false;
-  if( params.contains("save_to_state") && params["save_to_state"].is_boolean() )
-    save_to_state = params["save_to_state"].get<bool>();
+  const bool save_to_state = LlmTools::get_bool( params, "save_to_state", false );
+
+  vector<string> warnings;
 
   // Parse energy_ranges if provided (only valid with sources)
   vector<pair<double, double>> energy_ranges;
@@ -300,17 +394,14 @@ nlohmann::json executePeakBasedRelativeEfficiency(
 
     for( const auto &range : params["energy_ranges"] )
     {
-      if( !range.is_object() )
-        continue;
-
-      const bool has_lower = range.contains( "lower_energy" ) && range["lower_energy"].is_number();
-      const bool has_upper = range.contains( "upper_energy" ) && range["upper_energy"].is_number();
+      const bool has_lower = range.is_object() && isGiven( range, "lower_energy" );
+      const bool has_upper = range.is_object() && isGiven( range, "upper_energy" );
 
       if( !has_lower && !has_upper )
         throw runtime_error( "Each energy range must specify at least one of 'lower_energy' or 'upper_energy'" );
 
-      const double lower = has_lower ? range["lower_energy"].get<double>() : spec_lower;
-      const double upper = has_upper ? range["upper_energy"].get<double>() : spec_upper;
+      const double lower = has_lower ? toNumber( range["lower_energy"], "'lower_energy'" ) : spec_lower;
+      const double upper = has_upper ? toNumber( range["upper_energy"], "'upper_energy'" ) : spec_upper;
 
       if( lower > upper )
         throw runtime_error( "Energy range lower bound (" + to_string( lower )
@@ -328,27 +419,31 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   if( has_exclude_peaks )
   {
     for( const auto &e : params["exclude_peak_energies"] )
-    {
-      if( e.is_number() )
-        exclude_peak_energies.push_back( e.get<double>() );
-    }
+      exclude_peak_energies.push_back( toNumber( e, "Each of the 'exclude_peak_energies'" ) );
   }//if( has_exclude_peaks )
 
   // Parse nuclide_ages if provided
-  map<string, double> nuclide_ages_input;
-  if( params.contains("nuclide_ages") && params["nuclide_ages"].is_object() )
+  map<const SandiaDecay::Nuclide *, double> nuclide_ages_input;
+  if( isGiven( params, "nuclide_ages" ) )
   {
+    if( !params["nuclide_ages"].is_object() )
+      throw runtime_error( "'nuclide_ages' must be an object, with the nuclides as its fields." );
+
     for( const auto &[nuc_name, age_val] : params["nuclide_ages"].items() )
     {
+      const SandiaDecay::Nuclide * const nuc = db->nuclide( nuc_name );
+      if( !nuc )
+        throw runtime_error( "'" + nuc_name + "', in 'nuclide_ages', is not a known nuclide." );
+
+      if( !isGiven( params["nuclide_ages"], nuc_name ) )
+        continue;
+
+      double age = -1.0;
       if( age_val.is_string() )
       {
-        const string age_str = age_val.get<string>();
-        const SandiaDecay::Nuclide *nuc = db->nuclide( nuc_name );
-        
         try
         {
-          const double age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( age_str, nuc ? nuc->halfLife : -1.0 );
-          nuclide_ages_input[nuc_name] = age;
+          age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( age_val.get<string>() ), nuc->halfLife );
         }
         catch( exception &e )
         {
@@ -358,8 +453,13 @@ nlohmann::json executePeakBasedRelativeEfficiency(
       else if( age_val.is_number() )
       {
         // Assume seconds if numeric
-        nuclide_ages_input[nuc_name] = age_val.get<double>();
+        age = age_val.get<double>();
       }
+
+      if( !(age >= 0.0) )
+        throw runtime_error( "The age of " + nuc_name + " must be zero or greater, with units, like '20 years' (received "
+                             + age_val.dump() + ")." );
+      nuclide_ages_input[nuc] = age;
     }
   }//if( nuclide_ages provided )
   
@@ -380,6 +480,8 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   if( background_subtract )
   {
     background = interspec->displayedHistogram( SpecUtils::SpectrumType::Background );
+    if( !background )
+      throw runtime_error( "'background_subtract' was asked for, but there is no background spectrum loaded." );
 
     AnalystChecks::DetectedPeaksOptions back_opts;
     back_opts.specType = SpecUtils::SpectrumType::Background;
@@ -392,24 +494,20 @@ nlohmann::json executePeakBasedRelativeEfficiency(
 
       for( const shared_ptr<const PeakDef> &p : back_status.peaks )
         background_peaks.push_back( p );
-    }catch( ... )
+    }catch( std::exception &e )
     {
-      // If background peak detection fails, just proceed without background peaks
+      throw runtime_error( "Could not get the peaks of the background, to subtract them: " + string(e.what()) );
     }
   }//if( background_subtract )
   
   // Collect peaks to use based on input specification
   vector<shared_ptr<const PeakDef>> selected_peaks;
-  set<string> target_sources;
   
   if( has_peak_energies )
   {
     vector<double> target_energies;
     for( const auto &e : params["peak_energies"] )
-    {
-      if( e.is_number() )
-        target_energies.push_back( e.get<double>() );
-    }
+      target_energies.push_back( toNumber( e, "Each of the 'peak_energies'" ) );
     
     for( const double energy : target_energies )
     {
@@ -432,15 +530,12 @@ nlohmann::json executePeakBasedRelativeEfficiency(
         }
       }
       
-      if( best_peak )
-      {
+      // Two energies matching the same peak must not count it twice
+      if( best_peak && (std::find( begin(selected_peaks), end(selected_peaks), best_peak ) == end(selected_peaks)) )
         selected_peaks.push_back( best_peak );
-        
-        if( best_peak->parentNuclide() )
-          target_sources.insert( best_peak->parentNuclide()->symbol );
-        else if( best_peak->reaction() )
-          target_sources.insert( best_peak->reaction()->name() );
-      }
+
+      if( !best_peak )
+        warnings.push_back( "No peak was found at " + SpecUtils::printCompact( energy, 6 ) + " keV." );
     }//for( target energies )
     
     if( selected_peaks.empty() )
@@ -448,11 +543,18 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   }
   else // has_sources
   {
+    map<string,set<string>> requested_sources;  //from each source, as it was given, to the names peaks have for it
+    set<string> target_sources, used_sources;
     for( const auto &s : params["sources"] )
     {
-      if( s.is_string() )
-        target_sources.insert( s.get<string>() );
-    }
+      if( !s.is_string() )
+        throw runtime_error( "Each of the 'sources' must be the name of a nuclide or reaction (received " + s.dump() + ")." );
+
+      const string source = s.get<string>();
+      const set<string> names = peakSourceNames( source, db );
+      requested_sources[source] = names;
+      target_sources.insert( begin(names), end(names) );
+    }//for( const auto &s : params["sources"] )
     
     for( const shared_ptr<const PeakDef> &p : *all_peaks )
     {
@@ -509,6 +611,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
         }//if( exclude_peak_energies specified )
 
         selected_peaks.push_back( p );
+        used_sources.insert( peak_source );
       }
     }//for( peaks )
 
@@ -525,8 +628,29 @@ nlohmann::json executePeakBasedRelativeEfficiency(
 
       throw runtime_error( msg );
     }
+
+    for( const auto &[source, names] : requested_sources )
+    {
+      if( std::none_of( begin(names), end(names), [&]( const string &name ){ return used_sources.count(name); } ) )
+        warnings.push_back( "No peaks were used for " + source + ", so it is not in the results." );
+    }
   }//if( has_peak_energies ) / else
   
+  // The calculation does not use reaction lines whose yield is not known, or only a rough estimate
+  const auto is_unused_line = []( const shared_ptr<const PeakDef> &p ) -> bool {
+    const ReactionGamma::Reaction::EnergyYield * const line = reactionLine( *p );
+    return line && !p->reaction()->used_by_isotopics( *line );
+  };
+  for( const shared_ptr<const PeakDef> &p : selected_peaks )
+  {
+    if( is_unused_line( p ) )
+      warnings.push_back( "The peak at " + SpecUtils::printCompact( p->mean(), 6 ) + " keV was not used, as the yield of"
+                          " its " + p->reaction()->name() + " gamma is "
+                          + (reactionLine( *p )->yield_known() ? "only a rough estimate." : "not known.") );
+  }
+  selected_peaks.erase( std::remove_if( begin(selected_peaks), end(selected_peaks), is_unused_line ),
+                        end(selected_peaks) );
+
   // Verify all peaks have sources
   for( const auto &p : selected_peaks )
   {
@@ -544,7 +668,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
       if( nuclide_ages.find(nuc) == nuclide_ages.end() )
       {
         // Check if age was specified in input
-        auto it = nuclide_ages_input.find( nuc->symbol );
+        auto it = nuclide_ages_input.find( nuc );
         if( it != nuclide_ages_input.end() )
           nuclide_ages[nuc] = it->second;
         else
@@ -556,22 +680,33 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   // Convert selected peaks to GenericPeakInfo
   vector<GenericPeakInfo> peak_infos;
   const double add_uncert_val = addUncertToValue( add_uncert );
-  const double match_tol_sigma = 2.35482 * match_tolerance;
   const float foreground_live_time = foreground ? foreground->live_time() : 1.0f;
   const float background_live_time = background ? background->live_time() : 1.0f;
   
+  vector<RelActCalc::BroadReactionLine> broad_lines;
   for( const shared_ptr<const PeakDef> &p : selected_peaks )
   {
     GenericPeakInfo peak;
     peak.m_mean = peak.m_energy = p->mean();
     peak.m_fwhm = p->gausPeak() ? p->fwhm() : (2.35482 * 0.25 * p->roiWidth());
-    peak.m_counts = p->amplitude();
-    peak.m_counts_uncert = p->amplitudeUncert();
+    peak.m_counts = p->peakArea();
+    peak.m_counts_uncert = p->peakAreaUncert();
     peak.m_base_rel_eff_uncert = add_uncert_val;
-    
+
+    if( peak.m_counts <= 0.0 )
+    {
+      warnings.push_back( "The peak at " + SpecUtils::printCompact( p->mean(), 6 ) + " keV was not used, as it has no area." );
+      continue;
+    }
+
     // Use gamma particle energy instead of fit mean if available
     if( p->gammaParticleEnergy() > 0.0 )
       peak.m_energy = p->gammaParticleEnergy();
+    
+    // The energy of a reaction line may have been corrected a little since the peak was saved
+    const ReactionGamma::Reaction::EnergyYield * const rctn_line = reactionLine( *p );
+    if( rctn_line )
+      peak.m_energy = rctn_line->energy;
     
     // Background subtraction
     if( background_subtract )
@@ -596,14 +731,50 @@ nlohmann::json executePeakBasedRelativeEfficiency(
       }
       
       if( peak.m_counts <= 0.0 )
-        continue;  // Skip peaks with zero or negative counts after background subtraction
+      {
+        // Skip peaks with zero or negative counts after background subtraction
+        warnings.push_back( "The peak at " + SpecUtils::printCompact( p->mean(), 6 ) + " keV was not used, as nothing is left"
+                            " of it after subtracting the background." );
+        continue;
+      }
     }//if( background_subtract )
     
     peak_infos.push_back( peak );
+
+    if( rctn_line && rctn_line->doppler_broadened )
+      broad_lines.push_back( { p->reaction()->name(), rctn_line->energy, p->lowerX(), p->upperX() } );
   }//for( selected peaks )
   
   if( peak_infos.empty() )
     throw runtime_error( "No valid peaks after processing" );
+
+  if( !broad_lines.empty()
+     && (PeakFitUtils::effective_det_type( spec->peakFitDetPrefs(), foreground, spec )
+           == PeakFitUtils::CoarseResolutionType::High) )
+    warnings.push_back( RelActCalc::broad_reaction_lines_warning( broad_lines ) );
+
+  if( eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel )
+  {
+    if( peak_infos.size() < 2 )
+    {
+      string msg = "A relative efficiency curve needs at least two peaks, but there is only one to use"
+                   " - so this can not check a source that has a single peak.";
+      for( const string &warning : warnings )
+        msg += "  " + warning;
+      throw runtime_error( msg );
+    }
+
+    // The default order is for sources with many peaks; with few, leave a degree of freedom if possible.  The fit has as
+    //  many parameters as there are sources, plus the order.
+    if( !eqn_order_given )
+    {
+      set<const void *> sources;
+      for( const shared_ptr<const PeakDef> &p : selected_peaks )
+        sources.insert( p->parentNuclide() ? static_cast<const void *>( p->parentNuclide() ) : static_cast<const void *>( p->reaction() ) );
+      const size_t num_other_pars = sources.size() + 1;
+      eqn_order = std::min( eqn_order, (peak_infos.size() > num_other_pars) ? (peak_infos.size() - num_other_pars) : size_t(1) );
+    }//if( !eqn_order_given )
+  }//if( not the physical model )
   
   // Build nuclides_to_match_to
   vector<SandiaDecayNuc> nuclides_to_match_to;
@@ -663,7 +834,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     }
     
     const float meas_time = foreground ? foreground->real_time() : -1.0f;
-    const double tol = std::max( match_tol_sigma, 0.0001 );
+    const double tol = std::max( match_tolerance, 0.0001 );
     
     const PeakCsvInput::NucMatchResults matched_res = PeakCsvInput::fill_in_nuclide_info(
       peak_infos,
@@ -717,10 +888,13 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     {
       auto shield_input = make_shared<RelActCalc::PhysicalModelShieldInput>();
 
+      if( !shield.is_object() )
+        throw runtime_error( context + ": must be an object (received " + shield.dump() + ")" );
+
       const bool has_material = shield.contains("material") && shield["material"].is_string();
       const bool has_atomic_number = shield.contains("atomic_number") && shield["atomic_number"].is_number();
       const bool has_areal_density = shield.contains("areal_density") && shield["areal_density"].is_number();
-      const bool has_thickness = shield.contains("thickness") && shield["thickness"].is_string();
+      const bool has_thickness = isGiven( shield, "thickness" );
 
       if( has_material && has_atomic_number )
         throw runtime_error( context + ": 'material' and 'atomic_number' are mutually exclusive" );
@@ -755,17 +929,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
         }
         else if( has_thickness )
         {
-          const string thickness_str = shield["thickness"].get<string>();
-          try
-          {
-            const double thickness = PhysicalUnits::stringToDistance( thickness_str );
-            // areal_density = thickness * density
-            shield_input->areal_density = thickness * mat->density;
-          }
-          catch( exception &e )
-          {
-            throw runtime_error( context + ": Failed to parse thickness '" + thickness_str + "': " + e.what() );
-          }
+          shield_input->areal_density = LlmTools::parse_length( shield["thickness"], context + "/thickness" ) * mat->density;
         }
         else
         {
@@ -783,34 +947,30 @@ nlohmann::json executePeakBasedRelativeEfficiency(
       }
       
       // Fit options
-      if( shield.contains("fit_areal_density") && shield["fit_areal_density"].is_boolean() )
-        shield_input->fit_areal_density = shield["fit_areal_density"].get<bool>();
-      
-      if( shield.contains("fit_atomic_number") && shield["fit_atomic_number"].is_boolean() )
-      {
-        if( shield_input->material )
-          throw runtime_error( context + ": Cannot fit atomic_number when using a material" );
-        shield_input->fit_atomic_number = shield["fit_atomic_number"].get<bool>();
-      }
+      shield_input->fit_areal_density = LlmTools::get_bool( shield, "fit_areal_density", shield_input->fit_areal_density );
+      shield_input->fit_atomic_number = LlmTools::get_bool( shield, "fit_atomic_number", false );
+      if( shield_input->fit_atomic_number && shield_input->material )
+        throw runtime_error( context + ": Cannot fit atomic_number when using a material" );
       
       return shield_input;
     };//parseShielding lambda
     
     // Parse self-attenuation shielding if provided
-    if( params.contains("self_atten_shielding") && params["self_atten_shielding"].is_object() )
+    if( isGiven( params, "self_atten_shielding" ) )
     {
       input.phys_model_self_atten = parseShielding( params["self_atten_shielding"], "self_atten_shielding" );
     }//if( self_atten_shielding )
     
     // Parse external shieldings if provided
-    if( params.contains("external_shieldings") && params["external_shieldings"].is_array() )
+    if( isGiven( params, "external_shieldings" ) )
     {
+      json external_shieldings = params["external_shieldings"];
+      if( !external_shieldings.is_array() )  //Just one layer
+        external_shieldings = json::array( {external_shieldings} );
+
       size_t idx = 0;
-      for( const auto &shield : params["external_shieldings"] )
+      for( const auto &shield : external_shieldings )
       {
-        if( !shield.is_object() )
-          continue;
-        
         input.phys_model_external_attens.push_back( 
           parseShielding( shield, "external_shieldings[" + to_string(idx) + "]" ) 
         );
@@ -829,8 +989,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   //  RelEffInput::profile_targets), for each nuclide whose element has at least two isotopes in
   //  the problem.  The solver would drop the others anyway, but with a warning apiece - and a
   //  request the caller could not have known was invalid is not worth telling them about.
-  if( params.contains("profile_uncertainty") && params["profile_uncertainty"].is_boolean()
-      && params["profile_uncertainty"].get<bool>() )
+  if( LlmTools::get_bool( params, "profile_uncertainty", false ) )
   {
     // `database()` throws rather than returning null; catch it here so a missing decay database
     //  degrades to "no profiles requested" instead of failing the whole tool call.
@@ -871,6 +1030,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
 
   // Solve
   RelEffSolution solution = solve_relative_efficiency( input );
+  warnings.insert( end(warnings), begin(solution.m_warnings), end(solution.m_warnings) );
   
   // Build result JSON
   json result;
@@ -879,8 +1039,8 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   {
     result["success"] = false;
     result["error"] = solution.m_error_message;
-    if( !solution.m_warnings.empty() )
-      result["warnings"] = solution.m_warnings;
+    if( !warnings.empty() )
+      result["warnings"] = warnings;
     return result;
   }
 
@@ -1100,6 +1260,9 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   quality["dof"] = solution.m_dof;
   quality["chi2_per_dof"] = (solution.m_dof > 0) ? (solution.m_chi2 / solution.m_dof) : -1.0;
   result["fit_quality"] = quality;
+  if( solution.m_dof <= 0 )
+    result["no_degrees_of_freedom"] = "The curve has as many parameters as there are peaks, so it goes through all"
+                                      " of them whether or not they are from the assigned sources.";
   
   // Relative efficiency equation text
   try
@@ -1112,7 +1275,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   }
   
   // Warnings
-  result["warnings"] = solution.m_warnings;
+  result["warnings"] = warnings;
   
   // Save to state if requested
   result["saved_to_state"] = false;
@@ -1123,10 +1286,20 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     gui_state.m_relEffEqnFormIndex = eqn_form;
     gui_state.m_relEffEqnOrderIndex = static_cast<int>(eqn_order);
     gui_state.m_nucDataSrcIndex = PeakCsvInput::NucDataSrc::SandiaDecay;
-    gui_state.m_matchToleranceValue = static_cast<float>(match_tolerance);
+    gui_state.m_matchToleranceValue = static_cast<float>(match_tolerance / 2.35482); //sigma to FWHM
     gui_state.m_addUncertIndex = add_uncert;
     gui_state.m_backgroundSubtract = background_subtract;
     gui_state.m_physModelUseHoerl = true;
+
+    const auto shield_state = []( const RelActCalc::PhysicalModelShieldInput &shield ) -> unique_ptr<RelEffShieldState> {
+      auto state = make_unique<RelEffShieldState>();
+      state->setStateFromFitInput( shield );
+      return state;
+    };
+    if( input.phys_model_self_atten )
+      gui_state.m_selfAttenShield = shield_state( *input.phys_model_self_atten );
+    for( const auto &shield : input.phys_model_external_attens )
+      gui_state.m_externalShields.push_back( shield_state( *shield ) );
     
     // Copy nuclide ages
     for( const auto &[nuc, age] : nuclide_ages )
@@ -1170,7 +1343,7 @@ json guiStateToJson( const RelActManualGui::GuiState &gui_state )
   json state;
   state["eqn_form"] = eqnFormToString( gui_state.m_relEffEqnFormIndex );
   state["eqn_order"] = gui_state.m_relEffEqnOrderIndex;
-  state["match_tolerance"] = gui_state.m_matchToleranceValue;
+  state["match_tolerance"] = round_to_sig_figs( 2.35482 * gui_state.m_matchToleranceValue, 5 ); //FWHM to sigma
   state["additional_uncertainty"] = addUncertToString( gui_state.m_addUncertIndex );
   state["background_subtract"] = gui_state.m_backgroundSubtract;
   

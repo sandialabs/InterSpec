@@ -60,6 +60,7 @@
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/DoseCalcWidget.h"
 #include "InterSpec/GadrasShieldScatter.h"
@@ -99,6 +100,21 @@ namespace
   {
     menu->select( item );
   }
+  
+  
+  /** The name of an activity or dose unit in a link: as in the menu, but with "micro", "milli", and "mega" spelled out, so that no
+   other unit is meant if capital letters are not kept, as with "mBq" and "MBq".
+   */
+  string unit_name_for_link( const string &menu_name )
+  {
+    if( SpecUtils::starts_with( menu_name, MU_CHARACTER ) )
+      return "micro" + menu_name.substr( string(MU_CHARACTER).size() );
+    if( SpecUtils::starts_with( menu_name, "m" ) )
+      return "milli" + menu_name.substr( 1 );
+    if( SpecUtils::starts_with( menu_name, "M" ) )
+      return "mega" + menu_name.substr( 1 );
+    return menu_name;
+  }//unit_name_for_link(...)
   
 }//namespace
 
@@ -473,6 +489,7 @@ void DoseCalcWidget::init()
         auto doseValidator = std::make_shared<WDoubleValidator>();
         doseValidator->setBottom( 0.0 );
         m_doseEnter->setValidator( doseValidator );
+        WidgetUtils::acceptThousandsCommas( m_doseEnter );
         m_doseEnter->changed().connect( this, &DoseCalcWidget::updateResult );
 //        m_doseEnter->blurred().connect( this, &DoseCalcWidget::updateResult );
 //        m_doseEnter->enterPressed().connect( this, &DoseCalcWidget::updateResult );
@@ -523,6 +540,7 @@ void DoseCalcWidget::init()
         actValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
 //        auto actValidator = std::make_shared<WDoubleValidator>();
         m_activityEnter->setValidator( actValidator );
+        WidgetUtils::acceptThousandsCommas( m_activityEnter );
 //        actValidator->setBottom( 0.0 );
         m_activityEnter->setText( "100" );
         m_activityEnter->blurred().connect( this, [this](){ updateResult(); } );
@@ -536,12 +554,10 @@ void DoseCalcWidget::init()
           const unsigned char utf8mu[] = { 0xCE, 0xBC, 0 };
           SpecUtils::ireplace_all( val, "&mu;", (const char *)utf8mu /*"\u03BC"*/ );
           m_activityEnterUnits->addItem( WString::fromUTF8(val) );
+          
+          if( u.second == (useBq ? PhysicalUnits::MBq : PhysicalUnits::microCi) )
+            m_activityEnterUnits->setCurrentIndex( m_activityEnterUnits->count() - 1 );
         }
-        
-        if( useBq )
-          m_activityEnterUnits->setCurrentIndex( 2 ); //MBq
-        else
-          m_activityEnterUnits->setCurrentIndex( 6 ); //uci
         
         m_activityAnswerUnits->addItem( "curies" );
         m_activityAnswerUnits->addItem( "becquerels" );
@@ -599,6 +615,8 @@ void DoseCalcWidget::init()
         auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
         distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
         m_distanceEnter->setValidator( distValidator );
+        WidgetUtils::acceptThousandsCommas( m_distanceEnter );
+        WidgetUtils::addMissingDistanceUnit( m_distanceEnter );
         HelpSystem::attachToolTipOn( m_distanceEnter, WString::tr("dcw-tt-distance"), showToolTips );
 
         m_distanceEnter->changed().connect( this, [this](){ updateResult(); } );
@@ -771,13 +789,23 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
     if( act_unit_iter == end(parts) )
       return -1;
     
+    // Links used to have the names of the menu.  For these the case matters for "m" and "M", so only ignore it if that leaves no
+    //  doubt which unit is meant; "MCi" is not in the menu, but is not "mCi" either.
+    const string &unit = act_unit_iter->second;
+    int index = -1, num_match = 0;
     for( int i = 0; i < combo->count(); ++i )
     {
-      if( SpecUtils::iequals_ascii( combo->itemText(i).toUTF8(), act_unit_iter->second ) )
+      const string item_txt = combo->itemText(i).toUTF8();
+      if( (item_txt == unit) || SpecUtils::iequals_ascii( unit_name_for_link(item_txt), unit ) )
         return i;
+      
+      if( SpecUtils::iequals_ascii( item_txt, unit ) && !SpecUtils::starts_with( unit, "M" ) )
+      {
+        index = i;
+        num_match += 1;
+      }
     }
-    assert( 0 );
-    return -1;
+    return (num_match == 1) ? index : -1;
   };//findUnitIndex
   
   const int act_in_unit_index = findUnitIndex( "ACTINUNIT", m_activityEnterUnits );
@@ -818,7 +846,7 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
     m_gammaSource->setNuclideAgeTxt( age_iter->second );
   
   if( act_iter != end(parts) )
-    m_activityEnter->setText( WString::fromUTF8(act_iter->second) );
+    m_activityEnter->setText( WString::fromUTF8( PhysicalUnitsLocalized::removeTypedThousandsCommas(act_iter->second) ) );
   else
     m_activityEnter->setText( "" );
   
@@ -829,7 +857,7 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
   
   const auto dist_iter = parts.find("DIST");
   if( dist_iter != end(parts) )
-    m_distanceEnter->setText( WString::fromUTF8(dist_iter->second) );
+    m_distanceEnter->setText( WString::fromUTF8( PhysicalUnitsLocalized::removeTypedThousandsCommas(dist_iter->second) ) );
   else
     m_distanceEnter->setText( "" );
   
@@ -845,7 +873,7 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
 }//void handleAppUrl( std::string uri )
 
 
-std::string DoseCalcWidget::encodeStateToUrl() const
+std::string DoseCalcWidget::encodeStateToUrl( const bool ageAsTyped ) const
 {
   // "interspec://dose/act?nuc=u238&dose=1.1ur/h&dist=100cm&..."
   
@@ -880,14 +908,17 @@ std::string DoseCalcWidget::encodeStateToUrl() const
     answer += "&NUC=" + nuc->symbol;
   
   if( nuc && !PeakDef::ageSetNotAllowed(nuc) )
-    answer += "&AGE=" + m_gammaSource->nuclideAgeStr().toUTF8();
+  {
+    const string age = m_gammaSource->nuclideAgeStr().toUTF8();
+    answer += "&AGE=" + (ageAsTyped ? age : PhysicalUnitsLocalized::toEnglishTimeDuration( age, nuc->halfLife ));
+  }
   
   addTxtField( "ACT", m_activityEnter );
-  answer += "&ACTINUNIT=" + m_activityEnterUnits->currentText().toUTF8();
+  answer += "&ACTINUNIT=" + unit_name_for_link( m_activityEnterUnits->currentText().toUTF8() );
   answer += "&ACTOUTUNIT=" + m_activityAnswerUnits->currentText().toUTF8();
   
   addTxtField( "DOSE", m_doseEnter );
-  answer += "&DOSEINUNIT=" + m_doseEnterUnits->currentText().toUTF8();
+  answer += "&DOSEINUNIT=" + unit_name_for_link( m_doseEnterUnits->currentText().toUTF8() );
   answer += "&DOSEOUTUNIT=" + m_doseAnswerUnits->currentText().toUTF8();
   
   addTxtField( "DIST", m_distanceEnter );
@@ -1139,16 +1170,12 @@ double DoseCalcWidget::enteredActivity()
     activity *= PhysicalUnits::sm_activityUnitHtmlNameValues.at(unitsInd).second;
   }else
   {
-    const bool hasb = SpecUtils::icontains( activitystr, "b" );
-    const bool hasc = SpecUtils::icontains( activitystr, "c" );
+    activity = PhysicalUnits::stringToActivity( activitystr );  //throws if not exactly one of becquerel or curie
     
-    if( hasb && hasc )
-      throw runtime_error( "Invalid activity string, couldnt determine units" );
-    
-    activity = PhysicalUnits::stringToActivity( activitystr );
-    
+    // Both "becquerel" and "micro" have a 'c' in them
+    const bool is_curie = (SpecUtils::icontains( activitystr, "ci" ) || SpecUtils::icontains( activitystr, "cu" ));
     const PhysicalUnits::UnitNameValuePair &bestunit
-                          = PhysicalUnits::bestActivityUnitHtml( activity, hasc );
+                          = PhysicalUnits::bestActivityUnitHtml( activity, is_curie );
     
     PhysicalUnits::UnitNameValuePairV::const_iterator pos =
          std::find( PhysicalUnits::sm_activityUnitHtmlNameValues.begin(), PhysicalUnits::sm_activityUnitHtmlNameValues.end(), bestunit );
@@ -1285,6 +1312,9 @@ void DoseCalcWidget::updateResultForGammaSource()
   {
     if( m_enterShieldingSelect->isGenericMaterial() )
     {
+      if( (quantity != Shielding) && m_enterShieldingSelect->isIncompleteGeneric() )
+        throw runtime_error( "The atomic number, or areal density, is blank" );
+      
       string anstr;
       if( !m_enterShieldingSelect->atomicNumberEdit()->text().empty()
          && !m_enterShieldingSelect->arealDensityEdit()->text().empty() )
@@ -1335,7 +1365,7 @@ void DoseCalcWidget::updateResultForGammaSource()
     {
       string diststr = m_distanceEnter->text().toUTF8();
       SpecUtils::trim( diststr );
-      if( diststr.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos )
+      if( !diststr.empty() && (diststr.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos) )
       {
         diststr += " cm";
         m_distanceEnter->setText( diststr );
@@ -1569,7 +1599,7 @@ void DoseCalcWidget::updateResultForGammaSource()
   
   try
   {
-    string uri = encodeStateToUrl();
+    string uri = encodeStateToUrl( true );
     const bool sameAsPrev = (uri == m_stateUri);
     UndoRedoManager *undoRedo = UndoRedoManager::instance();
     if( undoRedo && undoRedo->canAddUndoRedoNow() && !sameAsPrev )

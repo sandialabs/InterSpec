@@ -30,6 +30,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <algorithm>
 
 #include <Wt/Utils.h>
 #include <Wt/WResource.h>
@@ -48,6 +49,7 @@
 
 
 #include "SpecUtils/Filesystem.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/FileDragUploadResource.h"
 
@@ -60,16 +62,28 @@ using namespace Wt;
 using namespace std;
 
 
+SpooledFile::SpooledFile( const string &path )
+  : m_path( path )
+{
+}
+
+
+SpooledFile::~SpooledFile()
+{
+  if( !m_path.empty() && !SpecUtils::remove_file( m_path ) )
+    cerr << "SpooledFile: Warning, could not delete file '" << m_path << "'" << endl;
+}
+
+
 FileDragUploadResource::FileDragUploadResource()
     : WResource()
 {
   setUploadProgress( true );
 
-  //If we enable this next call, then we dont get immediate action to
-  //  the event loop when we upload a file, as we would expect.
-  //  Not sure why.
-  //  But this is fine as `handleRequest(...)` explicitly takes a `WApplication::UpdateLock`
-  //setTakesUpdateLock( true );
+  // Wt keeps the session lock for `handleRequest(...)`.  If we took it there ourselves, the destructor, which waits for
+  //  requests to finish, could wait with the lock that the request waits for.
+  //  The browser gets the changes as soon as Wt lets go of the lock, because of the call to `triggerUpdate()`.
+  setTakesUpdateLock( true );
 }
 
 
@@ -104,22 +118,13 @@ void FileDragUploadResource::handleRequest( const Http::Request& request,
     return;
   }//if( request.tooLarge() )
 
-  auto app = WApplication::instance();
+  auto app = WApplication::instance();  //we have the session lock (see constructor)
   if( !app )
   {
     cerr << "Uploaded file to a non Wt-Sesssion - bailing" << endl;
     response.setStatus( 403 ); //Forbidden
     return;
   }//if( !app )
-
-  WApplication::UpdateLock lock( app );
-  if( !lock )
-  {
-    response.setStatus( 500 );  //Internal Server error
-    output << "App session may be over.";
-    return;
-  }//if( !lock )
-  
   
 #if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP )
   // See FileUploadFcn in InterSpec.js
@@ -208,7 +213,7 @@ void FileDragUploadResource::handleRequest( const Http::Request& request,
     if( !file.clientFileName().empty() )
     {
       const string &clientFileName = file.clientFileName();
-      const string &spoolFileName = file.spoolFileName();
+      const string spoolFileName = AppUtils::utf8_spool_path( file.spoolFileName() );
       file.stealSpoolFile(); //Take ownership of this file
       m_spooledFiles.emplace_back( clientFileName, spoolFileName, true );
       m_fileDrop.emit( clientFileName, spoolFileName );
@@ -226,10 +231,38 @@ vector<tuple<string,string,bool>> FileDragUploadResource::takeSpooledFiles()
   return files;
 }
 
+
+shared_ptr<const SpooledFile> FileDragUploadResource::takeSpooledFile( const string &spoolName )
+{
+  const vector<tuple<string,string,bool>>::iterator pos = std::find_if( begin(m_spooledFiles), end(m_spooledFiles),
+    [&spoolName]( const tuple<string,string,bool> &file ){ return (std::get<1>(file) == spoolName); } );
+
+  if( pos == end(m_spooledFiles) )
+    return nullptr;
+
+  const bool isTempFile = std::get<2>( *pos );
+  m_spooledFiles.erase( pos );
+
+  return isTempFile ? make_shared<const SpooledFile>( spoolName ) : nullptr;
+}//takeSpooledFile(...)
+
+
 const std::vector<std::tuple<std::string,std::string,bool>> &FileDragUploadResource::spooledFiles() const
 {
   return m_spooledFiles;
 }
+
+
+void FileDragUploadResource::addLocalFiles( const vector<string> &paths )
+{
+  if( paths.empty() )
+    return;
+
+  for( const string &path : paths )
+    m_spooledFiles.emplace_back( SpecUtils::filename(path), path, false );  //false: not a temporary file, so never delete it
+
+  m_fileDrop.emit( SpecUtils::filename(paths.back()), paths.back() );
+}//void addLocalFiles( const vector<string> &paths )
 
 
 void FileDragUploadResource::clearSpooledFiles()

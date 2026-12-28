@@ -142,7 +142,7 @@
   <message id="ctwidget-time-background">時間チャート背景</message>
   <message id="ctwidget-time-background-desc">時間チャートの背景色</message>
   <message id="ctwidget-time-margins">時間チャートマージン</message>
-  <message id="ctwidget-time-margins-desc">スペクトラムチャートマージンの色</message>
+  <message id="ctwidget-time-margins-desc">時間チャートマージンの色</message>
   <message id="ctwidget-same-as-background">背景と同じ</message>
   <message id="ctwidget-time-text">時間チャートテキスト</message>
   <message id="ctwidget-time-text-desc">時間チャートのテキスト色（xおよびy軸ラベル）</message>

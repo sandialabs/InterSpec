@@ -30,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <vector>
 #include <stdlib.h>
 
 //We gotta fix some wierd errors...
@@ -40,6 +41,7 @@
 #undef require
 #endif
 
+#include <Wt/WServer.h>
 #include <Wt/WString.h>
 #include <Wt/Json/Array.h>
 #include <Wt/Json/Value.h>
@@ -224,26 +226,20 @@
   //  [url standardizedURL]: interspec://drf
   //  [[url absoluteString] stringByRemovingPercentEncoding]: interspec://drf:v1:MyName:"My other Par":Eqn=323.32+5.2l(x)-3.5E-6*ln(y);someOtherPar
   
-  std::unique_ptr<Wt::WApplication::UpdateLock> app_lock;
-  InterSpecApp *specapp = nullptr;
+  // This is the main thread, so what there is to open is posted to the session, rather than waiting for the session; posts
+  //  are run in the order they are made.
+  Wt::WServer * const server = _isServing ? Wt::WServer::instance() : nullptr;
+  std::string session_id;
   
   if( _UrlUniqueId )
-    specapp = InterSpecApp::instanceFromExtenalToken( [_UrlUniqueId UTF8String] );
+    session_id = InterSpecApp::sessionIdFromExternalToken( [_UrlUniqueId UTF8String] );
   
-  if( specapp )
-  {
-    app_lock.reset( new Wt::WApplication::UpdateLock( specapp ) );
-    if( !(*app_lock) )
-    {
-      NSLog( @"\topenURLs: _UrlUniqueId unable to get WApplication::UpdateLock for apptoken='%@' - not handling URL!", _UrlUniqueId );
-      
-      app_lock.reset();
-    }
-  }else
-  {
-    NSLog( @"\topenURLs: _UrlUniqueId unable to get app for apptoken='%@' - not handling URL! ", _UrlUniqueId );
-  }
-    
+  const bool have_session = (server && !session_id.empty());
+  if( !have_session )
+    NSLog( @"\topenURLs: _UrlUniqueId unable to get session for apptoken='%@' - not handling URL! ", _UrlUniqueId );
+  
+  std::vector<std::string> to_open;  //given to the session together, as many spectrum files open the batch tool
+  
   for( NSURL *url in urls )
   {
     // NSLog( @"scheme: %@", [url scheme] );
@@ -260,12 +256,6 @@
       urlcontent = [url fileSystemRepresentation];
       
       NSLog( @"Will open specfile '%s'", urlcontent.c_str() );
-      
-      if( app_lock )
-      {
-        specapp->userOpenFromFileSystem( urlcontent );
-        specapp->triggerUpdate();
-      }
     }else
     {
       NSString *absStr = [url absoluteString];
@@ -276,16 +266,12 @@
       }
       
       urlcontent = [absStr UTF8String];
-      
-      if( app_lock )
-      {
-        specapp->handleAppUrl( urlcontent );
-        specapp->triggerUpdate();
-      }
     }// if( [url isFileURL] ) / else
     
+    if( have_session && !urlcontent.empty() )
+      to_open.push_back( urlcontent );
     
-    if( !app_lock && !urlcontent.empty() )
+    if( !have_session && !urlcontent.empty() )
     {
       //The WebView may not have requested the URL yet when this function gets
       //  called, in the case a user double clicks on a file in the Finder to launch
@@ -293,13 +279,26 @@
       //  URL argument (that uses an intermediate database to store file location).
       NSLog( @"Will mark the file to open once a session is created" );
       
-      // Use copy to ensure we have a strong reference that outlives this method
-      _fileNeedsOpening = [[NSString alloc] initWithUTF8String:urlcontent.c_str()];
+      if( !_urlsNeedOpening )
+        _urlsNeedOpening = [[NSMutableArray alloc] init];
+      [_urlsNeedOpening addObject: url];
       
-      NSLog( @"Initially fileNeedsOpening %@", _fileNeedsOpening );
-    }//if( !app_lock )
+      NSLog( @"urlsNeedOpening %@", _urlsNeedOpening );
+    }//if( !have_session )
     
   }//for( NSURL *url in urls )
+  
+  if( !to_open.empty() )
+  {
+    server->post( session_id, [to_open](){
+      InterSpecApp * const specapp = dynamic_cast<InterSpecApp *>( wApp );
+      if( !specapp )
+        return;
+      
+      specapp->userOpenAllAtOnce( to_open );
+      specapp->triggerUpdate();
+    } );
+  }//if( !to_open.empty() )
 }//openURLs
 
 
@@ -326,7 +325,7 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
 - (void)applicationWillFinishLaunching:(NSNotification *)aNotification
 {
   NSLog(@"applicationWillFinishLaunching");
-  _fileNeedsOpening = nil;
+  _urlsNeedOpening = nil;
   _isServing = NO;
   _UrlServingOn = @"";
   _UrlUniqueId = nil;
@@ -602,8 +601,8 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
   static const std::string argv0 = [[[NSBundle mainBundle] executablePath] UTF8String];
   const char *xml_config_path = "data/config/wt_config_desktop.xml";
 
-  InterSpecServer::start_server( argv0.c_str(), user_data_dir.c_str(),
-                                base_dir.c_str(), xml_config_path, server_port );
+  const int port = InterSpecServer::start_server( argv0.c_str(), user_data_dir.c_str(),
+                                                  base_dir.c_str(), xml_config_path, server_port );
   
   //now we'll wait for the server to start
   std::string url = InterSpecServer::urlBeingServedOn();
@@ -612,6 +611,16 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
   {
     _isServing = NO;
      std::cerr << "Unable to start server!" << std::endl;
+    
+    const std::string msg = InterSpecServer::start_server_error( port ) + "\n\nError code: " + std::to_string( port )
+                            + "\nFolder for your data: " + user_data_dir;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"InterSpec could not start";
+    alert.informativeText = [NSString stringWithUTF8String: msg.c_str()];
+    alert.alertStyle = NSAlertStyleCritical;
+    [alert addButtonWithTitle:@"Quit"];
+    [alert runModal];
+    [NSApp terminate: self];
   }else
   {
     _isServing = YES;
@@ -629,21 +638,26 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
     NSString *actualURL = [NSString stringWithFormat:@"%@?apptoken=%@&primary=yes", _UrlServingOn, _UrlUniqueId];
     
     
-    if( _fileNeedsOpening )
+    std::vector<std::string> to_open;
+    for( NSURL *url in _urlsNeedOpening )
+      to_open.push_back( [url isFileURL] ? [url fileSystemRepresentation] : [[url absoluteString] UTF8String] );
+    
+    // The session opens the first file as it starts; we open the others once it has, see `didFinishNavigation`.  But if
+    //  there are files for the batch tool, we open all of them then, as they must be given to the session together.
+    if( !to_open.empty() && InterSpecApp::filesForBatchTool( to_open ).empty() )
     {
       NSLog( @"There isa  file that needs opening" );
       NSLog( @"UrlUniqueId %@", _UrlUniqueId );
-      NSLog( @"fileNeedsOpening %@", _fileNeedsOpening );
+      NSLog( @"urlsNeedOpening %@", _urlsNeedOpening );
       
       const std::string session_token = [_UrlUniqueId UTF8String];
-      const std::string file_path = [_fileNeedsOpening UTF8String];
       
-      InterSpecServer::set_file_to_open_on_load( session_token.c_str(), file_path );
+      InterSpecServer::set_file_to_open_on_load( session_token.c_str(), to_open.front() );
       
       NSLog( @"Have called InterSpecServer::set_file_to_open_on_load" );
       
-      _fileNeedsOpening = nil;
-    }//if( fileNeedsOpening )
+      [_urlsNeedOpening removeObjectAtIndex: 0];
+    }//if( open the first file as the session starts )
     
     //Note: this bit of code does not seem to work from the themeChanged notification.
 #ifdef AVAILABLE_MAC_OS_X_VERSION_10_14_AND_LATER   //preproccessor to compile on older macOS
@@ -710,6 +724,13 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
   {
     _sessionRecoveryAttempts = 0; // Reset on successful load
     NSLog(@"Session validated successfully after navigation");
+    
+    if( [_urlsNeedOpening count] )
+    {
+      NSArray<NSURL *> *urls = [NSArray arrayWithArray: _urlsNeedOpening];
+      [_urlsNeedOpening removeAllObjects];
+      [self application: NSApp openURLs: urls];
+    }
   }
   else
   {
@@ -1205,8 +1226,17 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 {
   NSLog( @"applicationShouldTerminate called" );
   
-  InterSpecServer::killServer();
-  return NSTerminateNow;
+  // Stopping the server waits for the sessions, and these may be waiting for the main thread (see `do_in_main_sync(...)` in
+  //  NativeMenu.mm), so it is done on another thread.  Until the reply, the main thread still runs what is dispatched to it.
+  _isServing = NO;
+  dispatch_async( dispatch_get_global_queue( QOS_CLASS_USER_INITIATED, 0 ), ^{
+    InterSpecServer::killServer();
+    dispatch_async( dispatch_get_main_queue(), ^{
+      [sender replyToApplicationShouldTerminate:YES];
+    } );
+  } );
+  
+  return NSTerminateLater;
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification

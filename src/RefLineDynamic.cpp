@@ -23,7 +23,6 @@
 
 #include "InterSpec_config.h"
 
-#include <regex>
 #include <chrono>
 #include <Wt/WServer.h>
 #include <Wt/WIOService.h>
@@ -803,8 +802,8 @@ void RefLineDynamic::startUpdateLines()
         {
           if( (foreground_lt > 0.1) && (background_lt > 0.1) )
           {
-            const double fore_rate = p->amplitude() / foreground_lt;
-            const double back_rate = unique_background_peaks[back_index]->amplitude() / background_lt;
+            const double fore_rate = p->peakArea() / foreground_lt;
+            const double back_rate = unique_background_peaks[back_index]->peakArea() / background_lt;
             overlaps_background = (fore_rate - back_rate) < 0.25*std::max(fore_rate, back_rate);
           }
         }
@@ -950,20 +949,11 @@ void RefLineDynamic::startUpdateLines()
             input.m_shielding_thickness = PhysicalUnits::printToBestLengthUnits( *src.shielding_thickness, 2 );
           }else
           {
-            // Check if src.shielding_material is a string that contains AN=<number> and AD=<number> then is a generic shielding
-            std::regex an_pattern( R"(an\s*=\s*([0-9]+(?:\.[0-9]+)?))", std::regex_constants::icase );
-            std::regex ad_pattern( R"(ad\s*=\s*([0-9]+(?:\.[0-9]+)?))", std::regex_constants::icase );
-            
-            std::smatch an_match, ad_match;
-            if( std::regex_search(shielding_material, an_match, an_pattern)
-               && std::regex_search(shielding_material, ad_match, ad_pattern) )
-            {
-              input.m_shielding_an = an_match[1].str();
-              input.m_shielding_ad = ad_match[1].str();
-            }
+            // Without a thickness, src.shielding_material contains AN=<number> and AD=<number>
+            ReferenceLinePredef::parse_generic_shielding( shielding_material, input.m_shielding_an, input.m_shielding_ad );
           }//if( src.shielding_thickness.has_value() ) / else
           
-          if( (!input.m_shielding_name.empty() && input.m_shielding_thickness.empty())
+          if( (!input.m_shielding_name.empty() && !input.m_shielding_thickness.empty())
              || (!input.m_shielding_an.empty() && !input.m_shielding_ad.empty()) )
           {
             try
@@ -1037,7 +1027,7 @@ void RefLineDynamic::startUpdateLines()
         if( already_exists )
           continue;
         
-        shared_ptr<ReferenceLineInfo> ref_info = ReferenceLineInfo::generateRefLineInfo( input );
+        shared_ptr<ReferenceLineInfo> ref_info = ReferenceLineInfo::generateRefLineInfo( input, &mix );
         if( ref_info && ref_info->m_validity == ReferenceLineInfo::InputValidity::Valid )
         {
           assert( !std::count_if(begin(working_answer), end(working_answer), [&input](const auto &v ){
@@ -1078,7 +1068,7 @@ void RefLineDynamic::startUpdateLines()
         if( already_exists )
           continue;
         
-        shared_ptr<ReferenceLineInfo> ref_info = ReferenceLineInfo::generateRefLineInfo( input );
+        shared_ptr<ReferenceLineInfo> ref_info = ReferenceLineInfo::generateRefLineInfo( input, nullptr, &custom );
         if( ref_info && ref_info->m_validity == ReferenceLineInfo::InputValidity::Valid )
         {
           assert( !std::count_if(begin(working_answer), end(working_answer), [&input](const auto &v ){
@@ -1499,7 +1489,7 @@ void RefLineDynamic::startUpdateLines()
         continue;
       
       const double peak_energy = peak->mean();
-      const double peak_amplitude = peak->amplitude();
+      const double peak_amplitude = peak->peakArea();
       
       // Single escape peak at energy - 511 keV
       const double se_energy = peak_energy - 510.9989;
@@ -1735,7 +1725,7 @@ void RefLineDynamic::startUpdateLines()
                 for( const shared_ptr<const PeakDef> &peak : unique_foreground_peaks )
                 {
                   const double peak_energy = peak->mean();
-                  const double fwhm = peak->fwhm();
+                  const double fwhm = peak->gausPeak() ? peak->fwhm() : 0.5*peak->roiWidth();
                   const double tolerance = fwhm > 0 ? fwhm : 5.0;  // Use FWHM or 5 keV default
                   
                   if( fabs(peak_energy - gamma.energy) <= tolerance )

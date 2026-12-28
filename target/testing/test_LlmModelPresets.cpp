@@ -326,8 +326,8 @@ BOOST_AUTO_TEST_CASE( ShippedModelTiers )
 
   // The models this tier scheme was designed around.
   BOOST_CHECK( tier_of( "gpt-6.1-terra" ) == Tier::Medium );
-  BOOST_CHECK( tier_of( "claude-sonnet-5-5" ) == Tier::Medium );
-  BOOST_CHECK( tier_of( "gov-aws-anthropic-claude-sonnet-5-5" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "claude-sonnet-5-5" ) == Tier::Frontier );
+  BOOST_CHECK( tier_of( "gov-aws-anthropic-claude-sonnet-5-5" ) == Tier::Frontier );
   BOOST_CHECK( tier_of( "gemini-4-hydrogen" ) == Tier::Medium );
   BOOST_CHECK( tier_of( "shirty-gemma-4-31B-it" ) == Tier::Small );
   BOOST_CHECK( tier_of( "aws-bedrock-gemma-4-31b-gov" ) == Tier::Small );
@@ -345,7 +345,26 @@ BOOST_AUTO_TEST_CASE( ShippedModelTiers )
   BOOST_CHECK( tier_of( "gemini-3.8-flash" ) == Tier::Medium );
   BOOST_CHECK( tier_of( "google-gemini-2.5-pro" ) == Tier::Frontier );
 
-  // Unknown models are medium; an endpoint-specific entry does not drop the general entry's tier.
+  // A model with no entry goes by the size, or the kind of name, it has ...
+  BOOST_CHECK( tier_of( "some-vendor/some-model-31b-it" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model:20b" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model-1.7B" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model-120b" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model-35b-a3b" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model-501b-a23b" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "some-model-3-nano" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model-lite-v2" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-lightning-model" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "some-model-v31beta" ) == Tier::Medium );
+  // ... or by being served locally.
+  BOOST_CHECK( tier_of( "some-model", "http://localhost:11434/v1/chat/completions" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model", "http://192.168.1.20:8000/v1/chat/completions" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model", "http://desk.local:8000/v1/chat/completions" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "some-model-501b", "http://localhost:8000/v1/chat/completions" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "some-model", "https://localhost.example.com/v1/chat/completions" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "some-model", "https://10.example.com/v1/chat/completions" ) == Tier::Medium );
+
+  // Unknown models are otherwise medium; an endpoint-specific entry does not drop the general entry's tier.
   BOOST_CHECK( tier_of( "totally-unknown-model" ) == Tier::Medium );
   BOOST_CHECK( tier_of( "" ) == Tier::Medium );
   BOOST_CHECK( tier_of( "gpt-oss-120b", "https://api.asksage.ai/server/openai/v1/chat/completions" ) == Tier::Small );
@@ -473,6 +492,11 @@ BOOST_AUTO_TEST_CASE( ModelsListingCapabilities )
   BOOST_CHECK_EQUAL( hugeCaps.maxTokens.value_or(0), std::numeric_limits<int>::max() );
   const nlohmann::json negative = nlohmann::json::parse( R"({ "id": "x", "context_length": -5, "max_tokens": -1.5 })" );
   BOOST_CHECK( LlmModelPresets::defaultsFromModelsListEntry( negative ).empty() );
+
+  // A number given as text is only used if it is all of the text (this is not a limit of 200).
+  const nlohmann::json text = nlohmann::json::parse( R"({ "id": "x", "context_length": "200k", "max_tokens": "32000" })" );
+  BOOST_CHECK( !LlmModelPresets::defaultsFromModelsListEntry( text ).contextLengthLimit.has_value() );
+  BOOST_CHECK_EQUAL( LlmModelPresets::defaultsFromModelsListEntry( text ).maxTokens.value_or(0), 32000 );
 
   // OpenAI-style entry: only an id, so nothing is known.
   const nlohmann::json openai = nlohmann::json::parse( R"({ "id": "gpt-5-mini", "object": "model", "owned_by": "openai" })" );

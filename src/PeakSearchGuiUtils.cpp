@@ -1103,6 +1103,7 @@ public:
         if( color.isDefault() && theme )
           color = theme->defaultPeakLine;
         
+        color = ColorTheme::withRgb( color );
         color.setRgb( color.red(), color.green(), color.blue(), 50 );
         new_peak->setLineColor( color );
       }//if( peak_index != i )
@@ -1991,7 +1992,7 @@ public:
       }//if( peak is an escape peak, without a matching reference line )
 
       size_t nitems = 0;
-      const double fwhm = p->fwhm();
+      const double fwhm = p->gausPeak() ? p->fwhm() : 0.25*p->roiWidth();
       for( auto iter = begin(distToChoices); iter != end(distToChoices); ++iter )
       {
         const double energydiff = iter->first;
@@ -2165,7 +2166,7 @@ void set_peaks_from_search( InterSpec *viewer,
   for( size_t i = 0; i < peaks->size(); ++i )
   {
     const std::shared_ptr<const PeakDef> p = (*peaks)[i];
-    if( fabs(p->mean()) > 0.1 && fabs(p->amplitude()) > 0.1 )
+    if( !p->gausPeak() || ((fabs(p->mean()) > 0.1) && (fabs(p->amplitude()) > 0.1)) )
       filtered_peaks.push_back( p );
   }
 
@@ -2333,6 +2334,103 @@ namespace PeakSearchGuiUtils
   }//renderChartToSvg(...)
   
   
+bool is_from_other_detector( InterSpec *interspec, const SpecUtils::SpectrumType type )
+{
+  const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
+  if( !meas || !foreground || (meas == foreground) )
+    return false;
+
+  if( !meas->instrument_id().empty() && (meas->instrument_id() == foreground->instrument_id()) )
+    return false;
+
+  if( meas->detector_type() != SpecUtils::DetectorType::Unknown )
+    return (meas->detector_type() != foreground->detector_type());
+
+  if( !meas->manufacturer().empty() && (meas->manufacturer() == foreground->manufacturer())
+     && (meas->instrument_model() == foreground->instrument_model()) )
+    return false;
+
+  const auto differ = []( const string &lhs, const string &rhs ) -> bool {
+    return !lhs.empty() && !rhs.empty() && (lhs != rhs);
+  };
+  return differ( meas->instrument_id(), foreground->instrument_id() )
+         || differ( meas->manufacturer(), foreground->manufacturer() )
+         || differ( meas->instrument_model(), foreground->instrument_model() );
+}//is_from_other_detector(...)
+
+
+namespace
+{
+  /** The peak-fit preferences for the detector a displayed spectrum is from: its own, else those of its detector response, else the defaults
+   for the detector; with the type of detector found from the spectrum if they do not give it. */
+  shared_ptr<const PeakFitDetPrefs> own_peak_fit_prefs( InterSpec *interspec, const SpecUtils::SpectrumType type )
+  {
+    const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
+    if( !meas )
+      return nullptr;
+
+    shared_ptr<const PeakFitDetPrefs> prefs = meas->peakFitDetPrefs();
+    if( !prefs && meas->detector() )
+      prefs = meas->detector()->peakFitDetPrefs();
+    if( !prefs )
+      prefs = PeakFitDetPrefs::defaultForDetectorType( static_cast<int>( meas->detector_type() ),
+                                                       meas->manufacturer(), meas->instrument_model() );
+    return PeakFitUtils::prefs_with_effective_det_type( prefs, interspec->displayedHistogram( type ), meas );
+  }//own_peak_fit_prefs(...)
+}//namespace
+
+
+bool is_from_other_detector_kind( InterSpec *interspec, const SpecUtils::SpectrumType type )
+{
+  using PeakFitUtils::CoarseResolutionType;
+
+  if( !is_from_other_detector( interspec, type ) )
+    return false;
+
+  const CoarseResolutionType kind = own_peak_fit_prefs( interspec, type )->m_det_type;
+  const CoarseResolutionType fore_kind = own_peak_fit_prefs( interspec, SpecUtils::SpectrumType::Foreground )->m_det_type;
+
+  // The type may only say roughly what the detector is, so compare what each could be
+  const auto possible_kinds = []( const CoarseResolutionType det_type ) -> unsigned int {
+    switch( det_type )
+    {
+      case CoarseResolutionType::Low:         return 0x01;
+      case CoarseResolutionType::LaBr:        return 0x02;
+      case CoarseResolutionType::CZT:         return 0x04;
+      case CoarseResolutionType::MedRes:      return (0x02 | 0x04);
+      case CoarseResolutionType::LowOrMedRes: return (0x01 | 0x02 | 0x04);
+      case CoarseResolutionType::High:        return 0x08;
+      case CoarseResolutionType::Unknown:     break;
+    }//switch( det_type )
+    return (0x01 | 0x02 | 0x04 | 0x08);
+  };//possible_kinds
+
+  return !(possible_kinds( kind ) & possible_kinds( fore_kind ));
+}//is_from_other_detector_kind(...)
+
+
+shared_ptr<const PeakFitDetPrefs> displayed_peak_fit_prefs( InterSpec *interspec, const SpecUtils::SpectrumType type )
+{
+  const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
+  const shared_ptr<const PeakFitDetPrefs> prefs = meas ? meas->peakFitDetPrefs() : nullptr;
+  if( prefs || (type == SpecUtils::SpectrumType::Foreground) )
+    return prefs;
+
+  const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const PeakFitDetPrefs> fore_prefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
+  if( !is_from_other_detector_kind( interspec, type ) )
+    return fore_prefs;
+
+  const shared_ptr<PeakFitDetPrefs> own_prefs = make_shared<PeakFitDetPrefs>( *own_peak_fit_prefs( interspec, type ) );
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  // This is a choice of the user, and not for a detector
+  own_prefs->m_legacy_roi_rules = PeakFitDetPrefs::legacy_roi_rules( fore_prefs );
+#endif
+  return own_prefs;
+}//displayed_peak_fit_prefs(...)
+
+
 void fit_peak_from_double_click( InterSpec *interspec, const double x, const double pixPerKeV,
                                 shared_ptr<const DetectorPeakResponse> det,
                                 std::string ref_line_name,
@@ -2351,16 +2449,9 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
   shared_ptr<SpecMeas> meas = interspec->measurment( spec_type );
   const std::set<int> sample_nums = interspec->displayedSamples( spec_type );
 
-  shared_ptr<const PeakFitDetPrefs> fitPrefs = meas ? meas->peakFitDetPrefs() : nullptr;
-
-  // If we're fitting a background/secondary spectrum that lacks its own prefs,
-  //  fall back to the foreground's PeakFitDetPrefs.
-  if( !fitPrefs && (spec_type != SpecUtils::SpectrumType::Foreground) )
-  {
-    const shared_ptr<SpecMeas> foreground
-      = interspec->measurment( SpecUtils::SpectrumType::Foreground );
-    fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
-  }
+  const shared_ptr<const PeakFitDetPrefs> fitPrefs = displayed_peak_fit_prefs( interspec, spec_type );
+  if( is_from_other_detector_kind( interspec, spec_type ) )
+    det = meas ? meas->detector() : nullptr;
 
   assert( fitPrefs );
   // searchForPeakFromUser (and the routines it calls) consult fitPrefs->m_det_type via
@@ -2378,7 +2469,7 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
     {
       origPeaks.push_back( p );
 
-      if( ((x >= p->lowerX()) && (x <= p->upperX())) || (fabs(x - p->mean()) < 3.0*p->fwhm()) )
+      if( ((x >= p->lowerX()) && (x <= p->upperX())) || (p->gausPeak() && (fabs(x - p->mean()) < 3.0*p->fwhm())) )
         nearbyOrigPeaks.push_back( p );
 
       //Avoid fitting a peak in the same area a data defined peak is.
@@ -2501,6 +2592,8 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
     updated_peaks->insert( end(*updated_peaks), begin(replacement_peaks), end(replacement_peaks) );
     std::sort( begin(*updated_peaks), end(*updated_peaks), &PeakDef::lessThanByMeanShrdPtr );
     
+    // `InterSpec::searchForSinglePeak(...)` adds the undo step, for this and for the new peak below
+    UndoRedoManager::BlockUndoRedoInserts undo_blocker;
     interspec->setPeaks( spec_type, updated_peaks );
   }else
   {
@@ -3198,11 +3291,18 @@ void automated_search_for_peaks( InterSpec *viewer,
   //  thread on Wt::Core::observable's unsynchronized observer list.
   const WidgetUtils::WidgetHandle msg_obs( msg );
 
+  // "Clear Session..." during the search replaces the viewer, but not the session the completion runs in.
+  const WidgetUtils::WidgetHandle viewer_handle( viewer );
+
   //Make it so users cant keep clicking the search button
   viewer->automatedPeakSearchStarted();
 
   const auto originalPeaks = peakModel->peakVec();
-  auto startingPeaks = peakModel->peaks();
+  
+  // A copy, as the user can change the peaks of the model during the search
+  shared_ptr<const deque<shared_ptr<const PeakDef>>> startingPeaks = peakModel->peaks();
+  if( startingPeaks )
+    startingPeaks = make_shared<const deque<shared_ptr<const PeakDef>>>( *startingPeaks );
 
   if( !keep_old_peaks )
     startingPeaks.reset();
@@ -3253,12 +3353,15 @@ void automated_search_for_peaks( InterSpec *viewer,
     },
     // Completion (session thread, UpdateLock already held by Wt::WServer::post):
     // dismiss the wait dialog if it still exists, then dispatch results.
-    [viewer, displayed, searchresults, dataPtr, originalPeaks, msg_obs]()
+    [viewer_handle, displayed, searchresults, dataPtr, originalPeaks, msg_obs]()
     {
       SimpleDialog * const msg_dlg = msg_obs.resolve_as<SimpleDialog>();
       if( msg_dlg )
         msg_dlg->accept();
-      set_peaks_from_search( viewer, displayed, searchresults, dataPtr, originalPeaks );
+
+      InterSpec * const search_viewer = viewer_handle.resolve_as<InterSpec>();
+      if( search_viewer )
+        set_peaks_from_search( search_viewer, displayed, searchresults, dataPtr, originalPeaks );
     } );
 }//void automated_search_for_peaks( InterSpec *interspec, const bool keep_old_peaks )
 
@@ -3574,7 +3677,7 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
         //  to check that we shouldnt swap them, based on relative intensities.
         //
         //  TODO: Havent fully verified this logic when a S.E. or D.E. peak is involved
-        const bool prevAmpSmaller = (prevpeak->amplitude()<peak.amplitude());
+        const bool prevAmpSmaller = (prevpeak->peakArea() < peak.peakArea());
         const bool prevIntenitySmaller = (prevIntensity < thisIntensity);
         if( prevAmpSmaller != prevIntenitySmaller )
         {
@@ -3928,7 +4031,7 @@ vector<shared_ptr<const PeakDef>> assign_srcs_from_ref_lines( const std::shared_
   std::sort( begin(*answerpeaks), end(*answerpeaks), peak_less_than_by_energy );
   
   auto peak_less_than_by_amp = [](const shared_ptr<PeakDef> &lhs, const shared_ptr<PeakDef> &rhs) -> bool {
-    return lhs->amplitude() > rhs->amplitude();
+    return lhs->peakArea() > rhs->peakArea();
   };
   std::sort( begin(unassignedpeaks), end(unassignedpeaks), peak_less_than_by_amp );
   
@@ -4252,10 +4355,13 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
     {
       PeakDef p = *m;
       
-      p.setSigma( drf->peakResolutionSigma(p.mean()) );
-      p.setSigmaUncert( 0.0 );
-      //p.setSigmaUncert( ... DRF FWHM uncert not implemented ... )
-      p.setFitFor( PeakDef::CoefficientType::Sigma, false );
+      if( p.gausPeak() )
+      {
+        p.setSigma( drf->peakResolutionSigma(p.mean()) );
+        p.setSigmaUncert( 0.0 );
+        //p.setSigmaUncert( ... DRF FWHM uncert not implemented ... )
+        p.setFitFor( PeakDef::CoefficientType::Sigma, false );
+      }//if( p.gausPeak() )
       
       inputPeak.push_back( p );
     }
@@ -4276,7 +4382,11 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
       const PeakFitUtils::CoarseResolutionType drfDetType
         = PeakFitUtils::effective_det_type( drfFitPrefs, data, foreground );
 
-      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksInRoi, drfDetType, fit_options );
+      vector<shared_ptr<const PeakDef>> peaksToFit;
+      for( const PeakDef &p : inputPeak )
+        peaksToFit.push_back( make_shared<PeakDef>( p ) );
+
+      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksToFit, drfDetType, fit_options );
 
       if( result.size() == inputPeak.size() )
       {
@@ -4691,7 +4801,11 @@ void refit_peak_with_photopeak_mean( InterSpec * const interspec,
       const PeakFitUtils::CoarseResolutionType ppDetType
         = PeakFitUtils::effective_det_type( ppFitPrefs, data, foreground );
 
-      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksInRoi, ppDetType, fit_options );
+      vector<shared_ptr<const PeakDef>> peaksToFit;
+      for( const PeakDef &p : inputPeak )
+        peaksToFit.push_back( make_shared<PeakDef>( p ) );
+
+      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksToFit, ppDetType, fit_options );
 
       if( result.size() == inputPeak.size() )
       {
@@ -4827,15 +4941,6 @@ void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &m
     }//if( !peak )
     
     
-    if( peak->type() == PeakDef::DefintionType::DataDefined )
-    {
-      PeakDef newpeak = *peak;
-      newpeak.continuum()->setType(type);
-      model->updatePeak( peak, newpeak );
-      return;
-    }//if( peak->type() == PeakDef::DefintionType::DataDefined )
-    
-    
     const shared_ptr<const PeakContinuum> oldContinuum = peak->continuum();
     assert( oldContinuum );
     if( oldContinuum->type() == type )
@@ -4882,6 +4987,22 @@ void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &m
       assert( 0 );
       throw std::runtime_error( "Somehow no input/starting peaks???" );
     }
+    
+    const bool has_region_peak = std::any_of( begin(oldPeaksInRoi), end(oldPeaksInRoi),
+                          []( const shared_ptr<const PeakDef> &p ){ return !p->gausPeak(); } );
+    if( has_region_peak )
+    {
+      // A ROI with a region peak is not fit: only its continuum, and the area of the region peaks, change; as in
+      //  `PeakModel::setData(...)`
+      vector<PeakDef> newPeaks;
+      for( const auto &p : newCandidatePeaks )
+      {
+        newPeaks.push_back( *p );
+        newPeaks.back().setAreaFromData( data );
+      }
+      model->updatePeaks( oldPeaksInRoi, newPeaks );
+      return;
+    }//if( has_region_peak )
     
     if( newCandidatePeaks.size() > 1 )
     {
@@ -5054,14 +5175,14 @@ void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
     vector<shared_ptr<const PeakDef>> peaks_in_roi = model->peaksSharingRoi( peak );
     for( const auto &p : peaks_in_roi )
     {
-      if( peak->type() == PeakDef::DefintionType::DataDefined )
+      if( p->type() == PeakDef::DefintionType::DataDefined )
       {
         const WString msg = WString::tr("psgu-change-skew-not-gaus")
           .arg( std::to_string(rightClickEnergy) );
         
         passMessage( msg, WarningWidget::WarningMsgInfo );
         return;
-      }//if( peak not Gaussian defined )
+      }//if( p not Gaussian defined )
     }//for( const auto &p : peaks_in_roi )
     
     // `peak` should be in peaks_in_roi
@@ -5233,12 +5354,50 @@ void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
 }//change_skew_type_from_right_click(...)
   
 
+bool estimate_linear_continuum( PeakDef &peak, const shared_ptr<const SpecUtils::Measurement> &data )
+{
+  const double min_energy = data->gamma_energy_min(), max_energy = data->gamma_energy_max();
+  const double roi_lower = std::max( peak.lowerX(), min_energy );
+  const double roi_upper = std::min( peak.upperX(), max_energy );
+  if( !(peak.mean() > min_energy) || !(peak.mean() < max_energy) || !(roi_lower < roi_upper) )
+    return false;
+  
+  // The mean of a peak can be outside of its ROI
+  const double mean_in_roi = std::min( std::max( peak.mean(), roi_lower ), roi_upper );
+  peak.continuum()->calc_linear_continuum_eqn( data, mean_in_roi, roi_lower, roi_upper, 2, 2 );
+  
+  return true;
+}//estimate_linear_continuum(...)
+
+
+namespace
+{
+/** Tells the user that peaks from a file, or the previous spectrum, could not be fit; can be called from any thread. */
+void post_template_fit_error( const string &sessionid, const string &error )
+{
+  cerr << "Failed to fit template peaks: " << error << endl;
+  
+  WServer::instance()->post( sessionid, [error](){
+    InterSpec * const interspec = InterSpec::instance();
+    if( !interspec )
+      return;
+    
+    interspec->useMessageResourceBundle( "PeakSearchGuiUtils" );
+    passMessage( WString::tr("psgu-err-fitting-template-peaks").arg( error ), WarningWidget::WarningMsgHigh );
+    wApp->triggerUpdate();
+  } );
+}//post_template_fit_error(...)
+}//namespace
+
+
+// The `try` is around the whole function, as it runs in a background thread, where an exception ends the program.
 void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
                          std::vector<PeakDef> input_peaks,
                          std::vector<PeakDef> orig_peaks,
                          const PeakTemplateFitSrc fitsrc,
                          shared_ptr<const PeakFitDetPrefs> fitPrefs,
                          const string sessionid )
+try
 {
   if( !data )
   {
@@ -5260,14 +5419,16 @@ void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
   {
     if( !peak.gausPeak() )
     {
-      auto externalcont = peak.continuum()->externalContinuum();
-      
-      //Update peak area for new data.  I dont think anything else needs updating
-      //  (but not 100% sure ATM)
-      double peak_area = data->gamma_integral( peak.lowerX(), peak.upperX() );
-      if( externalcont )
-        peak_area -= externalcont->gamma_integral( peak.lowerX(), peak.upperX() );
-      peak.setPeakArea( peak_area );
+      // The continuum of a peak from the previous spectrum has to be estimated for this one; the one from a CSV was read for
+      //  this spectrum already (see `PeakModel::csv_to_candidate_fit_peaks(...)`).
+      const PeakContinuum::OffsetType type = peak.continuum()->type();
+      if( (fitsrc == PeakTemplateFitSrc::PreviousSpectrum) && peak.continuum()->isPolynomial() )
+      {
+        if( !estimate_linear_continuum( peak, data ) )
+          continue;
+        peak.continuum()->setType( type );
+      }
+      peak.setAreaFromData( data );
       
       data_def_peaks.push_back( peak );
       continue;
@@ -5278,15 +5439,18 @@ void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
     bool already_has = false;
     const double centroid = peak.mean();
     for( const PeakDef &p : orig_peaks )
-      already_has = (already_has || (fabs(p.mean() - centroid) < 1.5*p.sigma()));
+      already_has = (already_has || (fabs(p.mean() - centroid) < 1.5*(p.gausPeak() ? p.sigma() : 0.25*p.roiWidth())));
     if( already_has )
       continue;
     
     const PeakContinuum::OffsetType type = peak.continuum()->type();
-    peak.continuum()->calc_linear_continuum_eqn( data, centroid, peak.lowerX(), peak.upperX(), 2, 2 );
+    if( !estimate_linear_continuum( peak, data ) )
+      continue;
     
-    const double lowerx = std::max( peak.lowerX(), peak.mean() - 3*peak.sigma() );
-    const double upperx = std::min( peak.upperX(), peak.mean() + 3*peak.sigma() );
+    // The mean of a peak can be outside of its ROI
+    const double mean_in_roi = std::min( std::max( centroid, peak.lowerX() ), peak.upperX() );
+    const double lowerx = std::max( peak.lowerX(), mean_in_roi - 3*peak.sigma() );
+    const double upperx = std::min( peak.upperX(), mean_in_roi + 3*peak.sigma() );
     const double dataarea = data->gamma_integral( lowerx, upperx );
 
     assert( peak.continuum()->type() == PeakContinuum::Linear );
@@ -5358,6 +5522,9 @@ void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
 
     wApp->triggerUpdate();
   } );
+}catch( std::exception &e )
+{
+  post_template_fit_error( sessionid, e.what() );
 }//fit_template_peaks( ... )
   
 
@@ -5367,6 +5534,7 @@ void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement>
                                   shared_ptr<const PeakFitDetPrefs> fitPrefs,
                                   shared_ptr<const DetectorPeakResponse> drf,
                                   const std::string sessionid )
+try
 {
   //cout << "prepare_and_add_gadras_peaks:" << endl;
   //for( const auto &p : gadras_peaks )
@@ -5408,12 +5576,13 @@ void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement>
     bool already_has = false;
     const double centroid = peak.mean();
     for( const PeakDef &p : orig_peaks )
-      already_has = (already_has || (fabs(p.mean() - centroid) < 1.5*p.sigma()));
+      already_has = (already_has || (fabs(p.mean() - centroid) < 1.5*(p.gausPeak() ? p.sigma() : 0.25*p.roiWidth())));
     if( already_has )
       continue;
     
     peak.continuum()->setType( PeakContinuum::Linear );
-    peak.continuum()->calc_linear_continuum_eqn( data, centroid, peak.lowerX(), peak.upperX(), 2, 2 );
+    if( !estimate_linear_continuum( peak, data ) )
+      continue;
     
     peak.setFitFor( PeakDef::GaussAmplitude, false );
     peak.setFitFor( PeakDef::Mean, false );
@@ -5525,6 +5694,9 @@ void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement>
     
     wApp->triggerUpdate();
   } );
+}catch( std::exception &e )
+{
+  post_template_fit_error( sessionid, e.what() );
 }//void prepare_and_add_gadras_peaks(...)
 
 

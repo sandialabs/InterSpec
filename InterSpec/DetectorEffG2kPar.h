@@ -582,6 +582,12 @@ namespace DetEffG2kPar
    */
   bool isCandidateDetectorTxt( const std::string &headerText );
 
+  /** If text starts with a comment line of a DETECTOR.txt, after any UTF-8 byte-order mark, spaces, and
+   blank lines.  The first record can then be further into the file than its first ~1 kB, so
+   #isCandidateDetectorTxt needs the whole file.
+   */
+  bool startsWithDetectorTxtComment( const std::string &headerText );
+
 
   //===========================================================================
   //  .PAR  (binary spatial-efficiency grid)

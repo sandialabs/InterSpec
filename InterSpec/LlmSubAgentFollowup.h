@@ -47,12 +47,20 @@ struct LlmInteraction;
 class LlmSubAgentFollowup : public Wt::WObject
 {
 public:
+  /** Makes a LlmSubAgentFollowup, owned by the current InterSpec (its LlmInterface must not outlive that), and shows
+   the initial dialog.
+
+   Throws exception if there is no InterSpec, or the LLM API is not enabled.
+   */
+  static void start( std::shared_ptr<LlmInteraction> interaction );
+
+  /** Use #start instead. */
   explicit LlmSubAgentFollowup( std::shared_ptr<LlmInteraction> interaction );
 
   virtual ~LlmSubAgentFollowup();
 
 protected:
-  /** Detaches this object from its owner (wApp) and destroys it, deferred to the next pass of the
+  /** Detaches this object from its owner (the InterSpec) and destroys it, deferred to the next pass of the
    event loop.
 
    Wt4 owns WObjects through a unique_ptr in the parent's child list, so `delete this` from inside
@@ -68,7 +76,7 @@ public:
   void showDialog();
 
 private:
-  /** Called when the LlmInterface signals a finished conversation. */
+  /** Called when the LlmInterface signals a finished conversation, or one that ended with an error. */
   void handleConversationFinished();
 
   /** Show a dialog with the LLM response text and another question input. */

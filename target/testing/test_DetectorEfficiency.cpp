@@ -122,6 +122,72 @@ BOOST_AUTO_TEST_CASE( test_point_uncerts_corr_limits )
 }//test_point_uncerts_corr_limits
 
 
+// Also if there are more points than the covariance can have nodes, each point has nearly its own uncertainty
+BOOST_AUTO_TEST_CASE( test_point_uncerts_many )
+{
+  vector<float> energies, uncerts;
+  for( size_t i = 0; i < 250; ++i )
+  {
+    energies.push_back( 40.0f + 11.9f*i );
+    uncerts.push_back( 0.02f + 0.0002f*i );
+  }
+
+  shared_ptr<DetectorEfficiencyUncert> uncert;
+  BOOST_REQUIRE_NO_THROW( uncert = DetectorEfficiencyUncert::fromPointUncerts( energies, uncerts ) );
+  BOOST_CHECK_LE( uncert->covarianceEnergies().size(), DetectorEfficiencyUncert::sm_maxCovarianceNodes );
+  const vector<double> read_back = uncert->fracUncertainties( vector<double>( begin(energies), end(energies) ) );
+  for( size_t i = 0; i < energies.size(); ++i )
+    BOOST_CHECK_CLOSE( read_back[i], static_cast<double>(uncerts[i]), 5.0 );
+}//test_point_uncerts_many
+
+
+/** Points beyond the number of nodes a covariance may have are merged with their neighbors. */
+BOOST_AUTO_TEST_CASE( test_more_points_than_nodes )
+{
+  // Equally spaced in energy, so they are closest in log-energy at high energies; every other one is twice as uncertain
+  const size_t num_points = 300;
+  vector<float> energies, corr, uncorr;
+  for( size_t i = 0; i < num_points; ++i )
+  {
+    energies.push_back( 10.0f*(i + 1) );
+    corr.push_back( (i % 2) ? 0.10f : 0.05f );
+    uncorr.push_back( 0.02f );
+  }
+
+  shared_ptr<DetectorEfficiencyUncert> uncert;
+  BOOST_REQUIRE_NO_THROW( uncert = DetectorEfficiencyUncert::fromCorrelatedPlusDiagonal( energies, corr, uncorr, 0.5 ) );
+  const vector<float> &nodes = uncert->covarianceEnergies();
+  BOOST_REQUIRE_LE( nodes.size(), DetectorEfficiencyUncert::sm_maxCovarianceNodes );
+  BOOST_CHECK_GE( nodes.size(), 50 );
+  BOOST_CHECK_EQUAL( nodes.front(), 10.0f );
+  BOOST_CHECK_EQUAL( nodes.back(), 3000.0f );
+
+  // The points that are far enough apart are as they were
+  const vector<double> at_low = uncert->fracUncertainties( { 10.0, 20.0, 30.0 } );
+  BOOST_CHECK_CLOSE( at_low[0], sqrt(0.05*0.05 + 0.02*0.02), 1.0E-3 );
+  BOOST_CHECK_CLOSE( at_low[1], sqrt(0.10*0.10 + 0.02*0.02), 1.0E-3 );
+  BOOST_CHECK_CLOSE( at_low[2], sqrt(0.05*0.05 + 0.02*0.02), 1.0E-3 );
+
+  // The nodes of many points have their root-mean-square
+  const double expected = sqrt( 0.5*(0.05*0.05 + 0.10*0.10) + 0.02*0.02 );
+  for( size_t i = 0; i < nodes.size(); ++i )
+  {
+    if( (nodes[i] > 1500.0f) && ((i + 1) < nodes.size()) )
+      BOOST_CHECK_CLOSE( uncert->fracUncertainties( { static_cast<double>(nodes[i]) } ).at(0), expected, 7.0 );
+  }
+
+  // What the efficiency points of, for example, a CNF file use
+  vector<DetectorPeakResponse::EnergyEffPoint> points;
+  for( const float energy : energies )
+    points.push_back( { energy, 0.1f, 0.005f } );
+  DetectorPeakResponse drf( "Many", "" );
+  BOOST_REQUIRE_NO_THROW( drf.setEfficiencyPoints( points, 0.0f, -1.0, DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct ) );
+  BOOST_CHECK_EQUAL( drf.getEnergyEfficiencyPair().size(), num_points );
+  BOOST_REQUIRE( drf.efficiencyUncert() );
+  BOOST_CHECK_CLOSE( drf.efficiencyUncert()->fracUncertainties( { 1234.0 } ).at(0), 0.05, 1.0 );
+}//test_more_points_than_nodes
+
+
 BOOST_AUTO_TEST_CASE( test_node_covariance_psd )
 {
   // The covariance among arbitrary requested energies must remain positive
@@ -224,18 +290,18 @@ BOOST_AUTO_TEST_CASE( test_uncert_xml_roundtrip )
               = DetectorEfficiencyUncert::fromPointUncerts( energies, uncerts, 0.5 );
 
   auto orig_mutable = make_shared<DetectorEfficiencyUncert>( *orig );
-  orig_mutable->setCoefficientCovariance( { 1.0E-4f, -2.0E-5f, -2.0E-5f, 4.0E-5f } );
+  orig_mutable->setCoefficientCovariance( { 1.0E-4f, -2.0E-5f, -2.0E-5f, 4.0E-5f }, PhysicalUnits::keV );
 
   rapidxml::xml_document<char> doc;
   rapidxml::xml_node<char> *parent = doc.allocate_node( rapidxml::node_element, "Parent" );
   doc.append_node( parent );
-  orig_mutable->toXml( parent, &doc );
+  orig_mutable->toXml( parent, &doc, PhysicalUnits::keV );
 
   const rapidxml::xml_node<char> *uncert_node = parent->first_node( "EfficiencyUncert" );
   BOOST_REQUIRE( uncert_node );
 
   DetectorEfficiencyUncert decoded;
-  BOOST_REQUIRE_NO_THROW( decoded.fromXml( uncert_node ) );
+  BOOST_REQUIRE_NO_THROW( decoded.fromXml( uncert_node, PhysicalUnits::keV ) );
 
   // Float parsing may differ in the last ULP, so use the tolerant comparison
   BOOST_CHECK_NO_THROW( DetectorEfficiencyUncert::equalEnough( decoded, *orig_mutable ) );
@@ -255,13 +321,13 @@ BOOST_AUTO_TEST_CASE( test_uncert_url_parts_roundtrip )
   auto orig = make_shared<DetectorEfficiencyUncert>( *tmp );
 
   map<string,string> parts;
-  orig->toUrlParts( parts, "" );
+  orig->toUrlParts( parts, "", PhysicalUnits::keV );
 
   BOOST_CHECK( parts.count("EFUE") );
   BOOST_CHECK( parts.count("EFUC") );
   BOOST_CHECK( parts.count("EFUL") );
 
-  shared_ptr<DetectorEfficiencyUncert> decoded = DetectorEfficiencyUncert::fromUrlParts( parts, "" );
+  shared_ptr<DetectorEfficiencyUncert> decoded = DetectorEfficiencyUncert::fromUrlParts( parts, "", PhysicalUnits::keV );
   BOOST_REQUIRE( decoded );
 
   // URL encoding uses limited significant figures, so compare with tolerance.
@@ -284,14 +350,37 @@ BOOST_AUTO_TEST_CASE( test_uncert_url_parts_roundtrip )
 
   // No relevant keys -> nullptr, not a throw
   const map<string,string> empty_parts{ {"NAME", "x"} };
-  BOOST_CHECK( !DetectorEfficiencyUncert::fromUrlParts( empty_parts, "" ) );
+  BOOST_CHECK( !DetectorEfficiencyUncert::fromUrlParts( empty_parts, "", PhysicalUnits::keV ) );
+
+  // Lines of two sources can be this close, which must not make the URL unreadable
+  {
+    DetectorEfficiencyUncert close_nodes;
+    close_nodes.setNodeCovariance( { 661.66f, 1407.98f, 1408.013f }, { 4.0E-4f, 0.0f, 0.0f, 0.0f, 9.0E-4f, 0.0f, 0.0f, 0.0f, 1.0E-4f } );
+    map<string,string> close_parts;
+    close_nodes.toUrlParts( close_parts, "", PhysicalUnits::keV );
+    shared_ptr<DetectorEfficiencyUncert> received;
+    BOOST_REQUIRE_NO_THROW( received = DetectorEfficiencyUncert::fromUrlParts( close_parts, "", PhysicalUnits::keV ) );
+    BOOST_CHECK( received->covarianceEnergies() == close_nodes.covarianceEnergies() );
+    BOOST_CHECK( received->covarianceMatrix() == close_nodes.covarianceMatrix() );
+
+    // Versions through 2026 rounded the energies to four digits
+    close_parts["EFUE"] = "661.7*1408*1408";
+    BOOST_REQUIRE_NO_THROW( received = DetectorEfficiencyUncert::fromUrlParts( close_parts, "", PhysicalUnits::keV ) );
+    BOOST_CHECK( close_enough( received->fracUncertainties( { 661.7 } ).at( 0 ), 0.02 ) );
+    BOOST_CHECK( close_enough( received->fracUncertainties( { 1400.0 } ).at( 0 ), 0.03, 0.05 ) );
+    BOOST_CHECK( close_enough( received->fracUncertainties( { 1500.0 } ).at( 0 ), 0.01 ) );
+
+    // ... but energies that are really out of order are still refused
+    close_parts["EFUE"] = "661.7*1408*1407";
+    BOOST_CHECK_THROW( DetectorEfficiencyUncert::fromUrlParts( close_parts, "", PhysicalUnits::keV ), std::exception );
+  }
 
   // Prefixed keys should be found with the matching prefix only
   map<string,string> prefixed;
-  orig->toUrlParts( prefixed, "T" );
+  orig->toUrlParts( prefixed, "T", PhysicalUnits::keV );
   BOOST_CHECK( prefixed.count("TEFUE") );
-  BOOST_CHECK( !DetectorEfficiencyUncert::fromUrlParts( prefixed, "" ) );
-  BOOST_CHECK( !!DetectorEfficiencyUncert::fromUrlParts( prefixed, "T" ) );
+  BOOST_CHECK( !DetectorEfficiencyUncert::fromUrlParts( prefixed, "", PhysicalUnits::keV ) );
+  BOOST_CHECK( !!DetectorEfficiencyUncert::fromUrlParts( prefixed, "T", PhysicalUnits::keV ) );
 }//test_uncert_url_parts_roundtrip
 
 
@@ -340,6 +429,26 @@ BOOST_AUTO_TEST_CASE( test_efficiency_curve_basics )
   BOOST_CHECK_THROW( formula_curve.setFromFormula( "not a (valid formula",
                             static_cast<float>(PhysicalUnits::keV) ), std::exception );
 }//test_efficiency_curve_basics
+
+
+/** The text of a formula is what gets saved, so it must have the factor in it. */
+BOOST_AUTO_TEST_CASE( test_scaled_formula_curve_is_saved_scaled )
+{
+  DetectorEfficiencyCurve curve;
+  curve.setFromFormula( "0.1 + 0.2*exp(-x)", static_cast<float>(PhysicalUnits::MeV) );
+  const DetectorEfficiencyCurve scaled = curve.scaledByConstant( 100.0 );
+
+  rapidxml::xml_document<char> doc;
+  scaled.toXml( &doc, &doc, "Curve" );
+  DetectorEfficiencyCurve saved;
+  BOOST_REQUIRE_NO_THROW( saved.fromXml( doc.first_node( "Curve" ) ) );
+
+  for( const float energy : { 60.0f, 661.7f, 2614.5f } )
+  {
+    BOOST_CHECK( close_enough( scaled.efficiency( energy ), 100.0*curve.efficiency( energy ) ) );
+    BOOST_CHECK( close_enough( saved.efficiency( energy ), 100.0*curve.efficiency( energy ) ) );
+  }
+}//test_scaled_formula_curve_is_saved_scaled
 
 
 BOOST_AUTO_TEST_CASE( test_efficiency_curve_xml_roundtrip )

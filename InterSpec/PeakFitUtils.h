@@ -38,6 +38,7 @@ struct PeakFitDetPrefs;
 namespace SpecUtils
 {
   class Measurement;
+  struct EnergyCalibration;
   enum class DetectorType : int;
 }
 
@@ -122,6 +123,12 @@ CoarseResolutionType coarse_resolution_from_peaks( const std::vector<std::shared
 /** Convenience function */
 CoarseResolutionType coarse_resolution_from_peaks( const std::deque<std::shared_ptr<const PeakDef>> &peaks,
                                                    const std::shared_ptr<const SpecUtils::Measurement> &data = nullptr );
+
+/** For a spectrum of an unknown detector: `coarse_resolution_from_peaks`, except that a detector whose peaks are too wide for
+ any HPGe, if nearer to HPGe's than to a usual CZT's widths, is a CZT (an H3D M400).  Only if the spectrum itself
+ (`PeakFitSpec::initial_lowres_highres_classify`) does not say HPGe either. */
+CoarseResolutionType guess_type_from_search_peaks( const std::deque<std::shared_ptr<const PeakDef>> &peaks,
+                                                   const std::shared_ptr<const SpecUtils::Measurement> &data );
   
   
 /** Tries to guess if the passed in spectrum is from a high-resolution system (i.e., HPGe), or a lower resolution system.
@@ -313,6 +320,14 @@ std::shared_ptr<const PeakFitDetPrefs> prefs_with_effective_det_type(
 bool find_spectroscopic_extent( std::shared_ptr<const SpecUtils::Measurement> meas,
                                size_t &lower_channel,
                                size_t &upper_channel );
+
+
+/** The channel of an energy, for the limits of a ROI, which can be at, or past, an end of the spectrum.
+
+ `EnergyCalibration::channel_for_energy(...)` throws for these if the calibration is given by its channel edges, so they are
+ put at the end of the spectrum then; the other types of calibration extrapolate, which is left as it is.
+ */
+double channel_for_energy_in_spectrum( const SpecUtils::EnergyCalibration &cal, const double energy );
 }//namespace PeakFitUtils
 
 #endif //PeakFitUtils_h

@@ -24,6 +24,7 @@
 #include "InterSpec_config.h"
 
 #include <chrono>
+#include <memory>
 #include <string>
 #include <iostream>
 
@@ -31,6 +32,10 @@
 #include <boost/test/included/unit_test.hpp>
 
 #include "InterSpec/LlmInterface.h"
+#include "InterSpec/LlmJsSandboxBridge.h"
+#if( USE_NATIVE_HTTP_CLIENT )
+#include "InterSpec/NativeHttpClient.h"
+#endif
 
 #include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
@@ -970,4 +975,62 @@ BOOST_AUTO_TEST_CASE( WhitespaceHandling )
   }
 }
 
+// Copying and writing a json is recursive, so nesting this deep could overflow the stack later on.
+BOOST_AUTO_TEST_CASE( DeepNesting )
+{
+  const auto nested = []( const size_t depth ){ return string( depth, '[' ) + string( depth, ']' ); };
+  BOOST_CHECK_EQUAL( LlmInterfaceTests::lenientlyParseJson( nested(50) ).dump(), nested(50) );
+  BOOST_CHECK_THROW( LlmInterfaceTests::lenientlyParseJson( nested(3000) ), json::parse_error );
+  BOOST_CHECK_THROW( LlmInterfaceTests::lenientlyParseJson( string(3000, '[') ), json::parse_error );
+}
+
+
+// The same for what JavaScript of the assistant returns; its result is copied and written on threads with a small stack.
+BOOST_AUTO_TEST_CASE( DeepNestingInJavaScriptResult )
+{
+  const auto result_for = []( const size_t depth ) -> json {
+    const string text = string( depth, '[' ) + string( depth, ']' );
+    return LlmJsSandboxBridge::toolResult( json{ {"requestId", "r1"}, {"resultType", "object"}, {"resultJson", text} } );
+  };
+
+  BOOST_CHECK_EQUAL( result_for( 50 )["result"].dump(), string( 50, '[' ) + string( 50, ']' ) );
+
+  const json response = result_for( 3000 );
+  size_t depth = 0;
+  for( const json *value = &response["result"]; value->is_array() && !value->empty(); value = &value->front() )
+    ++depth;
+  BOOST_CHECK_LE( depth, 100 );
+  BOOST_CHECK( response.contains( "error" ) || response.contains( "resultParseWarning" ) );  // and the assistant is told
+}
+
 BOOST_AUTO_TEST_SUITE_END() // ValidJsonRegression
+
+
+#if( USE_NATIVE_HTTP_CLIENT )
+// LLM requests are not streamed, so a whole answer may be waited for before the first byte arrives; the
+//  idle timeout (used as is by LlmInterface) once was 120 s, which threw away answers slower than that.
+BOOST_AUTO_TEST_CASE( SlowAnswersAreWaitedFor )
+{
+  const NativeHttp::Request request;
+  BOOST_CHECK( request.totalTimeout == chrono::seconds(300) );  // as for requests made by the browser
+  BOOST_CHECK( request.idleTimeout >= request.totalTimeout );
+}
+
+
+// A line break in a header (e.g., from a bearer token) would start another header.
+BOOST_AUTO_TEST_CASE( HeaderWithLineBreakIsNotSent )
+{
+  if( !NativeHttp::available() )
+    return;
+
+  NativeHttp::Request request;
+  request.url = "http://127.0.0.1:1/";
+  request.headers = { {"Authorization", "Bearer abc\nX-Other: 1"} };
+
+  string detail;
+  NativeHttp::StreamHandler handler;
+  handler.onComplete = [&detail]( const NativeHttp::Completion &result ){ detail = result.detail; };
+  const unique_ptr<NativeHttp::Call> call = NativeHttp::start( request, handler, "" );
+  BOOST_CHECK_EQUAL( detail, "Request header 'Authorization' contains a line break" );
+}
+#endif

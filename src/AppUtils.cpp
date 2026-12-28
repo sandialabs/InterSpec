@@ -23,6 +23,9 @@
  
 #include "InterSpec_config.h"
 
+#include <regex>
+#include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdlib>
@@ -30,6 +33,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <filesystem>
 
 // Some includes to get terminal width (and UTF-8 cl arguments on Windows)
 #if defined(__APPLE__) || defined(linux) || defined(unix) || defined(__unix) || defined(__unix__)
@@ -297,6 +301,31 @@ namespace AppUtils
   }//vector<pair<string,string>> query_key_values( const string &query );
    */
   
+  SpecUtils::time_point_t time_from_user_text( const string &text )
+  {
+    const SpecUtils::time_point_t answer = SpecUtils::time_from_string( text );
+    if( SpecUtils::is_special( answer ) || ((answer.time_since_epoch() % chrono::hours(24)).count() != 0) )
+      return answer;
+    
+    // The start of a day; see if that is what the text says, like with "00:00", "00:00:00.0Z", "T0000", or "12:00 AM".
+    const std::regex midnight( R"((^|[\sT_])(0{1,2}([:.]?00){0,2}|12([:.]00){1,2}(\.0+)?\s*AM)(?![\d:]))",
+                               std::regex::ECMAScript | std::regex::icase );
+    if( std::regex_search( text, midnight ) )
+      return answer;
+    
+    // If the start of the text is enough to give the date, then what comes after it could not be read, and was ignored.
+    const char * const separators = " \tTt_";
+    for( size_t pos = text.find_first_of( separators ); pos != string::npos; pos = text.find_first_of( separators, pos + 1 ) )
+    {
+      if( !SpecUtils::trim_copy( text.substr( pos + 1 ) ).empty()
+          && (SpecUtils::time_from_string( text.substr( 0, pos ) ) == answer) )
+        return SpecUtils::time_point_t{};
+    }
+    
+    return answer;
+  }//time_from_user_text(...)
+  
+  
   /** Sanatizes a string so it can be a CSS class name. */
   /*
   string sanitize_css_class_name( const string &src_name )
@@ -326,7 +355,7 @@ namespace AppUtils
   }//string sanitize_css_class_name( const string &src_name )
    */
   
-#if( USE_BATCH_CLI_TOOLS || BUILD_AS_LOCAL_SERVER || BUILD_FOR_WEB_DEPLOYMENT )
+#if( USE_BATCH_CLI_TOOLS || BUILD_AS_LOCAL_SERVER || BUILD_FOR_WEB_DEPLOYMENT || BUILD_AS_UNIT_TEST_SUITE )
 #if defined(__APPLE__) || defined(unix) || defined(__unix) || defined(__unix__)
 unsigned terminal_width()
 {
@@ -494,13 +523,13 @@ bool locate_file( string &filename, const bool is_dir,
 #else
   const char *delims = ":";
 #endif
-  SpecUtils::split( paths, env_path, ";" );
+  SpecUtils::split( paths, env_path, delims );
   
   for( string base : paths )
   {
     const string trialpath = SpecUtils::append_path( base, filename );
     
-    if( check_exists(filename) )
+    if( check_exists(trialpath) )
     {
       filename = trialpath;
       return true;
@@ -682,6 +711,16 @@ std::string file_contents( const std::string &filename )
   
   return data;
 }//std::string file_contents( const std::string &filename )
+
+
+std::string utf8_spool_path( const std::string &spool_file_name )
+{
+#ifdef _WIN32
+  return SpecUtils::convert_from_utf16_to_utf8( std::filesystem::path( spool_file_name ).wstring() );
+#else
+  return spool_file_name;
+#endif
+}//std::string utf8_spool_path( const std::string &spool_file_name )
   
   
 #ifdef _WIN32
@@ -819,6 +858,27 @@ void run_on_ioservice( std::function<void()> work,
     } );
   } );
 }//run_on_ioservice(...)
+
+
+void post_to_session( const std::string &session_id,
+                      std::function<void()> fcn,
+                      const std::chrono::milliseconds delay,
+                      std::function<void()> fallback )
+{
+  Wt::WServer * const server = Wt::WServer::instance();
+  assert( server );
+  if( !server )
+    return;
+
+  // Wt copies the function it is given, and destroys the copies on whatever thread; they all share the one `fcn`.
+  const auto shared_fcn = std::make_shared<std::function<void()>>( std::move(fcn) );
+  server->schedule( delay, session_id, [shared_fcn](){
+    std::function<void()> session_fcn;
+    session_fcn.swap( *shared_fcn );
+    if( session_fcn )
+      session_fcn();
+  }, fallback );
+}//post_to_session(...)
 
 
 std::string find_localized_xml_file( const std::string &resource_base )

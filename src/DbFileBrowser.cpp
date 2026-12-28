@@ -1342,6 +1342,8 @@ void SnapshotBrowser::startEditSelected()
       m_descriptionLabel->setText( "<i>" + Wt::Utils::htmlEncode( description->text() ) + "</i>" );
     }catch( ... )
     {
+      DataBaseUtils::forgetChanges( state );
+      readFromDbAgain();
       passMessage( WString::tr("sb-err-modifying-state"), WarningWidget::WarningMsgHigh );
     }//try /catch
 
@@ -1466,6 +1468,7 @@ void SnapshotBrowser::deleteSelected()
     passMessage( WString::tr("sb-snapshot-removed").arg( Wt::Utils::htmlEncode( name ) ), WarningWidget::WarningMsgInfo );
   }catch( ... )
   {
+    readFromDbAgain();
     passMessage( WString::tr("sb-err-removing-snapshot"), WarningWidget::WarningMsgHigh );
   }
   
@@ -1801,6 +1804,23 @@ void SnapshotBrowser::startDeleteChecked()
 }//void startDeleteChecked()
 
 
+void SnapshotBrowser::readFromDbAgain()
+{
+  try
+  {
+    DataBaseUtils::DbTransaction transaction( *m_session );
+    for( const pair<WTreeNode * const,Dbo::ptr<UserState>> &node_state : m_UserStateLookup )
+      node_state.second.get();
+    for( const pair<WTreeNode * const,Dbo::ptr<UserFileInDb>> &node_file : m_UserFileInDbLookup )
+      node_file.second.get();
+    transaction.commit();
+  }catch( std::exception &e )
+  {
+    cerr << "SnapshotBrowser::readFromDbAgain: " << e.what() << endl;
+  }
+}//void readFromDbAgain()
+
+
 void SnapshotBrowser::deleteChecked()
 {
   const vector<WTreeNode *> state_nodes = checkedStateNodes();
@@ -1870,9 +1890,13 @@ void SnapshotBrowser::deleteChecked()
     }catch( std::exception &e )
     {
       any_failed = true;
+      DataBaseUtils::forgetChanges( file );
       cerr << "SnapshotBrowser::deleteChecked: removing spectrum file " << file_id << ": " << e.what() << endl;
     }
   }//for( loop over checked unsaved spectra )
+
+  if( any_failed )
+    readFromDbAgain();
 
   if( m_unsavedNode && m_unsavedNode->childNodes().empty() )
   {
@@ -1902,6 +1926,9 @@ void SnapshotBrowser::deleteChecked()
 void SnapshotBrowser::loadSnapshotSelected()
 {
   std::set<Wt::WTreeNode *> sets = m_snapshotTable->selectedNodes();
+  
+  if( sets.empty() )
+    return;
   
   //Only one row selected
   Wt::WTreeNode * selectedTreeNode = *sets.begin();
@@ -1956,6 +1983,9 @@ void SnapshotBrowser::loadSnapshotSelected()
 void SnapshotBrowser::loadSpectraSelected()
 {
     std::set<Wt::WTreeNode *> sets = m_snapshotTable->selectedNodes();
+    
+    if( sets.empty() )
+        return;
     
     //Only one row selected
     Wt::WTreeNode * selectedTreeNode = *sets.begin();

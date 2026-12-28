@@ -55,6 +55,11 @@
 #include <sstream>
 #include <iostream>
 
+#include <Wt/WLineEdit.h>
+#include <Wt/WApplication.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Test/WTestEnvironment.h>
+
 #include "rapidxml/rapidxml.hpp"
 #include "rapidxml/rapidxml_print.hpp"
 
@@ -67,13 +72,22 @@
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MakeDrfFit.h"
 #include "InterSpec/MakeDrfCalc.h"
+#include "InterSpec/InterSpecApp.h"
 #include "InterSpec/DrfModifyCalc.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/EccUncertOptions.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
+
+#include <Wt/WLineEdit.h>
+#include <Wt/WApplication.h>
+#include <Wt/Test/WTestEnvironment.h>
+
+#include "InterSpec/InterSpecApp.h"
+#include "InterSpec/DrfModifyWidget.h"
 
 using namespace std;
 
@@ -293,6 +307,66 @@ double worst_intrinsic_diff( const DetectorPeakResponse &lhs, const DetectorPeak
   }
   return worst;
 }//worst_intrinsic_diff(...)
+
+
+/** The tool itself, in a headless session, with what the user would type. */
+class TestModifyWidget : public DrfModifyWidget
+{
+public:
+  TestModifyWidget( InterSpec *viewer, const shared_ptr<const DetectorPeakResponse> &drf ) : DrfModifyWidget( viewer, drf ) {}
+
+  /** The cells of a row of the point table. */
+  const AnchorRow &row( const size_t i ) const { return m_anchors.at( i ); }
+  size_t numRows() const { return m_anchors.size(); }
+
+  void addRow(){ addAnchorRow( 0.0f, 0.0f, 0.0f, 0.0f, string() ); }
+  void removeRow(){ removeAnchorRow(); }
+  void setPileupTime( const string &text ){ m_pileupTau->setText( Wt::WString::fromUTF8( text ) ); }
+  void enterSigma( const size_t i, const string &text ){ covSigmaChanged( i, text ); }
+  void enterRho( const size_t i, const size_t j, const string &text ){ covRhoChanged( i, j, text ); }
+  double sigma( const size_t i ) const { return m_coefSigmas.at( i ); }
+  double rho( const size_t i, const size_t j ) const { return m_coefRho.at( i*m_coefSigmas.size() + j ); }
+
+  /** What "Use" would make, and the problems it would show, separated by a "; ". */
+  shared_ptr<DetectorPeakResponse> apply( string &problem_ids )
+  {
+    vector<DrfModifyCalc::Problem> problems;
+    const shared_ptr<DetectorPeakResponse> answer = buildWorkingDrf( false, problems );
+    BOOST_REQUIRE( answer );
+    problem_ids = problems_to_string( problems );
+    return answer;
+  }
+};//class TestModifyWidget
+
+
+struct ModifySession
+{
+  unique_ptr<Wt::Test::WTestEnvironment> m_env;
+  InterSpecApp *m_app = nullptr;  //owned by the environment
+  unique_ptr<Wt::WApplication::UpdateLock> m_lock;
+
+  ModifySession()
+  {
+    set_data_dir();
+    const string app_root = SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." );
+    m_env.reset( new Wt::Test::WTestEnvironment( "", "", Wt::EntryPointType::Application ) );
+    m_env->setAppRoot( SpecUtils::lexically_normalize_path( app_root ) );
+    m_app = new InterSpecApp( *m_env );
+    m_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+    BOOST_REQUIRE( m_app->viewer() );
+  }
+
+  ~ModifySession()
+  {
+    m_lock.reset();
+    m_env.reset();
+  }
+
+  TestModifyWidget *open( const shared_ptr<const DetectorPeakResponse> &drf )
+  {
+    return m_app->root()->addNew<TestModifyWidget>( m_app->viewer(), drf );
+  }
+};//struct ModifySession
 }//namespace
 
 
@@ -1087,6 +1161,76 @@ BOOST_AUTO_TEST_CASE( the_correlation_control_governs_the_correlated_column )
 }//BOOST_AUTO_TEST_CASE( the_correlation_control_governs_the_correlated_column )
 
 
+BOOST_AUTO_TEST_CASE( the_correlation_length_shown_is_the_one_used )
+{
+  set_data_dir();
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+
+  EccUncertOptions * const options = app->root()->addNew<EccUncertOptions>( vector<float>{ 60.0f, 80.0f, 1000.0f },
+                                          vector<float>{ 0.1f, 0.1f, 0.05f }, vector<float>{ 0.01f, 0.01f, 0.01f } );
+
+  std::function<Wt::WLineEdit *(Wt::WWidget *)> find_edit = [&find_edit]( Wt::WWidget *parent ) -> Wt::WLineEdit * {
+    for( Wt::WWidget * const child : parent->children() )
+    {
+      Wt::WLineEdit *edit = dynamic_cast<Wt::WLineEdit *>( child );
+      edit = edit ? edit : find_edit( child );
+      if( edit )
+        return edit;
+    }
+    return nullptr;
+  };//find_edit
+  Wt::WLineEdit * const edit = find_edit( options );
+  BOOST_REQUIRE( edit );
+  BOOST_CHECK_EQUAL( edit->text().toUTF8(), "0.35" );
+
+  // The length of a detector is kept exactly, although shown rounded
+  for( const double length : { 0.125, 0.004, 1.0/3.0, 0.35 } )
+  {
+    options->setCorrelationLength( length );
+    BOOST_CHECK_EQUAL( options->effectiveCorrLength(), length );
+    BOOST_CHECK_CLOSE( std::stod( edit->text().toUTF8() ), length, 1.0E-3 );
+  }
+
+  int num_changed = 0;
+  options->changed().connect( [&num_changed](){ num_changed += 1; } );
+  const auto enter = [edit]( const string &text ){
+    edit->setText( Wt::WString::fromUTF8( text ) );
+    edit->changed().emit();
+  };//enter
+
+  enter( "0.5" );
+  BOOST_CHECK_EQUAL( options->effectiveCorrLength(), 0.5 );
+  enter( " 1e-3 " );
+  BOOST_CHECK_EQUAL( options->effectiveCorrLength(), 0.001 );
+  BOOST_CHECK_EQUAL( num_changed, 2 );
+
+  // Text that is not a length is refused, and what is in use is shown again
+  enter( "0.25" );
+  num_changed = 0;
+  for( const char * const bad : { "0,5", "2x", "abc", "", "-1", "nan", "inf" } )
+  {
+    BOOST_TEST_CONTEXT( "Entered '" << bad << "'" )
+    {
+      enter( bad );
+      BOOST_CHECK_EQUAL( options->effectiveCorrLength(), 0.25 );
+      BOOST_CHECK_EQUAL( edit->text().toUTF8(), "0.25" );
+      BOOST_CHECK_EQUAL( num_changed, 0 );
+    }
+  }//for( loop over bad input )
+
+  // Zero is no correlation, not the default length
+  enter( "0" );
+  BOOST_CHECK_EQUAL( options->effectiveCorrLength(), 0.0 );
+  const shared_ptr<DetectorEfficiencyUncert> uncert = options->buildUncert();
+  BOOST_REQUIRE( uncert && (uncert->covarianceMatrix().size() == 9) );
+  BOOST_CHECK_EQUAL( uncert->covarianceMatrix()[1], 0.0f );
+}//BOOST_AUTO_TEST_CASE( the_correlation_length_shown_is_the_one_used )
+
+
 BOOST_AUTO_TEST_CASE( impossible_correlations_are_refused )
 {
   set_data_dir();
@@ -1208,9 +1352,8 @@ BOOST_AUTO_TEST_CASE( a_zeroed_sigma_does_not_destroy_correlations )
     BOOST_CHECK_CLOSE( restored[i], before[i], 1.0E-9 );
 
   // And the round trip through a stored covariance gives the same sigmas and correlations back.
-  vector<float> as_float( before.begin(), before.end() );
   vector<double> back_sigmas, back_rho;
-  DrfModifyCalc::sigmaRhoFromCovariance( as_float, back_sigmas, back_rho );
+  DrfModifyCalc::sigmaRhoFromCovariance( before, back_sigmas, back_rho );
   BOOST_REQUIRE_EQUAL( back_sigmas.size(), n );
   for( size_t i = 0; i < n; ++i )
     BOOST_CHECK_CLOSE( back_sigmas[i], sigmas[i], 1.0E-4 );
@@ -1794,3 +1937,211 @@ BOOST_AUTO_TEST_CASE( mc_shortfall_follows_the_use )
     BOOST_CHECK( !CeeLoUtils::mcShortfallDescription( s ).empty() );
   BOOST_CHECK( CeeLoUtils::mcShortfallDescription( McShortfall::None ).empty() );
 }//BOOST_AUTO_TEST_CASE( mc_shortfall_follows_the_use )
+
+
+// Editing one cell of the point table does not round the others to the digits they are shown with
+BOOST_AUTO_TEST_CASE( editing_a_cell_keeps_the_digits_of_the_others )
+{
+  ModifySession session;
+
+  vector<MeasuredEffPoint> points = make_measured_points().points();
+  const vector<MeasuredSourceInfo> sources = make_measured_points().sources();
+  for( MeasuredEffPoint &p : points )
+  {
+    p.energy *= 1.00000123f;
+    p.distance *= 1.005f;  //25.125 cm, 100.5 cm, ...
+    p.fracCertUncert = 0.0312345678f;
+  }
+  MeasuredDrfPoints measured;
+  measured.setPoints( points );
+  measured.setSources( sources );
+  const shared_ptr<DetectorPeakResponse> drf = make_created_drf( measured );
+  const vector<MeasuredEffPoint> orig = drf->measuredPoints()->points();
+
+  string problems;
+  TestModifyWidget * const widget = session.open( drf );
+  BOOST_REQUIRE_EQUAL( widget->numRows(), orig.size() );
+  widget->row( 2 ).stat->setText( "0.7" );
+  widget->row( 3 ).dist->setText( "51" );
+
+  for( const bool restored : { false, true } )
+  {
+    // An undo, or redo, makes all rows again
+    if( restored )
+      widget->setState( widget->currentState() );
+
+    const vector<MeasuredEffPoint> edited = widget->apply( problems )->measuredPoints()->points();
+    BOOST_CHECK_EQUAL( problems, "" );
+    BOOST_REQUIRE_EQUAL( edited.size(), orig.size() );
+    for( size_t i = 0; i < orig.size(); ++i )
+    {
+      BOOST_CHECK_EQUAL( edited[i].energy, orig[i].energy );
+      BOOST_CHECK_EQUAL( edited[i].efficiency, orig[i].efficiency );
+      BOOST_CHECK_EQUAL( edited[i].fracCertUncert, orig[i].fracCertUncert );
+      BOOST_CHECK_CLOSE( edited[i].fracStatUncert, ((i == 2) ? 0.007f : orig[i].fracStatUncert), 1.0E-4 );
+      if( i == 3 )
+        BOOST_CHECK_CLOSE( edited[i].distance, static_cast<float>(51.0*PhysicalUnits::cm), 1.0E-4 );
+      else
+        BOOST_CHECK_EQUAL( edited[i].distance, orig[i].distance );
+    }//for( loop over points )
+  }//for( const bool restored : { false, true } )
+
+  // A row that is removed and added again is what is typed
+  const MeasuredEffPoint last = orig.back();
+  widget->removeRow();
+  widget->addRow();
+  widget->row( orig.size() - 1 ).energy->setText( "1500" );
+  widget->row( orig.size() - 1 ).eff->setText( "0.0001" );
+  widget->row( orig.size() - 1 ).dist->setText( "30" );
+  const vector<MeasuredEffPoint> readded = widget->apply( problems )->measuredPoints()->points();
+  BOOST_REQUIRE_EQUAL( readded.size(), orig.size() );
+  const auto pos = std::find_if( begin(readded), end(readded), []( const MeasuredEffPoint &p ){ return p.energy == 1500.0f; } );
+  BOOST_REQUIRE( pos != end(readded) );
+  BOOST_CHECK_CLOSE( pos->efficiency, 0.0001f, 1.0E-4 );
+  BOOST_CHECK_EQUAL( pos->fracCertUncert, 0.0f );
+
+  // The same for the reference distance of a curve of absolute efficiencies
+  const double distance = 25.125*PhysicalUnits::cm;
+  vector<DetectorPeakResponse::EnergyEffPoint> effpts;
+  vector<MeasuredEffPoint> measpts;
+  for( const double energy : sm_energies )
+  {
+    DetectorPeakResponse::EnergyEffPoint e;
+    e.energy = static_cast<float>( energy );
+    e.efficiency = static_cast<float>( 1.0E-3*intrinsic_truth(energy) );
+    effpts.push_back( e );
+
+    MeasuredEffPoint m;
+    m.energy = e.energy;
+    m.efficiency = e.efficiency;
+    m.distance = static_cast<float>( distance );
+    measpts.push_back( m );
+  }
+  auto absolute = make_shared<DetectorPeakResponse>( "angle", "reference curve" );
+  absolute->setEfficiencyPoints( effpts, static_cast<float>(7.62*PhysicalUnits::cm), distance,
+                                 DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+  auto meas = make_shared<MeasuredDrfPoints>();
+  meas->setPoints( measpts );
+  absolute->setMeasuredPoints( meas );
+
+  TestModifyWidget * const abs_widget = session.open( absolute );
+  abs_widget->row( 0 ).stat->setText( "3" );
+  const shared_ptr<DetectorPeakResponse> abs_edited = abs_widget->apply( problems );
+  BOOST_CHECK_EQUAL( problems, "" );
+  BOOST_CHECK_CLOSE( abs_edited->absoluteEfficiencyDistance(), distance, 1.0E-5 );
+  BOOST_CHECK( abs_edited->efficiencyCurve()->energyEfficiencies() == absolute->efficiencyCurve()->energyEfficiencies() );
+}//BOOST_AUTO_TEST_CASE( editing_a_cell_keeps_the_digits_of_the_others )
+
+
+// Many of the shipped detectors have an efficiency of zero at their lowest energies
+BOOST_AUTO_TEST_CASE( a_curve_can_have_points_of_zero_efficiency )
+{
+  ModifySession session;
+
+  auto drf = make_shared<DetectorPeakResponse>();
+  BOOST_REQUIRE_NO_THROW( drf->fromGadrasDirectory( SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                                                            "GenericGadrasDetectors/HPGe 40%" ) ) );
+  const vector<DetectorPeakResponse::EnergyEfficiencyPair> orig = drf->efficiencyCurve()->energyEfficiencies();
+  BOOST_REQUIRE_GT( orig.size(), 10 );
+  BOOST_REQUIRE_EQUAL( orig[0].efficiency, 0.0f );
+
+  string problems;
+  TestModifyWidget * const widget = session.open( drf );
+  BOOST_REQUIRE_EQUAL( widget->numRows(), orig.size() );
+  BOOST_CHECK_EQUAL( widget->row( 0 ).eff->text().toUTF8(), "0" );
+
+  widget->row( 9 ).eff->setText( "0.123" );
+  shared_ptr<DetectorPeakResponse> edited = widget->apply( problems );
+  BOOST_CHECK_EQUAL( problems, "" );
+  vector<DetectorPeakResponse::EnergyEfficiencyPair> pairs = edited->efficiencyCurve()->energyEfficiencies();
+  BOOST_REQUIRE_EQUAL( pairs.size(), orig.size() );
+  for( size_t i = 0; i < orig.size(); ++i )
+  {
+    BOOST_CHECK_EQUAL( pairs[i].energy, orig[i].energy );
+    BOOST_CHECK_EQUAL( pairs[i].efficiency, ((i == 9) ? 0.123f : orig[i].efficiency) );
+  }
+  BOOST_CHECK_EQUAL( edited->lowerEnergy(), orig[0].energy );
+
+  // A blank row is not a point of zero efficiency
+  widget->addRow();
+  BOOST_CHECK_EQUAL( widget->row( orig.size() ).eff->text().toUTF8(), "" );
+  edited = widget->apply( problems );
+  BOOST_CHECK_EQUAL( problems, "" );
+  BOOST_CHECK_EQUAL( edited->efficiencyCurve()->energyEfficiencies().size(), orig.size() );
+
+  // Zero can also be typed, but not less than that
+  widget->row( 9 ).eff->setText( "0" );
+  edited = widget->apply( problems );
+  BOOST_CHECK_EQUAL( problems, "" );
+  BOOST_CHECK_EQUAL( edited->efficiencyCurve()->energyEfficiencies().at( 9 ).efficiency, 0.0f );
+  widget->row( 9 ).eff->setText( "-0.1" );
+  widget->apply( problems );
+  BOOST_CHECK_EQUAL( problems, "dmw-err-nonpositive-row" );
+
+  // A curve needs more than zeros
+  vector<DrfModifyCalc::PointRow> rows( 3 );
+  for( size_t i = 0; i < rows.size(); ++i )
+    rows[i].energy = 100.0*(i + 1);
+  rows[0].efficiency = 0.1;
+  vector<DrfModifyCalc::Problem> calc_problems;
+  BOOST_CHECK( !DrfModifyCalc::applyPointRows( *edited, DrfModifyCalc::AnchorEditor::CurvePairs, rows,
+                                               measured_options(), nullptr, calc_problems ) );
+  BOOST_CHECK_EQUAL( problems_to_string( calc_problems ), "dmw-err-need-two-points" );
+}//BOOST_AUTO_TEST_CASE( a_curve_can_have_points_of_zero_efficiency )
+
+
+// Numbers are not read up to the first character that is not part of one: "1,5" is not 1
+BOOST_AUTO_TEST_CASE( partly_read_numbers_are_refused )
+{
+  ModifySession session;
+
+  auto drf = make_shared<DetectorPeakResponse>( "eqn", "an equation, without points" );
+  drf->fromExpOfLogPowerSeries( { -0.45f, -0.62f, -0.20f }, { 0.05f, 0.02f, 0.01f }, 0.0f, 7.62f*PhysicalUnits::cm,
+                                PhysicalUnits::MeV, 0.0f, 0.0f, DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+
+  string problems;
+  TestModifyWidget * const widget = session.open( drf );
+  const double us = 1.0E-6*PhysicalUnits::second;
+
+  widget->setPileupTime( " 1.5 " );
+  shared_ptr<DetectorPeakResponse> edited = widget->apply( problems );
+  BOOST_CHECK_EQUAL( problems, "" );
+  BOOST_REQUIRE( edited->pileupResolvingTime() );
+  BOOST_CHECK_CLOSE( edited->pileupResolvingTime()->value, 1.5*us, 1.0E-6 );
+
+  for( const char * const text : { "1,5", "1.5 ms", "0.5x", "5e-6 s", "abc", "0", "51", "nan" } )
+  {
+    widget->setPileupTime( text );
+    widget->apply( problems );
+    BOOST_CHECK_MESSAGE( problems == "dmw-err-pileup-tau", "'" << text << "' gave '" << problems << "'" );
+  }
+  widget->setPileupTime( "" );
+
+  // The uncertainties and correlations of the coefficients
+  const double orig_sigma = widget->sigma( 1 );
+  BOOST_CHECK_CLOSE( orig_sigma, 0.02, 1.0E-3 );
+  for( const char * const text : { "0,04", "4%", "-0.1", "nan", "inf", "abc", "" } )
+  {
+    widget->enterSigma( 1, text );
+    BOOST_CHECK_MESSAGE( widget->sigma( 1 ) == orig_sigma, "An uncertainty of '" << text << "' gave " << widget->sigma( 1 ) );
+  }
+  for( const char * const text : { "0,9", "90%", "5", "-1.1", "nan", "abc" } )
+  {
+    widget->enterRho( 0, 1, text );
+    BOOST_CHECK_MESSAGE( widget->rho( 0, 1 ) == 0.0, "A correlation of '" << text << "' gave " << widget->rho( 0, 1 ) );
+  }
+
+  // The detector has no covariance, and nothing that was typed so far makes one
+  const shared_ptr<const DetectorEfficiencyUncert> uncert = widget->apply( problems )->efficiencyUncert();
+  BOOST_CHECK( !uncert || uncert->coefficientCovariance().empty() );
+
+  widget->enterSigma( 1, "0.04" );
+  widget->enterRho( 0, 1, "-0.5" );
+  BOOST_CHECK_EQUAL( widget->sigma( 1 ), 0.04 );
+  BOOST_CHECK_EQUAL( widget->rho( 0, 1 ), -0.5 );
+  BOOST_CHECK_EQUAL( widget->rho( 1, 0 ), -0.5 );
+  edited = widget->apply( problems );
+  BOOST_CHECK_EQUAL( problems, "" );
+  BOOST_REQUIRE( edited->efficiencyUncert() );
+  BOOST_CHECK_EQUAL( edited->efficiencyUncert()->coefficientCovariance().size(), 9 );
+}//BOOST_AUTO_TEST_CASE( partly_read_numbers_are_refused )

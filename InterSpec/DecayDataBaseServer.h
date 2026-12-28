@@ -79,11 +79,15 @@ class EnergyToNuclideServer
   typedef std::vector<EnergyNuclidePair> EnergyNuclidePairVec;
   
 public:
-  //matcher() will throw if it is unable to initialse the database
+  //energyToNuclide(...) returns the list for the limits passed in (see
+  //  initGammaToNuclideMatches(...)), as other searches, or sessions, may be
+  //  using other limits at the same time.
+  //  It will throw if it is unable to initialse the database
   //  so you may wish to call DecayDataBaseServer::setDecayXmlFile(...) or
   //  DecayDataBaseServer::setDecayXmlFile(...) before calling energyToNuclide()
   //  - otherwise will always return a valid pointer
-  static const std::shared_ptr< const EnergyNuclidePairVec > energyToNuclide();
+  static const std::shared_ptr< const EnergyNuclidePairVec > energyToNuclide( const double halfLife,
+                                                                 const double minRelativeBranchRatio );
 
   static bool initialized();
 

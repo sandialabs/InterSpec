@@ -4,4 +4,5 @@
   <message id="sfqw-options">Options</message>
   <message id="sfqw-update">Update</message>
   <message id="sfqw-load-selected">Load Selected</message>
+  <message id="sfqw-files-not-checked">{1} matching files. {2} files could not be checked, as a regular expression is too complex for them. Took {3}.</message>
 </messages>

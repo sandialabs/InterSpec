@@ -190,6 +190,30 @@ CoarseResolutionType coarse_resolution_from_peaks( const deque<std::shared_ptr<c
 }
 
 
+CoarseResolutionType guess_type_from_search_peaks( const deque<std::shared_ptr<const PeakDef>> &peaks,
+                                                   const shared_ptr<const SpecUtils::Measurement> &data )
+{
+  const CoarseResolutionType type = coarse_resolution_from_peaks( peaks, data );
+  if( (type != CoarseResolutionType::High) || !data )
+    return type;
+
+  vector<double> ratios;    // of the widths to those of a HPGe detector
+  for( const shared_ptr<const PeakDef> &p : peaks )
+  {
+    if( p && p->gausPeak() && (p->mean() > 50.0) && (p->mean() < 3000.0) )
+      ratios.push_back( p->fwhm() / hpge_fwhm_fcn( static_cast<float>( p->mean() ) ) );
+  }
+  if( ratios.size() < 3 )
+    return type;
+  // (measured and simulated spectra: medians of 0.5 to 2.0 for HPGe, but for one in 700; 2 to 6 for H3D M400)
+  const double max_hpge_median = 2.0;
+  std::nth_element( begin(ratios), begin(ratios) + ratios.size()/2, end(ratios) );
+  if( ratios[ratios.size()/2] <= max_hpge_median )
+    return type;
+  return (PeakFitSpec::initial_lowres_highres_classify( data ) == PeakFitSpec::SpecClassType::High) ? type : CoarseResolutionType::CZT;
+}//guess_type_from_search_peaks(...)
+
+
 CoarseResolutionType classify_det_type(
   const vector<PeakDef> &peaks,
   const shared_ptr<const SpecUtils::Measurement> & )
@@ -1441,5 +1465,19 @@ bool find_spectroscopic_extent( std::shared_ptr<const SpecUtils::Measurement> me
   
   return true;
 }//bool find_spectroscopic_extent(...)
+
+
+double channel_for_energy_in_spectrum( const SpecUtils::EnergyCalibration &cal, const double energy )
+{
+  if( cal.type() == SpecUtils::EnergyCalType::LowerChannelEdge )
+  {
+    if( static_cast<float>(energy) < cal.lower_energy() )
+      return 0.0;
+    if( static_cast<float>(energy) >= cal.upper_energy() )
+      return static_cast<double>( cal.num_channels() );
+  }//if( calibration is given by the channel edges )
+  
+  return cal.channel_for_energy( energy );
+}//double channel_for_energy_in_spectrum(...)
 
 }//namespace PeakFitUtils

@@ -49,7 +49,6 @@ namespace Wt
   class WText;
   class WCheckBox;
   class WComboBox;
-  class WTableView;
   class WPushButton;
 }//namespace Wt
 

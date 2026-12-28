@@ -15,7 +15,7 @@
   <message id="dcw-source-label">源：</message>
   <message id="dcw-neutron">中子</message>
   <message id="dcw-tt-neut-not-imp">尚未实现中子剂量计算。</message>
-  <message id="dcw-tt-distance">从源中心到探测器表面的距离。数字后面必须跟单位；有效单位为：meters、m、cm、mm、km、feet、ft、'、in、inches或\"。您还可以添加多个距离，例如'3ft 4in'或'3.6E-2 m 12 cm'，它们分别等于40英寸和15.6厘米。</message>
+  <message id="dcw-tt-distance">从源中心到探测器表面的距离。数字后面必须跟单位；有效单位为：meters、m、cm、mm、km、feet、ft、'、in、inches或"。您还可以添加多个距离，例如'3ft 4in'或'3.6E-2 m 12 cm'，它们分别等于40英寸和15.6厘米。</message>
   <message id="dcw-shield-empty-text">屏蔽材料</message>
   <message id="dcw-runtime-checks-failed">运行时健全性检查失败！</message>
   <message id="dcw-runtime-check-msg">

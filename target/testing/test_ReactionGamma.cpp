@@ -45,6 +45,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/ReactionGamma.h"
+#include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/IsotopeSearchByEnergyModel.h"
@@ -108,13 +109,11 @@ struct TempXmlFile
 };//struct TempXmlFile
 
 
-const ReactionGamma::Reaction *find_reaction( const ReactionGamma &db, const ReactionType type,
-                                              const string &name, const string &target_nuc = "" )
+const ReactionGamma::Reaction *find_reaction( const ReactionGamma &db, const ReactionType type, const string &name )
 {
   for( const ReactionGamma::Reaction * const rctn : db.reactions( type ) )
   {
-    const string nuc = rctn->targetNuclide ? rctn->targetNuclide->symbol : string();
-    if( (rctn->name() == name) && (target_nuc.empty() || (target_nuc == nuc)) )
+    if( rctn->name() == name )
       return rctn;
   }
   return nullptr;
@@ -271,37 +270,42 @@ BOOST_AUTO_TEST_CASE( newFormatParsing )
   BOOST_CHECK( src_b->url.empty() );
   BOOST_CHECK( !db->data_source( "NotThere" ) );
 
+  // The two Mg targets are made into one reaction, with their lines sorted by energy
+  BOOST_REQUIRE_EQUAL( db->reactions( AlphaInelasticScatter ).size(), 1 );
+  const ReactionGamma::Reaction * const mg = find_reaction( *db, AlphaInelasticScatter, "Mg(a,a)" );
+  BOOST_REQUIRE( mg );
+  BOOST_CHECK( !mg->targetNuclide && !mg->productNuclide && !mg->isotopic );
+  BOOST_CHECK( mg->targetElement && (mg->targetElement->symbol == "Mg") );
+  BOOST_CHECK_EQUAL( mg->remark, "Mg-24 remark" );
+  BOOST_CHECK_EQUAL( mg->conditions, "5 MeV alphas" );
+  BOOST_CHECK_EQUAL( mg->sources.size(), 2 );
+  BOOST_REQUIRE_EQUAL( mg->gammas.size(), 3 );
+
   // A line with no yield
-  const ReactionGamma::Reaction * const mg24 = find_reaction( *db, AlphaInelasticScatter, "Mg(a,a)", "Mg24" );
-  BOOST_REQUIRE( mg24 );
-  BOOST_CHECK_EQUAL( mg24->remark, "Mg-24 remark" );
-  BOOST_CHECK( mg24->conditions.empty() );
-  BOOST_REQUIRE_EQUAL( mg24->sources.size(), 1 );
-  BOOST_CHECK( mg24->sources[0] == src_b );
-  BOOST_CHECK( !mg24->isotopic );
-  BOOST_REQUIRE_EQUAL( mg24->gammas.size(), 1 );
-  const ReactionGamma::Reaction::EnergyYield &mg24_line = mg24->gammas[0];
+  const ReactionGamma::Reaction::EnergyYield &mg24_line = mg->gammas[2];
   BOOST_CHECK_CLOSE( mg24_line.energy, 1368.625, 1.0E-4 );
+  BOOST_CHECK( mg24_line.isotope && (mg24_line.isotope->symbol == "Mg24") );
+  BOOST_REQUIRE_EQUAL( mg->line_sources( mg24_line ).size(), 1 );
+  BOOST_CHECK( mg->line_sources( mg24_line )[0] == src_b );
   BOOST_CHECK( !mg24_line.yield_known() );
   BOOST_CHECK( mg24_line.yield_type == YieldType::Unknown );
   BOOST_CHECK_EQUAL( mg24_line.abundance, 0.0f );
   BOOST_CHECK_LT( mg24_line.abundance_uncert, 0.0f );
   BOOST_CHECK( mg24_line.doppler_broadened );
-  BOOST_CHECK( !mg24_line.delayed && !mg24_line.xray && !mg24_line.isotope );
+  BOOST_CHECK( !mg24_line.delayed && !mg24_line.xray );
   BOOST_CHECK_EQUAL( mg24_line.remark, "Slight Doppler Broadened" );
   BOOST_CHECK_EQUAL( ReactionGamma::line_note( mg24_line ), "yield not known, Doppler broadened" );
 
-  // A target with its own conditions and source, and an estimated yield
-  const ReactionGamma::Reaction * const mg25 = find_reaction( *db, AlphaInelasticScatter, "Mg(a,a)", "Mg25" );
-  BOOST_REQUIRE( mg25 );
-  BOOST_CHECK_EQUAL( mg25->conditions, "5 MeV alphas" );
-  BOOST_REQUIRE_EQUAL( mg25->gammas.size(), 2 );
-  BOOST_CHECK_CLOSE( mg25->gammas[0].abundance, 0.586, 1.0E-4 );
-  BOOST_CHECK( mg25->gammas[0].yield_type == YieldType::Measured );
-  BOOST_CHECK( mg25->gammas[0].yield_known() );
-  BOOST_CHECK( ReactionGamma::line_note( mg25->gammas[0] ).empty() );
-  BOOST_CHECK( mg25->gammas[1].yield_type == YieldType::Estimated );
-  BOOST_CHECK_EQUAL( ReactionGamma::line_note( mg25->gammas[1] ), "estimated yield" );
+  // The lines of the other target, one with an estimated yield
+  BOOST_CHECK( mg->gammas[0].isotope && (mg->gammas[0].isotope->symbol == "Mg25") );
+  BOOST_REQUIRE_EQUAL( mg->line_sources( mg->gammas[0] ).size(), 1 );
+  BOOST_CHECK( mg->line_sources( mg->gammas[0] )[0] == src_a );
+  BOOST_CHECK_CLOSE( mg->gammas[0].abundance, 0.586, 1.0E-4 );
+  BOOST_CHECK( mg->gammas[0].yield_type == YieldType::Measured );
+  BOOST_CHECK( mg->gammas[0].yield_known() );
+  BOOST_CHECK( ReactionGamma::line_note( mg->gammas[0] ).empty() );
+  BOOST_CHECK( mg->gammas[1].yield_type == YieldType::Estimated );
+  BOOST_CHECK_EQUAL( ReactionGamma::line_note( mg->gammas[1] ), "estimated yield" );
 
   // The section's source and conditions apply to targets that give none
   const ReactionGamma::Reaction * const fe = find_reaction( *db, NeutronInelasticScatter, "Fe(n,n)" );
@@ -466,6 +470,92 @@ BOOST_AUTO_TEST_CASE( legacyFormatParsing )
 }//BOOST_AUTO_TEST_CASE( legacyFormatParsing )
 
 
+// Targets of one element, as in data files from before the shipped one had a single target per element
+BOOST_AUTO_TEST_CASE( mergedTargets )
+{
+  set_data_dir();
+  const SandiaDecay::SandiaDecayDataBase * const decay_db = DecayDataBaseServer::database();
+  BOOST_REQUIRE( decay_db );
+
+  const TempXmlFile file( R"xml(<reactiongammas version="2">
+  <sources><source id="A" citation="a"/></sources>
+  <alphaneutron>
+    <target nuclide="O17" product="Ne20">
+      <line energy="1633.8" yield="100"/>
+    </target>
+    <target nuclide="Be" src="A">
+      <line energy="4438.9" yield="100"/>
+    </target>
+    <target nuclide="O18" product="Ne21" src="A" conditions="5 MeV">
+      <remark>O-18 remark</remark>
+      <line energy="350.7" yield="100"/>
+      <line energy="2437.8" yield="6"/>
+    </target>
+    <target nuclide="O17" product="Ne20" src="A" conditions="5 MeV">
+      <remark>O-17 remark</remark>
+      <line energy="2613.8" yield="0.4"/>
+    </target>
+    <target nuclide="F19" product="Na22" src="A">
+      <line energy="583" yield="57"/>
+    </target>
+    <target nuclide="F19" product="Na22" src="A">
+      <line energy="197.1" yield="100"/>
+    </target>
+  </alphaneutron>
+  <neutroninelasticscatter src="A">
+    <target nuclide="W"><line energy="111.2" yield="40" iso="W184"/></target>
+    <target nuclide="W182" isotopic="true"><line energy="100.1" yield="100"/></target>
+  </neutroninelasticscatter>
+</reactiongammas>)xml" );
+
+  unique_ptr<ReactionGamma> db;
+  BOOST_REQUIRE_NO_THROW( db = make_unique<ReactionGamma>( file.m_path, decay_db ) );
+  BOOST_REQUIRE_EQUAL( db->reactions( AlphaNeutron ).size(), 3 );
+  BOOST_CHECK_EQUAL( db->reactions( NeutronInelasticScatter ).size(), 2 );  //an enriched sample stays apart
+
+  const ReactionGamma::Reaction * const o = find_reaction( *db, AlphaNeutron, "O(a,n)" );
+  BOOST_REQUIRE( o );
+  BOOST_CHECK( !o->targetNuclide && !o->productNuclide );
+  BOOST_CHECK_EQUAL( o->remark, "O-18 remark; O-17 remark" );
+  BOOST_CHECK_EQUAL( o->conditions, "5 MeV" );
+  BOOST_CHECK( o->sources.empty() );  //as one target gave no source
+
+  const vector<tuple<double,string,size_t>> expected = {  //energy, isotope, number of sources
+    { 350.7, "O18", 1 }, { 1633.8, "O17", 0 }, { 2437.8, "O18", 1 }, { 2613.8, "O17", 1 }
+  };
+  BOOST_REQUIRE_EQUAL( o->gammas.size(), expected.size() );
+  for( size_t i = 0; i < expected.size(); ++i )
+  {
+    const ReactionGamma::Reaction::EnergyYield &line = o->gammas[i];
+    BOOST_CHECK_CLOSE( line.energy, get<0>(expected[i]), 1.0E-4 );
+    BOOST_CHECK( line.isotope && (line.isotope->symbol == get<1>(expected[i])) );
+    BOOST_CHECK_EQUAL( o->line_sources( line ).size(), get<2>(expected[i]) );
+  }
+
+  // The same reaction is given, however it is asked for
+  for( const char * const name : { "O(a,n)", "O17(a,n)", "O18(a,n)" } )
+    BOOST_CHECK( db->reaction( name ) == o );
+  BOOST_CHECK_THROW( db->reaction( "O16(a,n)" ), std::exception );
+  BOOST_CHECK_THROW( db->reaction( "O(a,p)" ), std::exception );
+
+  BOOST_CHECK( o->nearest_line( 1600.0f ) == &(o->gammas[1]) );
+  BOOST_CHECK( o->nearest_line( 9000.0f ) == &(o->gammas[3]) );
+
+  vector<ReactionGamma::ReactionPhotopeak> lines;
+  BOOST_REQUIRE_NO_THROW( db->gammas( "O17(a,n)", lines ) );
+  BOOST_CHECK_EQUAL( lines.size(), 2 );
+
+  // Targets that are all for one nuclide keep it, so their lines do not need it
+  const ReactionGamma::Reaction * const f = find_reaction( *db, AlphaNeutron, "F(a,n)" );
+  BOOST_REQUIRE( f && (f->gammas.size() == 2) );
+  BOOST_CHECK( f->targetNuclide && (f->targetNuclide->symbol == "F19") );
+  BOOST_CHECK( f->productNuclide && (f->productNuclide->symbol == "Na22") );
+  BOOST_CHECK_CLOSE( f->gammas[0].energy, 197.1, 1.0E-4 );
+  BOOST_CHECK( !f->gammas[0].isotope && f->gammas[0].sources.empty() );
+  BOOST_CHECK_EQUAL( f->sources.size(), 1 );
+}//BOOST_AUTO_TEST_CASE( mergedTargets )
+
+
 BOOST_AUTO_TEST_CASE( invalidInput )
 {
   set_data_dir();
@@ -508,6 +598,8 @@ BOOST_AUTO_TEST_CASE( invalidInput )
   BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Fe\" isotopic=\"true\"><line energy=\"846.78\" yield=\"100\"/></target>" ) ) );
   BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Fe\"><line energy=\"846.78\" yield=\"100\" iso=\"Fe556\"/></target>" ) ) );
   BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Xx\"><line energy=\"846.78\" yield=\"100\"/></target>" ) ) );
+  // An unknown isotope is not the natural element
+  BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Fe99\"><line energy=\"846.78\" yield=\"100\"/></target>" ) ) );
   // An isotope of another element
   BOOST_CHECK( !parses( wrap_scatter_target( "<target nuclide=\"Fe\"><line energy=\"846.78\" yield=\"100\" iso=\"Cd113\"/></target>" ) ) );
   // Energies and yields that are not positive (an unknown yield is left out, not zero)
@@ -664,12 +756,17 @@ BOOST_AUTO_TEST_CASE( shippedDataFile )
     found_14 |= (fabs( line.energy - 14.413 ) < 0.01);
   BOOST_CHECK( found_14 );
 
-  // Mg-24(a,a') 1368.6 keV was observed, but not quantified
+  // Mg-25(a,a') 585.0 keV could not be told apart from F19(a,n) 583.0 keV, so has no yield
   BOOST_REQUIRE_NO_THROW( db->gammas( "Mg24(a,a)", lines ) );
   BOOST_REQUIRE_EQUAL( lines.size(), 1 );
-  BOOST_CHECK( !lines[0].yield_known() );
+  BOOST_CHECK_CLOSE( lines[0].energy, 1368.625, 1.0E-4 );
+  BOOST_CHECK( lines[0].yield_known() );
   BOOST_REQUIRE( lines[0].line );
   BOOST_CHECK( lines[0].line->doppler_broadened );
+  BOOST_REQUIRE_NO_THROW( db->gammas( "Mg25(a,a)", lines ) );
+  BOOST_REQUIRE_EQUAL( lines.size(), 1 );
+  BOOST_CHECK_CLOSE( lines[0].energy, 585.028, 1.0E-4 );
+  BOOST_CHECK( !lines[0].yield_known() );
 
   // The enriched W-182 sample is separate from natural tungsten
   string names;
@@ -1050,6 +1147,206 @@ BOOST_AUTO_TEST_CASE( shippedDataAdditions )
 }//BOOST_AUTO_TEST_CASE( shippedDataAdditions )
 
 
+// Each name is one reaction, so looking a reaction up by its name gives all of its lines
+BOOST_AUTO_TEST_CASE( shippedReactionNamesAreUnique )
+{
+  set_data_dir();
+  const ReactionGamma * const db = ReactionGammaServer::database();
+  BOOST_REQUIRE( db );
+
+  for( ReactionType type = ReactionType(0); type < NumReactionType; type = ReactionType(type + 1) )
+  {
+    for( const ReactionGamma::Reaction * const rctn : db->reactions( type ) )
+    {
+      const string name = rctn->name();
+      const ReactionGamma::Reaction *by_name = nullptr;
+      BOOST_CHECK_NO_THROW( by_name = db->reaction( name ) );
+      BOOST_CHECK_MESSAGE( by_name == rctn, "'" << name << "' does not give the reaction it is the name of" );
+
+      RelActCalcAuto::SrcVariant src;
+      BOOST_CHECK_NO_THROW( src = RelActCalcAuto::source_from_string( name ) );
+      BOOST_CHECK_MESSAGE( RelActCalcAuto::reaction( src ) == rctn, "Isotopics does not get '" << name << "' by its name" );
+    }
+  }//for( loop over ReactionType )
+}//BOOST_AUTO_TEST_CASE( shippedReactionNamesAreUnique )
+
+
+// Isotopics leaves out lines with a rough yield, and warns of Doppler-broadened ones
+BOOST_AUTO_TEST_CASE( shippedRoughYieldsAndBroadLines )
+{
+  set_data_dir();
+  const ReactionGamma * const db = ReactionGammaServer::database();
+  BOOST_REQUIRE( db );
+
+  // Estimated yields of neutron capture lines are used
+  size_t num_rough = 0, num_estimated = 0;
+  for( ReactionType type = ReactionType(0); type < NumReactionType; type = ReactionType(type + 1) )
+  {
+    for( const ReactionGamma::Reaction * const rctn : db->reactions( type ) )
+    {
+      for( const ReactionGamma::Reaction::EnergyYield &line : rctn->gammas )
+      {
+        num_estimated += (line.yield_type == ReactionGamma::Reaction::YieldType::Estimated);
+        if( !rctn->yield_is_rough( line ) )
+          continue;
+        num_rough += 1;
+        BOOST_CHECK_MESSAGE( (rctn->name() == "Si(a,p)") && (fabs(line.energy - 78.07) < 0.01),
+                             rctn->name() << " " << line.energy << " keV is not used by isotopics" );
+      }
+    }
+  }//for( loop over ReactionType )
+  BOOST_CHECK_EQUAL( num_rough, 1 );
+  BOOST_CHECK_GT( num_estimated, 500 );
+
+  // The levels of C12 and Li7 these are from live less than 0.1 ps
+  for( const pair<string,float> &expected : { pair<string,float>{"Be(a,n)", 4439.0f}, {"C(n,n)", 4438.0f}, {"B(n,a)", 477.6f},
+                                              {"B(n,g)", 477.595f}, {"B(n,n)", 477.7f}, {"Li(n,n)", 478.4f}, {"Li(a,a)", 477.595f} } )
+  {
+    const ReactionGamma::Reaction *rctn = nullptr;
+    BOOST_REQUIRE_NO_THROW( rctn = db->reaction( expected.first ) );
+    const ReactionGamma::Reaction::EnergyYield * const line = rctn->nearest_line( expected.second );
+    BOOST_REQUIRE( line );
+    BOOST_CHECK_MESSAGE( (fabs(line->energy - expected.second) < 0.005f) && line->doppler_broadened,
+                         expected.first << " " << line->energy << " keV is not marked as Doppler broadened" );
+  }
+}//BOOST_AUTO_TEST_CASE( shippedRoughYieldsAndBroadLines )
+
+
+// A level that is made by neutrons, instead of by alphas, lives as short, so its gammas are broad for light nuclei too
+BOOST_AUTO_TEST_CASE( shippedBroadNeutronLines )
+{
+  set_data_dir();
+  const ReactionGamma * const db = ReactionGammaServer::database();
+  BOOST_REQUIRE( db );
+
+  struct Line{ const char *reaction; double energy; bool broad; };
+  const vector<Line> lines = {
+    // The levels these are from live at most 0.6 ps (half lives of ENSDF)
+    { "Al(n,n)", 2211.8, true },  // 27 fs
+    { "Al(n,n)", 1720.8, true },  // 9 fs
+    { "Al(n,n)", 2981.3, true },  // 4 fs
+    { "Si(n,n)", 1778.8, true },  // 475 fs
+    { "N(n,n)", 2312.8, true },   // 68 fs
+    { "F(n,n)", 1356.5, true },   // 4 fs
+    { "P(n,n)", 1266.07, true },  // 510 fs
+    { "S(n,a)", 1273.0, true },   // 291 fs
+    { "S(n,a)", 2028.4, true },   // 306 fs
+    { "S(n,a)", 2425.73, true },  // 18 fs
+    { "Cl(n,n)", 3002.2, true },  // 22 fs; measured to be broad with fission neutrons, as is the next one
+    { "Na(n,n)", 2390.6, true },  // 600 fs
+    // Neutrons push the nuclei less than alphas do, so these have mostly stopped before the gamma is emitted
+    { "Al(n,n)", 1014.4, false }, // 1.49 ps
+    { "Mg(n,n)", 1368.53, false },// 1.36 ps
+    { "Na(n,n)", 440.0, false },  // 1.14 ps; measured to be narrow
+    // The nuclei have stopped before these are emitted
+    { "Al(n,n)", 843.75, false }, // 35 ps
+    { "Fe(n,n)", 846.78, false }, // 6 ps
+    { "O(n,n)", 6129.3, false },  // 18 ps
+    { "F(n,n)", 197.1, false }    // 89 ns
+  };
+  for( const Line &expected : lines )
+  {
+    const ReactionGamma::Reaction *rctn = nullptr;
+    BOOST_REQUIRE_NO_THROW( rctn = db->reaction( expected.reaction ) );
+    const ReactionGamma::Reaction::EnergyYield * const line = find_line( rctn, expected.energy );
+    BOOST_REQUIRE_MESSAGE( line, expected.reaction << " has no " << expected.energy << " keV line" );
+    BOOST_CHECK_MESSAGE( line->doppler_broadened == expected.broad, expected.reaction << " " << line->energy << " keV is "
+                         << (expected.broad ? "not " : "") << "marked as Doppler broadened" );
+  }
+}//BOOST_AUTO_TEST_CASE( shippedBroadNeutronLines )
+
+
+// The alpha reactions, whose yields were corrected for detector efficiency in December 2026
+BOOST_AUTO_TEST_CASE( shippedAlphaReactions )
+{
+  set_data_dir();
+  const ReactionGamma * const db = ReactionGammaServer::database();
+  BOOST_REQUIRE( db );
+
+  const auto get_line = [db]( const char * const rctn, const double energy ) -> ReactionGamma::Reaction::EnergyYield {
+    const ReactionGamma::Reaction::EnergyYield * const line = find_line( db->reaction( rctn ), energy );
+    BOOST_REQUIRE_MESSAGE( line, rctn << " has no " << energy << " keV line" );
+    return *line;
+  };//get_line
+
+  const auto num_lines_near = [db]( const char * const rctn, const double energy ) -> size_t {
+    const vector<ReactionGamma::Reaction::EnergyYield> &lines = db->reaction( rctn )->gammas;
+    return std::count_if( begin(lines), end(lines), [energy]( const ReactionGamma::Reaction::EnergyYield &line ){
+      return (fabs(line.energy - energy) < 1.0);
+    } );
+  };//num_lines_near
+
+  // Lines that were in several of the parts these reactions used to be in
+  const vector<tuple<const char *,double,double,const char *>> expected = {  //reaction, energy, yield, isotope
+    { "O(a,n)", 350.725, 1.0, "O18" }, { "O(a,n)", 1395.131, 0.202, "O18" }, { "O(a,n)", 2437.84, 0.0595, "O18" },
+    { "O(a,n)", 1633.602, 0.15, "O17" }, { "Mg(a,n)", 1273.361, 0.61, "Mg26" }, { "Mg(a,n)", 1778.969, 1.0, "Mg25" }
+  };
+  for( const tuple<const char *,double,double,const char *> &val : expected )
+  {
+    const ReactionGamma::Reaction::EnergyYield line = get_line( get<0>(val), get<1>(val) );
+    BOOST_CHECK_CLOSE( line.abundance, get<2>(val), 0.01 );
+    BOOST_CHECK( line.isotope && (line.isotope->symbol == get<3>(val)) );
+    BOOST_CHECK_EQUAL( num_lines_near( get<0>(val), get<1>(val) ), 1 );
+  }
+  BOOST_CHECK_EQUAL( num_lines_near( "O(a,n)", 870.7 ), 0 );  //it is from nitrogen
+  BOOST_CHECK_EQUAL( num_lines_near( "N(a,p)", 870.7 ), 1 );
+  BOOST_CHECK( !get_line( "O(a,n)", 350.725 ).doppler_broadened && get_line( "O(a,n)", 1395.131 ).doppler_broadened );
+
+  // Gammas of one level are emitted in a fixed ratio (ENSDF), whatever the energy of the alphas
+  const vector<tuple<const char *,double,double,double>> level_ratios = {  //reaction, two energies, ratio of their yields
+    { "B(a,p)", 3853.17, 169.3, 1.72 }, { "B(a,p)", 764.316, 169.3, 0.033 }, { "Al(a,p)", 3498.33, 1263.13, 0.81 },
+    { "Na(a,p)", 2938.16, 1129.61, 0.107 }, { "O(a,n)", 2787.87, 2437.84, 0.20 }, { "F(a,n)", 637.5, 1528.1, 0.047 },
+    { "Re(a,a)", 168.5, 303.0, 5.26 }
+  };
+  for( const tuple<const char *,double,double,double> &val : level_ratios )
+  {
+    const ReactionGamma::Reaction::EnergyYield lhs = get_line( get<0>(val), get<1>(val) );
+    const ReactionGamma::Reaction::EnergyYield rhs = get_line( get<0>(val), get<2>(val) );
+    BOOST_REQUIRE( lhs.yield_known() && rhs.yield_known() );
+
+    const double lhs_uncert = std::max( lhs.abundance_uncert, 0.0f ) / lhs.abundance;  //reference lines have none
+    const double rhs_uncert = std::max( rhs.abundance_uncert, 0.0f ) / rhs.abundance;
+    const double uncert = sqrt( lhs_uncert*lhs_uncert + rhs_uncert*rhs_uncert );
+    BOOST_CHECK_MESSAGE( fabs( (lhs.abundance / rhs.abundance)/get<3>(val) - 1.0 ) < std::max( uncert, 0.02 ),
+                         get<0>(val) << " " << get<1>(val) << " and " << get<2>(val) << " keV: ratio "
+                         << (lhs.abundance / rhs.abundance) << ", but should be " << get<3>(val) );
+  }//for( loop over level_ratios )
+
+  // Escape peaks, of the measurements the data is from, are not lines of the reaction
+  const vector<pair<string,double>> real_gammas = { { "Na(a,n)", 1622.0 }, { "Na(a,n)", 1842.8 }, { "K(a,p)", 501.46 } };
+  const vector<ReactionType> alpha_types = { AlphaNeutron, AlphaProton, AlphaInelasticScatter };
+  vector<const ReactionGamma::Reaction *> alpha_reactions;
+  for( const ReactionType type : alpha_types )
+    alpha_reactions.insert( end(alpha_reactions), begin(db->reactions(type)), end(db->reactions(type)) );
+
+  for( const ReactionGamma::Reaction * const rctn : alpha_reactions )
+  {
+    for( const ReactionGamma::Reaction::EnergyYield &line : rctn->gammas )
+    {
+      const bool is_real = std::any_of( begin(real_gammas), end(real_gammas), [&]( const pair<string,double> &val ){
+        return (val.first == rctn->name()) && (fabs(val.second - line.energy) < 0.01);
+      } );
+      if( is_real )
+        continue;
+
+      for( const ReactionGamma::Reaction * const other : alpha_reactions )
+      {
+        if( other->targetElement != rctn->targetElement )
+          continue;
+        for( const ReactionGamma::Reaction::EnergyYield &strong : other->gammas )
+        {
+          const double diff = strong.energy - line.energy;
+          const bool is_escape = (strong.abundance > line.abundance)
+                                 && ((fabs(diff - 511.0) < 1.5) || (fabs(diff - 1022.0) < 1.5));
+          BOOST_CHECK_MESSAGE( !is_escape, rctn->name() << " " << line.energy << " keV may be an escape peak of "
+                               << other->name() << " " << strong.energy << " keV" );
+        }
+      }//for( loop over reactions of the same element )
+    }//for( loop over lines )
+  }//for( loop over alpha reactions )
+}//BOOST_AUTO_TEST_CASE( shippedAlphaReactions )
+
+
 BOOST_AUTO_TEST_CASE( unknownYieldReferenceLines )
 {
   set_data_dir();
@@ -1068,13 +1365,13 @@ BOOST_AUTO_TEST_CASE( unknownYieldReferenceLines )
   const ReferenceLineInfo::RefLine *unknown_line = nullptr, *known_line = nullptr;
   for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
   {
-    if( fabs( line.m_energy - 1368.625 ) < 0.01 )
+    if( fabs( line.m_energy - 585.028 ) < 0.01 )
       unknown_line = &line;
-    else if( fabs( line.m_energy - 585.028 ) < 0.01 )
+    else if( fabs( line.m_energy - 1368.625 ) < 0.01 )
       known_line = &line;
   }
 
-  BOOST_REQUIRE_MESSAGE( unknown_line, "The Mg-24 1368.6 keV line, of unknown yield, should be a reference line" );
+  BOOST_REQUIRE_MESSAGE( unknown_line, "The Mg-25 585.0 keV line, of unknown yield, should be a reference line" );
   BOOST_REQUIRE( known_line );
 
   BOOST_CHECK( unknown_line->m_intensity_unknown );
@@ -1100,9 +1397,9 @@ BOOST_AUTO_TEST_CASE( unknownYieldReferenceLines )
   ref_lines->toJson( json );
   BOOST_CHECK( json.find( "\"unk\"" ) == string::npos );
 
-  // A reaction with no known yield at all (Cr52(a,a'), not seen in the 5 MeV alpha data) still
+  // A reaction with no known yield at all (Ni(a,a'), not seen in the 5 MeV alpha data) still
   //  gives its line
-  input.m_input_txt = "Cr52(a,a)";
+  input.m_input_txt = "Ni(a,a)";
   BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo( input ) );
   BOOST_REQUIRE( ref_lines );
   BOOST_CHECK( ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid );
@@ -1113,6 +1410,41 @@ BOOST_AUTO_TEST_CASE( unknownYieldReferenceLines )
     BOOST_CHECK( std::isfinite( line.m_normalized_intensity ) );
   }
 }//BOOST_AUTO_TEST_CASE( unknownYieldReferenceLines )
+
+
+// Peaks from CSV files, and what the user types in, with a line that the data had by mistake
+BOOST_AUTO_TEST_CASE( peakSourceOfReplacedLines )
+{
+  set_data_dir();
+  BOOST_REQUIRE( ReactionGammaServer::database() );
+
+  struct Replaced{ string label; double mean; string reaction; double energy; PeakDef::SourceGammaType type; };
+  const vector<Replaced> labels{
+    { "O(a,n) 870.7 keV", 870.7, "N(a,p)", 870.73, PeakDef::NormalGamma },
+    { "F(a,n) 1235.8 keV", 1235.8, "F(a,a)", 1235.8, PeakDef::NormalGamma },
+    { "F(a,n) 511 keV", 511.0, "Annihilation", 510.999, PeakDef::NormalGamma },
+    { "B(a,n) 1291 keV", 1290.6, "B(a,n)", 2312.59, PeakDef::DoubleEscapeGamma },
+    { "Mg(a,n) 2328.0 keV", 2327.7, "Mg(a,n)", 2838.7, PeakDef::SingleEscapeGamma },
+    // These are lines still, or there is no energy given
+    { "O(a,n) 350.725 keV", 350.7, "O(a,n)", 350.725, PeakDef::NormalGamma },
+    { "O(a,n) 874.84 keV", 874.8, "O(a,n)", 874.84, PeakDef::NormalGamma },
+    { "O(a,n)", 870.7, "O(a,n)", 874.84, PeakDef::NormalGamma }
+  };
+  for( const Replaced &expected : labels )
+  {
+    for( const double window : { -1.0, 4.0 } )
+    {
+      PeakDef peak( expected.mean, 1.0, 1000.0 );
+      BOOST_CHECK( PeakModel::setNuclideXrayReaction( peak, expected.label, window ) != PeakModel::SetGammaSource::FailedSourceChange );
+      BOOST_REQUIRE_MESSAGE( peak.reaction(), "'" << expected.label << "' gave no reaction" );
+      const bool any_line = (expected.label.find("keV") == string::npos);  //which line is up to the window
+      BOOST_CHECK_MESSAGE( (peak.reaction()->name() == expected.reaction) && (peak.sourceGammaType() == expected.type)
+                           && (any_line || (fabs(peak.reactionEnergy() - expected.energy) < 0.02)),
+                           "'" << expected.label << "' gave " << peak.reaction()->name() << " " << peak.reactionEnergy()
+                           << " keV, type " << static_cast<int>(peak.sourceGammaType()) );
+    }
+  }//for( const Replaced &expected : labels )
+}//BOOST_AUTO_TEST_CASE( peakSourceOfReplacedLines )
 
 
 BOOST_AUTO_TEST_CASE( peakSourceAssignment )
@@ -1129,6 +1461,12 @@ BOOST_AUTO_TEST_CASE( peakSourceAssignment )
     return peak;
   };//assign lambda
   
+  // The isotope the line of a peak is from
+  const auto line_isotope = []( const PeakDef &peak ) -> string {
+    const ReactionGamma::Reaction::EnergyYield * const line = peak.reaction()->nearest_line( peak.reactionEnergy() );
+    return (line && line->isotope) ? line->isotope->symbol : string();
+  };//line_isotope lambda
+  
   // A reaction named by an isotope is not taken for the nuclide
   PeakDef peak = assign( 100.1, "W182(n,n) 100.100000 keV" );
   BOOST_CHECK( peak.reaction() && (peak.reaction()->name() == "W182(n,n)") && !peak.parentNuclide() );
@@ -1137,16 +1475,16 @@ BOOST_AUTO_TEST_CASE( peakSourceAssignment )
   BOOST_CHECK( peak.reaction() && (peak.reaction()->name() == "Pu239(n,g)") && !peak.parentNuclide() );
   BOOST_CHECK_CLOSE( peak.reactionEnergy(), 5575.0, 1.0E-3 );
   
-  // The line is chosen from every target the name gives, and the peak gets the target that has it
+  // The line is chosen from those of every isotope of the element
   peak = assign( 211.0, "Fe(n,p) 211.000000 keV" );
   BOOST_REQUIRE( peak.reaction() );
   BOOST_CHECK_EQUAL( peak.reaction()->name(), "Fe(n,p)" );
-  BOOST_CHECK( peak.reaction()->targetNuclide && (peak.reaction()->targetNuclide->symbol == "Fe56") );
+  BOOST_CHECK_EQUAL( line_isotope( peak ), "Fe56" );
   BOOST_CHECK_CLOSE( peak.reactionEnergy(), 211.0, 0.1 );
   
   peak = assign( 585.0, "Mg(a,a) 585.000000 keV" );
   BOOST_REQUIRE( peak.reaction() );
-  BOOST_CHECK( peak.reaction()->targetNuclide && (peak.reaction()->targetNuclide->symbol == "Mg25") );
+  BOOST_CHECK_EQUAL( line_isotope( peak ), "Mg25" );
   BOOST_CHECK_CLOSE( peak.reactionEnergy(), 585.03, 0.01 );
   
   // A nuclide is still a nuclide, and an element's reaction still works
@@ -1160,11 +1498,11 @@ BOOST_AUTO_TEST_CASE( peakSourceAssignment )
 BOOST_AUTO_TEST_CASE( energySearchUnknownYield )
 {
   // The Nuclide Search shows "?" for the B.R. of a reaction line the data has no yield for (the
-  //  Mg24(a,a) 1368.6 keV line); sorting by that column must not read the text as a number.
+  //  Mg25(a,a) 585.0 keV line); sorting by that column must not read the text as a number.
   set_data_dir();
   BOOST_REQUIRE( ReactionGammaServer::database() );
   
-  const vector<double> energies{ 1368.6 }, windows{ 1.0 };
+  const vector<double> energies{ 585.0 }, windows{ 1.0 };
   IsotopeSearchByEnergyModel::SearchResults answer;
   IsotopeSearchByEnergyModel::reactionsWithAllEnergies( energies, windows, nullptr, nullptr, {}, {}, {}, answer );
   

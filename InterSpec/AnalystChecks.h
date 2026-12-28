@@ -98,7 +98,8 @@ namespace AnalystChecks
 
   /** #drf_for_checks for the spectrum displayed as `type`, classified from its automated-search
    peaks (running the search, and waiting for it, if it has not run).  A background or secondary
-   spectrum without a valid DRF of its own uses the foreground's, if valid.  GUI thread only.
+   spectrum without a valid DRF of its own uses the foreground's, if valid, and not of another kind of
+   detector (see #PeakSearchGuiUtils::is_from_other_detector_kind).  GUI thread only.
    */
   InterSpec_API ChecksDrf drf_for_checks( InterSpec *interspec, const SpecUtils::SpectrumType type );
 
@@ -142,6 +143,15 @@ namespace AnalystChecks
   InterSpec_API double elevation_test_uncert( const PeakDef &peak,
                                               const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks,
                                               const std::shared_ptr<const SpecUtils::Measurement> &data );
+
+  /** The background peak the elevated-above-background tests compare a foreground peak to: the closest one within
+   0.75 of their average FWHM; null if there is none.
+
+   A Gaussian peak is only compared to Gaussian peaks, as a region ("data defined") peak does not say which lines are
+   in it.  For a foreground region peak, half of the width of the region is used as its FWHM.
+   */
+  InterSpec_API std::shared_ptr<const PeakDef> elevation_test_background_peak( const PeakDef &foreground_peak,
+                                              const std::deque<std::shared_ptr<const PeakDef>> &background_peaks );
   
   
   struct FitPeakOptions {
@@ -394,11 +404,13 @@ namespace AnalystChecks
    @param energy The energy (in keV) to calculate the expected FWHM for
    @param interspec Pointer to the InterSpec session
    @param source If non-null, set to a short description of where the FWHM came from.
+   @param specType The spectrum the peak is in; see #make_expected_fwhm_fcn.
    @return The expected FWHM in keV
    @throws std::runtime_error if no InterSpec session, no foreground loaded, energy not positive,
            or FWHM cannot be determined
    */
-  InterSpec_API float get_expected_fwhm( const double energy, InterSpec *interspec, std::string *source = nullptr );
+  InterSpec_API float get_expected_fwhm( const double energy, InterSpec *interspec, std::string *source = nullptr,
+                                         const SpecUtils::SpectrumType specType = SpecUtils::SpectrumType::Foreground );
 
   /** Returns a callable giving the expected FWHM (keV) at an energy (keV).
 
@@ -414,10 +426,13 @@ namespace AnalystChecks
 
    @param interspec Pointer to the InterSpec session
    @param source If non-null, set to a short description of where the FWHM comes from.
+   @param specType The spectrum the peaks are in.  The FWHM is that of the foreground, unless this spectrum is from another
+          kind of detector (see #PeakSearchGuiUtils::is_from_other_detector_kind).
    @return Function mapping energy (keV) to expected FWHM (keV)
    @throws std::runtime_error if no InterSpec session or no foreground loaded
    */
-  InterSpec_API std::function<float(double)> make_expected_fwhm_fcn( InterSpec *interspec, std::string *source = nullptr );
+  InterSpec_API std::function<float(double)> make_expected_fwhm_fcn( InterSpec *interspec, std::string *source = nullptr,
+                                         const SpecUtils::SpectrumType specType = SpecUtils::SpectrumType::Foreground );
 
   /** Worker-safe implementation of `make_expected_fwhm_fcn(InterSpec *)`.
 

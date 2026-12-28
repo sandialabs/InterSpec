@@ -314,33 +314,6 @@ namespace
   }
 
 
-  /** Throws if `obj` has a field that is not one of `allowed` - so a misspelled name is said to be,
-   rather than its value quietly not used.  `what` says what `obj` is ("drf_fit", "a source", ...).
-   Names starting with an underscore are a client's own, and are let be. */
-  void check_fields( const json &obj, const vector<const char *> &allowed, const string &what )
-  {
-    if( !obj.is_object() )
-      return;
-
-    for( json::const_iterator iter = obj.begin(); iter != obj.end(); ++iter )
-    {
-      const string &key = iter.key();
-      if( key.empty() || (key[0] == '_') )
-        continue;
-
-      const bool known = std::any_of( begin(allowed), end(allowed),
-                                      [&key]( const char * const name ){ return key == name; } );
-      if( known )
-        continue;
-
-      string all;
-      for( const char * const name : allowed )
-        all += (all.empty() ? "" : ", ") + string( name );
-      throw runtime_error( "'" + key + "' is not a field of " + what + "; its fields are: " + all + "." );
-    }//for( loop over the fields of obj )
-  }//check_fields(...)
-
-
   /** A string parameter; empty if it is not there.  A number is taken as its text. */
   string string_param( const json &obj, const char * const key )
   {
@@ -370,35 +343,34 @@ namespace
 
     if( val->is_string() )
     {
-      double answer = 0.0;
-      if( SpecUtils::parse_double( val->get<string>().c_str(), val->get<string>().size(), answer ) )
+      if( const optional<double> answer = LlmTools::number_from_text( val->get<string>() ) )
         return answer;
     }
 
-    throw runtime_error( "'" + string(key) + "' must be a number." );
+    throw runtime_error( "'" + string(key) + "' must be a number (received " + val->dump() + ")." );
   }//number_param(...)
 
 
   optional<bool> bool_param( const json &obj, const char * const key )
   {
-    const json * const val = find( obj, key );
-    if( !val )
+    if( !LlmTools::is_given( obj, key ) )
       return nullopt;
 
-    if( val->is_boolean() )
-      return val->get<bool>();
-
-    if( val->is_string() )
-    {
-      const string text = SpecUtils::to_lower_ascii_copy( val->get<string>() );
-      if( (text == "true") || (text == "yes") || (text == "1") )
-        return true;
-      if( (text == "false") || (text == "no") || (text == "0") )
-        return false;
-    }
-
-    throw runtime_error( "'" + string(key) + "' must be true or false." );
+    return LlmTools::parse_boolean( obj[key], key );
   }//bool_param(...)
+
+
+  /** A length for a DetectorGeometryState, as its text; empty if it is not there.  `name` names it in the error if it is not a length with
+   units, as they must be here, while the state takes a number to be in cm. */
+  string length_param( const json &obj, const char * const key, const string &name )
+  {
+    const string text = string_param( obj, key );
+    if( text.empty() )
+      return text;
+
+    const double length = LlmTools::parse_length( text, name );
+    return (length == 0.0) ? string("0 cm") : text;  //zero may be without units
+  }//length_param(...)
 
 
   /** A number for a result: `nsig` significant figures, null if not finite. */
@@ -413,18 +385,9 @@ namespace
   /** A distance given as text with units; `what` names it in the error. */
   double parse_distance( const string &text, const string &what, const bool allow_zero )
   {
-    double value = -1.0;
-    try
-    {
-      value = PhysicalUnits::stringToDistance( text );
-    }catch( std::exception & )
-    {
-      throw runtime_error( "The " + what + " '" + text + "' is not a distance: give a number with"
-                           " units, e.g. \"20.5 cm\" or \"0.7 mm\"." );
-    }
-
-    if( !std::isfinite(value) || (value < 0.0) || (!allow_zero && (value <= 0.0)) )
-      throw runtime_error( "The " + what + " '" + text + "' must be " + (allow_zero ? "zero or more." : "greater than zero.") );
+    const double value = LlmTools::parse_length( text, what );
+    if( !allow_zero && (value <= 0.0) )
+      throw runtime_error( "The " + what + " '" + text + "' must be greater than zero." );
 
     return value;
   }//parse_distance(...)
@@ -477,13 +440,14 @@ namespace
   SpecUtils::time_point_t parse_iso_date( const string &text, const string &what, bool &has_time )
   {
     static const std::regex date_regex( R"(^\d{4}-\d{2}-\d{2}$)" );
-    static const std::regex date_time_regex( R"(^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?Z?$)" );
+    // The time of day is range checked here, as time_from_string() gives midnight for a bad one.
+    static const std::regex date_time_regex( R"(^\d{4}-\d{2}-\d{2}[T ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?Z?$)" );
 
     const bool is_date = std::regex_match( text, date_regex );
     const bool is_date_time = !is_date && std::regex_match( text, date_time_regex );
     if( !is_date && !is_date_time )
       throw runtime_error( "The " + what + " '" + text + "' must be an ISO date, YYYY-MM-DD"
-                           " (or with a time, YYYY-MM-DDTHH:MM:SS)." );
+                           " (or with a time, YYYY-MM-DDTHH:MM:SS, from 00:00:00 to 23:59:59)." );
 
     const SpecUtils::time_point_t when = SpecUtils::time_from_string( text );
     if( SpecUtils::is_special( when ) )
@@ -530,6 +494,8 @@ namespace
     switch( problem )
     {
       case ceelo::GeometryProblem::DimensionsMissing:     return "dimensions_missing";
+      case ceelo::GeometryProblem::CrystalMaterialMissing: return "crystal_material_missing";
+      case ceelo::GeometryProblem::DeadLayerNotFinite:    return "dead_layer_not_finite";
       case ceelo::GeometryProblem::DeadLayerTooThick:     return "dead_layer_too_thick";
       case ceelo::GeometryProblem::BulletOnNonCylinder:   return "front_edge_radius_on_non_cylinder";
       case ceelo::GeometryProblem::BulletNotFinite:       return "front_edge_radius_not_finite";
@@ -543,7 +509,9 @@ namespace
       case ceelo::GeometryProblem::BoreTipTooBlunt:       return "bore_tip_too_blunt";
       case ceelo::GeometryProblem::BoreOutsideFillet:     return "bore_outside_front_edge_radius";
       case ceelo::GeometryProblem::BoreInsideDeadLayer:   return "bore_inside_dead_layer";
+      case ceelo::GeometryProblem::LayerInvalid:          return "layer_invalid";
       case ceelo::GeometryProblem::AperturePlateInvalid:  return "aperture_plate_invalid";
+      case ceelo::GeometryProblem::MaterialInvalid:       return "material_invalid";
     }//switch( problem )
 
     assert( 0 );
@@ -570,6 +538,7 @@ namespace
       case Field::BoreDepth:           return "bore.depth";
       case Field::DeadFront:           return "dead_layer.front";
       case Field::DeadSide:            return "dead_layer.side";
+      case Field::DeadBack:            return "dead_layer.back";
       case Field::LayerMaterial:       return layer_prefix + "material";
       case Field::LayerFront:          return layer_prefix + "front";
       case Field::LayerSide:           return layer_prefix + "side";
@@ -670,7 +639,7 @@ namespace
     {
       try
       {
-        spec.activity = PhysicalUnits::stringToActivity( activity );
+        spec.activity = PhysicalUnits::stringToActivity( PhysicalUnits::removeThousandsCommas( activity ) );
       }catch( std::exception & )
       {
         throw runtime_error( "The " + who + " activity '" + activity + "' is not an activity: give a"
@@ -688,17 +657,16 @@ namespace
       const size_t percent_pos = uncert.find( '%' );
       if( percent_pos != string::npos )
       {
-        double percent = 0.0;
-        const string number = SpecUtils::trim_copy( uncert.substr( 0, percent_pos ) );
-        if( !SpecUtils::parse_double( number.c_str(), number.size(), percent ) || (percent < 0.0) )
+        const optional<double> percent = LlmTools::plain_number( SpecUtils::trim_copy( uncert.substr( 0, percent_pos ) ) );
+        if( !percent || (*percent < 0.0) )
           throw runtime_error( "The " + who + " activity_uncertainty '" + uncert + "' is not a percentage." );
-        spec.activityUncert = 0.01 * percent;
+        spec.activityUncert = 0.01 * (*percent);
         spec.activityUncertIsFraction = true;
       }else
       {
         try
         {
-          spec.activityUncert = PhysicalUnits::stringToActivity( uncert );
+          spec.activityUncert = PhysicalUnits::stringToActivity( PhysicalUnits::removeThousandsCommas( uncert ) );
         }catch( std::exception & )
         {
           throw runtime_error( "The " + who + " activity_uncertainty '" + uncert + "' must be a percentage"
@@ -762,7 +730,7 @@ namespace
       {
         try
         {
-          spec.ageAtReference = PhysicalUnits::stringToTimeDurationPossibleHalfLife( age,
+          spec.ageAtReference = PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( age ),
                                                          spec.nuclide ? spec.nuclide->halfLife : -1.0 );
         }catch( std::exception & )
         {
@@ -790,8 +758,8 @@ namespace
     {
       if( !shield->is_object() )
         throw runtime_error( "The " + who + " shielding must be an object." );
-      check_fields( *shield, { "material", "thickness", "atomic_number", "areal_density_g_cm2" },
-                    "the " + who + " shielding" );
+      LlmTools::check_fields( *shield, { "material", "thickness", "atomic_number", "areal_density_g_cm2" },
+                              "the " + who + " shielding" );
 
       spec.shieldMaterial.clear();
       spec.shieldThickness = spec.shieldAtomicNumber = spec.shieldArealDensity = 0.0;
@@ -1783,7 +1751,7 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
     const auto take = [&given]( const json &obj, const char * const key, const string &name, string &into ){
       if( has( obj, key ) )
       {
-        into = string_param( obj, key );
+        into = length_param( obj, key, name );
         given.insert( name );
       }
     };
@@ -1842,18 +1810,20 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
     if( const json * const dead = find( params, "dead_layer" ) )
     {
       if( !dead->is_object() )
-        throw runtime_error( "'dead_layer' must be an object with 'front' and/or 'side'." );
-      check_fields( *dead, { "front", "side" }, "dead_layer" );
+        throw runtime_error( "'dead_layer' must be an object with 'front', 'side', and/or 'back'." );
+      check_fields( *dead, { "front", "side", "back" }, "dead_layer" );
 
       if( dead->empty() )
       {
-        state.deadFront = state.deadSide = "";
+        state.deadFront = state.deadSide = state.deadBack = "";
         given.insert( "dead_layer.front" );
         given.insert( "dead_layer.side" );
+        given.insert( "dead_layer.back" );
       }else
       {
         take( *dead, "front", "dead_layer.front", state.deadFront );
         take( *dead, "side", "dead_layer.side", state.deadSide );
+        take( *dead, "back", "dead_layer.back", state.deadBack );
       }
     }//if( dead_layer )
 
@@ -1869,9 +1839,10 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
         check_fields( layer, { "material", "front", "side", "back" }, "a layer" );
         DetectorGeometryState::Layer l;
         l.material = string_param( layer, "material" );
-        l.frontThickness = string_param( layer, "front" );
-        l.sideThickness = string_param( layer, "side" );
-        l.backThickness = string_param( layer, "back" );
+        const string name = "layers[" + std::to_string( state.layers.size() ) + "].";
+        l.frontThickness = length_param( layer, "front", name + "front" );
+        l.sideThickness = length_param( layer, "side", name + "side" );
+        l.backThickness = length_param( layer, "back", name + "back" );
         state.layers.push_back( l );
       }
       given.insert( "layers" );
@@ -1891,7 +1862,11 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
       }else
       {
         state.hasCollimator = true;
-        take( *collimator, "material", "collimator.material", state.collimatorMaterial );
+        if( has( *collimator, "material" ) )
+        {
+          state.collimatorMaterial = string_param( *collimator, "material" );
+          given.insert( "collimator.material" );
+        }
         take( *collimator, "thickness", "collimator.thickness", state.collimatorThickness );
         take( *collimator, "extension", "collimator.extension", state.collimatorExtension );
       }
@@ -1928,6 +1903,9 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
       try
       {
         descriptor = make_shared<const ceelo::GeometryDescriptor>( DetectorGeometryCalc::toDescriptor( state ) );
+        if( seeded_state && !seed_descriptor->aperture_plates.empty() )
+          geom.notes.push_back( "The aperture plate of what is seeded from can not be kept in a changed geometry,"
+                                " so was left out." );
       }catch( DetectorGeometryCalc::StateError &e )
       {
         string code = e.problem ? string( problem_name( *e.problem ) ) : e.msgId;
@@ -1984,6 +1962,8 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
                origin_of( "dead_layer.front", !state.deadFront.empty() ) );
     add_field( "dead_layer.side", state.deadSide.empty() ? "none" : state.deadSide,
                origin_of( "dead_layer.side", !state.deadSide.empty() ) );
+    if( !state.deadBack.empty() )  //few detectors have one, so not worth saying that it is not there
+      add_field( "dead_layer.back", state.deadBack, origin_of( "dead_layer.back", true ) );
 
     if( state.layers.empty() )
     {

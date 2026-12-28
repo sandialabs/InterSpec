@@ -27,7 +27,7 @@ Branching ratios are being corrected for nuclide decay during measurement
 ## if existsIn(ActShieldFitSetup.FitOptions,"CorrectForRandomSumming") and ActShieldFitSetup.FitOptions.CorrectForRandomSumming and exists("RandomSumming")
 Random (pile-up) summing corrected for: resolving time {{ RandomSumming.TimeStr }}{% if RandomSumming.TimeWasFit %}{{ " (fit)" }}{% else %}{{ " (as entered)" }}{% endif %}, recorded rate {{ RandomSumming.TotalRateStr }} cps, loss {{ RandomSumming.LossPercentStr }}%
 ## for sp in RandomSumming.SumPeaks
-    Sum peak {{ sp.EnergyStr }} keV ({{ sp.SumEnergiesStr }}{% if sp.Label != "" %}{{ ", " }}{{ sp.Label }}{% endif %}): observed {{ sp.ObservedCountsStr }} +- {{ sp.ObservedUncertStr }}, predicted {{ sp.PredictedCountsStr }} = random {{ sp.RandomCountsStr }} + cascade {{ sp.CascadeCountsStr }} + lines {{ sp.LineCountsStr }}, {{ sp.NumSigmaOffStr }} sigma off{% if sp.HasImpliedTime %}{{ ", implied resolving time " }}{{ sp.ImpliedTimeStr }} us{% endif %}
+    Sum peak {{ sp.EnergyStr }} keV ({{ sp.SumEnergiesStr }}{% if sp.Label != "" %}{{ ", " }}{{ sp.Label }}{% endif %}): observed {{ sp.ObservedCountsStr }} +- {{ sp.ObservedUncertStr }}, predicted {{ sp.PredictedCountsStr }} = random {{ sp.RandomCountsStr }} + cascade {{ sp.CascadeCountsStr }} + lines {{ sp.LineCountsStr }}, {{ sp.NumSigmaOffStr }} sigma off{% if sp.HasImpliedTime %}{{ ", implied resolving time " }}{{ sp.ImpliedTimeStr }} us{% endif %}{{ "" }}
 ## endfor
 ## for msg in RandomSumming.Notes
     {{ msg }}
@@ -112,7 +112,7 @@ Chi2 = {{ printCompact(FitChi2,4) }} for {{ NumDof }} degrees of freedom{% if ex
 ## endif
 ## if exists("Sources")
 ## for src in Sources
-{{ src.Nuclide }} fit activity {{ src.Activity }}{% if src.ActivityIsFit %}{{ " with uncertainty " }}{{ src.ActivityUncert }} ({{ src.ActivityUncertPercent }}%){% endif %}, at {% if src.AgeIsLowerLimit %}fit age {{ src.AgeDisplay }}{% else if src.AgeIsFit %}fit age {{ src.Age }} +- {{ src.AgeUncert }}{% else %}assumed age {{ src.Age }}{% endif %}{% if src.AgeIsLowerLimit %} ({{ src.AgeNote }}){% endif %}.
+{{ src.Nuclide }} fit activity {{ src.Activity }}{% if src.ActivityIsFit %}{{ " with uncertainty " }}{{ src.ActivityUncert }} ({{ src.ActivityUncertPercent }}%){% endif %}, at {% if src.AgeIsLowerLimit %}fit age {{ src.AgeDisplay }}{% else if src.AgeIsFit %}fit age {{ src.Age }} +- {{ src.AgeUncert }}{% else %}assumed age {{ src.Age }}{% endif %}{% if src.AgeIsLowerLimit %}{{ " (" }}{{ src.AgeNote }}){% endif %}.
 ## if existsIn(src,"ActivityUncertBreakdown")
     Activity uncertainty breakdown (the parts add in quadrature):
 ## if src.ActivityUncertBreakdown.HasStatFixedOthers

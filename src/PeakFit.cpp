@@ -533,8 +533,22 @@ static std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_imp(
 
   // On a high-resolution spectrum, the search ends by removing, or splitting, peaks of anomalous width.
   const auto filter_anomalous_widths = [&](){
-    if( PeakFitUtils::coarse_resolution_from_peaks( fitpeakvec, meas ) == PeakFitUtils::CoarseResolutionType::High )
-      fitpeakvec = filter_anomolous_width_peaks_highres( meas, fitpeakvec, fitPrefs, cancel_flag );
+    if( PeakFitUtils::coarse_resolution_from_peaks( fitpeakvec, meas ) != PeakFitUtils::CoarseResolutionType::High )
+      return;
+
+    // The user's region peaks do not have a width to check
+    const auto region_begin = std::stable_partition( begin(fitpeakvec), end(fitpeakvec),
+                                                     []( const PeakConstPtr &p ){ return p->gausPeak(); } );
+    const PeakShrdVec region_peaks( region_begin, end(fitpeakvec) );
+    fitpeakvec.erase( region_begin, end(fitpeakvec) );
+
+    fitpeakvec = filter_anomolous_width_peaks_highres( meas, fitpeakvec, fitPrefs, cancel_flag );
+
+    if( !region_peaks.empty() )
+    {
+      fitpeakvec.insert( end(fitpeakvec), begin(region_peaks), end(region_peaks) );
+      std::sort( begin(fitpeakvec), end(fitpeakvec), &PeakDef::lessThanByMeanShrdPtr );
+    }
   };//filter_anomalous_widths
 
   // Sanity cap on the outer loop.  Each iteration should remove all the
@@ -930,10 +944,13 @@ recover_background_peaks_under_foreground(
     if( (fwhm <= 0.0) || (sigma <= 0.0) || (energy <= min_energy) || (energy >= max_energy) )
       continue;
 
-    // Skip if a background auto peak already matches (same rule the elevation test uses).
+    // Skip if a background auto peak already matches (same rule the elevation test uses).  A region peak
+    //  of the user has no FWHM, and does not say which lines are in it, so does not count.
     bool matched = false;
     for( const PeakConstPtr &bg : bg_peaks )
     {
+      if( !bg || !bg->gausPeak() )
+        continue;
       const double ediff = fabs( energy - bg->mean() );
       const double tol = 0.75 * 0.5 * (fwhm + bg->fwhm());
       if( ediff < tol )
@@ -1077,12 +1094,58 @@ recover_background_peaks_under_foreground(
       //  are recovered, 29% of them unexplained - see `PeakFitLMOptions::AllowNegativeAmplitudes`.)
       Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options( PeakFitLM::PeakFitLMOptions::NoSparseDataLikelihood );
       fit_options |= PeakFitLM::PeakFitLMOptions::AllowNegativeAmplitudes;
-      const vector<PeakDef> fit = fitPeaksInRange( span_lo, span_hi, ncausality, stat_threshold,
-                                        hypothesis_threshold, fit_input, background_spectrum,
-                                        fit_options, det_type );
+
+      // At low energies of low-resolution spectra a "peak" can be the curvature of the continuum: much wider than the
+      //  foreground's peak it is for, or with more counts than there are.  It would hide real peaks of the foreground.
+      //  (Not checked for HPGe: there it could only be a real, but broad, line under a narrow one.)
+      const auto is_unphysical = [&]( const PeakDef &p, const PeakDef &seed ) -> bool {
+        if( det_type == PeakFitUtils::CoarseResolutionType::High )
+          return false;
+        const double gross = background_spectrum->gamma_integral( static_cast<float>( p.mean() - p.fwhm() ),
+                                                                  static_cast<float>( p.mean() + p.fwhm() ) );
+        return (p.fwhm() > 1.5*seed.fwhm()) || (p.peakArea() > (1.1*gross + 3.0*sqrt(gross)));
+      };
+
+      // The first `num_existing` of `fit_input` are peaks the background already had
+      const size_t num_existing = existing_in_span.size();
+      vector<PeakDef> fit;
+      for( int attempt = 0; attempt < 2; ++attempt )
+      {
+        fit = fitPeaksInRange( span_lo, span_hi, ncausality, stat_threshold,
+                               hypothesis_threshold, fit_input, background_spectrum,
+                               fit_options, det_type );
+
+        // Which of the peaks fit for have become something else
+        set<size_t> unphysical;
+        for( const PeakDef &p : fit )
+        {
+          size_t nearest = 0;
+          for( size_t i = 1; i < fit_input.size(); ++i )
+          {
+            if( fabs( fit_input[i].mean() - p.mean() ) < fabs( fit_input[nearest].mean() - p.mean() ) )
+              nearest = i;
+          }
+          const bool still_as_was = (nearest < num_existing) && (p.fwhm() < 1.5*fit_input[nearest].fwhm());
+          if( !still_as_was && is_unphysical( p, fit_input[nearest] ) )
+            unphysical.insert( nearest );
+        }//for( const PeakDef &p : fit )
+
+        if( unphysical.empty() )
+          break;
+
+        // Try once more without them, unless there is then nothing new to find, or it is a peak that was there already
+        const bool try_again = (attempt == 0) && (*begin(unphysical) >= num_existing)
+                               && ((fit_input.size() - unphysical.size()) > num_existing);
+        fit.clear();
+        if( !try_again )
+          break;
+
+        for( set<size_t>::const_reverse_iterator iter = unphysical.rbegin(); iter != unphysical.rend(); ++iter )
+          fit_input.erase( begin(fit_input) + *iter );
+      }//for( int attempt = 0; attempt < 2; ++attempt )
 
       // Require netting at least one new peak beyond what was already there.
-      if( fit.size() <= existing_in_span.size() )
+      if( fit.size() <= num_existing )
         continue;
 
       // Remove the superseded existing peaks, then add the refit ROI peaks (which share `cont`).
@@ -4288,8 +4351,8 @@ PeakRejectionStatus check_highres_multi_peak_fit( const vector<std::shared_ptr<c
         const double min_num_channel = 2.5;  // 2.5 seen on HPGe with 4096 channels and 3 MeV scale
         const double max_num_channel = 15.0; // 12 seen for the 2614 of a 16k channel, 3 MeV spec
         
-        const double lowerSigmaChannel = cal->channel_for_energy( mean - sigma );
-        const double upperSigmaChannel = cal->channel_for_energy( mean + sigma );
+        const double lowerSigmaChannel = PeakFitUtils::channel_for_energy_in_spectrum( *cal, mean - sigma );
+        const double upperSigmaChannel = PeakFitUtils::channel_for_energy_in_spectrum( *cal, mean + sigma );
         const double nchandiff = upperSigmaChannel - lowerSigmaChannel;
         outsideExpectedFwhm = ((nchandiff < min_num_channel) || (nchandiff > max_num_channel));
       }
@@ -5256,6 +5319,13 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
     {
       return rejected( "could not form a ROI for the peak between the neighbouring ROIs" );
     }
+
+    // A scintillator candidate's width is mostly the second derivative's smoothing, and the ROI is sized
+    //  for the detector's: a candidate whose +-2 sigma does not fit in its ROI starts at the policy's width
+    //  instead, or the fit runs off the ROI (its mean pinned to an edge, its width several FWHM).  A
+    //  candidate that fits keeps its width - an unresolved x-ray multiplet is genuinely wider than one line.
+    if( !isHPGe && ((4.0*sigma0) > (roiUpper - roiLower)) && (policy->fwhm( mean0 ) > 0.0) )
+      sigma0 = std::min( sigma0, policy->fwhm( mean0 ) / PhysicalUnits::fwhm_nsigma );
   }//if( legacy_rules ) / else
 
   // Protect against a degenerate ROI from the heuristics above (e.g., a candidate near the
@@ -6823,8 +6893,8 @@ bool chi2_significance_test( const PeakDef &peak,
   assert( gamma_counts );
 
   const size_t num_spec_channel = cal->num_channels();
-  const double lower_channelf = cal->channel_for_energy(xmin);
-  const double upper_channelf = cal->channel_for_energy(xmax);
+  const double lower_channelf = PeakFitUtils::channel_for_energy_in_spectrum( *cal, xmin );
+  const double upper_channelf = PeakFitUtils::channel_for_energy_in_spectrum( *cal, xmax );
 
   const size_t begin_channel = std::min( static_cast<size_t>(std::max(lower_channelf, 0.0) ), num_spec_channel );
   const size_t end_channel = std::min( static_cast<size_t>(std::ceil(upper_channelf)), num_spec_channel );

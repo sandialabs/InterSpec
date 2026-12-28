@@ -219,7 +219,8 @@ double CrossSectionData::interpolate_rayleigh(
         return packed[n - 1] ? pow10(decode_log(n - 1)) : 0.0;
 
     const float log_x_f = static_cast<float>(log_x);
-    const float* upper = std::upper_bound(grid, grid + n, log_x_f);
+    // The last node is left out, as log_x_f may have rounded up to it.
+    const float* upper = std::upper_bound(grid, grid + n - 1, log_x_f);
     size_t i_hi = static_cast<size_t>(upper - grid);
     if (i_hi == 0) i_hi = 1;
     const size_t i_lo = i_hi - 1;
@@ -255,7 +256,8 @@ double CrossSectionData::interpolate_angular_log_log(
         return packed_log_values[n - 1] ? pow10(decode_log(n - 1)) : 0.0;
 
     const float log_x_f = static_cast<float>(log_x);
-    auto it = std::upper_bound(log_grid, log_grid + n, log_x_f);
+    // The last node is left out, as log_x_f may have rounded up to it.
+    auto it = std::upper_bound(log_grid, log_grid + n - 1, log_x_f);
     size_t i_hi = static_cast<size_t>(it - log_grid);
     if (i_hi == 0) i_hi = 1;
     const size_t i_lo = i_hi - 1;
@@ -284,7 +286,8 @@ double CrossSectionData::interpolate_log_lin(
     if (log_x >= log_grid[n - 1]) return decode(n - 1);
 
     const float log_x_f = static_cast<float>(log_x);
-    auto it = std::upper_bound(log_grid, log_grid + n, log_x_f);
+    // The last node is left out, as log_x_f may have rounded up to it.
+    auto it = std::upper_bound(log_grid, log_grid + n - 1, log_x_f);
     size_t i_hi = static_cast<size_t>(it - log_grid);
     if (i_hi == 0) i_hi = 1;
     size_t i_lo = i_hi - 1;

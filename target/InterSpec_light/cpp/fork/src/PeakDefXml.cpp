@@ -443,6 +443,13 @@ void PeakContinuum::fromXml( const rapidxml::xml_node<char> *cont_node, int &con
     m_referenceEnergy = 0.0;
   }//if( have <ReferenceEnergy> ) / else
 
+  if( !std::isfinite(m_lowerEnergy) || !std::isfinite(m_upperEnergy) || !std::isfinite(m_referenceEnergy) )
+    throw runtime_error( "Continuum has an energy that is not a finite number" );
+
+  // `setRange(...)` never leaves them reversed, so the file is damaged
+  if( m_lowerEnergy > m_upperEnergy )
+    throw runtime_error( "Continuum has a lower energy that is above its upper energy" );
+
   if( (m_type != NoOffset) && (m_type != External) )
   {
     xml_node<char> *coeffs_node = cont_node->first_node( "Coefficients", 12 );
@@ -455,6 +462,11 @@ void PeakContinuum::fromXml( const rapidxml::xml_node<char> *cont_node, int &con
       throw runtime_error( "Continuum didnt have Coefficient Values" );
 
     SpecUtils::split_to_floats( node->value(), node->value_size(), contents );
+    for( const float value : contents )
+    {
+      if( !std::isfinite(value) )
+        throw runtime_error( "Continuum has a coefficient that is not a finite number" );
+    }
     m_values.assign( begin(contents), end(contents) );
 
     node = coeffs_node->first_node( "Uncertainties", 13 );
@@ -498,6 +510,8 @@ void PeakContinuum::fromXml( const rapidxml::xml_node<char> *cont_node, int &con
       throw runtime_error( "Spectrum node expected under ExternalContinuum" );
     std::shared_ptr<SpecUtils::Measurement> meas = std::make_shared<SpecUtils::Measurement>();
     meas->set_info_from_2006_N42_spectrum_node( node );
+    if( !std::isfinite( meas->gamma_count_sum() ) )
+      throw runtime_error( "Continuum has a spectrum with a value that is not a finite number" );
     m_externalContinuum = meas;
   }//if( node )
 
@@ -983,6 +997,11 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
     const int nread = sscanf( node->value(), "%g %g", &value, &uncert );
     if( (nread != 1) && (nread != 2) )
       throw runtime_error( "unable to read value or uncert for " + string(label) );
+
+    // The chi2 may not be finite, if it wasnt evaluated
+    if( ((t != Chi2DOF) && !std::isfinite(value))
+       || ((t == Sigma) && (m_type == GaussianDefined) && (value <= 0.0f)) )
+      throw runtime_error( "Invalid peak " + string(label) + " value, " + std::to_string(value) );
 
     m_coefficients[t] = value;
     m_uncertainties[t] = uncert;

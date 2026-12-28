@@ -98,6 +98,24 @@ std::vector< NearGammaInfo >
 }//namespace IsotopeSelectionAids
 
 
+/** Delegate for the cells of a table of peaks that are edited as text.  If the text was changed, it is also saved when the
+ editor loses the focus, e.g., by clicking on another cell; with the stock delegate it is lost then, unless the user presses
+ Enter.  Pressing Escape leaves the peak as it was.
+ */
+class SaveChangedOnBlurDelegate : public Wt::WItemDelegate
+{
+public:
+  /** @param saveEmpty If text that was deleted is also saved when the focus is lost, and not only when pressing Enter. */
+  explicit SaveChangedOnBlurDelegate( const bool saveEmpty = false );
+
+protected:
+  virtual std::unique_ptr<Wt::WWidget> createEditor( const Wt::WModelIndex &index,
+                                                     Wt::WFlags<Wt::ViewItemRenderFlag> flags ) const override;
+
+  const bool m_saveEmpty;
+};//class SaveChangedOnBlurDelegate
+
+
 class PhotopeakDelegate : public Wt::WItemDelegate
 {
 public:

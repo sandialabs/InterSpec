@@ -843,7 +843,7 @@ void UserLibraryWindow::startUpload()
   upload->setFilters( string( UserLibraryPackage::FileExtension ) + ",.zip" );
   upload->changed().connect( upload, &WFileUpload::upload );
   upload->uploaded().connect( [window, upload](){
-    const string spool = upload->spoolFileName();
+    const string spool = AppUtils::utf8_spool_path( upload->spoolFileName() );
     const string name = upload->clientFileName().toUTF8();
     UserLibraryImportDialog::start( spool, name );
     window->hide();
@@ -1002,7 +1002,7 @@ void UserLibraryWindow::renderItems()
 
     add_text( div, sourceLabel( item.source ), "UserLibPkgMeta" );
     add_text( div, WString::fromUTF8( item.relPath ), "UserLibPath" );
-    if( (row.validation.status != UserLibrary::Status::Ok) && !row.validation.message.empty() )
+    if( !row.validation.message.empty() )
       add_text( div, WString::fromUTF8( row.validation.message ), "UserLibItemNotes" );
 
     WContainerWidget *actions = div->addNew<WContainerWidget>();

@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
 #include <string>
 #include <limits>
 #include <random>
@@ -48,6 +49,7 @@
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/ColorSelect.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/RelActAutoGui.h"
 #include "InterSpec/WarningWidget.h"
@@ -68,6 +70,25 @@ using namespace Wt;
 namespace
 {
   const WColor ns_default_color = WColor("#FF6633");
+
+  /** The age as text, with two decimals, or as many more as it takes to get the same age back from the text. */
+  string age_to_str( const double age )
+  {
+    string answer;
+    try
+    {
+      for( const int num_decimal : { 2, 4, 6, 8, 10 } )
+      {
+        answer = PhysicalUnitsLocalized::printToBestTimeUnits( age, num_decimal );
+        if( fabs( PhysicalUnitsLocalized::stringToTimeDuration( answer ) - age ) <= 1.0E-6*age )
+          break;
+      }
+    }catch( std::exception & )
+    {
+      // Not a time that can be read back; e.g., in pico-seconds
+    }
+    return answer;
+  }//age_to_str(...)
 }//namespace
 
 enum class NucConstraintType : int
@@ -645,6 +666,9 @@ public:
 
         if( m_nuc->nuclide() && (same_an_nucs > 1) )
           types.insert( NucConstraintType::MassFraction );
+      }else if( constraintType() == NucConstraintType::RelActRange )
+      {
+        types.insert( NucConstraintType::RelActRange );  //Not offered for the only source, but may have been loaded
       }
     }//if( m_nuc->nuclide() || m_nuc->element() || m_nuc->reaction() )
     
@@ -652,10 +676,8 @@ public:
     
     m_act_control_nuc_combo->clear();
     int src_index = -1;
-    for( int index = 0; index < static_cast<int>(nucs.size()); ++index )
+    for( const RelActCalcAuto::NucInputInfo &src : nucs )
     {
-      const RelActCalcAuto::NucInputInfo &src = nucs[index];
-
       if( src.source == src_variant )
         continue;
 
@@ -665,7 +687,7 @@ public:
       const string src_txt = RelActCalcAuto::to_name(src.source);
 
       if( src_txt == current_text )
-        src_index = index;
+        src_index = m_act_control_nuc_combo->count();
 
       // TODO: there are some restrictions on which sources can be used for an act ratio constraint - so we should check that here
       m_act_control_nuc_combo->addItem( WString::fromUTF8(src_txt) );
@@ -673,6 +695,8 @@ public:
 
     if( src_index != -1 )
       m_act_control_nuc_combo->setCurrentIndex( src_index );
+    else if( !current_text.empty() && (constraintType() == NucConstraintType::ActRatio) )
+      setConstraintType( NucConstraintType::None );  //The controlling source is gone; dont move the constraint to another
   }//void updateAllowedConstraints()
 };//class RelActAutoGuiNuclideConstraint
 
@@ -771,6 +795,7 @@ RelActAutoGuiNuclide::RelActAutoGuiNuclide( RelActAutoGui *gui )
   auto validator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   validator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
   m_age_edit->setValidator(validator);
+  WidgetUtils::acceptThousandsCommas( m_age_edit );
   m_age_edit->setAutoComplete( false );
   m_age_edit->changed().connect( this, &RelActAutoGuiNuclide::handleAgeChange );
   m_age_edit->enterPressed().connect( this, &RelActAutoGuiNuclide::handleAgeChange );
@@ -831,6 +856,7 @@ RelActAutoGuiNuclide::RelActAutoGuiNuclide( RelActAutoGui *gui )
   label->setBuddy( m_fit_age_min_edit );
   m_fit_age_min_edit->setWidth( WLength(40.0, WLength::Unit::Pixel) );
   m_fit_age_min_edit->setValidator(min_max_validator);
+  WidgetUtils::acceptThousandsCommas( m_fit_age_min_edit );
   m_fit_age_min_edit->setAutoComplete( false );
   m_fit_age_min_edit->changed().connect( this, &RelActAutoGuiNuclide::handleAgeRangeChange );
   m_fit_age_min_edit->enterPressed().connect( this, &RelActAutoGuiNuclide::handleAgeRangeChange );
@@ -841,6 +867,7 @@ RelActAutoGuiNuclide::RelActAutoGuiNuclide( RelActAutoGui *gui )
   label->setBuddy( m_fit_age_max_edit );
   m_fit_age_max_edit->setWidth( WLength(40.0, WLength::Unit::Pixel) );
   m_fit_age_max_edit->setValidator(min_max_validator);
+  WidgetUtils::acceptThousandsCommas( m_fit_age_max_edit );
   m_fit_age_max_edit->setAutoComplete( false );
   m_fit_age_max_edit->changed().connect( this, &RelActAutoGuiNuclide::handleAgeRangeChange );
   m_fit_age_max_edit->enterPressed().connect( this, &RelActAutoGuiNuclide::handleAgeRangeChange );
@@ -995,7 +1022,7 @@ Wt::WColor RelActAutoGuiNuclide::getColorForSource( const RelActCalcAuto::SrcVar
 
       const Wt::WColor c = WColor( other_nuc.peak_color_css );
       const auto pos = std::find_if( begin(def_line_colors), end(def_line_colors), [&c]( const WColor &rhs ){
-        return ((c.red() == rhs.red()) && (c.green() == rhs.green()) && (c.blue() == rhs.blue()) );
+        return ColorTheme::sameRgb( c, rhs );
       } );
 
       if( pos != end(def_line_colors) )
@@ -1044,6 +1071,8 @@ void RelActAutoGuiNuclide::handleIsotopeChange()
   
   if( nuc_input != prev_src_info )
   {
+    m_starting_rel_act.reset();
+    m_gammas_to_exclude.clear();
     updateAllowedConstraints();
     handleRemoveConstraint();
   }
@@ -1406,19 +1435,10 @@ std::variant<std::monostate, const SandiaDecay::Nuclide *, const SandiaDecay::El
   
   try
   {
-    const ReactionGamma::Reaction *reaction = nullptr;
-    vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
-    reaction_db->gammas( nucstr, possible_rctns );
-    
-    // TODO: we are currently taking the first reaction; however, in principle there could be multiple - however, `ReactionGamma` doesnt have an interface to just return a reaction by name, I guess because
-    for( size_t i = 0; !reaction && (i < possible_rctns.size()); ++i )
-      reaction = possible_rctns[i].reaction;
-    
-    if( reaction )
-      return reaction;
+    return reaction_db->reaction( nucstr );
   }catch( std::exception & )
   {
-    //ReactionGamma::gammas(...) throws if not a valid reaction
+    //ReactionGamma::reaction(...) throws if not a valid reaction
   }//try / catch
   
   return std::monostate{};
@@ -1536,8 +1556,9 @@ RelActCalcAuto::NucInputInfo RelActAutoGuiNuclide::toNucInputInfo() const
   }//if( std::holds_alternative<const SandiaDecay::Nuclide *>(nuc_input) )
   
 
-  const NucConstraintType constraint_type = m_constraint->isVisible() ? m_constraint->constraintType()
-                                                                      : NucConstraintType::None;
+  // Not `isVisible()`, which is also false when the tab this is on isnt showing, or the window is being closed
+  const NucConstraintType constraint_type = m_constraint->isHidden() ? NucConstraintType::None
+                                                                     : m_constraint->constraintType();
   switch( constraint_type )
   {
     case NucConstraintType::None:
@@ -1553,8 +1574,9 @@ RelActCalcAuto::NucInputInfo RelActAutoGuiNuclide::toNucInputInfo() const
       break;
   }//switch(  m_constraint->constraintType() )
 
-  // TODO: Not implemented: vector<double> gammas_to_exclude;
-  //nuc_info.gammas_to_exclude = ;
+  // There are no inputs for these
+  nuc_info.starting_rel_act = m_starting_rel_act;
+  nuc_info.gammas_to_exclude = m_gammas_to_exclude;
   
   nuc_info.peak_color_css = m_color_select->color().cssText(false);
 
@@ -1565,6 +1587,9 @@ RelActCalcAuto::NucInputInfo RelActAutoGuiNuclide::toNucInputInfo() const
 void RelActAutoGuiNuclide::fromNucInputInfo( const RelActCalcAuto::NucInputInfo &info )
 {
   handleRemoveConstraint();
+
+  m_starting_rel_act = info.starting_rel_act;
+  m_gammas_to_exclude = info.gammas_to_exclude;
 
   if( RelActCalcAuto::is_null(info.source) )
   {
@@ -1627,8 +1652,7 @@ void RelActAutoGuiNuclide::fromNucInputInfo( const RelActCalcAuto::NucInputInfo 
       m_age_edit->setText( WString::fromUTF8(agestr) );
     }else
     {
-      const string agestr = PhysicalUnitsLocalized::printToBestTimeUnits(info.age);
-      m_age_edit->setText( WString::fromUTF8(agestr) );
+      m_age_edit->setText( WString::fromUTF8( age_to_str(info.age) ) );
     }
     
     // TODO: it would be nice to print the times compact.  e.g., "20 y" instead of "20.000 y"
@@ -1669,10 +1693,6 @@ void RelActAutoGuiNuclide::fromNucInputInfo( const RelActCalcAuto::NucInputInfo 
   
   setAgeRange( min_age_str, max_age_str );
   
-  //std::optional<double> info.starting_rel_act;
-  //std::vector<double> info.gammas_to_exclude;
-  // Not currently supported: info.gammas_to_exclude -> vector<double>;
-
   updateAllowedConstraints();
 
   const SandiaDecay::Element * const el = RelActCalcAuto::element(info.source);
@@ -1732,7 +1752,7 @@ Wt::Signal<RelActAutoGuiNuclide *> &RelActAutoGuiNuclide::age_changed()
 
 void RelActAutoGuiNuclide::handleAddConstraint()
 {
-  if( m_constraint->isVisible() )
+  if( !m_constraint->isHidden() )
     return;
   
   m_add_constraint_btn->hide();
@@ -1744,7 +1764,7 @@ void RelActAutoGuiNuclide::handleAddConstraint()
 
 void RelActAutoGuiNuclide::handleRemoveConstraint()
 {
-  if( !m_constraint->isVisible() )
+  if( m_constraint->isHidden() )
     return;
   
   m_constraint->hide();
@@ -1755,6 +1775,9 @@ void RelActAutoGuiNuclide::handleRemoveConstraint()
 
 void RelActAutoGuiNuclide::handleConstraintChanged()
 {
+  // The user is constraining the activity, which the starting value may not agree with
+  m_starting_rel_act.reset();
+
   m_updated.emit();
 }
 
@@ -1784,7 +1807,7 @@ void RelActAutoGuiNuclide::setSummaryText( const Wt::WString &text, const Wt::WS
 
 void RelActAutoGuiNuclide::addRelActRangeConstraint( std::optional<double> min_rel_act, std::optional<double> max_rel_act )
 {
-  if( min_rel_act.has_value() || min_rel_act.has_value() )
+  if( min_rel_act.has_value() || max_rel_act.has_value() )
   {
     m_constraint->show();
     m_add_constraint_btn->hide();

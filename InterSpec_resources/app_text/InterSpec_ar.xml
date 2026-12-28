@@ -121,6 +121,7 @@
   <message id="units-labels-minute">دقيقة|دقائق|د|m</message>
   <message id="units-labels-hours">ساعات|ساعة|س|h</message>
   <message id="units-labels-days">أيام|يوم|ي|d</message>
+  <message id="units-labels-weeks">أسابيع|أسبوع|weeks|week|wks|wk</message>
   <message id="units-labels-year">سنوات|سنة|سن|y</message>
   <message id="units-labels-half-lives">نصف العمر|أنصاف الأعمار|نع|hl|halflife|halflives|half-life|half-lives|half lives|half life</message>
   <!-- Units to use when writing a time duration out -->

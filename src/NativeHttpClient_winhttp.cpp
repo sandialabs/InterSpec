@@ -519,16 +519,7 @@ void run_request( std::shared_ptr<NativeHttp::Detail::RequestState> state,
   std::wstring headerBlock;
   for( const std::pair<std::string,std::string> &kv : req.headers )
   {
-    // Reject rather than sanitize: a CR or LF in a name or value would splice extra headers into
-    //  the request, and these come from user-editable configuration.  Silently stripping would
-    //  hide a broken config; failing names it.
-    if( (kv.first.find_first_of("\r\n") != std::string::npos)
-       || (kv.second.find_first_of("\r\n") != std::string::npos) )
-    {
-      fail( Error::Unknown, "Request header '" + kv.first + "' contains a line break" );
-      return;
-    }
-
+    // (NativeHttp::start(...) checked that none have a line break)
     headerBlock += widen( kv.first ) + L": " + widen( kv.second ) + L"\r\n";
   }
 

@@ -25,24 +25,20 @@
 
 #include "InterSpec_config.h"
 
-#include <set>
-#include <deque>
-
-#include <boost/function.hpp>
+#include <string>
 
 #include "InterSpec/AuxWindow.h"
 
-class SpecMeas;
 class InterSpec;
 class NativeFloatSpinBox;
-namespace SpecUtils{ class Measurement; }
-namespace SpecUtils{ enum class SpectrumType : int; }
 
 
 namespace Wt
 {
   class WText;
-  class WImage;
+  class WTable;
+  class WTableRow;
+  class WContainerWidget;
 }//namespace Wt
 
 class GammaCountDialog : public AuxWindow
@@ -81,19 +77,24 @@ protected:
   void init();
   void emitFinished();
   void handleEnergyRangeChange();
-  void handleSpectrumChange( const SpecUtils::SpectrumType type,
-                             const std::shared_ptr<SpecMeas> &meas,
-                             const std::set<int> &displaySample,
-                             const std::vector<std::string> &displayedDetectors );
 
-  static void setGammaCountText( Wt::WText *text, std::shared_ptr<const SpecUtils::Measurement> hist,
-                                 const double scale_factor,
-                                 const float minEnergy, const float maxEnergy );
+  /** A row of the results table; hidden when there is nothing to show in it. */
+  struct CountRow
+  {
+    Wt::WTableRow *row = nullptr;
+    Wt::WText *scale = nullptr;   //!< The scale factor, next to the label; hidden when it is one.
+    Wt::WText *counts = nullptr;
+    Wt::WText *uncert = nullptr;
+  };//struct CountRow
 
-  void setUnceraintyText( std::shared_ptr<const SpecUtils::Measurement> foreground,
-                          std::shared_ptr<const SpecUtils::Measurement> background,
-                          const double backSF,
-                          const float minEnergy, const float maxEnergy );
+  static CountRow addCountRow( Wt::WTable *table, const char *label_key );
+
+  /** Shows the row, with the passed in (already scaled) counts, and statistical uncertainty. */
+  static void setCounts( const CountRow &row, const double counts, const double uncert,
+                         const double scale_factor );
+
+  /** Updates the results for the energy range, or shows what the tool does if there are none. */
+  void updateResults( const float low, const float high );
   
 protected:
   InterSpec *m_specViewer;
@@ -106,13 +107,14 @@ protected:
   Wt::WString m_prevLowerEnergy;
   Wt::WString m_prevUpperEnergy;
   
-  Wt::WText *m_primaryGammaCount;
-  Wt::WText *m_secondaryGammaCount;
-  Wt::WText *m_backgroundGammaCount;
-  Wt::WText *m_secondaryLiveTimeScale;
-  Wt::WText *m_liveTimeScaleNote;
-  Wt::WText *m_sigmaAboveBackground;
-  Wt::WImage *m_nsigmaHelp;
+  Wt::WText *m_summary;
+  Wt::WContainerWidget *m_results;
+  CountRow m_foregroundRow;
+  CountRow m_secondaryRow;
+  CountRow m_backgroundRow;
+  CountRow m_netRow;
+  Wt::WContainerWidget *m_sigmaAboveBackground;
+  Wt::WText *m_sigmaTxt;
 };//class GammaCountDialog
 
 

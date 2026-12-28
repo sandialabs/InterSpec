@@ -960,8 +960,6 @@ namespace
       m_peakCountTxt( nullptr ),
       m_geometry_type( DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic )
     {
-      const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-      
       addStyleClass( "DrfSpecFileSample" );
       
       auto bodyOwned = std::make_unique<WContainerWidget>();
@@ -1050,7 +1048,7 @@ namespace
       // the source - we assume the GADRAS convention for things.
       
       
-      auto try_set_info = [meas,samples,db]( MakeDrfSrcDef *srcdef ){
+      auto try_set_info = [meas,samples]( MakeDrfSrcDef *srcdef ){
         
         assert( srcdef );
         assert( srcdef->nuclide() );
@@ -1067,14 +1065,14 @@ namespace
           }
         }//for( loop over the sources the file records for these samples )
         
-        string shielding;
         boost::posix_time::ptime activityDate;
         double title_distance = -1.0;
         double distance = -1.0, activity = -1.0, age_at_meas = -1.0;
+        double shield_atomic_number = 0.0, shield_areal_density = 0.0;
+        vector<string> unread;
         
         bool have_set_nuc_info = false;
         
-        string srcinfo;
         const vector<string> &dets = meas->detector_names();
         for( const string &det : dets )
         {
@@ -1090,7 +1088,7 @@ namespace
             if( !m )
               continue;
             
-            string spectitle = m->title();
+            const string spectitle = m->title();
             
             //Look for a distance after an '@' in the title. Examples:
             //  "U-232 @ 100 cm, H=100 cm"
@@ -1099,173 +1097,57 @@ namespace
             if( title_distance <= 0.0 )
               title_distance = MakeDrfCalc::distanceFromSpectrumTitle( spectitle );
             
-            //ToDo: make this more robust for finding end of the nuclide, like requiring both numbers and letters.
-            
             vector<string> remarks = m->remarks();
+            const size_t num_remarks = remarks.size();
             if( !spectitle.empty() )
               remarks.push_back( "Source:" + spectitle );
             
-            for( string remark : remarks )
+            for( size_t i = 0; i < remarks.size(); ++i )
             {
-              if( !SpecUtils::istarts_with(remark, "Source:") )
+              if( !SpecUtils::istarts_with(remarks[i], "Source:") )
                 continue;
-
-              remark = remark.substr(7);
               
-              SpecUtils::trim( remark );
-              
-              //Look for a string like "Age= 13y 5d 3s something something something"
-              //  sm_timeDurationRegex is anchored with a leading "^" and trailing "$" that would
-              //  never match mid-string; strip just those two (it has a "(?!$)" inside to keep).
-              string age_regex = PhysicalUnits::sm_timeDurationRegex;
-              if( !age_regex.empty() && (age_regex.front() == '^') )
-                age_regex.erase( 0, 1 );
-              if( !age_regex.empty() && (age_regex.back() == '$') )
-                age_regex.pop_back();
-
-              std::smatch mtch;
-              std::regex expr( string(".+(Age\\s*\\=\\s*(") + age_regex + ")).*?", std::regex::icase );
-                
-              if( std::regex_match( remark, mtch, expr ) )
-              {
-                try
-                {
-                  age_at_meas = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( mtch[2].str(), srcdef->nuclide()->halfLife );
-                }catch( std::exception & )
-                {
-                  cerr << "Failed to convert '" << mtch[2].str() << "' to an age." << endl;
-                }
-               
-                const string str_to_remove = mtch[1].str();
-                const size_t removepos = remark.find( str_to_remove );
-                if( removepos != string::npos )
-                {
-                  remark = remark.substr(0,removepos) + " " + remark.substr( removepos + str_to_remove.length() );
-                  cout << "After removing matching substr, string = '" << remark << "'" << endl;
-                }else
-                {
-                  //This shouldnt ever happen right?
-                  cerr << "Failed to find regex group '" << str_to_remove << "' in '" << remark << "' - ignoring" << endl;
-                }
-              }//if( found "age = ..." )
-              
-              
-              
-              /*
-               //Untested regex equivalent (or maybe a bit stricter) of the above.
-               std::smatch shieldmtch;
-               std::regex expr( ".+({\\s*[+]?[0-9]*\\.?[0-9]+\\s*,\\s*[+]?[0-9]*\\.?[0-9]+\\s*}).*?" );  //could be optimized, and extended to arbitrary number of floats
-               if( std::regex_match( remark, shieldmtch, expr ) )
-               {
-                 shielding = shieldmtch[1].str();
-                 const size_t removepos = remark.find( shielding );
-                 if( removepos != string::npos )
-                   remark = remark.substr(0,removepos) + " " + remark.substr( removepos + shielding.length() );
-               }
-               */
-              
-              
-              // This next line wont give a nuclide if there is anything invalid trailing the nuclide (ex, 'Ba133,10uCi')
-              const SandiaDecay::Nuclide *nuc = db->nuclide( remark );
-              
-              size_t commapos = remark.find(',');
-              size_t underscorpos = remark.find('_'); //For a source database name like "133BA_<serial number>"
-              
-              if( !nuc && (commapos != string::npos) )
-                nuc = db->nuclide( remark.substr(0,commapos) );
-              
-              if( !nuc && (underscorpos != string::npos) )
-                nuc = db->nuclide( remark.substr(0,underscorpos) );
-              
-              if( !nuc || (nuc != srcdef->nuclide()) )
+              const std::optional<MakeDrfCalc::TitleSource> source
+                    = MakeDrfCalc::sourceFromTitle( remarks[i].substr(7), srcdef->nuclide(), (i < num_remarks) );
+              if( !source )
                 continue;
               
               have_set_nuc_info = true;
               
-              const size_t openCurlyPos = remark.find( '{' );
-              if( shielding.empty() && (openCurlyPos != string::npos) )
+              const SrcLibLineInfo * const lib_src
+                      = SrcLibLineInfo::source_named_in( srcdef->lib_srcs_for_nuc(), source->libraryName );
+              
+              const MakeDrfCalc::SourceSpec &spec = source->spec;
+              for( const string &part : source->unread )
               {
-                const size_t closeCurlyPos = remark.find( '}', openCurlyPos );
-                if( (closeCurlyPos != string::npos) && ((openCurlyPos+4)<closeCurlyPos) )
-                {
-                  shielding = remark.substr(openCurlyPos+1, closeCurlyPos-openCurlyPos-1);
-                  // Keep what follows the shielding too - MakeDrfSrcDef::toGadrasLikeSourceString
-                  //  writes " Age=... Distance=..." after it.
-                  remark = remark.substr(0,openCurlyPos) + " " + remark.substr(closeCurlyPos+1);
-                  SpecUtils::trim(remark);
-                  
-                  commapos = remark.find(',');
-                  underscorpos = remark.find('_'); //For a source database name like "133BA_<serial number>"
-                }
-              }//if( source had shielding defined )
-              
-              
-              distance = title_distance;
-              
-              std::smatch dist_mtch;
-              
-              // By default PhysicalUnits::sm_distanceRegex has a "^" character at begining, and "$"
-              //  character at end - lets get rid of these
-              string dist_regex = PhysicalUnits::sm_distanceRegex;
-              SpecUtils::ireplace_all( dist_regex, "^", "" );
-              SpecUtils::ireplace_all( dist_regex, "$", "" );
-              
-              // "dist=" or "distance=", as a whole word (so e.g. "Age=" or "H=" isnt taken as a distance)
-              std::regex dist_expr( string(".*?\\b((?:dist|distance)\\s*\\=\\s*(") + dist_regex + ")).*?", std::regex::icase );
-              
-              if( std::regex_match( remark, dist_mtch, dist_expr ) )
-              {
-                try
-                {
-                  double trial_distance = PhysicalUnits::stringToDistance( dist_mtch[2].str() );
-                  if( trial_distance >= 0.0 && !IsNan(trial_distance) && !IsInf(trial_distance) )
-                    distance = trial_distance;
-                }catch( std::exception & )
-                {
-                  cerr << "Failed to convert '" << dist_mtch[2].str() << "' to a distance." << endl;
-                }
-              }//if( std::regex_match( remark, dist_mtch, dist_expr ) )
-              
-              
-              if( underscorpos != string::npos )
-              {
-                auto pos = remark.find_first_of( " \t", underscorpos );
-                string src_name = remark.substr(0,pos); //fine if pos==string::npos
-                SpecUtils::trim( src_name );
+                if( lib_src && (part == source->unreadActivity) )
+                  continue;
                 
-                for( const SrcLibLineInfo &src : srcdef->lib_srcs_for_nuc() )
-                {
-                  if( SpecUtils::icontains( src_name, src.m_source_name)  )
-                  {
-                    activityDate = src.m_activity_date;
-                    activity = src.m_activity;
-                    break;
-                  }
-                }//for(
-              }//if( maybe a source name from a Source.lib )
+                if( std::find( begin(unread), end(unread), part ) == end(unread) ) //the title is often the same as the remark
+                  unread.push_back( part );
+              }
               
-              if( (commapos < underscorpos) && (activity <= 0.0) )
+              if( spec.distance > 0.0 )
+                distance = spec.distance;
+              
+              if( spec.ageAtReference >= 0.0 )
+                age_at_meas = spec.ageAtReference;
+              
+              if( shield_atomic_number <= 0.0 )
               {
-                //We have something like "133Ba,10uCi"
-                //ToDo: There may be multiple nuclides specified, for example:
-                //      "232U,10uC{26,10}+137Cs,3.2mC{13,5}" - should handle
-                try
-                {
-                  string activitystr = remark.substr(commapos+1);
-                  SpecUtils::trim( activitystr );
-                  
-                  //search for a positive decimal number foloowed by some letters; take fir occirance
-                  std::smatch mtch;
-                  std::regex expr( "(\\+?\\s*((\\d+(\\.\\d*)?)|(\\.\\d*))\\s*(?:[Ee][+\\-]?\\d+)?)\\s*([a-zA-Z \\-]+)" );
-                  if( std::regex_search( activitystr, mtch, expr ) )
-                    activitystr = SpecUtils::trim_copy( mtch[0] );
-                  
-                  activity = PhysicalUnits::stringToActivity( activitystr );
-                }catch( std::exception & )
-                {
-                }
-              }//if( commapos < underscorpos )
-            }//for( string remark : m->remarks() )
+                shield_atomic_number = spec.shieldAtomicNumber;
+                shield_areal_density = spec.shieldArealDensity;
+              }
+              
+              if( lib_src )
+              {
+                activityDate = lib_src->m_activity_date;
+                activity = lib_src->m_activity;
+              }else if( activity <= 0.0 )
+              {
+                activity = spec.activity;
+              }
+            }//for( loop over remarks, and then the title )
           }//for( const int sample : samples )
         }//for( const string &det : dets )
         
@@ -1282,25 +1164,10 @@ namespace
         if( age_at_meas >= 0.0 )
           srcdef->setAgeAtMeas( age_at_meas );
         
-        if( !shielding.empty() )
-        {
-          try
-          {
-            vector<float> an_ad;
-            SpecUtils::split_to_floats( shielding, an_ad );
-            
-            if( an_ad.size() >= 2
-               && an_ad[0] >= 1.0f && an_ad[0] <= 100.0f
-               && an_ad[1] >= 0.0f && an_ad[1] <= GammaInteractionCalc::sm_max_areal_density_g_cm2 )
-            {
-              srcdef->setShielding( an_ad[0], an_ad[1]*PhysicalUnits::gram/PhysicalUnits::cm2 );
-            }
-          }catch( std::exception &e )
-          {
-            cerr << "DrfSpecFileSample: Caught exception setting shielding from '" << shielding << "': " << e.what() << endl;
-          }
-        }//if( !shielding.empty() )
+        if( shield_atomic_number > 0.0 )
+          srcdef->setShielding( shield_atomic_number, shield_areal_density );
         
+        srcdef->setUnreadText( unread );  //last, as input to the source clears it
       };// try_set_info lamda
       
       
@@ -2047,6 +1914,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_sqrtEqnUserTerms( -1 ),
   m_effLowerEnergy( 0.0f ),
   m_effUpperEnergy( 0.0f ),
+  m_effEqnCovEnergy( 1.0 ),
   m_effBirgeScale( 1.0 ),
   m_dataDiameter( 0.0 ),
   m_dataEfficiencyMultiple( 1.0 ),
@@ -2109,6 +1977,8 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_detDiameter = m_diameterDiv->addNew<WLineEdit>();
   add_form_row( m_diameterDiv, WString::tr("md-det-diam"), m_detDiameter );
   m_detDiameter->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_detDiameter );
+  WidgetUtils::addMissingDistanceUnit( m_detDiameter );
   m_detDiameter->setText( "2.54 cm" );
   m_detDiameter->changed().connect( this, &MakeDrf::handleSourcesUpdates );
   m_detDiameter->enterPressed().connect( this, &MakeDrf::handleSourcesUpdates );
@@ -2120,6 +1990,8 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_detSetback = m_diameterDiv->addNew<WLineEdit>();
   add_form_row( m_diameterDiv, WString::tr("md-det-setback"), m_detSetback );
   m_detSetback->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_detSetback );
+  WidgetUtils::addMissingDistanceUnit( m_detSetback );
   m_detSetback->setPlaceholderText( WString::tr("md-det-setback-ph") );
   m_detSetback->changed().connect( this, &MakeDrf::handleSourcesUpdates );
   m_detSetback->enterPressed().connect( this, &MakeDrf::handleSourcesUpdates );
@@ -3871,9 +3743,10 @@ void MakeDrf::handleSourcesUpdates()
   
   // The equation term counts on offer follow the number of points.  By default two degrees of
   //  freedom are left (one, for three points), so chi2/dof can say how well the curve describes the
-  //  points; a count the user picked is kept, as far as there are points for it.
+  //  points - and for the efficiency, fewer if points share their energies; a count the user picked
+  //  is kept, as far as there are points for it.
   const auto update_terms_combo = []( WComboBox *combo, const int npoints, const int max_offered,
-                                      const int max_default, const int user_terms ){
+                                      const int default_terms, const int user_terms ){
     const int num_offered = std::min( npoints, max_offered );
     if( combo->count() != num_offered )
     {
@@ -3885,13 +3758,14 @@ void MakeDrf::handleSourcesUpdates()
     if( num_offered < 1 )
       return;
 
-    const int default_terms = MakeDrfCalc::defaultEquationTerms( npoints, max_default );
     const int terms = (user_terms > 0) ? std::min( user_terms, num_offered ) : default_terms;
     combo->setCurrentIndex( terms - 1 );
   };//update_terms_combo
 
-  update_terms_combo( m_effEqnOrder, static_cast<int>(effpoints.size()), 8, 7, m_effEqnUserTerms );
-  update_terms_combo( m_sqrtEqnOrder, static_cast<int>(fwhm_peaks.size()), 6, 5, m_sqrtEqnUserTerms );
+  const int num_fwhm = static_cast<int>( fwhm_peaks.size() );
+  update_terms_combo( m_effEqnOrder, static_cast<int>(effpoints.size()), 8,
+                      MakeDrfCalc::defaultEfficiencyTerms( effpoints, 7 ), m_effEqnUserTerms );
+  update_terms_combo( m_sqrtEqnOrder, num_fwhm, 6, MakeDrfCalc::defaultEquationTerms( num_fwhm, 5 ), m_sqrtEqnUserTerms );
   
   m_dataPoints = datapoints;
   m_dataDiameter = diameter;
@@ -4838,7 +4712,7 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data, std::shared_
     string errmsg;
     try
     {
-      result = MakeDrfFit::performEfficiencyFit( data, nfitpars );
+      result = MakeDrfFit::performEfficiencyFit( data, nfitpars, (inMeV ? 1.0 : 1000.0) );
     }catch( std::exception &e )
     {
       errmsg = e.what();
@@ -4895,7 +4769,7 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data, std::shared_
           outcome->measured.setPoints( corrected );
           outcome->measured.setSources( summing->sources );
           outcome->effPoints = MakeDrfCalc::intrinsicFitPoints( outcome->measured, summing->geometry, inMeV );
-          fit_results.eff = MakeDrfFit::performEfficiencyFit( outcome->effPoints, nfitpars );
+          fit_results.eff = MakeDrfFit::performEfficiencyFit( outcome->effPoints, nfitpars, (inMeV ? 1.0 : 1000.0) );
 
           if( !MakeDrfCalc::summingSecondPassWanted( outcome->result ) )
             break;
@@ -5119,7 +4993,8 @@ void MakeDrf::updateEffEqn( MakeDrfFit::EffFitResult result,
   m_effUpperEnergy = highestEnergy;
   m_effEqnCoefs = errmsg.empty() ? result.coefs : vector<float>{};
   m_effEqnCoefUncerts = errmsg.empty() ? result.uncerts : vector<float>{};
-  m_effEqnCov = errmsg.empty() ? result.covRowMajor : vector<float>{};
+  m_effEqnCov = errmsg.empty() ? result.covRowMajor : vector<double>{};
+  m_effEqnCovEnergy = result.covEnergy;
   m_effBirgeScale = result.birgeScale;
   m_intrinsicEfficiencyIsValid.emit( !m_effEqnCoefs.empty() );
 
@@ -5286,6 +5161,7 @@ MakeDrfCalc::FitResults MakeDrf::currentFitResults() const
   fit.eff.coefs = m_effEqnCoefs;
   fit.eff.uncerts = m_effEqnCoefUncerts;
   fit.eff.covRowMajor = m_effEqnCov;
+  fit.eff.covEnergy = m_effEqnCovEnergy;
   fit.eff.chi2 = m_effEqnChi2;
   fit.eff.dof = m_effEqnDof;
   fit.eff.birgeScale = m_effBirgeScale;
@@ -5554,7 +5430,11 @@ void MakeDrf::writeRefSheet( std::ostream &output, std::string drfname, std::str
     const string docroot = wApp->docRoot();
     const string tmpltpath = SpecUtils::append_path(docroot,"InterSpec_resources/static_text/drf_ref_card.xml");
     
+#ifdef _WIN32
+    std::ifstream tmpltfile( SpecUtils::convert_from_utf8_to_utf16(tmpltpath).c_str(), ios::in | ios::binary );
+#else
     std::ifstream tmpltfile( tmpltpath.c_str(), ios::in | ios::binary );
+#endif
     if( !tmpltfile )
       return "Error opening reference card template text '" + tmpltpath + "'\n";
     

@@ -101,6 +101,10 @@ const char* to_string(GeometryProblem p) {
     switch (p) {
         case GeometryProblem::DimensionsMissing:
             return "the crystal dimensions are missing (need radius+length, or 3 half-widths)";
+        case GeometryProblem::CrystalMaterialMissing:
+            return "the crystal's material is missing";
+        case GeometryProblem::DeadLayerNotFinite:
+            return "the dead layer thicknesses are not finite, non-negative lengths";
         case GeometryProblem::DeadLayerTooThick:
             return "the dead layer consumes the whole crystal";
         case GeometryProblem::BulletOnNonCylinder:
@@ -127,9 +131,14 @@ const char* to_string(GeometryProblem p) {
             return "the bore ends where the filleted crystal is narrower than the bore";
         case GeometryProblem::BoreInsideDeadLayer:
             return "the bore radius is not less than the active (post dead layer) radius";
+        case GeometryProblem::LayerInvalid:
+            return "a layer around the crystal, or the collimator, has no material, or a "
+                   "thickness that is not a finite, non-negative length";
         case GeometryProblem::AperturePlateInvalid:
             return "an aperture plate is malformed, on a non-cylindrical crystal, or not "
                    "wholly in front of the detector housing";
+        case GeometryProblem::MaterialInvalid:
+            return "a material has no valid density or composition";
     }
     assert(0 && "unhandled GeometryProblem");
     return "invalid geometry";
@@ -157,6 +166,17 @@ std::vector<GeometryProblem> GeometryDescriptor::problems() const {
         out.push_back(GeometryProblem::DimensionsMissing);
         return out;   // every check below reads R / L
     }
+
+    const auto has_material = [this](int index) {
+        return index >= 0 && index < static_cast<int>(materials.size());
+    };
+    const auto is_thickness = [](double t) { return std::isfinite(t) && t >= 0.0; };
+
+    if (!has_material(crystal_material_index))
+        out.push_back(GeometryProblem::CrystalMaterialMissing);
+
+    if (!is_thickness(df) || !is_thickness(ds) || !is_thickness(db))
+        out.push_back(GeometryProblem::DeadLayerNotFinite);
 
     // A dead layer at least as thick as the crystal leaves the tracer working
     // on a negative-extent solid. Checked here rather than only inside the
@@ -234,6 +254,18 @@ std::vector<GeometryProblem> GeometryDescriptor::problems() const {
         }
     }
 
+    // --- layers and collimator: Geometry adds them unchecked ---
+    bool layers_ok = true;
+    for (const LayerSpec& l : layers)
+        layers_ok = layers_ok && has_material(l.material_index)
+                    && is_thickness(l.front_thickness_cm) && is_thickness(l.side_thickness_cm)
+                    && std::isfinite(l.z_start_cm) && std::isfinite(l.z_end_cm);
+    if (collimator)
+        layers_ok = layers_ok && has_material(collimator->material_index)
+                    && is_thickness(collimator->side_thickness_cm)
+                    && std::isfinite(collimator->z_start_cm) && std::isfinite(collimator->z_end_cm);
+    if (!layers_ok) out.push_back(GeometryProblem::LayerInvalid);
+
     // --- aperture plates: free-standing, so they must not intersect the shells ---
     if (!aperture_plates.empty()) {
         // Front-most surface of everything else: the layers stacked as RayTrace does, and
@@ -249,8 +281,7 @@ std::vector<GeometryProblem> GeometryDescriptor::problems() const {
             for (double v : vals) ok = ok && std::isfinite(v);
             ok = ok && (p.hole_radius_cm >= 0.0) && (p.hole_radius_cm < p.outer_radius_cm)
                     && (p.z_start_cm < p.z_end_cm) && (p.z_end_cm <= z_front + 1.0e-12)
-                    && (p.material_index >= 0)
-                    && (p.material_index < static_cast<int>(materials.size()));
+                    && has_material(p.material_index);
         }
         // Plates must not overlap each other either.
         for (size_t i = 0; ok && i < aperture_plates.size(); ++i)
@@ -259,6 +290,20 @@ std::vector<GeometryProblem> GeometryDescriptor::problems() const {
                             || aperture_plates[j].z_end_cm <= aperture_plates[i].z_start_cm);
         if (!ok) out.push_back(GeometryProblem::AperturePlateInvalid);
     }
+
+    // --- materials: build_geometry() makes them all; the same limits as Material's constructor ---
+    const auto material_ok = [](const MaterialSpec& m) {
+        bool ok = std::isfinite(m.density_g_per_cm3) && (m.density_g_per_cm3 > 0.0);
+        double sum = 0.0;
+        for (const MaterialComponent& c : m.composition) {
+            ok = ok && (c.Z >= 1) && (c.Z <= kMaxZ) && (c.mass_fraction > 0.0)
+                    && (c.mass_fraction <= 1.0);
+            sum += c.mass_fraction;
+        }
+        return ok && (std::abs(sum - 1.0) <= 0.01);
+    };
+    if (!std::all_of(materials.begin(), materials.end(), material_ok))
+        out.push_back(GeometryProblem::MaterialInvalid);
 
     return out;
 }

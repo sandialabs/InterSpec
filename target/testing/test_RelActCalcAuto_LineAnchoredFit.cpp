@@ -553,6 +553,131 @@ BOOST_AUTO_TEST_CASE( severe_misfit_gets_full_candidate_search )
 }//severe_misfit_gets_full_candidate_search
 
 
+BOOST_AUTO_TEST_CASE( reaction_lines )
+{
+  // A reaction is fit with the lines of all isotopes of its element, except those with only an estimated yield; its
+  //  Doppler-broadened lines are kept, but make for a warning if they are in a ROI, and it is a germanium detector.
+  using RelActCalcAuto::RelActAutoSolution;
+  using PeakFitUtils::CoarseResolutionType;
+
+  set_data_dir();
+  const shared_ptr<DetectorPeakResponse> drf = make_drf();
+
+  const auto nuc_from_xml = []( const string &reaction ) -> RelActCalcAuto::NucInputInfo {
+    string xml = "<NucInputInfo version=\"0\"><Reaction>" + reaction + "</Reaction></NucInputInfo>";
+    rapidxml::xml_document<char> doc;
+    doc.parse<rapidxml::parse_trim_whitespace>( &xml[0] );
+    RelActCalcAuto::NucInputInfo info;
+    BOOST_REQUIRE_NO_THROW( info.fromXml( doc.first_node() ) );
+    return info;
+  };//nuc_from_xml
+
+  // Noiseless spectrum of a flat continuum, and the given lines {energy, area}, all with the detector's resolution
+  const auto spectrum_of = [&drf]( const vector<pair<double,double>> &lines ) -> shared_ptr<SpecUtils::Measurement> {
+    const size_t nchannel = 8192;
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( nchannel, { 0.0f, 0.366f }, {} );
+    auto counts = make_shared<vector<float>>( nchannel, 60.0f );
+    for( const pair<double,double> &line : lines )
+    {
+      const double root2_sigma = std::sqrt(2.0) * drf->peakResolutionFWHM( static_cast<float>(line.first) ) / 2.35482;
+      for( size_t i = 0; i < nchannel; ++i )
+      {
+        const double lower = cal->energy_for_channel( i ), upper = cal->energy_for_channel( i + 1 );
+        (*counts)[i] += static_cast<float>( 0.5 * line.second * (boost::math::erf( (upper - line.first)/root2_sigma )
+                                                                 - boost::math::erf( (lower - line.first)/root2_sigma )) );
+      }
+    }//for( const pair<double,double> &line : lines )
+
+    auto meas = make_shared<SpecUtils::Measurement>();
+    meas->set_gamma_counts( counts, 300.0f, 300.0f );
+    meas->set_energy_calibration( cal );
+    return meas;
+  };//spectrum_of
+
+  const auto roi_at = []( const double energy ) -> RelActCalcAuto::RoiRange {
+    RelActCalcAuto::RoiRange roi;
+    roi.lower_energy = energy - 10.0;
+    roi.upper_energy = energy + 10.0;
+    roi.continuum_type = PeakContinuum::OffsetType::Linear;
+    roi.range_limits_type = RelActCalcAuto::RoiRange::RangeLimitsType::Fixed;
+    return roi;
+  };//roi_at
+
+  const auto broad_warnings = []( const RelActAutoSolution &sol ) -> vector<string> {
+    vector<string> answer;
+    for( const string &warning : sol.m_warnings )
+    {
+      if( SpecUtils::icontains( warning, "Doppler" ) )
+        answer.push_back( warning );
+    }
+    return answer;
+  };//broad_warnings
+
+  // The lines of O(a,n), with their yields; the 1395.1 and 1633.6 keV lines are broad
+  const shared_ptr<const SpecUtils::Measurement> spectrum
+               = spectrum_of( { {350.725, 1.0*2.0E5}, {1395.131, 0.202*2.0E5}, {1633.602, 0.15*2.0E5}, {2437.84, 0.0595*2.0E5} } );
+  RelActCalcAuto::Options options = make_options();
+  options.rel_eff_curves[0].nuclides = { nuc_from_xml( "O(a,n)" ) };
+  options.rois = { roi_at( 350.725 ), roi_at( 2437.84 ) };
+
+  const RelActAutoSolution narrow_sol = solve( options, spectrum, drf );
+  BOOST_REQUIRE_MESSAGE( RelActAutoSolution::is_usable_status( narrow_sol.m_status ), "solve failed: " << narrow_sol.m_error_message );
+  BOOST_CHECK( broad_warnings( narrow_sol ).empty() );
+  for( const pair<double,double> &line : vector<pair<double,double>>{ {350.725, 2.0E5}, {2437.84, 0.0595*2.0E5} } )
+  {
+    const PeakDef *fit_peak = nullptr;
+    for( const PeakDef &peak : narrow_sol.m_fit_peaks )
+    {
+      if( fabs( peak.mean() - line.first ) < 0.1 )
+        fit_peak = &peak;
+    }
+    BOOST_REQUIRE_MESSAGE( fit_peak, "No peak was fit at " << line.first << " keV" );
+    BOOST_CHECK( fit_peak->reaction() && (fit_peak->reaction()->name() == "O(a,n)") );
+    BOOST_CHECK_CLOSE( fit_peak->peakArea(), line.second, 5.0 );
+  }
+
+  // One warning, about all of the broad lines in ROIs
+  options.rois = { roi_at( 350.725 ), roi_at( 1395.131 ), roi_at( 1633.602 ), roi_at( 2437.84 ) };
+  for( const CoarseResolutionType det_type : { CoarseResolutionType::High, CoarseResolutionType::Unknown,
+                                               CoarseResolutionType::Low, CoarseResolutionType::CZT, CoarseResolutionType::LaBr } )
+  {
+    BOOST_TEST_CONTEXT( "Detector type " << static_cast<int>(det_type) )
+    {
+      const RelActAutoSolution sol = RelActCalcAuto::solve( options, spectrum, nullptr, drf, {}, det_type, nullptr );
+      BOOST_REQUIRE_MESSAGE( RelActAutoSolution::is_usable_status( sol.m_status ), "solve failed: " << sol.m_error_message );
+
+      // The type of the Unknown one is found from the spectrum
+      const bool is_hpge = (det_type == CoarseResolutionType::High) || (det_type == CoarseResolutionType::Unknown);
+      const vector<string> warnings = broad_warnings( sol );
+      BOOST_REQUIRE_EQUAL( warnings.size(), (is_hpge ? 1 : 0) );
+      if( is_hpge )
+      {
+        for( const char * const txt : { "O(a,n)", "1395.1 keV (ROI 1385.1 to 1405.1 keV)", "1633.6 keV (ROI 1623.6 to 1643.6 keV)" } )
+          BOOST_CHECK_MESSAGE( SpecUtils::contains( warnings[0], txt ), "No '" << txt << "' in: " << warnings[0] );
+        for( const char * const txt : { "350.7", "2437.8", "2613.8" } )
+          BOOST_CHECK_MESSAGE( !SpecUtils::contains( warnings[0], txt ), "A '" << txt << "' in: " << warnings[0] );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over detector types )
+
+  // The yield of the 78.07 keV line of Si(a,p) is an estimate
+  options.rel_eff_curves[0].nuclides = { nuc_from_xml( "Si(a,p)" ) };
+  options.rois = { roi_at( 1266.1 ) };
+  const RelActAutoSolution si_sol = solve( options, spectrum_of( { {1266.1, 1.0E5} } ), drf );
+  BOOST_REQUIRE_MESSAGE( RelActAutoSolution::is_usable_status( si_sol.m_status ), "solve failed: " << si_sol.m_error_message );
+  BOOST_CHECK_EQUAL( broad_warnings( si_sol ).size(), 1 );
+  BOOST_REQUIRE( (si_sol.m_rel_activities.size() == 1) && (si_sol.m_rel_activities[0].size() == 1) );
+  bool has_1266 = false;
+  for( const pair<double,double> &energy_br : si_sol.m_rel_activities[0][0].gamma_energy_br )
+  {
+    has_1266 = (has_1266 || (fabs( energy_br.first - 1266.1 ) < 0.1));
+    BOOST_CHECK_GT( fabs( energy_br.first - 78.07 ), 1.0 );
+  }
+  BOOST_CHECK( has_1266 );
+}//reaction_lines
+
+
 BOOST_AUTO_TEST_CASE( preset_line_anchors_are_source_lines )
 {
   // The energies a line-anchored ROI in a shipped preset is defined by must be photon lines of that

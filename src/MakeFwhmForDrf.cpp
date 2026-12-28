@@ -842,8 +842,14 @@ vector<shared_ptr<const PeakDef>> MakeFwhmForDrf::get_user_peaks()
   
   const auto originalPeaks = peakModel->peakVec();
   std::shared_ptr<const deque< std::shared_ptr<const PeakDef> > > startingPeaks = peakModel->peaks();
-  if( startingPeaks && !startingPeaks->empty() )
-    user_peaks.insert( end(user_peaks), begin(*startingPeaks), end(*startingPeaks) );
+  if( startingPeaks )
+  {
+    for( const shared_ptr<const PeakDef> &p : *startingPeaks )
+    {
+      if( p->gausPeak() )  //region peaks do not have a FWHM
+        user_peaks.push_back( p );
+    }
+  }//if( startingPeaks )
   
   return user_peaks;
 }//get_user_peaks() const

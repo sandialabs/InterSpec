@@ -18,7 +18,7 @@
   <message id="dcw-tt-neut-not-imp">Cálculo de dose de nêutron ainda não implementado.</message>
   <message id="dcw-tt-distance">Distância do centro da fonte até a face do detector. O número deve ser
     seguido por unidades; unidades válidas são: meters, m, cm, mm, km, feet,
-    ft, ', in, inches, ou \".  Você também pode adicionar múltiplas distâncias,
+    ft, ', in, inches, ou ".  Você também pode adicionar múltiplas distâncias,
     como '3ft 4in', ou '3.6E-2 m 12 cm' que são equivalentes a
     40inches e 15.6cm respectivamente.</message>
   <message id="dcw-shield-empty-text">Material de Blindagem</message>

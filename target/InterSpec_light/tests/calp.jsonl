@@ -39,3 +39,6 @@
 {"method":"getState","params":{},"expectCal":{"coefs":[0,0.75],"changed":false},"expectPeaks":"mixed"}
 {"method":"setDetectors","params":{"shown":["DetA"]},"expectCal":{"coefs":[0,3]}}
 {"method":"importCALp","params":{"path":"@REPO@/target/InterSpec_light/tests/data/named_DetA.CALp"},"expectCal":{"coefs":[0,3.03],"changed":true}}
+{"method":"loadFile","params":{"path":"@REPO@/target/testing/test_data/SpecMeasN42RoundTrip/legacy_v2_search_bg_peaks.n42","name":"512_channels.n42","type":"FOREGROUND"},"expectCal":{"coefs":[0,3],"numChannels":512}}
+{"method":"importCALp","params":{"path":"@REPO@/target/InterSpec_light/tests/data/exact_energies_1024.CALp"},"expectError":"1024 channels, but the displayed foreground has 512"}
+{"method":"getState","params":{},"expectCal":{"coefs":[0,3],"changed":false}}

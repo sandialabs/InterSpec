@@ -1199,7 +1199,7 @@ void D3TimeChart::setData( std::shared_ptr<const SpecUtils::SpecFile> data,
     if( det_to_display.empty() )
     {
       // Display all detectors if none were specified
-      det_to_display = m_spec->detector_names();
+      det_to_display = data->detector_names();
     }else
     {
       // Check that all specified detectors are valid names
@@ -2158,10 +2158,11 @@ void D3TimeChart::setHighlightRegionsToClient()
   for( size_t i = 0; i < m_highlights.size(); ++i )
   {
     const auto &region = m_highlights[i];
+    // The alpha is left out, as D3TimeChart.js draws highlights with an opacity of its own
     js << string(i ? "," : "")
        << "{startSample: " << region.start_sample_number
        << ", endSample: " << region.end_sample_number
-       << ", fillColor: \"" << region.color.cssText() << "\""
+       << ", fillColor: \"" << region.color.cssText(false) << "\""
        << ", type: \"" << type_to_str(region.type) << "\"}";
   }//for( loop over highlight regions )
   js << "] );";
@@ -2319,12 +2320,22 @@ void D3TimeChart::applyColorTheme( std::shared_ptr<const ColorTheme> theme )
   setNeutronLineColor( theme->timeChartNeutronLine );
   setAxisLineColor( theme->timeAxisLines );
   setChartBackgroundColor( theme->timeChartBackground );
-  setChartMarginColor( theme->timeChartMargins );
+  setChartMarginColor( theme->timeChartMargins.isDefault() ? theme->timeChartBackground : theme->timeChartMargins );
   setTextColor( theme->timeChartText );
   m_occLineColor = theme->occupancyIndicatorLines;
   m_foregroundHighlightColor = theme->timeHistoryForegroundHighlight;
   m_backgroundHighlightColor = theme->timeHistoryBackgroundHighlight;
   m_secondaryHighlightColor = theme->timeHistorySecondaryHighlight;
+  
+  for( D3TimeChart::HighlightRegion &region : m_highlights )
+  {
+    switch( region.type )
+    {
+      case SpecUtils::SpectrumType::Foreground:       region.color = m_foregroundHighlightColor; break;
+      case SpecUtils::SpectrumType::SecondForeground: region.color = m_secondaryHighlightColor;  break;
+      case SpecUtils::SpectrumType::Background:       region.color = m_backgroundHighlightColor; break;
+    }//switch( region.type )
+  }//for( loop over m_highlights )
   
   scheduleRenderAll();
 }//void applyColorTheme( std::shared_ptr<const ColorTheme> theme );
@@ -2387,19 +2398,17 @@ void D3TimeChart::setChartMarginColor( const Wt::WColor &color )
   
   WCssStyleSheet &style = wApp->styleSheet();
   
-  if( color.isDefault() )
+  if( m_cssRules.count(rulename) )
   {
-    if( m_cssRules.count(rulename) )
-    {
-      style.removeRule( m_cssRules[rulename] );
-      m_cssRules.erase( rulename );
-    }
-    
-    return;
-  }//if( color.isDefault() )
+    style.removeRule( m_cssRules[rulename] );
+    m_cssRules.erase( rulename );
+  }
   
-  //Actualkly this will set the background for the entire chart...
-  m_cssRules[rulename] = style.addRule( "#" + id() + " > svg", "background: " + color.cssText() );
+  if( color.isDefault() )
+    return;
+  
+  //This sets the background of the entire chart; see setChartBackgroundColor(...) for the area inside of the axes.
+  m_cssRules[rulename] = style.addRule( "#" + id() + " .D3TimeChart", "background: " + color.cssText() );
 }//setChartMarginColor(...)
 
 
@@ -2412,13 +2421,10 @@ void D3TimeChart::setChartBackgroundColor( const Wt::WColor &color )
   
   WCssStyleSheet &style = wApp->styleSheet();
   
-  if( color.isDefault() )
-  {
-    if( m_cssRules.count(rulename) )
-      style.removeRule( m_cssRules[rulename] );
-  }//if( color.isDefault() )
+  if( m_cssRules.count(rulename) )
+    style.removeRule( m_cssRules[rulename] );
   
-  m_cssRules[rulename] = style.addRule( "#chartarea" + id(), "fill: " + c );
+  m_cssRules[rulename] = style.addRule( "#" + id() + " .chartarea", "fill: " + c );
 }//setChartBackgroundColor(...)
 
 

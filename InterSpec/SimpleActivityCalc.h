@@ -188,7 +188,12 @@ public:
   
   virtual ~SimpleActivityCalc();
   
-  void setPeakFromEnergy( const double energy );
+  /** Selects the peak closest to `energy`, of the ones within 1 keV; if any of these are from `nuclide`, then only those are
+   considered.
+   
+   Returns whether the peak selected is from `nuclide`.  If there is no peak near the energy, the selection isnt changed.
+   */
+  bool setPeakFromEnergy( const double energy, const SandiaDecay::Nuclide * const nuclide = nullptr );
   
   /** Sets the state using the URI query (i.e., everything after the '?' character) description.
    Example input: "V=1&E=185.678635&N=U235&AGE=20.00 y&DIST=1 m&GEOM=Point"
@@ -197,6 +202,8 @@ public:
   std::string encodeStateToUrl() const;
   
   std::shared_ptr<SimpleActivityCalcState> currentState() const;
+  
+  /** Sets the state; if there is no peak like the one of the state, the user is told, the peak selected stays, and the age isnt set. */
   void setState( const SimpleActivityCalcState &state );
   
   void addUndoRedoPoint();
@@ -226,9 +233,16 @@ protected:
   void handleAgeChanged();
   //void handleOpenAdvancedTool();
   
+  /** Fills the list of peaks again, which loses the selection; see `updatePeakListAndSelection()`. */
   void updatePeakList();
+  
+  /** Updates the list of peaks, and selects the peak that was selected before, or if it is gone, the one most like it. */
+  void updatePeakListAndSelection();
   void updateNuclideInfo();
   std::shared_ptr<const PeakDef> getCurrentPeak() const;
+  
+  /** The age entered, which may be in half-lives of the nuclide.  Throws exception, with a message for the user, if invalid. */
+  double enteredAge( const SandiaDecay::Nuclide * const nuclide ) const;
   
   int findBestReplacementPeak( std::shared_ptr<const PeakDef> targetPeak ) const;
   
@@ -240,6 +254,12 @@ protected:
   SimpleActivityCalcInput createCalcInput() const;
   
   void updateGeometryOptions();
+  
+  /** If the thickness of the shielding is the radius that was found for a self-attenuating source, and not what the user entered. */
+  bool thicknessIsRadius() const;
+  
+  /** Puts back the thickness the user entered, unless the geometry is the self-attenuating one, or the thickness was edited since. */
+  void restoreEnteredThickness();
   
   enum RenderActions
   {
@@ -273,11 +293,28 @@ protected:
   Wt::WContainerWidget *m_backgroundSubtractRow;
   
   std::shared_ptr<const PeakDef> m_currentPeak;
+  
+  /** The peak that was selected, and the text of `m_ageEdit`, before the peaks started to change during the current event.
+   
+   When a peak is edited or re-fit, it is removed before the new one is added, so another peak gets selected in between; the peak to
+   select after that is the one most like this one.  Null if the peaks have not changed.
+   */
+  std::shared_ptr<const PeakDef> m_peakBeforeChanges;
+  Wt::WString m_ageBeforeChanges;
+  
+  const SandiaDecay::Nuclide *m_ageNuclide;  // The nuclide the text of m_ageEdit is for; kept while there are no peaks
   std::shared_ptr<const PeakDef> m_fit_background_peak;
   
   std::vector<double> m_peakEnergies;  // Stores energy values corresponding to m_peakSelect items
+  std::vector<const SandiaDecay::Nuclide *> m_peakNuclides;  // And their nuclides
   
   std::shared_ptr<const SimpleActivityCalcState> m_previous_state;
+  
+  /** For a self-attenuating source, the radius that is found is shown as the thickness of the shielding; these are its text, and the text the
+   user had entered before.  They are blank for the other geometries.
+   */
+  Wt::WString m_radiusShown;
+  Wt::WString m_enteredThickness;
 };
 
 #endif //SimpleActivityCalc_h

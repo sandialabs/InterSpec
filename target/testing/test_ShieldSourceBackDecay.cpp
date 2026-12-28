@@ -1081,6 +1081,10 @@ namespace
       const nlohmann::json &json_bd = json["BackDecay"];
       const nlohmann::json &json_srcs = json["Sources"];
 
+      // The file has all of its warnings, e.g., of Na24 not being fit for location1, and not only those of the fit
+      BOOST_CHECK( json["Warnings"] == nlohmann::json( summary.file_results[i].m_warnings ) );
+      BOOST_CHECK( (fname != "location1.n42") || contains( summary.file_reports[i], "not fitting for this nuclide" ) );
+
       ++num_expected_rows;  //An error row, or (at least) one row per source
 
       const auto dt_pos = time_before_meas.find( fname );

@@ -54,23 +54,69 @@ using namespace Wt;
 
 WT_DECLARE_WT_MEMBER
  (SimpleDialogBringToFront, Wt::JavaScriptFunction, "SimpleDialogBringToFront",
+  function( id, modal )
+  {
+   const zIndex = function( item ){ return parseInt( getComputedStyle(item).zIndex ) || 0; };
+   const el = document.getElementById(id);
+
+   // A SimpleDialog that was opened after this one (so is later in the document) stays above this one;
+   //  otherwise this one would also be above the dialog cover, and look usable, while Wt ignores its clicks.
+   const isNewer = function( item ){
+     return el && item.classList.contains('simple-dialog') && (item.offsetWidth > 0)
+            && (el.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING);
+   };
+
+   let maxz = 0;       //of the windows and dialogs this one goes in front of
+   let newerz = null;  //of the lowest of the newer dialogs
+   let topz = 0;
+   document.querySelectorAll('.Wt-dialog,.MobileMenuButton').forEach( function(item){
+     const z = zIndex( item );
+     topz = Math.max( topz, z );
+     if( isNewer(item) )
+       newerz = (newerz === null) ? z : Math.min( newerz, z );
+     else if( item !== el )
+       maxz = Math.max( maxz, z );
+   } );
+
+   // Keep other windows below the cover; see notes in AuxWindowBringToFront.  But the cover is for the newest dialog.
+   //  And this function is called on delays, so the dialog may have since been closed, and the dialog cover now be
+   //  for another one.
+   const cover = (modal && el && (el.offsetWidth > 0) && (newerz === null))
+                    ? document.querySelector('.Wt-dialogcover:not(.UploadProgressCover)') : null;
+
+   if( el )
+   {
+     const z = zIndex( el );
+     let front = maxz + (cover ? 2 : 1);
+     if( newerz !== null )
+       front = Math.min( front, newerz - 2 );
+     front = Math.max( z, front );
+     el.style.zIndex = front;
+     if( cover )
+       cover.style.zIndex = front - 1;
+     topz = Math.max( topz, front );
+   }
+
+   // These go above all the dialogs, including the newer ones
+   var wcc = document.querySelector('.window-controls-container');
+   if( wcc ) wcc.style.zIndex = topz + 1; //for wxWidgets and Electron builds
+   document.querySelectorAll('.suggestion').forEach( function(s){ s.style.zIndex = topz + 1; } );
+ }
+);
+
+// Hides the dialog, and the dialog cover, without waiting for the server.
+WT_DECLARE_WT_MEMBER
+ (SimpleDialogHide, Wt::JavaScriptFunction, "SimpleDialogHide",
   function( id )
   {
-   const maxz = Array.from(document.querySelectorAll('.Wt-dialog,.MobileMenuButton')).reduce( function(result, item){
-     if( item.id === id ) return result;
-     const z = parseInt( getComputedStyle(item).zIndex );
-     return isNaN(z) ? result : Math.max(result, z);
-    }, 0);
+   document.getElementById(id).style.display = 'none';
 
-   const el = document.getElementById(id);
-   const z = el ? parseInt( getComputedStyle(el).zIndex ) : NaN;
-
-   if( el && (isNaN(z) || maxz >= z) )
-     el.style.zIndex = maxz + 1;
-   var wcc = document.querySelector('.window-controls-container');
-   if( wcc ) wcc.style.zIndex = maxz + 2; //for wxWidgets and Electron builds
-   document.querySelectorAll('.suggestion').forEach( function(s){ s.style.zIndex = maxz + 2; } );
- }
+   // If other SimpleDialogs are still open, Wt will move the cover to below the top one.  Without the cover the
+   //  others would look usable too, while Wt ignores their clicks.
+   const others = Array.from( document.querySelectorAll('.simple-dialog') );
+   if( !others.some( function(e){ return e.offsetWidth > 0; } ) )
+     document.querySelectorAll('.Wt-dialogcover').forEach( function(e){ e.style.display = 'none'; } );
+  }
 );
 
 
@@ -246,7 +292,7 @@ void SimpleDialog::render( Wt::WFlags<Wt::RenderFlag> flags )
     const string time_delays_array = m_multipleBringToFront ? "[5,100,500]" : "[5]";
     
     doJavaScript( "for( const d of " + time_delays_array + "){"
-                    "setTimeout( function(){ Wt.WT.SimpleDialogBringToFront('" + id() + "');}, d);"
+                    "setTimeout( function(){ Wt.WT.SimpleDialogBringToFront('" + id() + "'," + (isModal() ? "true" : "false") + ");}, d);"
                   "}");
   }//if( flags & RenderFull )
 }//render( flags )
@@ -451,7 +497,8 @@ Wt::WPushButton *SimpleDialog::addButton( const Wt::WString &txt, WidgetUtils::B
   // TODO: closing the dialog seems a little laggy; check if WDialog::hide is faster, or if we
   //       should stick to using the JS
   //b->clicked().connect( this, &WDialog::hide );
-  b->clicked().connect( "function(){document.getElementById('" + id() + "').style.display='none'; document.querySelectorAll('.Wt-dialogcover').forEach(function(e){e.style.display='none';});}" );
+  LOAD_JAVASCRIPT(wApp, "SimpleDialog.cpp", "SimpleDialog", wtjsSimpleDialogHide);
+  b->clicked().connect( "function(){ Wt.WT.SimpleDialogHide('" + id() + "'); }" );
 
   b->clicked().connect( this, [this](){ done( Wt::DialogCode::Accepted ); } );
   return b;

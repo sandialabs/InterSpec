@@ -150,7 +150,7 @@ DetectorGeometryInput::DetectorGeometryInput( InterSpec *viewer )
     m_boreRounded( nullptr ),
     m_boreRow( nullptr ),
     m_deadLabel( nullptr ),
-    m_deadFront( nullptr ), m_deadSide( nullptr ),
+    m_deadFront( nullptr ), m_deadSide( nullptr ), m_deadBack( nullptr ),
     m_deadRow( nullptr ),
     m_layersTable( nullptr ),
     m_addLayer( nullptr ), m_removeLayer( nullptr ),
@@ -214,6 +214,8 @@ void DetectorGeometryInput::init()
     edit->setAutoComplete( false );
     edit->setAttributeValue( "spellcheck", "off" );
     edit->setValidator( distance_validator() );
+    WidgetUtils::acceptThousandsCommas( edit );
+    WidgetUtils::addMissingDistanceUnit( edit );
     edit->setTextSize( 8 );
     return edit;
   };
@@ -302,8 +304,10 @@ void DetectorGeometryInput::init()
     m_deadFront->setPlaceholderText( WString::tr("dgi-dead-front-ph") );
     m_deadSide = make_dist_edit( cell );
     m_deadSide->setPlaceholderText( WString::tr("dgi-dead-side-ph") );
-    m_deadFront->changed().connect( this, &DetectorGeometryInput::handleUserInput );
-    m_deadSide->changed().connect( this, &DetectorGeometryInput::handleUserInput );
+    m_deadBack = make_dist_edit( cell );
+    m_deadBack->setPlaceholderText( WString::tr("dgi-dead-back-ph") );
+    for( WLineEdit *edit : { m_deadFront, m_deadSide, m_deadBack } )
+      edit->changed().connect( this, &DetectorGeometryInput::handleUserInput );
   }
 
   //Concentric layers (endcap/window/housing); multiple allowed.
@@ -346,10 +350,14 @@ void DetectorGeometryInput::init()
     m_collimatorThickness = m_collimatorRow->addNew<WLineEdit>();
     m_collimatorThickness->setTextSize( 6 );
     m_collimatorThickness->setValidator( distance_validator() );
+    WidgetUtils::acceptThousandsCommas( m_collimatorThickness );
     m_collimatorRow->addNew<WLabel>( WString::tr("dgi-collimator-extension") );
     m_collimatorExtension = m_collimatorRow->addNew<WLineEdit>();
     m_collimatorExtension->setTextSize( 6 );
     m_collimatorExtension->setValidator( distance_validator() );
+    WidgetUtils::acceptThousandsCommas( m_collimatorExtension );
+    WidgetUtils::addMissingDistanceUnit( m_collimatorThickness );
+    WidgetUtils::addMissingDistanceUnit( m_collimatorExtension );
     for( WLineEdit *edit : { m_collimatorMaterial, m_collimatorThickness, m_collimatorExtension } )
       edit->changed().connect( this, &DetectorGeometryInput::handleUserInput );
     m_collimatorRow->hide();
@@ -503,7 +511,7 @@ void DetectorGeometryInput::updateFromForm()
   if( problem_field && m_compact && !m_showDetails
       && ((problem_field == m_bulletRadius) || (problem_field == m_boreDiam)
           || (problem_field == m_boreDepth) || (problem_field == m_deadFront)
-          || (problem_field == m_deadSide)) )
+          || (problem_field == m_deadSide) || (problem_field == m_deadBack)) )
   {
     m_showDetails = true;
     m_detailsLink->setText( WString::tr("dgi-fewer-geometry") );
@@ -574,7 +582,11 @@ void DetectorGeometryInput::addLayerRow( const Wt::WString &material,
   layer.backThickness = m_layersTable->elementAt( row, 3 )->addNew<WLineEdit>( backThick );
   layer.backThickness->setTextSize( 9 );
   for( WLineEdit *edit : { layer.frontThickness, layer.sideThickness, layer.backThickness } )
+  {
     edit->setValidator( distance_validator() );
+    WidgetUtils::acceptThousandsCommas( edit );
+    WidgetUtils::addMissingDistanceUnit( edit );
+  }
   layer.backThickness->setPlaceholderText( WString::tr("dgi-layer-back-ph") );  //blank = open back
 
   for( WLineEdit *edit : { layer.material, layer.frontThickness, layer.sideThickness, layer.backThickness } )
@@ -627,6 +639,7 @@ DetectorGeometryInput::State DetectorGeometryInput::currentState() const
   state.boreDepth = m_boreDepth->text().toUTF8();
   state.deadFront = m_deadFront->text().toUTF8();
   state.deadSide = m_deadSide->text().toUTF8();
+  state.deadBack = m_deadBack->text().toUTF8();
 
   state.boreRounded = m_boreRounded->isChecked();
   state.hasCollimator = m_hasCollimator->isChecked();
@@ -669,6 +682,7 @@ void DetectorGeometryInput::setState( const State &state )
   m_boreDepth->setText( WString::fromUTF8(state.boreDepth) );
   m_deadFront->setText( WString::fromUTF8(state.deadFront) );
   m_deadSide->setText( WString::fromUTF8(state.deadSide) );
+  m_deadBack->setText( WString::fromUTF8(state.deadBack) );
 
   m_boreRounded->setChecked( state.boreRounded );
   m_hasCollimator->setChecked( state.hasCollimator );
@@ -764,6 +778,7 @@ Wt::WFormWidget *DetectorGeometryInput::fieldWidget( const DetectorGeometryCalc:
     case Field::BoreDepth:           return m_boreDepth;
     case Field::DeadFront:           return m_deadFront;
     case Field::DeadSide:            return m_deadSide;
+    case Field::DeadBack:            return m_deadBack;
     case Field::LayerMaterial:       return row ? row->material : nullptr;
     case Field::LayerFront:          return row ? row->frontThickness : nullptr;
     case Field::LayerSide:           return row ? row->sideThickness : nullptr;
@@ -795,6 +810,9 @@ void DetectorGeometryInput::setFromDescriptor( const ceelo::GeometryDescriptor &
                          + " was selected instead.  Its efficiency will differ -"
                          " please set the crystal material yourself." );
   }//if( a crystal was substituted )
+
+  if( !gd.aperture_plates.empty() )
+    all_notes.push_back( WString::tr("dgi-note-aperture-plate").toUTF8() );
 
   state.importNotes.clear();
   for( const string &n : all_notes )

@@ -303,11 +303,13 @@ public:
     axis(Chart::Axis::X).setPen( axisPen );
     axis(Chart::Axis::Y).setPen( axisPen );
 
-    const WColor marginColor = themeColor( &ColorTheme::spectrumChartMargins );
+    const WColor backgroundColor = themeColor( &ColorTheme::spectrumChartBackground );
+    WColor marginColor = themeColor( &ColorTheme::spectrumChartMargins );
+    if( marginColor.isDefault() )
+      marginColor = backgroundColor;
     m_chartMarginBrush = marginColor.isDefault() ? WBrush() : WBrush( marginColor );
 
     // Without a theme, Wts default white; a theme with no chart background gets none.
-    const WColor backgroundColor = themeColor( &ColorTheme::spectrumChartBackground );
     if( !backgroundColor.isDefault() )
       setBackground( WBrush(backgroundColor) );
     else
@@ -501,6 +503,7 @@ public:
     auto validator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalPosOrNegRegex() );
     validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_duration->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_duration );
     m_duration->changed().connect( this, &DateLengthCalculator::durationChanged );
     m_duration->enterPressed().connect( this, &DateLengthCalculator::durationChanged );
     
@@ -739,6 +742,7 @@ private:
     auto validator = make_shared<WRegExpValidator>( regex );
     validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     edit->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( edit );
     edit->setTextSize( 10 );
     edit->setText( WString::fromUTF8(txt) );
     
@@ -829,12 +833,16 @@ private:
       WLabel *ageLabel = cell->addNew<WLabel>( WString::tr("dad-calc-initial-age") );
       ageLabel->setMargin( 4, Wt::Side::Right );
       
-      const string ageTxt = PhysicalUnitsLocalized::printToBestTimeUnits( nucinfo.age );
+      const auto ageToTxt = []( const double age ) -> string {
+        return PhysicalUnitsLocalized::printToBestTimeUnits( age, PhysicalUnits::numDecimalsToKeepTime(age) );
+      };
+      
+      const string ageTxt = ageToTxt( nucinfo.age );
       WLineEdit *ageEdit = addNuclideInput( nuctbl->elementAt(1 + rowOffset, 1),
                                             PhysicalUnitsLocalized::timeDurationRegex(), ageTxt );
       ageLabel->setBuddy( ageEdit );
       
-      auto doAgeUpdate = [this, index, ageEdit](){
+      auto doAgeUpdate = [this, index, ageEdit, ageToTxt](){
         std::vector<DecayActivityDiv::Nuclide> &nucs = m_activityDiv->m_nuclides;
         if( index >= nucs.size() )
           return;
@@ -852,7 +860,7 @@ private:
         
         if( (age < 0.0) || IsNan(age) || IsInf(age) )
         {
-          ageEdit->setText( WString::fromUTF8( PhysicalUnitsLocalized::printToBestTimeUnits(nuc.age) ) );
+          ageEdit->setText( WString::fromUTF8( ageToTxt(nuc.age) ) );
           return;
         }
         
@@ -1425,6 +1433,7 @@ protected:
     auto validator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
     validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_ageEdit->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_ageEdit );
     m_ageEdit->changed().connect( this, &CsvDownloadGui::updateTimeSpan );
     m_ageEdit->blurred().connect( this, &CsvDownloadGui::updateTimeSpan );
     m_ageEdit->enterPressed().connect( this, &CsvDownloadGui::updateTimeSpan );
@@ -1612,6 +1621,7 @@ void DecayActivityDiv::init()
   auto validator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_displayTimeLength->setValidator( validator );
+  WidgetUtils::acceptThousandsCommas( m_displayTimeLength );
 
   m_displayActivityUnitsCombo      = new WComboBox();
   m_displayActivityUnitsLabel      = new WLabel( WString::tr(isPhone ? "dad-units-label-phone" : "dad-units-label") );
@@ -1948,6 +1958,7 @@ void DecayActivityDiv::openBatchDecayTool()
   if( !win )
     return;
 
+  win->show();  //Raises it, if it was already open
   win->clearNuclides();
 
   for( const Nuclide &nuc : m_nuclides )

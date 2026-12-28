@@ -82,20 +82,20 @@
     <th>Analysis time:</th> <td>{{ AnalysisTime }}</td>
   </tr>
   <tr>
-    <th>Working dir:</th> <td>{{ CurrentWorkingDirectory }}</td>
+    <th>Working dir:</th> <td>{{ htmlEscape(CurrentWorkingDirectory) }}</td>
   </tr>
   <tr>
     <th>Exe build date:</th> <td>{{ InterSpecCompileDateIso }}</td>
   </tr>
   {% if exists("InterSpecExecutablePath") %}
   <tr>
-    <th>Exe path:</th> <td>{{ InterSpecExecutablePath }}</td>
+    <th>Exe path:</th> <td>{{ htmlEscape(InterSpecExecutablePath) }}</td>
   </tr>
   {% endif %}
   <tr>
     <th>Exemplar File:</th> 
     <td>
-      {{ ExemplarFile }} {% if exists("ExemplarSampleNumbers") %}, exemplar samples: {{ ExemplarSampleNumbers }}{% endif %}
+      {{ htmlEscape(ExemplarFile) }} {% if exists("ExemplarSampleNumbers") %}, exemplar samples: {{ ExemplarSampleNumbers }}{% endif %}
     </td>
   </tr>
 </table>
@@ -141,7 +141,6 @@
       spec_chart_{{loop.index1}}.setData( spectrum_json_{{loop.index1}} );
       spec_chart_{{loop.index1}}.setLogY( true );
   </script>
-{% endif %}
 
   <div id="GeneralInfo">
     <ul style="list-style-type: none; padding: 0; margin: 0;">
@@ -214,7 +213,7 @@
           <td> {% if existsIn(file.foreground,"SerialNumber") %} {{ htmlEscape(file.foreground.SerialNumber) }} {% else %} -- {% endif %} </td>
                 {% if file.foreground.HasGps %}
           <th>lat/lon:</th>
-          <td colspan="2"> <a target="_blank" rel="noopener noreferrer" href="https://maps.google.com/?q={{ printFixed(file.foreground.Latitude,7) }},{{ printFixed(file.foreground.Longitude,7) }}">{{ printFixed(file.foreground.Latitude,7) }}{{ printFixed(file.foreground.Longitude,7) }}</a> </td>
+          <td colspan="2"> <a target="_blank" rel="noopener noreferrer" href="https://maps.google.com/?q={{ printFixed(file.foreground.Latitude,7) }},{{ printFixed(file.foreground.Longitude,7) }}">{{ printFixed(file.foreground.Latitude,7) }},{{ printFixed(file.foreground.Longitude,7) }}</a> </td>
                 {% endif %}
         </tr>
         {% if file.foreground.HasInstrumentRid %}
@@ -227,6 +226,7 @@
     </li>
   </ul>
 </div> <!-- <div id="GeneralInfo"> -->
+{% endif %} <!-- if file.HasSpectrum -->
 
 {% if existsIn(file,"FitPeaks") %}
 <h2>Fit Peaks:</h2>
@@ -268,8 +268,8 @@
         <td>{{ peak.SourceName }}</td>
         <td>{{ peak.SourceType }}</td>
         <td>{{ printFixed(peak.SourceEnergy,3) }}</td>
-        <td style="background: {{ peak.PeakColor }};"></td>
-        <td>{{ peak.PeakUserLabel }}</td>
+        <td style="background: {{ htmlEscape(peak.PeakColor) }};"></td>
+        <td>{{ htmlEscape(peak.PeakUserLabel) }}</td>
         <td>{{ printFixed(peak.PeakMeanUncert,3) }}</td>
         <td>{{ printFixed(peak.PeakAmplitudeUncert,1) }}</td>
         <td>{{ printFixed(peak.PeakFwhmUncert,3) }}</td>

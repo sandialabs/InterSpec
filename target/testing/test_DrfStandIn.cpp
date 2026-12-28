@@ -420,16 +420,11 @@ BOOST_FIXTURE_TEST_CASE( tools_report_stand_in_and_quantitative_refuse, NoDrfSes
   mda_params["energy"] = 316.5;
   mda_params["nuclide"] = "Ir192";
   mda_params["distance"] = "1 m";
-  string mda_error;
-  try
-  {
-    m_registry->executeTool( "currie_mda_calc", mda_params, m_interspec );
-  }catch( std::exception &e )
-  {
-    mda_error = e.what();
-  }
-  BOOST_CHECK_MESSAGE( SpecUtils::icontains( mda_error, "valid detector efficiency function is required" )
-                       && SpecUtils::icontains( mda_error, "stand-in DRF is not used" ), "MDA: '" << mda_error << "'" );
+  // (the detection limit is then only given in counts)
+  json mda;
+  BOOST_REQUIRE_NO_THROW( mda = m_registry->executeTool( "currie_mda_calc", mda_params, m_interspec ) );
+  BOOST_CHECK_MESSAGE( mda.contains( "detectionLimit" ) && !mda.contains( "detectionLimitActivity" ), mda.dump() );
+  BOOST_CHECK_MESSAGE( SpecUtils::icontains( mda.value( "noActivityGiven", "" ), "stand-in" ), mda.dump() );
 
   string info_error;
   try

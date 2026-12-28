@@ -229,7 +229,9 @@ public:
   
   //resizeToFitOnScreen(): executes some javascript that checks if width/height
   //  are larger than the screen, and if so, resizes the window, and sets the
-  //  contents() overflow to auto.
+  //  contents() overflow to auto.  Runs after a short delay, for the layout to
+  //  settle, and then re-centers the window if it was centered (and the user
+  //  has not moved it).
   void resizeToFitOnScreen();
 
   

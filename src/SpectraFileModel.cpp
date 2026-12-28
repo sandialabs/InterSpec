@@ -71,7 +71,9 @@
 #include <Wt/WAbstractItemModel.h>
 
 #include "InterSpec/PeakDef.h"
+#include "SpecUtils/DateTime.h"
 #include "SpecUtils/SpecFile.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
@@ -122,6 +124,21 @@ namespace
       server->post( appId, [msg, level](){ giveMessageToApp( msg, level); } );
   }
   
+  /** Lets go of a header that may have been used by a thread that does not have the session's lock.  If it is the last
+   reference, the destructor lets go of pointers into the database, which is only safe with the lock.
+   */
+  void let_go_in_session( std::shared_ptr<const SpectraFileHeader> &&header )
+  {
+    if( WApplication::instance() || !WServer::instance() )
+    {
+      header.reset();
+      return;
+    }
+    
+    const string session_id = header->m_appId;
+    AppUtils::post_to_session( session_id, [header = std::move(header)](){} );
+  }
+  
   const char * const error_saving_spectrum_msg
                            = "There was an error saving a spectrum to the"
                              " database from memory. It shouldnt effect"
@@ -153,6 +170,31 @@ namespace
     }
     return stem;
   }//temp_file_stem(...)
+  
+  
+  /** Calls `change`, which adds or changes `entry` and `data`, and commits this to the database.
+   
+   If that fails (e.g., the database is locked, or another session has changed the entry), the database is left as
+   it was, and the exception is passed on.  The database session then has to forget the changes: it would otherwise
+   try to write them again with whatever is stored next, which can fail each time, so nothing could be stored any more.
+   */
+  template<class F>
+  void change_stored_file( DataBaseUtils::DbSession &sql, Dbo::ptr<UserFileInDb> &entry,
+                           Dbo::ptr<UserFileInDbData> &data, F change )
+  {
+    DataBaseUtils::DbTransaction transaction( sql );
+    try
+    {
+      change();
+      transaction.commit();
+    }catch( ... )
+    {
+      transaction.rollback();
+      DataBaseUtils::forgetChanges( data );
+      DataBaseUtils::forgetChanges( entry );
+      throw;
+    }
+  }//change_stored_file(...)
   
   
   /** Count rate, or a negative value if `time` is not positive. */
@@ -275,7 +317,8 @@ void SpectraHeader::init( const std::vector<std::shared_ptr<const SpecUtils::Mea
     snprintf( buffer, sizeof(buffer), "%.1f m/s", m->speed());
     speed_ = buffer;
     sample_number = m->sample_number();
-    start_time = WDateTime::fromTime_t( std::chrono::system_clock::to_time_t( m->start_time() ));
+    if( !SpecUtils::is_special( m->start_time() ) )
+      start_time = WDateTime::fromTime_t( std::chrono::system_clock::to_time_t( m->start_time() ));
   }//for( std::shared_ptr<const SpecUtils::Measurement> &m : measurements )
 
   live_time /= measurements.size();
@@ -307,6 +350,7 @@ SpectraFileHeader::SpectraFileHeader( bool keepInMemmory,
   m_candidateForSavingToDb = true;
   m_userStateDbId = -1;
   m_userStateDbIdSetDirectly = false;
+  m_saveWhenDeletedId = 0;
   m_app = wApp;
   if( m_app )
     m_appId = m_app->sessionId();
@@ -322,7 +366,6 @@ SpectraFileHeader::~SpectraFileHeader() noexcept(true)
     
     {
       RecursiveLock lock( m_mutex);
-      m_aboutToBeDeletedConnection.disconnect();
       memObj = m_weakMeasurmentPtr.lock();
       fileSystemLocation = m_fileSystemLocation;
     }
@@ -661,90 +704,33 @@ void SpectraFileHeader::saveToDatabaseFromTempFile() const
   bool wasStateRow = false;
   fileDbEntry = writableDbEntry( wasStateRow );
   
+  // Read the file before changing the database, so that if it can not be read, or is too large, an entry
+  //  the database already has for this file is left as it was.
+  auto newdata = std::make_unique<UserFileInDbData>();
+  newdata->setFileData( m_fileSystemLocation, UserFileInDbData::sm_defaultSerializationFormat);
+  
   Dbo::ptr<UserFileInDbData> data;
-
-  vector< Dbo::ptr<UserFileInDbData> > files;
-  if( fileDbEntry )
-  {
-    DataBaseUtils::DbTransaction transaction( *m_sql);
-    std::copy( fileDbEntry->filedata.begin(), fileDbEntry->filedata.end(),
-                std::back_inserter(files));
-    transaction.commit();
-  }//if( fileDbEntry )
-
-  if( files.size() )
-  {
-    data = files[0];
-    DataBaseUtils::DbTransaction transaction( *m_sql);
-    fileDbEntry.modify()->serializeTime = WDateTime::currentDateTime();
-    transaction.commit();
-  }else
-  {
-    DataBaseUtils::DbTransaction transaction( *m_sql);
-    auto infoOwned = std::make_unique<UserFileInDb>();
-    setBasicFileInDbInfo( infoOwned.get());
-    fileDbEntry = m_sql->session()->add( std::move(infoOwned));
-
-    auto dataptrOwned = std::make_unique<UserFileInDbData>();
-    dataptrOwned->fileInfo = fileDbEntry;
-    data = m_sql->session()->add( std::move(dataptrOwned));
-    transaction.commit();
-  }//if( m_fileDbEntry )
-  
-  
-  try
-  {
-    DataBaseUtils::DbTransaction transaction( *m_sql);
-    data = m_sql->session()->find<UserFileInDbData>()
-                            .where( "UserFileInDb_id = ?" )
-                            .bind( data.id());
+  change_stored_file( *m_sql, fileDbEntry, data, [&](){
+    if( !fileDbEntry )
+    {
+      auto infoOwned = std::make_unique<UserFileInDb>();
+      setBasicFileInDbInfo( infoOwned.get());
+      fileDbEntry = m_sql->session()->add( std::move(infoOwned));
+    }else
+    {
+      fileDbEntry.modify()->serializeTime = WDateTime::currentDateTime();
+    }
+    
+    if( !fileDbEntry->filedata.empty() )
+      data = fileDbEntry->filedata.front();
+    
+    newdata->fileInfo = fileDbEntry;
     if( data )
-      data.modify()->setFileData( m_fileSystemLocation,
-                               UserFileInDbData::sm_defaultSerializationFormat);
-    transaction.commit();
-  }catch( FileToLargeForDbException &e )
-  {
-    try
-    {
-      DataBaseUtils::DbTransaction transaction( *m_sql);
-      if( data )
-        data.remove();
-      if( fileDbEntry )
-        fileDbEntry.remove();
-      fileDbEntry.reset();
-      transaction.commit();
-    }catch(...){}
-    
-    {
-      RecursiveLock lock( m_mutex);
-      m_fileDbEntry = fileDbEntry;
-    }
-    
-    cerr << "SpectraFileHeader::saveToDatabaseFromTempFile: File too large to save to DB" << endl;
-    throw e;
-  }catch( std::exception &e )
-  {
-    try
-    {
-      DataBaseUtils::DbTransaction transaction( *m_sql);
-      if( data )
-        data.remove();
-      if( fileDbEntry )
-        fileDbEntry.remove();
-      fileDbEntry.reset();
-      transaction.commit();
-    }catch(...){}
-    
-    {
-      RecursiveLock lock( m_mutex);
-      m_fileDbEntry = fileDbEntry;
-    }
-    
-    cerr << "SpectraFileHeader::saveToDatabaseFromTempFile: caught: " << e.what() << endl;
-    throw runtime_error( e.what());
-  }//try / catch
+      (*data.modify()) = std::move(*newdata);
+    else
+      data = m_sql->session()->add( std::move(newdata));
+  } );
 
-  
   {
     RecursiveLock lock( m_mutex);
     m_fileDbEntry = fileDbEntry;
@@ -880,13 +866,12 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
       throw runtime_error( e.what());
     }//try / catch
     
-    {
-      DataBaseUtils::DbTransaction transaction( *m_sql);
+    Dbo::ptr<UserFileInDbData> dataPtr;
+    change_stored_file( *m_sql, fileDbEntry, dataPtr, [&](){
       fileDbEntry = m_sql->session()->add( std::move(infoOwned));
       data->fileInfo = fileDbEntry;
-      Dbo::ptr<UserFileInDbData> dataPtr = m_sql->session()->add( std::move(dataOwned));
-      transaction.commit();
-    }
+      dataPtr = m_sql->session()->add( std::move(dataOwned));
+    } );
   }else
   {
     // Note: `writableDbEntry(...)` gave us a fresh copy of the entry from the database.
@@ -928,28 +913,11 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
       UserFileInDbData newdata = *data;
       newdata.setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat);
       
-      try
-      {
-        DataBaseUtils::DbTransaction transaction( *m_sql);
+      change_stored_file( *m_sql, fileDbEntry, data, [&](){
         (*data.modify()) = newdata;
         fileDbEntry.modify()->userHasModified = modifiedSinceDecode;
-        transaction.commit();
-      }catch( std::exception &e )
-      {
-        try
-        {
-          DataBaseUtils::DbTransaction transaction( *m_sql);
-          fileDbEntry.remove();
-          transaction.commit();
-        }catch(...){}
-        
-        {
-          RecursiveLock lock( m_mutex);
-          m_fileDbEntry.reset();
-        }
-        
-        throw runtime_error( e.what());
-      }//try / catch
+        fileDbEntry.modify()->serializeTime = WDateTime::currentDateTime();
+      } );
     }else
     {
       auto dataptrOwned = std::make_unique<UserFileInDbData>();
@@ -974,22 +942,13 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
         throw runtime_error( e.what());
       }//try / catch
 
-      DataBaseUtils::DbTransaction transaction( *m_sql);
-      data = m_sql->session()->add( std::move(dataptrOwned));
-      Wt::log("info") << "Adding '" << meas->filename() << "' spectrum to the database"
-                      << " with parent id " << m_fileDbEntry.id();
-      transaction.commit();
+      change_stored_file( *m_sql, fileDbEntry, data, [&](){
+        data = m_sql->session()->add( std::move(dataptrOwned));
+        Wt::log("info") << "Adding '" << meas->filename() << "' spectrum to the database"
+                        << " with parent id " << m_fileDbEntry.id();
+        fileDbEntry.modify()->serializeTime = WDateTime::currentDateTime();
+      } );
     }//if( !data )
-    
-    {
-      DataBaseUtils::DbTransaction transaction( *m_sql);
-      fileDbEntry.modify()->serializeTime = WDateTime::currentDateTime();
-    
-      //XXX - a Wt::Dbo::StaleObjectException may be thrown if modifying the same
-      //      UserFileInDbData object in another session - but this is unlikely
-      //      to happen, so we wont worry about it
-      transaction.commit();
-    }
   }//if( m_fileDbEntry )
   
   {
@@ -1201,6 +1160,32 @@ void SpectraFileHeader::saveToFileSystemImmediately( SpecMeas *meas ) const
 
 
 
+void SpectraFileHeader::saveWhenDeleted( const std::shared_ptr<SpecMeas> &info ) const
+{
+  const int id = ++m_saveWhenDeletedId;
+  const std::weak_ptr<const SpectraFileHeader> weak_this = weak_from_this();
+  
+  info->aboutToBeDeleted().connect( [weak_this, id, rawInfo = info.get()](){
+    std::shared_ptr<const SpectraFileHeader> self = weak_this.lock();
+    if( !self )
+      return;
+    
+    {
+      RecursiveLock lock( self->m_mutex );
+      if( id == self->m_saveWhenDeletedId )
+        self->saveToFileSystemImmediately( rawInfo );
+    }
+    let_go_in_session( std::move(self) );
+  } );
+}//void saveWhenDeleted( const std::shared_ptr<SpecMeas> &info ) const
+
+
+void SpectraFileHeader::dontSaveWhenDeleted() const
+{
+  ++m_saveWhenDeletedId;
+}//void dontSaveWhenDeleted() const
+
+
 void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment ) const
 {
   bool success = false;
@@ -1254,25 +1239,33 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
     
     const std::function<void()> error_callback = [weak_this, tempfile, info](){
       SpecUtils::remove_file( tempfile );  //It may be partially written
-      if( const std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
+      if( std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
+      {
         self->errorSavingCallback( tempfile, info );
+        let_go_in_session( std::move(self) );
+      }
     };
     
     // Only replace the previous copy once the new one is written, so a failure doesnt lose the file.
     const std::function<void()> success_callback = [weak_this, tempfile, info](){
-      if( const std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
+      bool wanted = false;
+      if( std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
       {
-        RecursiveLock lock( self->m_mutex );
-        if( self->measurementIfInMemory() == info )
         {
-          if( !self->m_fileSystemLocation.empty() )
-            SpecUtils::remove_file( self->m_fileSystemLocation );
-          self->m_fileSystemLocation = tempfile;
-          return;
+          RecursiveLock lock( self->m_mutex );
+          wanted = (self->measurementIfInMemory() == info);
+          if( wanted )
+          {
+            if( !self->m_fileSystemLocation.empty() )
+              SpecUtils::remove_file( self->m_fileSystemLocation );
+            self->m_fileSystemLocation = tempfile;
+          }
         }
+        let_go_in_session( std::move(self) );
       }//if( this object still exists )
       
-      SpecUtils::remove_file( tempfile );  //No longer wanted
+      if( !wanted )
+        SpecUtils::remove_file( tempfile );
     };
     
     SpecMeas::save2012N42FileInClientThread( info, tempfile, error_callback, success_callback );
@@ -1369,12 +1362,7 @@ void SpectraFileHeader::setMeasurmentInfo( std::shared_ptr<SpecMeas> info )
 
 
   if( info )
-  {
-    if( m_aboutToBeDeletedConnection.isConnected() )
-      m_aboutToBeDeletedConnection.disconnect();
-    m_aboutToBeDeletedConnection
-             = info->aboutToBeDeleted().connect( [this, rawInfo = info.get()](){ saveToFileSystemImmediately( rawInfo); } );
-  }
+    saveWhenDeleted( info );
 }//void setMeasurmentInfo( std::shared_ptr<SpecMeas>);
 
 
@@ -1430,7 +1418,7 @@ void SpectraFileHeader::refreshDisplayInfo( const std::shared_ptr<const SpecMeas
       m_hasNeutronDetector |= (meas && meas->contained_neutron());
       if( meas )
         m_totalNeutronLiveTime += meas->neutron_live_time();
-      if( meas && (sample == (*sample_numbers.begin())) )
+      if( meas && (sample == (*sample_numbers.begin())) && !SpecUtils::is_special( meas->start_time() ) )
         m_spectrumTime = WDateTime::fromTime_t( std::chrono::system_clock::to_time_t( meas->start_time() ));
     }//for( const int detector : detector_numbers )
   }//for( const int sample : sample_numbers )
@@ -1455,7 +1443,7 @@ void SpectraFileHeader::refreshDisplayInfo( const std::shared_ptr<const SpecMeas
                sample_num_vec.begin());
 
     const int nthread = SpecUtilsAsync::num_logical_cpu_cores();
-    const size_t meas_per_thread = nsamplenums / nthread;
+    const size_t meas_per_thread = std::max( nsamplenums / nthread, size_t(1) );
 
 //    vector<SpectraHeaderMaker> workers;
     SpecUtilsAsync::ThreadPool pool;
@@ -1626,10 +1614,7 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::parseFile() const
       m_userStateDbId = -1;
       m_userStateDbIdSetDirectly = false;
       
-      if( m_aboutToBeDeletedConnection.isConnected() )
-        m_aboutToBeDeletedConnection.disconnect();
-      m_aboutToBeDeletedConnection = info->aboutToBeDeleted().connect(
-                  [this, rawInfo = info.get()](){ saveToFileSystemImmediately( rawInfo); } );
+      saveWhenDeleted( info );
     }//if( info )
 
   }//end mutex protected code

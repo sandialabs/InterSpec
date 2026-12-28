@@ -1,0 +1,8 @@
+# requires: peakFileIo
+# A region with its upper energy below its lower one, or that is not a number: as in InterSpec, only its peak is left out, with
+#  a warning, and the other peaks of the file, and the page, still work
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/reversed_region.n42","name":"reversed_region.n42","type":"FOREGROUND"},"expectPeakCount":2,"expectMessage":"could not be read"}
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/nan_region.n42","name":"nan_region.n42","type":"FOREGROUND"},"expectPeakCount":2,"expectMessage":"could not be read"}
+{"method":"getState","params":{},"expectPeakCount":2}
+# The same for a peak with a width of zero, and one with a continuum type that is not known
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/damaged_peaks.n42","name":"damaged_peaks.n42","type":"FOREGROUND"},"expectPeakCount":1,"expectMessage":"2 of the peaks saved in the file could not be read"}

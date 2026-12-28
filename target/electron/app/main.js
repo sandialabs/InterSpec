@@ -79,7 +79,10 @@ if (process.defaultApp) {
     app.setAsDefaultProtocolClient('raddata');
 }
 
-const gotTheLock = app.requestSingleInstanceLock();
+// A batch analysis opens no window, so it runs whether or not InterSpec is already open.
+const is_batch = process.argv.some( arg => arg.startsWith("--batch") );  //not "/batch": that's a path here
+
+const gotTheLock = is_batch || app.requestSingleInstanceLock();
 
 if( !gotTheLock ) 
 {
@@ -105,7 +108,7 @@ if( !gotTheLock )
           window.restore();
         window.focus();
 
-        interspec.openFile( window.appSessionToken, JSON.stringify(infiles) );
+        load_file( window, infiles );  //waits for the window to finish loading, if it hasnt yet
       }else
       {
         // I dont think we will get here; so lets show an error, for development purposes, incase it happens, so I'll see it.
@@ -167,9 +170,9 @@ function argvToPaths( argv_array, workingDir ) {
       if( workingDir )
       {
         try {
-          const abspath = path.join(workingDir, path_string);
-          if( fs.lstatSync( abspath ).isFile() ){
-            infiles.push( path.resolve( abspath ) );
+          const abspath = path.resolve(workingDir, path_string);
+          if( fs.statSync( abspath ).isFile() ){
+            infiles.push( abspath );
             found = true;
           }
         }catch(e){
@@ -181,7 +184,7 @@ function argvToPaths( argv_array, workingDir ) {
       {
         try 
         {
-          if( fs.lstatSync(path_string).isFile() ){
+          if( fs.statSync(path_string).isFile() ){
             infiles.push(path.resolve(path_string));
             found = true;
           }
@@ -1376,7 +1379,8 @@ function messageToNodeJs( token, msg_name, msg_data ){
       console.log( "Error writing allow reload file " );
     }
 
-    if( initial_file_to_open )
+    // (If the page hasnt finished loading, 'did-finish-load' will open the files.)
+    if( window.pageHasLoaded && initial_file_to_open )
     {
       load_file(window,initial_file_to_open);
       initial_file_to_open = null;
@@ -1567,30 +1571,37 @@ if( is_test_load ){
 }
 
 // Check if we only want to run
-for( let path_string of process.argv ) {
-  if( path_string.startsWith("--batch") || path_string.startsWith("/batch") ) {
-    console.log( "Will run batch");
+if( is_batch ) {
+  console.log( "Will run batch");
 
-    let has_docroot = false, has_userdata = false;
-    for( let str of process.argv ) {
-      has_docroot = (has_docroot || str.startsWith('--docroot'));
-      has_userdata = (has_userdata || str.startsWith('--userdatadir'));
-    }
-
-    // These are passed straight through to the C++ option parser, not through a shell, so
-    //  quoting the values would make the quotes part of the path.
-    if( !has_docroot )
-      process.argv.push( "--docroot=" + path.dirname(require.main.filename) );
-    if( !has_userdata )
-      process.argv.push( "--userdatadir=" + userdata );
-
-    const rcode = interspec.runBatchAnalysis( process.argv );
-
-    console.log( "Batch analysis returned code " + rcode );
-
-    app.quit();
-    return;
+  let has_docroot = false, has_userdata = false;
+  for( let str of process.argv ) {
+    has_docroot = (has_docroot || str.startsWith('--docroot'));
+    has_userdata = (has_userdata || str.startsWith('--userdatadir'));
   }
+
+  // These are passed straight through to the C++ option parser, not through a shell, so
+  //  quoting the values would make the quotes part of the path.
+  if( !has_docroot )
+    process.argv.push( "--docroot=" + path.dirname(require.main.filename) );
+  if( !has_userdata )
+    process.argv.push( "--userdatadir=" + userdata );
+
+  // The switches of Electron itself (such as the "--no-sandbox" our Linux launcher adds), and, during development, the
+  //  path of the app, are not for the batch tools, which refuse options they do not know.
+  const electron_switch = /^--(no-sandbox|enable-sandbox|disable-setuid-sandbox|disable-gpu|disable-dev-shm-usage|headless|ozone-platform|enable-logging)(=|-|$)/;
+  const app_path_index = process.defaultApp ? process.argv.findIndex( (arg,i) => (i > 0) && !arg.startsWith('-') ) : -1;
+  const batch_args = process.argv.filter( (arg,i) => (i !== app_path_index) && !electron_switch.test(arg) );
+
+  const rcode = interspec.runBatchAnalysis( batch_args );
+
+  console.log( "Batch analysis returned code " + rcode );
+
+  if( rcode )
+    app.exit( rcode );  //`app.quit()` always gives an exit code of 0
+  else
+    app.quit();
+  return;
 }
 
 

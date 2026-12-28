@@ -186,9 +186,10 @@ def getFWHM( energy ):
                         detector as well as a measured reference efficiency, it can be used as a
                         &#34;generic detector&#34;, so efficiencies are available for any source position.</li>
                      <li>A relative-efficiency or GammaQuant list of detectors; choose the one to use.</li>
-                     <li>A CSV file of energies and efficiencies.  The first column is the energy in keV,
-                        and the second is the efficiency; a header line saying whether the efficiency is a
-                        percentage or a fraction is recommended, for example:
+                     <li>A CSV file of energies and efficiencies.  It must start with the titles of its
+                        columns, so that the energy, the efficiency, and optionally the uncertainty of the
+                        efficiency (&#34;Eff. Unc.&#34;), can be found.  The titles should give the energy
+                        unit, and have a &#34;%&#34; if the values are percentages, and not fractions, for example:
                         <div style="color: green; border: 1px solid black; padding: 2px; width:14em; margin-bottom:10px;margin-left:10px;">
                            <div>Energy (keV), Efficiency (%)</div>
                            <div>10, 0.0</div>
@@ -235,14 +236,15 @@ of intrinsic efficiency pairs provided by &#34;GADRAS&#34; for a hand-held detec
                   or
                   <i>absolute</i>
                   efficiency is known
-as a mathematical function of energy (represented by &#34;&#215;&#34; in the input function), 
+as a mathematical function of energy (represented by &#34;x&#34; in the input function), 
 it may be entered here; the detector diameter must also be known.  The formula 
 entered may use energy in either keV or MeV as long as the appropriate check box 
 is selected.  The evaluated formula should yield a number between 0 and 1 for 
 the energy range it is valid in. The input formula must be a function of a 
-single variable (energy) represented as a
-                  &#34;&#215;&#34;
-                  in the formula.
+single variable (energy), normally represented as
+                  &#34;x&#34;
+                  in the formula, although other names, like &#34;energy&#34; or &#34;E&#34;, can also be used.
+                  Upper and lower case are the same.
 				  <ul>
                   <div style="margin-top:10px;">
                      <i>Intrinsic</i>
@@ -263,13 +265,17 @@ have to enter a distance the input formula corresponds to.
                      Equations that can be entered follow standard mathematical rules, and can make 
 use of the following functions:
                      <div style="margin-left:10px; border:1px solid black;color:blue;padding-left:4px;padding-right:4px;">
-                        abs, sqrt, sin, cos, tan, asin, acos, atan, atan2,
-   sinh, cosh, tanh, exp, log, ln
-                        <span style="color:grey;">(synonym for log)</span>
-                        , log10
+                        abs, sqrt, sin, cos, tan, asin, acos, atan,
+   sinh, cosh, tanh, exp, log
+                        <span style="color:grey;">(the natural log)</span>, ln
+                        <span style="color:grey;">(synonym for log)</span>, log10
                         <div>
                            <span style="color:grey;">and functions that take two arguments</span>
-                           : min, max, pow
+                           : atan2(y,x), pow(x,y)
+                        </div>
+                        <div>
+                           <span style="color:grey;">and functions that take any number of arguments</span>
+                           : min, max, sum
                         </div>
                      </div>
                      <div style="margin-top:10px;">The following arithmetic operators may be used:</div>
@@ -281,7 +287,10 @@ use of the following functions:
 be chained together, ex.
                         <div style="color:grey;margin-left:10px;">0.5*(x&lt;50||x&gt;100) + 0.75*(x&gt;=50&amp;&amp;x&lt;=100)</div>
                         will result in a function with value of 0.75 between 50 and 100, and 0.5 
-everywhere else.
+everywhere else.  The same can be written as an if-else:
+                        <div style="color:grey;margin-left:10px;">(x&gt;=50&amp;&amp;x&lt;=100) ? 0.75 : 0.5</div>
+                        At energies a formula is undefined for, for example the log or square root of a negative
+number, the efficiency is zero.
                      </div>
                      <div style="margin-top:10px;">
                         An example input formula could be:
@@ -311,7 +320,8 @@ Then once you click the <b>Set</b> button, the text will be transformed into:
                         As you type, the formula is checked, its efficiency at 662 keV shown, and its
 curve drawn in the preview, so you can see it is reasonable before using it.  Instead of a
 formula, you can choose <b>Coefficients of the standard form</b> and enter (or paste from a
-spreadsheet) just the coefficients.  An efficiency that is absolute at a given distance, or for a
+spreadsheet) just the coefficients.  If you paste a row that also has the name and size of the
+detector, the distance, and the energy range, these are put into the other fields.  An efficiency that is absolute at a given distance, or for a
 fixed geometry, and the energy range the formula is valid for, are under <b>More options&#8230;</b>.
                      </div>
                   </div>

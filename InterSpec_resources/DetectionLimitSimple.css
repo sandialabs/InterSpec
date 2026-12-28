@@ -81,7 +81,7 @@
 
 .DetectionLimitSimple .GeneralInput input.Wt-spinbox {
   /* justify-self: stretch; */
-  width: 89px;
+  width: 85px; /* as wide overall as the other inputs: 20px less, as its padding is that much more */
 }
 
 .DetectionLimitSimple .GeneralInput .SpacerColumn {
@@ -300,27 +300,6 @@
 }
 .IsPhone .DetectionLimitSimple .MethodSelect { flex-wrap: wrap; }
 .IsPhone .DetectionLimitSimple .MethodSelect .AdvancedCb { margin-left: 0; }
-
-
-/* The Simple MDA dialog body.  Same pattern as `.simple-dialog .body` in SimpleDialog.css.
-   Wt's dialog layout gives this a definite height whenever the dialog is capped, and `overflow-y`
-   turns the excess into a scrollbar rather than letting it spill over the footer.  The `max-height`
-   is the half that holds without any JavaScript - Wt re-measures the dialog only when asked, so a
-   section revealed after the window opened would otherwise push the footer off screen; the layout
-   also honours this cap when measuring the body's preferred size, so the dialog itself never asks to
-   be taller than the screen either.  90px is the 25px title bar, the 45px footer, and the 10px the
-   fit-to-screen JavaScript leaves as margin. */
-.AuxWindow-content.SimpleMdaBody {
-  max-height: calc( 100vh - 90px );
-  overflow-y: auto;
-}
-
-/* On phone the dialog is full screen and its buttons live in the title bar, so there is no footer
-   row to leave room for, and Wt gives the body its exact height; a cap here would just waste the
-   bottom of the screen. */
-.IsPhone .AuxWindow-content.SimpleMdaBody {
-  max-height: none;
-}
 
 /* Keep the panels at their content height rather than letting a squeezed column crush the 200px
    chart - the body scrolling is what should absorb the overflow. */

@@ -56,6 +56,7 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/GadrasDetectorDat.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorGeometryInput.h"
 #include "InterSpec/DetectorGeometryState.h"
@@ -232,6 +233,7 @@ void check_same( const ceelo::GeometryDescriptor &a, const ceelo::GeometryDescri
   {
     BOOST_CHECK_SMALL( a.dead_layer->front - b.dead_layer->front, 1.0E-7 );
     BOOST_CHECK_SMALL( a.dead_layer->side - b.dead_layer->side, 1.0E-7 );
+    BOOST_CHECK_SMALL( a.dead_layer->back - b.dead_layer->back, 1.0E-7 );
   }
 
   BOOST_REQUIRE_EQUAL( a.materials.size(), b.materials.size() );
@@ -522,6 +524,12 @@ BOOST_AUTO_TEST_CASE( input_errors )
     s.deadSide = "x";
     check_error( s, Field::DeadSide, -1, "dgi-err-invalid", "dgi-fld-dead-side", "The side dead layer is not a valid distance." );
     s = cylinder_state();
+    s.deadBack = "x";
+    check_error( s, Field::DeadBack, -1, "dgi-err-invalid", "dgi-fld-dead-back", "The back dead layer is not a valid distance." );
+    s = cylinder_state();
+    s.deadBack = "10 cm";
+    BOOST_CHECK( error_of( s ).field == Field::DeadBack );
+    s = cylinder_state();
     s.bulletRadius = "x";
     check_error( s, Field::BulletRadius, -1, "dgi-err-invalid", "dgi-fld-fillet",
                  "The front edge fillet radius is not a valid distance." );
@@ -618,6 +626,18 @@ BOOST_AUTO_TEST_CASE( layer_materials )
   BOOST_CHECK_CLOSE( gd.layers[1].front_thickness_cm, 0.1, 1.0E-9 );
   BOOST_CHECK_SMALL( gd.layers[1].side_thickness_cm, 1.0E-12 );
 
+  // The areal density can be in other units, but one that can not be read is an error, not g/cm2
+  DetectorGeometryState generic = cylinder_state();
+  generic.layers[0] = make_layer( "AN=13, AD=270 mg/cm2", "1 mm", "" );
+  BOOST_CHECK_CLOSE( DetectorGeometryCalc::toDescriptor( generic ).materials.at(1).density_g_per_cm3, 2.7, 1.0E-6 );
+  for( const char * const name : { "AN=13, AD=270 lb/ft2", "AN=13, AD=1,5 g/cm2", "AN 13, AD=2" } )
+  {
+    generic.layers[0].material = name;
+    const StateError e = error_of( generic );
+    BOOST_CHECK( e.field == Field::LayerMaterial );
+    BOOST_CHECK_EQUAL( e.argText, name );
+  }
+
   const shared_ptr<const Material> iron = matdb->material( "Fe (iron)" );
   BOOST_REQUIRE( iron );
   BOOST_CHECK_CLOSE( material_of(2).density_g_per_cm3, iron->density / (PhysicalUnits::g/PhysicalUnits::cm3), 1.0E-6 );
@@ -649,6 +669,16 @@ BOOST_AUTO_TEST_CASE( layer_materials )
   seeded.layers[0].material = "Supplier alloy 8";
   BOOST_CHECK( error_of( seeded ).field == Field::LayerMaterial );
 
+  // Spaces around the name, which a file can have, do not count as an edit, whichever way they came
+  alloy.name = " Supplier alloy 7 ";
+  seeded.layers[0].seeded = make_shared<const ceelo::MaterialSpec>( alloy );
+  seeded.layers[0].seededName = alloy.name;
+  for( const char * const name : { " Supplier alloy 7 ", "Supplier alloy 7" } )
+  {
+    seeded.layers[0].material = name;
+    BOOST_CHECK_CLOSE( DetectorGeometryCalc::toDescriptor( seeded ).materials[1].density_g_per_cm3, 7.77, 1.0E-9 );
+  }
+
   // A collimator
   DetectorGeometryState collimated = cylinder_state();
   collimated.hasCollimator = true;
@@ -663,6 +693,75 @@ BOOST_AUTO_TEST_CASE( layer_materials )
   BOOST_CHECK_CLOSE( coll_gd.materials.at( static_cast<size_t>(coll_gd.collimator->material_index) ).density_g_per_cm3,
                      11.35, 1.0 );
 }//BOOST_AUTO_TEST_CASE( layer_materials )
+
+
+// The areal density of an imported generic attenuator is what its text says, whatever its thickness is changed to
+BOOST_AUTO_TEST_CASE( seeded_generic_attenuator )
+{
+  set_data_dir();
+
+  // What importing a GADRAS detector gives; the last gives no setback, so its layer is a 10 um one
+  for( const string name : { "NaI 1x1", "LaBr 10%", "NaI 12%" } )
+  {
+    const string path = SpecUtils::append_path( SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                                "GenericGadrasDetectors/" + name ), "Detector.dat" );
+    vector<string> notes;
+    const ceelo::GeometryDescriptor gd = CeeLoUtils::buildGadrasGeometry( GadrasDetectorDat::fromFile( path ), notes );
+
+    DetectorGeometryState state = DetectorGeometryCalc::fromDescriptor( gd );
+    BOOST_REQUIRE( !state.layers.empty() );
+    DetectorGeometryState::Layer &layer = state.layers[0];
+    double an = 0.0, ad = 0.0;
+    BOOST_REQUIRE_MESSAGE( CeeLoUtils::parseGenericAttenuatorName( layer.material, an, ad ), layer.material );
+
+    const auto areal_density = [&state]() -> double {
+      const ceelo::GeometryDescriptor made = DetectorGeometryCalc::toDescriptor( state );
+      return made.layers.at(0).front_thickness_cm
+             * made.materials.at( static_cast<size_t>( made.layers[0].material_index ) ).density_g_per_cm3;
+    };
+
+    // Unedited, its material is exactly what the file gave
+    const ceelo::GeometryDescriptor same = DetectorGeometryCalc::toDescriptor( state );
+    BOOST_CHECK_EQUAL( same.materials.at(1).density_g_per_cm3, gd.materials.at(1).density_g_per_cm3 );
+    BOOST_CHECK_CLOSE( areal_density(), ad, 0.1 );
+
+    for( const char * const thickness : { "2 mm", "1.5 cm", "20 um" } )
+    {
+      layer.frontThickness = layer.sideThickness = thickness;
+      BOOST_CHECK_CLOSE( areal_density(), ad, 1.0E-6 );
+    }
+  }//for( loop over detectors )
+}//BOOST_AUTO_TEST_CASE( seeded_generic_attenuator )
+
+
+// A planar detector's dead layer on its back is part of its geometry, as the front and side ones are
+BOOST_AUTO_TEST_CASE( back_dead_layer )
+{
+  set_data_dir();
+
+  DetectorGeometryState state = cylinder_state();
+  state.deadBack = "0.6 mm";
+  const ceelo::GeometryDescriptor gd = DetectorGeometryCalc::toDescriptor( state );
+  BOOST_REQUIRE( gd.dead_layer );
+  BOOST_CHECK_CLOSE( gd.dead_layer->back, 0.06, 1.0E-9 );
+  BOOST_CHECK_EQUAL( gd.dead_layer->front, 0.0 );
+  check_same( gd, DetectorGeometryCalc::toDescriptor( DetectorGeometryCalc::fromDescriptor( gd ) ) );
+
+  DetectorGeometryState other = state;
+  other.deadBack = "";
+  BOOST_CHECK( other != state );
+
+  // The other shapes, with other dead layers
+  for( DetectorGeometryState s : { coaxial_state(), box_state() } )
+  {
+    s.deadFront = "0.3 um";
+    s.deadBack = "0.5 mm";
+    const ceelo::GeometryDescriptor made = DetectorGeometryCalc::toDescriptor( s );
+    BOOST_REQUIRE( made.dead_layer );
+    BOOST_CHECK_CLOSE( made.dead_layer->back, 0.05, 1.0E-9 );
+    check_same( made, DetectorGeometryCalc::toDescriptor( DetectorGeometryCalc::fromDescriptor( made ) ) );
+  }
+}//BOOST_AUTO_TEST_CASE( back_dead_layer )
 
 
 BOOST_AUTO_TEST_CASE( from_descriptor )
@@ -756,7 +855,10 @@ BOOST_AUTO_TEST_CASE( form_agrees )
   collimated.collimatorThickness = "2 cm";
   collimated.collimatorExtension = "3 cm";
 
-  for( const DetectorGeometryState &state : { cylinder_state(), coaxial_state(), collimated, box_state() } )
+  DetectorGeometryState planar = cylinder_state();
+  planar.deadBack = "0.6 mm";
+
+  for( const DetectorGeometryState &state : { cylinder_state(), coaxial_state(), collimated, box_state(), planar } )
   {
     // What is typed into the form is what it converts
     form->setState( state );
@@ -788,6 +890,7 @@ BOOST_AUTO_TEST_CASE( form_agrees )
     BOOST_CHECK_EQUAL( shown.boreDepth, calc.boreDepth );
     BOOST_CHECK_EQUAL( shown.deadFront, calc.deadFront );
     BOOST_CHECK_EQUAL( shown.deadSide, calc.deadSide );
+    BOOST_CHECK_EQUAL( shown.deadBack, calc.deadBack );
     BOOST_CHECK_EQUAL( shown.collimatorMaterial, calc.collimatorMaterial );
     BOOST_CHECK_EQUAL( shown.collimatorThickness, calc.collimatorThickness );
     BOOST_CHECK_EQUAL( shown.collimatorExtension, calc.collimatorExtension );
@@ -821,6 +924,9 @@ BOOST_AUTO_TEST_CASE( form_agrees )
     s = cylinder_state();
     s.deadSide = "thin";
     bad.push_back( { s, true, "thin" } );
+    s = cylinder_state();
+    s.deadBack = "behind";
+    bad.push_back( { s, true, "behind" } );
     s = coaxial_state();
     s.boreDepth = "";
     bad.push_back( { s, true, "" } );
@@ -896,6 +1002,37 @@ BOOST_AUTO_TEST_CASE( form_agrees )
       BOOST_ERROR( "Expected a FieldError, got: " << e.what() );
     }
   }//for( loop over bad states )
+
+  // A number typed without a unit is in cm, and is shown to be
+  {
+    DetectorGeometryState s = cylinder_state();
+    s.dim1 = "wide";
+    form->setState( s );
+    Wt::WLineEdit * const edit = dynamic_cast<Wt::WLineEdit *>( form->problemField() );
+    BOOST_REQUIRE( edit );
+    edit->setText( " 3.6" );
+    edit->changed().emit();
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), "3.6 cm" );
+    BOOST_REQUIRE( form->isValid() );
+    BOOST_CHECK_CLOSE( form->toDescriptor().cylinder_dims().radius_cm, 1.8, 1.0E-9 );
+    BOOST_CHECK_CLOSE( form->enteredDiameter(), 3.6*PhysicalUnits::cm, 1.0E-9 );
+
+    for( const char * const other : { "36 mm", "", "3,6", "3.6 cn" } )  //these are left as typed
+    {
+      edit->setText( other );
+      edit->changed().emit();
+      BOOST_CHECK_EQUAL( edit->text().toUTF8(), string(other) );
+    }
+  }
+
+  // Aperture plates have no input, so the user is told they are left out
+  {
+    ceelo::GeometryDescriptor plated = DetectorGeometryCalc::toDescriptor( cylinder_state() );
+    plated.aperture_plates.push_back( ceelo::AperturePlateSpec{ 1, 0.5, 5.0, -2.0, -1.0 } );
+    form->setFromDescriptor( plated );
+    BOOST_CHECK( form->toDescriptor().aperture_plates.empty() );
+    BOOST_CHECK( SpecUtils::icontains( form->currentState().importNotes, "aperture" ) );
+  }
 
   form.reset();
 }//BOOST_AUTO_TEST_CASE( form_agrees )

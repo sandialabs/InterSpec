@@ -322,11 +322,16 @@ namespace DecayBatchCalc
        used instead; and if no location ends up with more than one nuclide the file is treated as
        ungrouped.
      - Header-keyed: the first non-empty row contains columns named (case-insensitive) "Product",
-       "Value", and "Unit" (any order; extra columns ignored).  Nuclide comes from the leading token
-       of "Product", magnitude from "Value", and units from "Unit" (activity units are parsed; any
-       areal/volumetric suffix such as "/m2" is carried through as `BatchNuclide::unit_label`).
+       "Value", and "Unit" or "Units" (any order; extra columns ignored).  Nuclide comes from the
+       leading token of "Product", magnitude from "Value", and units from "Unit" (activity units are
+       parsed; any areal/volumetric suffix such as "/m2" is carried through as
+       `BatchNuclide::unit_label`).  A value with no unit is becquerel, and it is an error for another
+       column of its row to hold some other activity unit.  If there is both a "Unit" and a "Units"
+       column, "Unit" is used, unless it is the leading name/location column.
      - Simple: each line is "nuclide, activity[units]" (comma or tab delimited).  Lines beginning
-       with '#' and blank lines are ignored.  Units on the activity are optional (default becquerel).
+       with '#' and blank lines are ignored.  Units on the activity are optional (default becquerel),
+       and may be in the next cell ("Cs137, 5, uCi"); any other cell after just a number is an error,
+       since the number may then not be the whole activity ("Cs137, 1,000 uCi").
 
    An activity must be a non-negative number; in the column-keyed formats the Value cell holds just
    the number, with any unit in the Unit column.  A cell may be double-quoted (so it can hold the

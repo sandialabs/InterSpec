@@ -102,7 +102,33 @@ SpectrumChart *createFixedSpectrumDisplay( std::shared_ptr<const SpecUtils::Meas
                             const int width, const int height,
                             std::shared_ptr<const ColorTheme> theme );
   
+/** If the files say that a displayed background or secondary is from another detector than the foreground, so the type of
+ detector of the foreground is not that of this spectrum.  This compares the same as InterSpec::determinePeakFitDetPrefs does for a
+ new foreground, but a file that does not say what it is from is taken to be from the detector of the foreground.
+ */
+bool is_from_other_detector( InterSpec *interspec, const SpecUtils::SpectrumType type );
+
+
+/** If a displayed background or secondary #is_from_other_detector, and that detector is of another kind than the one of the foreground
+ (e.g., NaI and HPGe), so the peak-fit preferences and detector response of the foreground are not for this spectrum.
+
+ If the kind of either is not known, they are taken to be the same.
+ */
+bool is_from_other_detector_kind( InterSpec *interspec, const SpecUtils::SpectrumType type );
+
+
+/** The peak-fit preferences of a displayed spectrum.
+
+ Only the foreground is given some when it is loaded, so if the background or secondary has none of its own, those of the foreground are
+ used; or if it #is_from_other_detector_kind, those of its detector response, or the defaults for its detector.
+ */
+std::shared_ptr<const PeakFitDetPrefs> displayed_peak_fit_prefs( InterSpec *interspec, const SpecUtils::SpectrumType type );
+
+
 /** Function that is called when the user double-left-clicks on the spectrum.
+
+ @param det The detector response of the foreground; if the peak is for a spectrum from another kind of detector, that of this spectrum
+        is used instead.
  */
 void fit_peak_from_double_click( InterSpec *interspec,
                                 const double energy_clicked,
@@ -480,6 +506,13 @@ void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
                                         const double rightClickEnergy,
                                         const int skew_type );
 
+/** Makes the continuum of `peak` a line through the data on either side of its ROI.
+
+ The peak may be from another spectrum, or program, so only the part of its ROI that is in the range of `data`
+ is kept.  Returns false, without changing the peak, if its mean, or all of its ROI, is outside of this range.
+ */
+bool estimate_linear_continuum( PeakDef &peak, const std::shared_ptr<const SpecUtils::Measurement> &data );
+
 /** Enum to tell #fit_template_peaks where the candidate peaks to fit are
    comming from.  This info will be propagated through to the GUI and influence
    what the user can do and see.
@@ -504,7 +537,9 @@ enum class PeakTemplateFitSrc
  @param template_peaks Candidate peaks to fit.  The peak continuum and amplitude
         will be estimated based off of the data before fitting incase they are
         way off.  The continuum order, source nuclide, color, ROI extent, etc.,
-        will all be directly preserved.  The FWHM will be fit for within some
+        will all be directly preserved, except the part of a ROI outside of the
+        range of the data is cut off, and peaks with a mean outside of this
+        range are not used.  The FWHM will be fit for within some
         small range (so input peaks should be reasonably close), the amplitude
         and continuum coefficients will be freely fit for.
  @param original_peaks The original peaks in the spectrum.  These wont be

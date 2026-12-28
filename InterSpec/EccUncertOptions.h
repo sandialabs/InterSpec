@@ -75,8 +75,8 @@ public:
   bool importUncertainties() const;
 
   /** The correlation length (ln-energy units) implied by the current UI state:
-     <= 0 for uncorrelated, the parsed field value for Gaussian, or the
-     fully-correlated sentinel otherwise.
+     <= 0 for uncorrelated, the entered length for Gaussian (where an entered zero
+     is the same as uncorrelated), or the fully-correlated sentinel otherwise.
    */
   double effectiveCorrLength() const;
 
@@ -109,6 +109,12 @@ public:
 protected:
   void handleModeChanged();
   void handleImportToggled();
+
+  /** Takes the entered length, or if it is not a number zero or larger, tells the user and puts back
+   the previous length.
+   */
+  void handleCorrLengthChanged();
+
   void rebuildExampleTable();
 
   /** The show/hide/enable work shared by #handleModeChanged and #setCorrelationLength; the former
@@ -119,6 +125,9 @@ protected:
   std::vector<float> m_energies;
   std::vector<float> m_baselineFrac;
   std::vector<float> m_convergenceFrac;
+
+  /** The Gaussian correlation length; kept apart from the text of #m_corrLen, which is rounded. */
+  double m_corrLength;
 
   Wt::WCheckBox *m_import;
   Wt::WComboBox *m_mode;

@@ -64,6 +64,7 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 
 using namespace std;
 
@@ -88,7 +89,7 @@ namespace
   }//peak_gamma_energy(...)
 
 
-  /** Writes `s` as a CSV field: quoted if it has a comma, quote, or line ending, with quotes doubled. */
+  /** Writes `s` as a CSV field: quoted if it has a comma, tab, quote, or line ending, with quotes doubled. */
   void output_csv_field( std::ostream &out, std::string s )
   {
     if( s.find('"') != std::string::npos ) //Escape double-quotes
@@ -105,6 +106,7 @@ namespace
 
       out << '"' << s << '"';
     }else if( s.find(',') != std::string::npos
+             || s.find('\t') != std::string::npos
              || s.find('\n') != std::string::npos
              || s.find('\r') != std::string::npos )  //Need to surround with "..."
     {
@@ -119,7 +121,7 @@ namespace
    without it, only the individual uncertainties are combined - which greatly overstates it, since
    the coefficients are strongly correlated. */
   float effEqnUncert( const float energy, vector<float> coefs, const vector<float> &uncerts,
-                      const vector<float> &cov )
+                      const vector<double> &cov, const double cov_energy )
   {
     assert( coefs.size() == uncerts.size() );
 
@@ -127,7 +129,7 @@ namespace
 
     if( cov.size() == coefs.size()*coefs.size() )
     {
-      const double uncert = DetectorPeakResponse::expOfLogPowerSeriesEfficiencyUncert( energy, coefs, cov );
+      const double uncert = DetectorPeakResponse::expOfLogPowerSeriesEfficiencyUncert( energy, coefs, cov, cov_energy );
       return (uncert >= 0.0) ? static_cast<float>( uncert ) : -999.9f;
     }
 
@@ -316,7 +318,8 @@ std::shared_ptr<DetectorPeakResponse> assembleDrf( const std::string &name,
     //  down with it - the points' own block covariance is still a usable statement.
     try
     {
-      uncert->setCoefficientCovariance( fit.eff.covRowMajor );
+      const double units = fit.effInMeV ? PhysicalUnits::MeV : PhysicalUnits::keV;
+      uncert->setCoefficientCovariance( fit.eff.covRowMajor, fit.eff.covEnergy*units );
     }catch( std::exception &e )
     {
       cerr << "MakeDrfCalc::assembleDrf: not storing the fit covariance: " << e.what() << endl;
@@ -502,7 +505,7 @@ void refitEfficiencyFromPoints( DetectorPeakResponse &drf,
   if( static_cast<int>(effpts.size()) < order )
     order = static_cast<int>( effpts.size() );
 
-  const MakeDrfFit::EffFitResult fit = MakeDrfFit::performEfficiencyFit( effpts, order );
+  const MakeDrfFit::EffFitResult fit = MakeDrfFit::performEfficiencyFit( effpts, order, PhysicalUnits::MeV/units );
   warnings = fit.warnings;
 
   if( fit.coefs.empty() )
@@ -537,7 +540,7 @@ void refitEfficiencyFromPoints( DetectorPeakResponse &drf,
   {
     try
     {
-      uncert->setCoefficientCovariance( fit.covRowMajor );
+      uncert->setCoefficientCovariance( fit.covRowMajor, fit.covEnergy*units );
     }catch( std::exception & )
     {
       have_coef_cov = false;  //not a possible set of errors; the points' covariance still stands
@@ -853,6 +856,30 @@ int defaultEquationTerms( const int npoints, const int maxTerms )
 }//defaultEquationTerms(...)
 
 
+int defaultEfficiencyTerms( const vector<MakeDrfFit::EffFitPoint> &points, const int maxTerms )
+{
+  vector<double> energies;
+  for( const MakeDrfFit::EffFitPoint &p : points )
+    energies.push_back( p.energy );
+  std::sort( begin(energies), end(energies) );
+
+  int num_energies = 0;
+  double last_energy = 0.0;
+  for( const double energy : energies )
+  {
+    // The energy of a peak without a nuclide is its mean, which is not exactly the same in each spectrum
+    if( energy > 1.002*last_energy )
+    {
+      num_energies += 1;
+      last_energy = energy;
+    }
+  }//for( const double energy : energies )
+
+  const int limit = num_energies - ((num_energies > 4) ? 2 : ((num_energies > 2) ? 1 : 0));
+  return std::min( limit, defaultEquationTerms( static_cast<int>(points.size()), maxTerms ) );
+}//defaultEfficiencyTerms(...)
+
+
 double efficiencyFracUncert( const double energy, const MakeDrfFit::EffFitResult &fit )
 {
   if( fit.coefs.empty() || !(energy > 0.0) || !std::isfinite(energy) )
@@ -861,7 +888,7 @@ double efficiencyFracUncert( const double energy, const MakeDrfFit::EffFitResult
   const float x = static_cast<float>( energy );
   const double eff = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( x, fit.coefs );
   const double sigma = DetectorPeakResponse::expOfLogPowerSeriesEfficiencyUncert( x, fit.coefs,
-                                                                                   fit.covRowMajor );
+                                                                                   fit.covRowMajor, fit.covEnergy );
   if( !(eff > 0.0) || !std::isfinite(eff) || !(sigma >= 0.0) || !std::isfinite(sigma) )
     return -1.0;
 
@@ -996,39 +1023,725 @@ double SourceSpec::fracActivityUncert() const
 }//fracActivityUncert()
 
 
-double distanceFromSpectrumTitle( const std::string &title )
+namespace
 {
-  // PhysicalUnits::sm_distanceRegex is anchored to match an entire string; strip the anchors so
-  //  we can search for the distance embedded in the title.
-  string dist_regex = PhysicalUnits::sm_distanceRegex;
-  SpecUtils::ireplace_all( dist_regex, "^", "" );
-  SpecUtils::ireplace_all( dist_regex, "$", "" );
+/** Where the last of two lengths starts, like the "2 cm" of "1 m 2 cm", or the "3in" of "5ft3in", if it is the thickness of a shield, and not part
+ of the distance; i.e., if `after`, the text after them, starts with a material ("Pb", "of lead", "(mild steel)"), or a word like "shield" or
+ "thick".  Zero if it is part of the distance, or there are not two lengths.
 
+ This is a fixed list, and not the names of the material database, as that also has the materials of detectors and sources (in "1 m 50 cm
+ NaI" the distance is 1.5 m), and what the user added to it.
+ */
+size_t shield_thickness_pos( const string &lengths, const string &after )
+{
+  // The same lengths as in distanceInText(...), that may have something in parentheses between them
+  static const string paren = "\\([^)]*\\)", number = "(?:[\\s\\d.,+]|" + paren + ")*(?:E[+\\-]?\\d+)?\\s*", between = "(?:\\s|" + paren + ")*";
+  static const std::regex lengths_expr( "(" + number + "m(?:et(?:er|re)s?)?" + between + ")[\\d.+]" + number + "cms?\\s*"
+                                        "|(" + number + "(?:ft|feet|')" + between + ")[\\d.+]" + number + "(?:in|ins|inch|inchs|inches|\")\\s*",
+                                        std::regex::icase );
+  std::smatch lengths_mtch;
+  if( !std::regex_match( lengths, lengths_mtch, lengths_expr ) )
+    return 0;
+  const size_t thickness_pos = static_cast<size_t>( lengths_mtch.length(1) + lengths_mtch.length(2) );  //only one of them is matched
+
+  // What may be before the material, like in "of lead", "(mild steel)", "low-carbon steel", "304 stainless", or "5% borated poly"
+  static const std::regex start_expr( "(?:\\s*\\(|\\s+|[\\-_])?(?:of\\s+)?"
+                                        "(?:(?:3\\d\\d[LH]?|A36|6061(?:-T6)?)[\\s\\-]+(?=(?:stainless|steel|SS|alumini?um|Al)(?![a-z0-9])))?"
+                                        "(?:(?:mild|carbon|alloy|tool|structural|galvani[sz]ed|cast|(?:hot|cold)[\\s\\-]*rolled|(?:low|high)[\\s\\-]*(?:carbon|density|alloy)"
+                                        "|(?:[\\d.]+\\s*%\\s*)?bor(?:on(?:ated)?|ated)|reinforced|heavy|solid|pure|leaded|dry|wet)[\\s\\-_]+){0,2}", std::regex::icase );
+  std::smatch mtch;
+  std::regex_search( after, mtch, start_expr, std::regex_constants::match_continuous );
+  const string name = mtch.suffix();
+
+  // Capital letters matter for the symbols: "in" and "IN" are a unit, or a word; and "SN" is a serial number
+  static const std::regex symbol_expr( "(Pb|PB|Fe|FE|Al|AL|Cu|CU|W(?!/)|Sn|Cd|CD|Ti|TI|Ta|TA|Ni|NI|Zn|ZN|Bi|BI|Be|BE|SS(?:[\\s\\-]*3\\d\\d[LH]?)?)(?![A-Za-z0-9])" );
+  static const std::regex name_expr( "(lead|iron|(?:stainless[\\s\\-_]*)?steel|stainless|alumini?um|copper|tungsten|tin|cadmium|titanium|tantalum|nickel"
+                                       "|zinc|bismuth|beryllium|brass|bronze|concrete|cement|brick|graphite|water|soil|sand|glass|wood|plywood"
+                                       "|poly(?:ethylene)?|HDPE|LDPE|PVC|PMMA|acrylic|lucite|plexiglass?|plastic(?!\\s+(?:scint|det)))(?![a-z0-9])", std::regex::icase );
+  static const std::regex shield_expr( "(?:shield(?:s|ing)?|absorbers?|attenuators?|thick(?:ness)?)(?![a-z0-9])", std::regex::icase );
+
+  const auto starts_with = [&name]( const std::regex &expr, std::smatch &mtch ) -> bool {
+    return std::regex_search( name, mtch, expr, std::regex_constants::match_continuous );
+  };//starts_with lambda
+
+  if( starts_with( shield_expr, mtch ) )
+    return thickness_pos;
+  if( !starts_with( symbol_expr, mtch ) && !starts_with( name_expr, mtch ) )
+    return 0;
+
+  // "Pb-210" and "Fe 55" are nuclides, and not materials; but the numbers of "Fe 60 s" and "Pb 210 uCi" are other values
+  static const std::regex mass_number_expr( "[\\s\\-_]*(\\d{1,3}m?)(?![a-z0-9.]|\\s+(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|[cm]m|[a-z]{0,2}(?:ci|bq))(?![a-z]))",
+                                            std::regex::icase );
+  const string material = mtch.str(1), rest = mtch.suffix();
+  const bool is_nuclide = std::regex_search( rest, mtch, mass_number_expr, std::regex_constants::match_continuous )
+                          && MakeDrfCalc::nuclideWithName( material + "-" + mtch.str(1) );
+  return is_nuclide ? size_t(0) : thickness_pos;
+}//shield_thickness_pos(...)
+
+
+/** Reads the value `text` starts with; see #keyedValue.  Returns the length of its text, or zero if there is none. */
+size_t read_leading_value( const string &text, const std::function<double(const string &)> &convert, double &value )
+{
+  const auto in_word = []( const char c ) -> bool {
+    return isalnum( static_cast<unsigned char>(c) ) || (static_cast<unsigned char>(c) >= 0x80);
+  };
+  const auto is_digit = []( const char c ) -> bool { return (c >= '0') && (c <= '9'); };
+
+  // The longest start of the text that is a value; none is longer than this
+  const size_t max_length = 48;
+  for( size_t length = std::min( text.size(), max_length ); length > 0; --length )
+  {
+    const char last = text[length - 1], next = (length < text.size()) ? text[length] : ' ';
+    const char after_next = ((length + 1) < text.size()) ? text[length + 1] : ' ';
+    if( (last == ' ')
+       || (in_word(last) && in_word(next))
+       || (((last == '.') || (last == ',')) && is_digit(next))                          //the "0." of "0.5"
+       || (is_digit(last) && ((next == '.') || (next == ',')) && is_digit(after_next)) ) //the "0" of "0.5"
+    {
+      continue;
+    }
+
+    try
+    {
+      const double trial_value = convert( PhysicalUnits::removeThousandsCommas( text.substr( 0, length ) ) );
+      if( std::isfinite( trial_value ) )
+      {
+        // The distance ends before the thickness of a shield, also if there is no space between them, as in "1m2cm Pb"
+        const size_t shield_pos = shield_thickness_pos( text.substr( 0, length ), text.substr( length, max_length ) );
+        if( shield_pos )
+          return read_leading_value( text.substr( 0, shield_pos ), convert, value );
+
+        value = trial_value;
+        return length;
+      }
+    }catch( std::exception & )
+    {
+    }
+  }//for( loop over lengths of text )
+
+  return 0;
+}//read_leading_value(...)
+
+
+/** Finds the next distance given after an "@" in a spectrum title.
+
+ \param pos Where to start looking; set to where the "@" is.
+ \param length Set to the length of the text from the "@" to the end of the distance.
+ \returns False if there is none.
+ */
+bool find_title_distance( const string &title, size_t &pos, size_t &length, double &distance )
+{
+  // A title is whatever a file has in it, so only a reasonable amount of it is looked at, and none of it more than once: a
+  //  distance ends before the next '@'
+  const size_t max_pos = 1024;
+  for( pos = title.find( '@', pos ); pos < max_pos; pos = title.find( '@', pos + 1 ) )
+  {
+    const size_t end_pos = std::min( title.find( '@', pos + 1 ), title.size() );
+    const size_t value_pos = std::min( title.find_first_not_of( " \t\r\n", pos + 1 ), end_pos );
+    const size_t value_length = read_leading_value( title.substr( value_pos, end_pos - value_pos ),
+                                                    MakeDrfCalc::distanceInText, distance );
+
+    // A zero needs no unit, but that of "0 deg" is not a distance; it is in "0 H=100 cm"
+    static const std::regex other_unit( "\\s*[a-z]+(?![a-z]|\\s*=)", std::regex::icase );
+    const size_t after_pos = value_pos + value_length;
+    const bool is_other_value = value_length && (distance == 0.0) && isdigit( static_cast<unsigned char>(title[after_pos-1]) )
+                                && std::regex_search( title.substr( after_pos, std::min( end_pos - after_pos, size_t(48) ) ), other_unit,
+                                                      std::regex_constants::match_continuous );
+
+    if( value_length && !is_other_value )
+    {
+      length = value_pos + value_length - pos;
+      return true;
+    }
+  }//for( loop over the '@' of the title )
+
+  return false;
+}//find_title_distance(...)
+
+
+/** The nuclides a text names, like the "Eu152" of "Eu152 at 1 m, on the bench", in the order they are in it.
+
+ SandiaDecay takes the whole of a text to be the name of one nuclide, so in this one it would take "at" as astatine, and "m" as a
+ metastable state.  So it is only given the numbers with letters next to them, one at a time.
+
+ \param name_ends If given, set to where the last name of each nuclide ends.
+ */
+vector<const SandiaDecay::Nuclide *> nuclides_named_in( const string &text,
+                                                        map<const SandiaDecay::Nuclide *,size_t> * const name_ends = nullptr )
+{
+  // E.g., "Eu152", "Ba-133", "Am_241", "cesium 137", or "137Cs"; with "Ho166m", "Ho 166 m", "99mTc", "166Hom", and "Hf178m2" being
+  //  metastable states, but not "Eu152 1 m"
+  static const string meta = "m(?:eta(?:st[a-z]*)?)?\\d?";
+  static const string symbol_first = "[a-z]+([\\s\\-_]*)(\\d{1,3})";
+  static const string name_start = "(?:meta(?:st[a-z]*)?[\\s\\-]+)?(?:", name_end = ")(?:[\\s\\-(]*" + meta + ")?(?![a-z0-9])";
+  static const std::regex any_expr( name_start + symbol_first + "|\\d{1,3}[\\s\\-]*(?:(" + meta + ")[\\s\\-]*)?[a-z]+" + name_end,
+                                    std::regex::icase );
+  static const std::regex symbol_first_expr( name_start + symbol_first + name_end, std::regex::icase );
+
+  const auto nuclide_at = [&text]( const size_t pos, const std::regex &expr, std::smatch &mtch ) -> const SandiaDecay::Nuclide * {
+    const bool found = std::regex_search( begin(text) + pos, end(text), mtch, expr, std::regex_constants::match_continuous );
+    return found ? MakeDrfCalc::nuclideWithName( mtch.str() ) : nullptr;
+  };//nuclide_at lambda
+
+  const auto is_alnum = [&text]( const size_t pos ) -> bool { return isalnum( static_cast<unsigned char>(text[pos]) ); };
+  const char * const digits = "0123456789";
+
+  // If the number from `begin_pos` to `end_pos` is the last one of a date or time, like the "24" of "2022-08-24", "25-Aug-24", or "10:24"
+  const auto ends_date = [&text]( const size_t begin_pos, const size_t end_pos ) -> bool {
+    static const std::regex date_expr( "\\d(?::|([\\-_/.])(?:\\d{1,2}|[a-z]{3,9})\\1)$", std::regex::icase );
+    const size_t max_length = 12;
+    const size_t length = std::min( begin_pos, max_length );
+    return ((end_pos - begin_pos) <= 2) && std::regex_search( text.substr( begin_pos - length, length ), date_expr );
+  };//ends_date lambda
+
+  vector<const SandiaDecay::Nuclide *> answer;
   try
   {
-    const std::regex expr( "^@\\s*(" + dist_regex + ")", std::regex::icase );
-
-    // Only a little of what follows each '@' is looked at: a title is whatever a file has in it,
-    //  and the expression backtracks.
-    const size_t max_length = 48;
-    for( size_t pos = title.find( '@' ); pos != string::npos; pos = title.find( '@', pos + 1 ) )
+    for( size_t pos = 0; pos < text.size(); )
     {
-      const string candidate = title.substr( pos, max_length );
+      // A name starts a word, or is after an underscore, as in "Cal_Eu152"
       std::smatch mtch;
-      if( !std::regex_search( candidate, mtch, expr ) )
-        continue;
+      const SandiaDecay::Nuclide *nuc = nullptr;
+      if( is_alnum(pos) && (!pos || !is_alnum(pos - 1)) )
+        nuc = nuclide_at( pos, any_expr, mtch );
 
-      const double distance = PhysicalUnits::stringToDistance( mtch[1].str() );
-      if( (distance > 0.0) && std::isfinite(distance) )
-        return distance;
-    }//for( loop over the '@' of the title )
+      if( mtch.empty() )
+      {
+        pos += 1;
+        continue;
+      }
+
+      // If there is no such nuclide, the "m" may be of a distance, with another name after it, as in "1 m Co-60"; but the numbers of
+      //  "1 m h 3 cm", "1 m at 211 V", and "1 m Fe 55 mm" are other values
+      size_t end_pos = pos + mtch.length();
+      if( !nuc && mtch[3].matched )
+      {
+        static const std::regex value_expr( "(?:[hH]|at|in)\\s+\\d|[A-Za-z]+\\s+\\d+(?:\\.\\d{1,3})?\\s*(?:[cCmM][mM]|ft|FT)(?![A-Za-z0-9])" );
+        std::smatch next;
+        const size_t distance_end = pos + mtch.position(3) + mtch.length(3);
+        const size_t name_pos = text.find_first_not_of( " \t\r\n-", distance_end );
+        if( nuclide_at( name_pos, symbol_first_expr, next )
+           && !std::regex_search( begin(text) + name_pos, end(text), value_expr, std::regex_constants::match_continuous ) )
+          end_pos = distance_end;
+      }//if( there may be a distance )
+
+      // The number may be of the letters after it, and not of the word before it, as in "with 60-Co", or "with 166m Ho"; but not if they
+      //  are a unit, or the start of another value, as in "live 35 s", "LIVE 35 S", "room 14 C", or "run 3 H=100 cm"
+      const size_t number_pos = text.find_first_of( digits, pos );
+      if( !nuc && (number_pos > pos) && (number_pos < end_pos) && !is_alnum(number_pos - 1) )
+      {
+        std::smatch next;
+        const size_t next_pos = text.find_first_not_of( " \t\r\n-", std::min( text.find_first_not_of( digits, number_pos ), text.size() ) );
+        static const std::regex unit_expr( "(?:s|h|c|y|cm|in)(?![a-z0-9])", std::regex::icase );
+        static const std::regex meta_expr( "\\d+m\\d?[\\s\\-]*[A-Z]" );
+        const bool is_meta = std::regex_search( begin(text) + number_pos, end(text), meta_expr, std::regex_constants::match_continuous );
+        if( (next_pos != string::npos)
+           && (is_meta
+               || (isupper( static_cast<unsigned char>(text[next_pos]) )
+                   && ((text[next_pos-1] == '-')
+                       || !std::regex_search( begin(text) + next_pos, end(text), unit_expr, std::regex_constants::match_continuous ))))
+           && nuclide_at( number_pos, any_expr, next ) )
+        {
+          pos = number_pos;
+          continue;
+        }
+      }//if( the number is not of the word before it )
+
+      // The number may be of something else, and the letters have their own, as in "2022-08-25 Cs-137", or "2022-08-24 Na-22".  With a
+      //  space between them, as in "24 Na 22", the first number is taken, unless it is the end of a date, or of a name like "A1_24"
+      const size_t after_number = text.find_first_not_of( digits, pos );
+      if( (after_number > pos) && !is_alnum(after_number) )
+      {
+        const size_t letters_pos = text.find_first_not_of( " \t\r\n-", after_number );
+        std::smatch other, next;
+        const SandiaDecay::Nuclide * const other_nuc = nuclide_at( letters_pos, symbol_first_expr, other );
+        const bool is_closer = other_nuc && (other.str(1).find_first_of( " \t\r\n" ) == string::npos)
+                               && !nuclide_at( letters_pos + other.position(2), any_expr, next );  //e.g., "57 Co-60 Co"
+        const bool is_date = ends_date( pos, after_number );
+        const bool after_underscore = (pos && (text[pos-1] == '_'));
+        if( other_nuc && (!nuc || is_closer || is_date || after_underscore) )
+        {
+          nuc = other_nuc;
+          end_pos = letters_pos + other.length();
+        }else if( is_date && after_underscore )  //e.g., "2022_08_26 Al box, Cs137"
+        {
+          nuc = nullptr;
+          end_pos = after_number;
+        }
+      }//if( a number that is not directly followed by letters )
+
+      // A distance after the nuclide, like "at 200 cm", "in 125 mm", "h 3 cm", "250 cm", or "250-cm", is not astatine, indium, tritium,
+      //  or curium; but "In 113 m" is taken to be the metastable state, and "In 111 in pig" is not 111 inches
+      if( nuc && !answer.empty() )
+      {
+        const string before = SpecUtils::to_lower_ascii_copy( SpecUtils::trim_copy( text.substr( pos, number_pos - pos ) ) );
+        double distance = 0.0;
+        size_t length = 0;
+        const bool is_word = (before == "at") || (before == "in") || ((before == "h") && !isalpha( static_cast<unsigned char>(text[number_pos-1]) ));
+        const bool after_word = is_word && isdigit( static_cast<unsigned char>(text[end_pos-1]) );
+        if( before.empty() && (text.compare( end_pos - 3, 3, "-cm" ) == 0) )
+          length = end_pos - number_pos;
+        else if( after_word || (before.empty() && (text.compare( end_pos - 2, 2, "cm" ) == 0)) )
+          length = read_leading_value( text.substr( number_pos ), MakeDrfCalc::distanceInText, distance );
+        if( length && ((before == "at") || !SpecUtils::iends_with( text.substr( number_pos, length ), "in" )) )
+        {
+          nuc = nullptr;
+          end_pos = number_pos + length;
+        }
+      }//if( nuc && !answer.empty() )
+
+      if( nuc && (std::find( begin(answer), end(answer), nuc ) == end(answer)) )
+        answer.push_back( nuc );
+      if( nuc && name_ends )
+        (*name_ends)[nuc] = end_pos;
+      pos = end_pos;
+    }//for( loop over text )
   }catch( std::exception & )
   {
-    //stringToDistance(...) can throw, though shouldnt, given the regex matched
+    //The match gives up on some odd texts
+  }
+
+  return answer;
+}//nuclides_named_in(...)
+
+
+/** Where the last name of `nuclide` in a text ends, or zero if the text does not name it.  For a name with something else in it, like
+ "Cs source 137" or "Cs (137)", which only the whole of a text gives, it is where the mass number ends.
+ */
+size_t nuclide_name_end( const string &text, const SandiaDecay::Nuclide * const nuclide )
+{
+  map<const SandiaDecay::Nuclide *,size_t> name_ends;
+  const bool names_any = !nuclides_named_in( text, &name_ends ).empty();
+  if( name_ends.count(nuclide) )
+    return name_ends[nuclide];
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  if( names_any || !db || (db->nuclide( text ) != nuclide) )
+    return 0;
+
+  const std::regex mass_expr( "(?:^|\\D)0*" + std::to_string( nuclide->massNumber ) + "(?!\\d)(?:m\\d?(?![a-z0-9]))?", std::regex::icase );
+  std::smatch mtch;
+  return std::regex_search( text, mtch, mass_expr ) ? static_cast<size_t>( mtch.position() + mtch.length() ) : size_t(0);
+}//nuclide_name_end(...)
+
+
+/** If a text names a nuclide that may be a source besides `nuclide`.  Serial numbers, labels, and times can look like nuclides too, like
+ those of "SN 123", "room B12", and "30 s".
+ */
+bool names_other_source( const string &text, const SandiaDecay::Nuclide * const nuclide )
+{
+  // The number of "in 60Co holder", or "in 60-Co holder", is not one of these, but the mass number of the nuclide after it; in
+  //  "at 14 C" it is of a unit
+  static const std::regex not_nuclide_expr( "(?:\\b|_)(?:SN[\\s\\-_]*\\d+"
+                                              "|(?:sn|at|in)\\s+\\d+(?!-[A-Z]|\\s(?!(?:S|H|C|Y|CM|IN)(?![A-Za-z0-9]))[A-Z]))"
+                                              "(?:\\s*[shy])?(?![A-Za-z0-9])"
+                                            "|(\\d+)(?:\\s*|-)[shy](?![A-Za-z0-9])" );
+
+  // If the number from `begin_pos` to `end_pos` is of a name before it, like that of "Co-60 s/n 12", "Co 60 h=10 cm", or "Co60s"
+  const auto ends_name = [&text]( const size_t begin_pos, const size_t end_pos ) -> bool {
+    const string before = text.substr( 0, begin_pos );
+    const auto is_letter = [&before]( const size_t pos ) -> bool { return isalpha( static_cast<unsigned char>(before[pos]) ); };
+    if( !before.empty() && is_letter(before.size() - 1) )
+      return true;
+
+    const size_t letters_end = before.find_last_not_of( " \t\r\n-_" ) + 1;  //zero if there is nothing else
+    size_t name_pos = letters_end;
+    while( name_pos && is_letter(name_pos - 1) )
+      name_pos -= 1;
+
+    return (name_pos < letters_end) && (!name_pos || !isdigit( static_cast<unsigned char>(before[name_pos-1]) ))
+           && MakeDrfCalc::nuclideWithName( text.substr( name_pos, end_pos - name_pos ) );
+  };//ends_name lambda
+
+  string other_text = nuclide->symbol + ", ";
+  size_t pos = 0;
+  for( std::sregex_iterator iter( begin(text), end(text), not_nuclide_expr ), last; iter != last; ++iter )
+  {
+    const size_t match_pos = static_cast<size_t>( iter->position() );
+    const size_t number_end = match_pos + static_cast<size_t>( iter->length(1) );
+    const bool keep_number = (*iter)[1].matched && ends_name( match_pos, number_end );
+    other_text += text.substr( pos, (keep_number ? number_end : match_pos) - pos ) + ",";
+    pos = match_pos + static_cast<size_t>( iter->length() );
+  }//for( loop over what looks like a nuclide )
+  other_text += text.substr( pos );
+
+  // What is stable, or gone within an hour, is not a source that is used to characterize a detector
+  for( const SandiaDecay::Nuclide * const other : nuclides_named_in( other_text ) )
+  {
+    if( (other != nuclide) && !other->isStable() && (other->halfLife > 3600.0*SandiaDecay::second) )
+      return true;
+  }
+
+  return false;
+}//names_other_source(...)
+
+
+/** The units, in lower case, that a number in a title may have, besides those of activity. */
+const string sm_unit_pattern = "(?:[cmk]?m|(?:centi|milli)?met(?:er|re)s?|in(?:s|ch(?:s|es)?)?|f(?:oo|ee)?t|['\"%]"
+                               "|(?:\xC2\xB0|deg(?:rees?)?)(?:\\s*[cf])?|[cf]"
+                               "|s(?:ec(?:ond)?s?)?|min(?:ute)?s?|h(?:(?:ou)?rs?)?|d(?:ays?)?|w(?:(?:ee)?ks?)?|mo(?:nth)?s?|y(?:(?:ea)?rs?)?|[ap]m"
+                               "|[km]?ev|[km]?g|cp[sm]|c(?:oun)?ts?)";
+
+
+/** The units, in lower case, that a value before a dash may have, like in "5 uR/h-125,5 kBq". */
+const string sm_value_unit_pattern = "(?:(?:[a-z]+/)?" + sm_unit_pattern + "|[km]?g/c?m\\^?[23]|[a-z]?(?:bq|ci)|[mu]r(?:em)?|[mnu]sv|lbs?|k?v(?:olts?)?)";
+
+
+/** Those, and more units; there are others, so a word that is not one of these may still be a unit. */
+const string sm_any_unit_pattern = "(?:" + sm_value_unit_pattern + "|(?:\xC2\xB5|\xCE\xBC)[a-z/]+|vdc|psi[ag]?|m?bar|torr|[hkm]?pa|[km]?hz|k?ohms?"
+                                   "|[mu]?l|lit(?:er|re)s?|oz|ounces?|pounds?|grams?|yds?|yards?|um|[mnu]s|msec|[km]cps|kcts?|percent|[mnu]?gy|rem|rpm"
+                                   "|chan(?:nel)?s|amps?|watts?)";
+
+
+/** The names of the months, in lower case. */
+const string sm_month_pattern = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+                                "|nov(?:ember)?|dec(?:ember)?)";
+
+
+/** The end of a date, in lower case, after its first number, like the "-08-25" of "2022-08-25", or the "-okt-22" of "25-okt-22".  The month may be
+ in any language, but is not a unit; and the number after it does not have three digits: "300_sec_12" and "2_disks_125" are not dates.
+ */
+const string sm_date_end_pattern = "(?:([\\-_/.])(?:\\d{1,2}\\1\\d{1,4}|(?!" + sm_any_unit_pattern + "(?![a-z]))[a-z]{3,9}\\1(?!\\d{3}(?!\\d))\\d{1,4}))";
+
+
+/** If a text, in lower case, ends with a date or time, like "2022-08-25", "8/25/22 2:05", "20220825_1230", "25 aug 2022", "aug 25", or "12:30".
+ A time like "1:10" may be a ratio, and one like "1230" any number, so these need a date before them.
+
+ \param has_unit If there is a unit after the text.  Then only what can not be a value is a date or time: not the last number of "20220825_1200 s",
+        "aug 25 cm", "25 aug 2000 v", or "08_25_300 s".
+ */
+bool ends_with_date( const string &text, const bool has_unit )
+{
+  static const string number_date = "(?:^|[^\\d\\-_/.])[\\-_/.]*\\d{1,4}" + sm_date_end_pattern + "|(?:^|\\D)(?:19|20)\\d\\d[01]\\d[0-3]\\d";
+  static const string month_date = "(?:^|[^a-z])" + sm_month_pattern + "(?![a-z])[\\s\\-_/.,]*(?:[0-3]?\\d(?:st|nd|rd|th)?[\\s\\-_/.,]+)?"
+                                     "(?:[0-3]?\\d|(?:19|20)\\d\\d)";
+  static const string colon_time = "[\\s,\\-_t]+[0-2]?\\d:[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?";
+  static const string only_time = "(?:^|[^\\d:])(?:[0-2]\\d:[0-5]\\d|\\d{1,2}:[0-5]\\d:[0-5]\\d(?:\\.\\d+)?)$";
+  static const std::regex expr( "(?:" + number_date + "|" + month_date + ")"
+                                "(?:" + colon_time + "|[\\-_t](?:[01]\\d|2[0-3])([\\-_.]?)[0-5]\\d(?:\\2[0-5]\\d)?)?$|" + only_time );
+  static const std::regex not_value_expr( "(?:" + number_date + ")(?:" + colon_time + ")?$|" + only_time );
+  static const std::regex not_year_expr( "(?:[a-z]|(?:^|[^\\d:])\\d+)[\\-_/.](?!(?:19|20)\\d\\d$)\\d{3,4}$" );
+  return has_unit ? (std::regex_search( text, not_value_expr ) && !std::regex_search( text, not_year_expr )) : std::regex_search( text, expr );
+}//ends_with_date(...)
+
+
+/** If the number at `pos` of a text is a value of its own, and not the end of a number, range, product, or uncertainty, like in
+ "1 500 uCi", "10 - 20 uCi", "3 x 10 uCi", "10+-1 uCi", or "10 err 1 uCi".  There may be another value, or a name, before it, like in
+ "25 cm 10 uCi", "2022-08-25 10 uCi", or "run 12 10 uCi"; but "run 12 500 uCi" may be 12500.
+
+ \param nuclide The one the text is about; its mass number is not a value, as in "Cs-137,10 uCi".
+ */
+bool is_separate_number( const string &text, const size_t pos, const SandiaDecay::Nuclide * const nuclide )
+{
+  const char * const digits = "0123456789";
+  const size_t prev_end = (pos ? text.find_last_of( digits, pos - 1 ) : string::npos) + 1;  //zero if there is no number before it
+  if( !prev_end )
+    return true;
+
+  static const std::regex joins_expr( "\\(?(?:[+\\-*~&/\\sxe]|\\.{2,}|\xE2\x80\xA6"  //ellipsis
+                                      "|\xC2\xB1|\xC3\x97|\xE2\x80\x93|\xE2\x80\x94|\xE2\x88\x92"  //plus-minus, times, dashes, minus
+                                      "|to|of|or|and|by|plus|minus)+" );
+  const string between = SpecUtils::to_lower_ascii_copy( SpecUtils::trim_copy( text.substr( prev_end, pos - prev_end ) ) );
+  if( (between != "/") && std::regex_match( between, joins_expr ) )
+    return false;
+
+  // The number before it may be complete, like in "(3) 10 uCi" or "3: 10 uCi", have a unit, or be the end of a date or time
+  if( !between.empty() && (string(")];:=|").find( between[0] ) != string::npos) )
+    return true;
+
+  static const std::regex unit_expr( sm_unit_pattern + "(?![a-z0-9])" );
+  static const std::regex date_expr( "\\d(?::\\d\\d|" + sm_date_end_pattern + ")$" );
+  const size_t max_length = 48;
+  const size_t length = std::min( prev_end, max_length );
+  const string before_text = text.substr( prev_end - length, length );
+  const string before = SpecUtils::to_lower_ascii_copy( before_text );
+  if( std::regex_search( between, unit_expr, std::regex_constants::match_continuous ) || std::regex_search( before, date_expr ) )
+    return true;
+
+  // A comma may be a decimal one, as in "25 cm 2,5 uCi" or "about 2,5 uCi", unless one of the numbers has a decimal point, or the one
+  //  before it is of a label, a date, a size, or the nuclide, like in "run 12,10 uCi", "B12,10 uCi", "Aug 25,10 uCi", "NaI 3x3,10 uCi",
+  //  or "Cs-137,10 uCi".  The words here need a number, while "source 2,5 uCi" may be a source of 2.5 uCi, as may "HPGe det 2,5 uCi", so
+  //  a "det" only counts if there is no other word before it; and "2x2,5 uCi" may be two of 2.5 uCi.
+  if( between == "," )
+  {
+    static const std::regex point_expr( "(?!\\d{3}\\.)\\d+\\.\\d" );
+    static const std::regex id_expr( "(?:^|[^a-z0-9])(?:sn|s/n|serial|no|nr|num(?:ber)?|id|room|rm|bldg|building|lot|batch|item|file)(?![a-z])"
+                                     "[\\s\\-_.:#=/]*[a-z0-9\\-_./:]*$" );
+    static const std::regex label_expr( "(?:^|[^a-z0-9])(?:run|shelf|slot|pos(?:ition)?|step|trial)(?![a-z])[\\s\\-_.:#=/]*[a-z0-9\\-_./:]*$"
+                                        "|(?:^|[^a-z0-9])" + sm_month_pattern + "\\.?\\s+\\d+$"
+                                        "|(?:(?:^|[^a-z0-9])(?:([a-z]+)|#\\s*)|_)\\d+(?:[\\-_./:]\\d+)*$"
+                                        "|(?:^|[^a-z\\s]|\\d[\\s\\-]*[a-z]{1,2})\\s*\\bdet(?:ector)?(?![a-z])[\\s\\-_.:#=/]*[a-z0-9\\-_./:]*$"
+                                        "|(?:^|[^a-z0-9])(?:nai|csi|labr3?|cebr3?|lacl3?|bgo|czt|hpge|ge|det(?:ector)?|crystal|size)(?:\\([a-z:]+\\))?"
+                                        "[\\s\\-_:=]*\\d+(?:\\.\\d+)?\\s*(?:x|\xC3\x97)\\s*\\d+$"
+                                        "|(?:^|[^a-z0-9.,])\\d+(?:\\.\\d+)?(?:\\s*(?:x|\xC3\x97)\\s*\\d+(?:\\.\\d+)?){2}$"
+                                        "|(?:^|[^\\d.])\\d+\\.(?!\\d{3}$)\\d+$" );
+    std::smatch label;
+    if( std::regex_search( begin(text) + pos, end(text), point_expr, std::regex_constants::match_continuous )
+       || std::regex_search( before, id_expr ) )
+      return true;
+
+    const size_t name_end = nuclide_name_end( before_text, nuclide );
+
+    // The word before the dash of "25 cm-125,5 kBq", "pos 25cm-125,5 kBq", "22 deg C-125,5 kBq", or "5 uR/h-125,5 kBq" is a unit, and not
+    //  of a label or serial number; but there is no unit after a date, like in "2022-08-25 S-1234,10 uCi"
+    static const std::regex value_expr( "\\d[\\s\\-]*" + sm_value_unit_pattern + "-\\d+$" );
+    static const std::regex full_date_expr( "(?:^|[^\\d\\-_/.])[\\-_/.]*\\d{1,4}" + sm_date_end_pattern + "$" );
+    if( std::regex_search( before, label, value_expr )
+       && !std::regex_search( before.substr( 0, static_cast<size_t>(label.position()) + 1 ), full_date_expr ) )
+      return (name_end == length);  //e.g., "run 12 H-3,5 uCi"
+
+    const auto is_in_capitals = [&text]( const string &word ) -> bool {
+      const auto is_lower = []( const char c ) -> bool { return (c >= 'a') && (c <= 'z'); };
+      const auto is_upper = []( const char c ) -> bool { return (c >= 'A') && (c <= 'Z'); };
+      return std::any_of( begin(word), end(word), is_upper ) && std::none_of( begin(word), end(word), is_lower )
+             && std::any_of( begin(text), end(text), is_lower );
+    };//is_in_capitals lambda
+
+    // If the number that ends at `number_end` is the mass number of the nuclide, which may be before its letters, as in "137Cs"
+    const auto is_mass_number = [&before,name_end,digits]( const size_t number_end ) -> bool {
+      return (name_end >= number_end) && (before.find_first_of( digits, number_end ) >= name_end);
+    };//is_mass_number lambda
+
+    // If there is a unit after the number that ends at `number_end`, like in "1200s", "1500_V", or "1500 psi".  Any letters directly after
+    //  it are taken to be one, but not what a date or time has, like in "Aug 25th" or "0930am"; and a single capital, other than "V", is
+    //  more likely of a serial number, like in "1230_S-1234,10 uCi".
+    const auto has_unit = [&before,&before_text,&is_in_capitals]( const size_t number_end ) -> bool {
+      static const std::regex time_word_expr( "(?:st|nd|rd|th|[ap]m|z|utc|gmt|[cemp][ds]t|ces?t|hour|day|week|month|year)(?![a-z])" );
+      static const std::regex unit_word_expr( sm_any_unit_pattern + "(?![a-z0-9])" );
+      const size_t word_pos = before.find_first_not_of( " \t\r\n-_", number_end );
+      if( (word_pos == string::npos)
+         || std::regex_search( begin(before) + word_pos, end(before), time_word_expr, std::regex_constants::match_continuous ) )
+        return false;
+
+      const unsigned char first_char = static_cast<unsigned char>( before[word_pos] );
+      if( (word_pos == number_end) && (isalpha( first_char ) || (first_char >= 0x80)) )
+        return true;
+
+      std::smatch unit;
+      return std::regex_search( begin(before) + word_pos, end(before), unit, unit_word_expr, std::regex_constants::match_continuous )
+             && ((unit.length() > 1) || (first_char == 'v') || !is_in_capitals( before_text.substr( word_pos, 1 ) ));
+    };//has_unit lambda
+
+    // If the number that ends at `number_end` is of a label, name, or date, or the mass number of the nuclide, and not of a value
+    const auto is_name_number = [&before,&is_mass_number,&has_unit]( const size_t number_end ) -> bool {
+      static const std::regex label_number_expr( "[a-z]\\d+$|(?:^|[^a-z0-9])(?:run|shelf|slot|pos(?:ition)?|step|trial|det(?:ector)?)(?![a-z])"
+                                                 "[\\s\\-_.:#=/]*\\d+$" );
+      const string to_number = before.substr( 0, number_end );
+      return is_mass_number( number_end ) || ends_with_date( to_number, has_unit( number_end ) )
+             || std::regex_search( to_number, id_expr ) || std::regex_search( to_number, label_number_expr );
+    };//is_name_number lambda
+
+    // If the word at `word_pos` is after a value and maybe more words, like in "25 cm away" or "3000 V bias"
+    const auto is_after_value = [&before,&is_mass_number,&is_name_number,&has_unit,digits]( const size_t word_pos ) -> bool {
+      const size_t number_end = before.substr( 0, word_pos ).find_last_of( digits ) + 1;  //zero if there is no number
+      const size_t unit_pos = before.find_first_not_of( " \t\r\n,;:/_-#(", number_end );
+      return number_end && (unit_pos < word_pos) && !is_mass_number( number_end )
+             && ((std::regex_search( begin(before) + unit_pos, end(before), unit_expr, std::regex_constants::match_continuous )
+                  && !ends_with_date( before.substr( 0, number_end ), has_unit( number_end ) ))  //the "pm" of "2:05 PM", or "in" of "2022-08-25 in holder"
+                 || !is_name_number( number_end ));
+    };//is_after_value lambda
+
+    // Any other word between a number and a dash, or an underscore, is likely the unit of that number too, like in "60 Hz-125,5 kBq" or
+    //  "25_cm_125,5 kBq"; unless the number is of a label, name, or date, like in "run 12 AB-1234,10 uCi".  Another word after the unit is
+    //  likely what the value is of, like in "2 mm Pb-125,5 kBq" or "25_cm_away_125,5 kBq"; there a serial number has to be in capitals, in
+    //  a text that is not, like in "25 cm AB-1234,10 uCi".
+    static const std::regex word_expr( "([^\\d\\s,;:\\-_]+)[\\-_]+\\d+$" );
+    static const std::regex label_word_expr( "run|shelf|slot|pos(?:ition)?|step|trial|det(?:ector)?|" + sm_month_pattern );
+    if( std::regex_search( before, label, word_expr ) && !std::regex_match( label.str(1), label_word_expr ) )
+    {
+      const size_t word_pos = static_cast<size_t>( label.position() );
+      const size_t number_end = before.substr( 0, word_pos ).find_last_not_of( " \t\r\n-_" ) + 1;  //if there is one directly before the word
+      const bool is_unit = number_end && isdigit( static_cast<unsigned char>(before[number_end-1]) ) && !is_name_number( number_end );
+      const string word = before_text.substr( word_pos, static_cast<size_t>(label.length(1)) );
+      if( is_unit || (!is_in_capitals( word ) && is_after_value( word_pos )) )
+        return (name_end == length);
+    }//if( the number is after a word and a dash, or an underscore )
+
+    if( std::regex_search( before, label, label_expr ) && !std::regex_match( label.str(1), joins_expr ) )
+      return true;
+
+    // The number of "AB-1234,10 uCi" is a serial number, while the one of "act-1,5 uCi" is not.  So the word has to be in capitals, in a
+    //  text that is not, or, if it is not after a value, the number has to have at least three digits
+    static const std::regex serial_expr( "((?:^|[\\s,;:/_\\-#(])[A-Za-z]+)-(\\d+)(?:[\\-_./:]\\d+)*$" );
+    static const std::regex activity_word_expr( "[^a-z]?(?:act|activity|source|src|total|nominal|about|approx|ca|circa)|[^a-z_]?a", std::regex::icase );
+    if( std::regex_search( before_text, label, serial_expr ) && !std::regex_match( label.str(1), activity_word_expr ) )
+    {
+      const size_t word_pos = before.find_first_not_of( " \t\r\n,;:/_-#(", static_cast<size_t>(label.position(1)) );
+      if( is_in_capitals( label.str(1) ) || ((label.length(2) >= 3) && !is_after_value( word_pos )) )
+        return true;
+    }//if( the number is directly after a word and a dash )
+
+    return (name_end == length);
+  }//if( there is only a comma between the numbers )
+
+  // Any other word may make the two one value, as in "10 err 0.5 uCi" or "10 bis 20 uCi"
+  const auto in_word = []( const char c ) -> bool {
+    return isalpha( static_cast<unsigned char>(c) ) || (static_cast<unsigned char>(c) >= 0x80);
+  };
+  if( std::any_of( begin(between), end(between), in_word ) )
+    return false;
+
+  // Or it may be of a name, but not of a unit, as in "25 cm 12 10 uCi"
+  static const std::regex name_expr( "([a-z]+|#)[\\s\\-_#.:/\\d]*\\d$" );
+  std::smatch mtch;
+  if( !std::regex_search( before, mtch, name_expr ) || std::regex_match( mtch.str(1), joins_expr ) )
+    return false;
+
+  const size_t name_pos = static_cast<size_t>( mtch.position() ), name_end = name_pos + static_cast<size_t>( mtch.length(1) );
+  const size_t before_name = name_pos ? before.find_last_not_of( " \t\r\n", name_pos - 1 ) : string::npos;
+  const auto is_digit = [&before]( const size_t i ) -> bool { return isdigit( static_cast<unsigned char>(before[i]) ); };
+  if( (before_name != string::npos) && is_digit( before_name ) && !is_digit( name_end ) && std::regex_match( mtch.str(1), unit_expr ) )
+    return false;
+
+  const size_t num_digits = std::min( text.find_first_not_of( digits, pos ), text.size() ) - pos;
+  const size_t num_digits_before = length - (before.find_last_not_of( digits ) + 1);
+  return !between.empty() || (num_digits != 3) || (num_digits_before > 3);
+}//is_separate_number(...)
+
+
+/** If the commas of a number like the "1,500" of "137Cs, 1,500 uCi" separate thousands for certain, and not a "1" from "500 uCi".
+
+ The number before the comma may be of something else after a word, as in "run 1,500 uCi" or "HPGe det 3,500 uCi", or with a dash, as in
+ "Cs137-1,500 uCi".  So there only may be the nuclide, a value with a unit, a comma, or a word like "about" before it; and it must not be a
+ part of a range, like in "10 - 1,500 uCi".
+
+ \param pos Where the number starts.
+ \param number The text of the number, and its unit.
+ */
+bool commas_are_thousands( const string &text, const size_t pos, const string &number, const SandiaDecay::Nuclide * const nuclide )
+{
+  if( PhysicalUnits::removeThousandsCommas( number ).find_first_of( ",'_^" ) != string::npos )
+    return false;
+
+  static const std::regex before_expr( "(?:^|[,;|)\\]]|(?:^|\\s)-\\s)[\\s~+(\\[]*$"
+                                       "|(?:\\d[\\s\\-]*" + sm_unit_pattern +
+                                         "|(?:^|[^a-z])(?:about|approx(?:imately)?\\.?|around|ca\\.?|circa|nominal(?:ly)?|total|act(?:\\.|ivity)?|is|of))"
+                                       "[\\s~+(\\[:=]+$" );
+  const size_t max_length = 48, length = std::min( pos, max_length );
+  const string before = text.substr( pos - length, length );
+  const size_t name_size = before.find_last_not_of( " \t\r\n(" ) + 1;
+  if( name_size && (name_size < length) && (nuclide_name_end( before.substr( 0, name_size ), nuclide ) == name_size) )
+    return true;
+
+  return std::regex_search( SpecUtils::to_lower_ascii_copy(before), before_expr ) && is_separate_number( text, pos, nuclide );
+}//commas_are_thousands(...)
+
+
+struct KeyedValue
+{
+  double value = 0.0;
+  bool read = false;   ///< if false, there was no value after the key
+  size_t begin = 0;    ///< where the key starts in the text
+  size_t end = 0;      ///< the end of the value; or, if not read, of the text there is instead of it
+};//struct KeyedValue
+
+
+/** Finds the first "key=value" in the text whose value can be read, or else the first whose value can not; see #keyedValue.
+ Gives up after ten values that can not be read, as trying to read them takes a while, and the text may be anything a file has in it.
+ Returns nothing if the text does not have the key. */
+std::optional<KeyedValue> find_keyed_value( const string &text, const vector<string> &keys,
+                                            const std::function<double(const string &)> &convert,
+                                            const string &separators )
+{
+  const char * const whitespace = " \t\r\n";
+  const string lower_text = SpecUtils::to_lower_ascii_copy( text );
+  std::optional<KeyedValue> unread;
+  const size_t max_num_unread = 10;
+  size_t num_unread = 0;
+
+  for( const string &key : keys )
+  {
+    for( size_t begin = lower_text.find( key ); begin != string::npos; begin = lower_text.find( key, begin + 1 ) )
+    {
+      if( begin && (isalnum( static_cast<unsigned char>(text[begin-1]) ) || (text[begin-1] == '_')) )
+        continue;
+
+      const size_t separator_pos = text.find_first_not_of( whitespace, begin + key.size() );
+      if( (separator_pos == string::npos) || (separators.find( text[separator_pos] ) == string::npos) )
+        continue;
+
+      const size_t value_pos = std::min( text.find_first_not_of( whitespace, separator_pos + 1 ), text.size() );
+
+      KeyedValue answer;
+      answer.begin = begin;
+      const size_t length = read_leading_value( text.substr( value_pos ), convert, answer.value );
+      answer.read = (length > 0);
+      answer.end = answer.read ? (value_pos + length) : std::min( text.find( ',', value_pos ), text.size() );
+      if( answer.read )
+        return answer;
+      if( !unread )
+        unread = answer;
+
+      num_unread += 1;
+      if( num_unread >= max_num_unread )
+        return unread;
+    }//for( loop over places the key is in the text )
+  }//for( const string &key : keys )
+
+  return unread;
+}//find_keyed_value(...)
+}//namespace
+
+
+double distanceFromSpectrumTitle( const std::string &title )
+{
+  double distance = 0.0;
+  for( size_t pos = 0, length = 0; find_title_distance( title, pos, length, distance ); pos += length )
+  {
+    if( (distance > 0.0) && std::isfinite(distance) )
+      return distance;
   }
 
   return -1.0;
 }//distanceFromSpectrumTitle(...)
+
+
+std::optional<double> keyedValue( const std::string &text, const std::vector<std::string> &keys,
+                                  const std::function<double(const std::string &)> &convert,
+                                  const std::string &separators )
+{
+  const std::optional<KeyedValue> answer = find_keyed_value( text, keys, convert, separators );
+  return (answer && answer->read) ? std::optional<double>( answer->value ) : std::nullopt;
+}//keyedValue(...)
+
+
+double activityInText( const std::string &text )
+{
+  // What follows the number, if not directly after it
+  static const std::regex spaced_expr( "\\s*\\+?\\s*[\\d.]+\\s*(?:[Ee][+\\-]?\\d+)?[\\s\\-]+(\\S.*)" );
+
+  // Any prefix is allowed here, as stringToActivity(...) checks it.  Curie abbreviated as "C" or "Cu" has to have one of the usual
+  //  prefixes, as, e.g., "GC" may be a lab.
+  static const std::regex unit_expr( "[^\\s\\-]*[\\s\\-]*(?:bq|becquerel|ci|curie)s?\\s*", std::regex::icase );
+  static const std::regex short_unit_expr( "(?:u|\xC2\xB5|\xCE\xBC|m|n)[Cc][Uu]?\\s*" );
+
+  std::smatch mtch;
+  if( std::regex_match( text, mtch, spaced_expr ) )
+  {
+    const string unit = mtch[1].str();
+    if( !std::regex_match( unit, unit_expr ) && !std::regex_match( unit, short_unit_expr ) )
+      throw runtime_error( "'" + unit + "' is not a unit of activity" );
+  }//if( there is a space after the number )
+
+  return PhysicalUnits::stringToActivity( text );
+}//activityInText(...)
+
+
+double distanceInText( const std::string &text )
+{
+  const double distance = PhysicalUnits::stringToDistance( text );
+
+  // A number, or something in parentheses, which stringToDistance(...) ignores
+  static const string number = "(?:[\\s\\d.+]|\\([^)]*\\))*(?:E[+\\-]?\\d+)?\\s*";
+  static const std::regex expr( number + "(?:[a-z]*|'|\")\\s*"
+                                "|" + number + "m(?:et(?:er|re)s?)?" + number + "cms?\\s*"
+                                "|" + number + "(?:ft|feet|')" + number + "(?:in|ins|inch|inchs|inches|\")\\s*",
+                                std::regex::icase );
+  if( !std::regex_match( text, expr ) )
+    throw runtime_error( "'" + text + "' is more than one length" );
+
+  return distance;
+}//distanceInText(...)
 
 
 EffDataPoint effDataPoint( const PeakPoint &pt, const SampleInput &input )
@@ -1093,6 +1806,20 @@ MeasuredSourceInfo measuredSourceInfo( const CalSource &cs, const string &source
 }//measuredSourceInfo(...)
 
 
+const SandiaDecay::Nuclide *nuclideWithName( const std::string &name )
+{
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const nuclide = db ? db->nuclide( name ) : nullptr;
+  if( !db || nuclide )
+    return nuclide;
+
+  // Put the "m" with the mass number ("Ho166m")
+  static const std::regex meta_expr( "\\s*(\\d{1,3})([a-z]{1,2})(m\\d?)\\s*", std::regex::icase );
+  std::smatch mtch;
+  return std::regex_match( name, mtch, meta_expr ) ? db->nuclide( mtch.str(2) + mtch.str(1) + mtch.str(3) ) : nullptr;
+}//nuclideWithName(...)
+
+
 string gadrasLikeSourceString( const SourceRemarkInput &source )
 {
   string answer;
@@ -1142,10 +1869,6 @@ string gadrasLikeSourceString( const SourceRemarkInput &source )
 
 std::optional<SourceSpec> sourceFromGadrasLikeString( const std::string &text )
 {
-  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-  if( !db )
-    return std::nullopt;
-
   // The " Key=value" parts that follow the source itself, each running to the next one.  A key
   //  starts a word, so "Distance=" is not found in "DistanceUncert=".
   const auto find_key = [&text]( const string &key, size_t from ) -> size_t {
@@ -1176,7 +1899,7 @@ std::optional<SourceSpec> sourceFromGadrasLikeString( const std::string &text )
     for( const string &other : keys )
       value_end = std::min( value_end, find_key( other, value_start ) );
 
-    values[key] = SpecUtils::trim_copy( text.substr( value_start, value_end - value_start ) );
+    values[key] = PhysicalUnits::removeThousandsCommas( SpecUtils::trim_copy( text.substr( value_start, value_end - value_start ) ) );
     head_end = std::min( head_end, pos );
   }//for( const string &key : keys )
 
@@ -1202,23 +1925,13 @@ std::optional<SourceSpec> sourceFromGadrasLikeString( const std::string &text )
   if( comma_pos == string::npos )
     return std::nullopt;
 
-  const string nuclide_text = SpecUtils::trim_copy( head.substr( 0, comma_pos ) );
-  spec.nuclide = db->nuclide( nuclide_text );
-  if( !spec.nuclide )
-  {
-    // A metastable state is written with its "m" after the element ("166Hom", "242Amm2"), which is
-    //  not read as one: put it with the mass number ("166mHo")
-    const std::regex meta_expr( "^(\\d+)([A-Za-z]{1,2})(m\\d?)$" );
-    std::smatch mtch;
-    if( std::regex_match( nuclide_text, mtch, meta_expr ) )
-      spec.nuclide = db->nuclide( mtch[2].str() + mtch[1].str() + mtch[3].str() );
-  }
+  spec.nuclide = nuclideWithName( head.substr( 0, comma_pos ) );
   if( !spec.nuclide )
     return std::nullopt;
 
   try
   {
-    spec.activity = PhysicalUnits::stringToActivity( SpecUtils::trim_copy( head.substr( comma_pos + 1 ) ) );
+    spec.activity = PhysicalUnits::stringToActivity( PhysicalUnits::removeThousandsCommas( SpecUtils::trim_copy( head.substr( comma_pos + 1 ) ) ) );
   }catch( std::exception & )
   {
     return std::nullopt;
@@ -1254,6 +1967,347 @@ std::optional<SourceSpec> sourceFromGadrasLikeString( const std::string &text )
 
   return spec;
 }//sourceFromGadrasLikeString(...)
+
+
+std::optional<TitleSource> sourceFromTitle( const std::string &orig_text, const SandiaDecay::Nuclide *nuclide,
+                                            const bool isRemark )
+{
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  if( !db || !nuclide )
+    return std::nullopt;
+
+  // A title is whatever a file has in it, so only a reasonable amount of it is looked at
+  string text = orig_text;
+  SpecUtils::utf8_limit_str_size( text, 1024 );
+  SpecUtils::trim( text );
+
+  TitleSource answer;
+  const auto add_unread = [&answer]( string part ){
+    SpecUtils::trim( part );
+    SpecUtils::utf8_limit_str_size( part, 48 );
+    answer.unread.push_back( part );
+  };//add_unread lambda
+
+  // The shielding ("{26,10}"), distance, and age are taken out of the text, leaving what is around them
+  const size_t open_pos = text.find( '{' );
+  const size_t close_pos = (open_pos == string::npos) ? string::npos : text.find( '}', open_pos );
+  if( close_pos != string::npos )
+  {
+    const string an_ad_text = SpecUtils::trim_copy( text.substr( open_pos + 1, close_pos - open_pos - 1 ) );
+    vector<float> an_ad;
+    SpecUtils::split_to_floats( an_ad_text, an_ad );
+    if( (an_ad.size() >= 2) && (an_ad[0] >= 1.0f) && (an_ad[0] <= 100.0f)
+       && (an_ad[1] >= 0.0f) && (an_ad[1] <= GammaInteractionCalc::sm_max_areal_density_g_cm2) )
+    {
+      answer.spec.shieldAtomicNumber = an_ad[0];
+      answer.spec.shieldArealDensity = an_ad[1] * PhysicalUnits::gram / PhysicalUnits::cm2;
+    }else if( !an_ad_text.empty() && ((an_ad.size() < 2) || (an_ad[1] != 0.0f)) )
+    {
+      add_unread( text.substr( open_pos, close_pos - open_pos + 1 ) );
+    }
+
+    text = SpecUtils::trim_copy( text.substr( 0, open_pos ) + " " + text.substr( close_pos + 1 ) );
+  }//if( shielding )
+
+  const auto to_distance = []( const string &value ) -> double {
+    const double distance = distanceInText( value );
+    if( !(distance > 0.0) )
+      throw runtime_error( "Distance is not positive" );
+    return distance;
+  };//to_distance lambda
+
+  if( const std::optional<KeyedValue> dist = find_keyed_value( text, {"distance", "dist"}, to_distance, "=" ) )
+  {
+    if( dist->read )
+    {
+      answer.spec.distance = dist->value;
+      text = SpecUtils::trim_copy( text.substr( 0, dist->begin ) + " " + text.substr( dist->end ) );
+    }else
+    {
+      add_unread( text.substr( dist->begin, dist->end - dist->begin ) );
+    }
+  }//if( the distance is given )
+
+  const auto to_age = [nuclide]( const string &value ) -> double {
+    const double age = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( value, nuclide->halfLife );
+    if( age < 0.0 )
+      throw runtime_error( "Negative age" );
+    return age;
+  };//to_age lambda
+
+  if( const std::optional<KeyedValue> age = find_keyed_value( text, {"age"}, to_age, "=" ) )
+  {
+    if( age->read )
+      answer.spec.ageAtReference = age->value;
+    else
+      add_unread( text.substr( age->begin, age->end - age->begin ) );
+    text = SpecUtils::trim_copy( text.substr( 0, age->begin ) + " " + text.substr( age->end ) );
+  }//if( the age is given )
+
+  // In a text in capital letters the units are too, so "CS137 250 CM" is not also of curium, nor "CS137 35 S" of sulfur; but
+  //  "CS137 + 244 CM" is.
+  const string first_part = text.substr( 0, text.find( ',' ) );
+  const bool has_lower = std::any_of( begin(first_part), end(first_part), []( const char c ){ return (c >= 'a') && (c <= 'z'); } );
+  static const std::regex capitals_expr( "[A-Z]{2}" );
+  if( !has_lower && std::regex_search( first_part, capitals_expr ) )
+  {
+    static const std::regex unit_expr( "([+&/]\\s*)?\\b\\d+\\s+(CM|[SHY](?!\\s*-?\\d))(?![A-Za-z0-9])" );
+    const string capitals = text;
+    for( std::sregex_iterator iter( begin(capitals), end(capitals), unit_expr ), last; iter != last; ++iter )
+    {
+      if( !(*iter)[1].matched )
+        text.replace( iter->position(2), iter->length(2), SpecUtils::to_lower_ascii_copy( iter->str(2) ) );
+    }
+  }//if( the text is in capital letters )
+
+  // The nuclide is before a comma or "@", or is the start of a name like "133BA_<serial number>", or is somewhere in the text.
+  //  The least text is tried first, as what is after these may name something else; unless it only has something that looks like a
+  //  nuclide, like the serial number of "SN 123, 137Cs, 10 uCi".
+  const size_t comma_pos = text.find( ',' );
+  const size_t underscore_pos = text.find( '_' );
+  vector<size_t> nuclide_ends{ comma_pos, underscore_pos, text.find( '@' ), string::npos };
+  std::sort( begin(nuclide_ends), end(nuclide_ends) );
+  vector<const SandiaDecay::Nuclide *> nuclides;
+  string nuclide_text;
+  bool found_source = false;
+  for( size_t i = 0; !found_source && (i < nuclide_ends.size()); ++i )
+  {
+    nuclide_text = text.substr( 0, nuclide_ends[i] );
+    nuclides = nuclides_named_in( nuclide_text );
+    const SandiaDecay::Nuclide * const nuc = nuclides.empty() ? db->nuclide( nuclide_text ) : nullptr;  //e.g., "Cs source 137"
+    if( nuc )
+      nuclides.push_back( nuc );
+
+    found_source = (std::find( begin(nuclides), end(nuclides), nuclide ) != end(nuclides))
+                   || (!nuclides.empty() && names_other_source( nuclide_text, nuclide ));
+  }//for( loop over where the nuclide may end )
+
+  if( std::find( begin(nuclides), end(nuclides), nuclide ) == end(nuclides) )
+    return std::nullopt;
+  answer.spec.nuclide = nuclide;
+
+  if( (nuclides.size() > 1) && names_other_source( nuclide_text, nuclide ) )
+  {
+    // For example "Cs137 and Co60 at 1 m, 10 uCi, Age=2 y": which of them the activity and shielding are of is not known
+    answer.spec.shieldAtomicNumber = answer.spec.shieldArealDensity = 0.0;
+    return answer;
+  }//if( there may be several sources )
+
+  if( underscore_pos != string::npos )
+    answer.libraryName = text.substr( 0, text.find_first_of( " \t", underscore_pos ) );
+
+  // If another source is between an underscore, or "@", and the comma, as in "Cs137_Co60, 10 uCi", which of them the activity is of is
+  //  not known either; but there may still be a source with the name in a Source.lib file.
+  string before_comma = text.substr( 0, comma_pos );
+  const size_t at_pos = before_comma.find( '@' );
+  if( at_pos != string::npos )
+  {
+    // What is after an "@" is mostly a distance, time, or temperature, so there "250 CM", "35S", "14-c", and "+14 C" are not nuclides;
+    //  but the "244Cm" of "Cs137 @ 1 m with 244Cm" is, as are "244-Cm", and the "Co-60" of "Co-60 s/n 12"; while "H 3 cm" is a height.
+    static const std::regex value_expr( "(?:[+&]|\\bw/|\\b(?:and|with)\\b)\\s*\\d+\\s*[a-z]+(?![a-z0-9])"
+                                        "|(?:\\b|_|@\\s*\\+)(\\d+)(?:\\s*|-)(cm|in|[shycf])(?![a-z0-9])", std::regex::icase );
+    const string after_at = before_comma.substr( at_pos );
+    before_comma.resize( at_pos );
+    size_t pos = 0;
+    for( std::sregex_iterator iter( begin(after_at), end(after_at), value_expr ), last; iter != last; ++iter )
+    {
+      const std::smatch &value = *iter;
+      before_comma += after_at.substr( pos, value.position() - pos );
+      pos = value.position() + value.length();
+
+      const string unit = value.str(2);
+      const bool is_dash_nuclide = (value.str().find( '-' ) != string::npos)
+                                   && std::any_of( begin(unit), end(unit), []( const char c ){ return (c >= 'A') && (c <= 'Z'); } );
+      if( !value[1].matched || is_dash_nuclide
+         || (!SpecUtils::iequals_ascii( unit, "cm" ) && names_other_source( before_comma + value.str(1), nuclide )) )
+        before_comma += value.str();
+      if( value[1].matched )  //the "166m" of "with 166m Ho" goes on
+        before_comma += ",";
+    }//for( loop over what looks like a value )
+    before_comma += after_at.substr( pos );
+  }//if( there is a distance )
+
+  if( (comma_pos != string::npos)
+     && ((nuclide_text.size() >= comma_pos) || !names_other_source( before_comma, nuclide )) )
+  {
+    //We have something like "133Ba,10uCi"
+    //ToDo: There may be multiple nuclides specified, for example:
+    //      "232U,10uC{26,10}+137Cs,3.2mC{13,5}" - should handle
+    // A number with separators, whose end is not the activity: "1,500 uCi" is not "500 uCi", nor is "10^4 Bq" "4 Bq".  The digits on
+    //  the two sides of a comma may also be two things, like in "run 12,10 uCi"; so, unless there is no text before them, they are
+    //  only taken as one number if they are in groups of three, or start with "0,".
+    static const string grouped_number = "(?:\\d{1,3}(?:[,'_]\\d{3})+|0[,_]\\d+|\\d+\\^\\d+)(?!\\d)";
+    static const string after_number = "\\s*(?:[Ee][+\\-]?\\d+)?\\s*(?:\xC2\xB5|\xCE\xBC)?[a-zA-Z \\-]+";  //the letters may start with a micro symbol
+    static const std::regex grouped_expr( grouped_number );
+    static const std::regex activity_expr( "^[^\\dA-Za-z]*(\\d+(?:[,'_^]\\d+)+(?:\\.\\d*)?" + after_number + ")"
+                                           "|[^\\d.,'_^](" + grouped_number + "(?:\\.\\d*)?" + after_number + ")"
+                                           "|\\+?\\s*(?:\\d+(?:\\.\\d*)?|\\.\\d+)" + after_number );
+
+    const auto is_digit_at = []( const string &str, const size_t pos ) -> bool {
+      return (pos < str.size()) && (str[pos] >= '0') && (str[pos] <= '9');
+    };//is_digit_at lambda
+
+    // Where the name of the nuclide ends, if it is before the comma; else zero
+    const bool nuclide_is_first = (nuclide_text.size() <= comma_pos);
+    size_t name_end = nuclide_name_end( text.substr( 0, comma_pos ), nuclide );
+    if( !name_end && nuclide_is_first )
+      name_end = nuclide_name_end( nuclide_text, nuclide );
+    if( !name_end && nuclide_is_first )
+      name_end = comma_pos;
+
+    // The comma may also be the one of the number, as in "137Cs (1,500 uCi)", "137Cs 25 cm 2,5 uCi", or "2,5 uCi 137Cs"; but not in
+    //  "cesium 137,500 uCi" or "137CS_A12,100 uCi"
+    size_t activity_pos = comma_pos + 1;
+    const size_t digits_pos = text.substr( 0, comma_pos ).find_last_not_of( "0123456789" ) + 1;  //zero if there are only digits
+    const bool ends_library_name = (underscore_pos < digits_pos) && isalpha( static_cast<unsigned char>(text[digits_pos-1]) );
+    if( (digits_pos < comma_pos) && (name_end < comma_pos) && !ends_library_name && is_digit_at( text, comma_pos + 1 ) )
+    {
+      const bool is_grouped = nuclide_is_first && std::regex_search( begin(text) + digits_pos, end(text), grouped_expr, std::regex_constants::match_continuous );
+      if( is_grouped || !is_separate_number( text.substr( name_end ), comma_pos + 1 - name_end, nuclide ) )
+        activity_pos = text.find_first_not_of( '.', text.substr( 0, comma_pos ).find_last_not_of( "0123456789." ) + 1 );  //e.g., "1.250,5 uCi"
+    }//if( the comma is between two digits, and not directly after the nuclide )
+    const string activity_text = SpecUtils::trim_copy( text.substr( activity_pos ) );
+
+    // The activity that a match of `activity_expr` is, or zero; and if the separators of its number, or what is before it (see
+    //  #is_separate_number), keep it from being read.  If not `c_is_curie`, a "C" without a prefix is taken to be of a temperature.
+    const auto activity_of_match = []( const std::smatch &mtch, const bool c_is_curie, const bool is_separate, bool &has_separators ) -> double {
+      has_separators = false;
+
+      // The "c" of "100uC" is curie, but that of "100 c/s" is counts
+      if( SpecUtils::iends_with( mtch[0].str(), "c" ) && SpecUtils::istarts_with( mtch.suffix().str(), "/s" ) )
+        return 0.0;
+
+      const auto to_activity = [c_is_curie]( const string &value ) -> double {
+        static const std::regex only_c_expr( "[+\\s\\d.]+cu?", std::regex::icase );
+        const double activity = (!c_is_curie && std::regex_match( value, only_c_expr )) ? 0.0 : activityInText( value );
+        if( !(activity > 0.0) )
+          throw runtime_error( "Activity is not positive" );
+        return activity;
+      };//to_activity lambda
+
+      const bool is_grouped = (mtch[1].matched || mtch[2].matched);
+      string number_text = SpecUtils::trim_copy( is_grouped ? (mtch.str(1) + mtch.str(2)) : mtch.str() );
+      if( is_grouped )
+        SpecUtils::erase_any_character( number_text, ",'_^" );
+      if( !is_separate )  //then it can also be zero, like the end of "1 000 uCi"
+        number_text = "1" + number_text.substr( number_text.find_first_of( "0123456789." ) );
+
+      double value = 0.0;
+      if( !read_leading_value( number_text, to_activity, value ) )
+        return 0.0;
+
+      has_separators = (is_grouped || !is_separate);
+      return value;
+    };//activity_of_match lambda
+
+    // Look for the activity in each part of the text, up to one that names another nuclide.
+    string first_part, unread_part;
+    bool is_unclear = false, has_other_activity = false;
+    for( size_t begin_pos = 0; (begin_pos < activity_text.size()) && (answer.spec.activity <= 0.0); )
+    {
+      // Up to the next comma that is not within a number
+      size_t end_pos = activity_text.find( ',', begin_pos );
+      while( (end_pos != string::npos) && end_pos && is_digit_at( activity_text, end_pos - 1 ) && is_digit_at( activity_text, end_pos + 1 ) )
+        end_pos = activity_text.find( ',', end_pos + 1 );
+      end_pos = std::min( end_pos, activity_text.size() );
+
+      const bool is_first = (begin_pos == 0);
+      const string part = SpecUtils::trim_copy( activity_text.substr( begin_pos, end_pos - begin_pos ) );
+      const string part_and_rest = activity_text.substr( begin_pos );
+      const string before_part = (is_first && (name_end < activity_pos)) ? text.substr( name_end, activity_pos - name_end ) : string();
+      begin_pos = end_pos + 1;
+      if( is_first )
+        first_part = part;
+
+      // If there may be a source with this name in a Source.lib file, the text after it does not need to have the activity
+      if( is_first && isRemark && (comma_pos < underscore_pos) && is_digit_at( part, part.find_first_not_of( "+ ." ) ) )
+        unread_part = part;
+
+      try
+      {
+        // Other numbers may be before that of the activity.  The next one is looked for from the last character of a match on, as
+        //  `activity_expr` may need what is before the number.
+        std::smatch mtch;
+        double activity = 0.0;
+        bool has_separators = false, after_other_source = false;
+        for( size_t pos = 0; (activity <= 0.0) && !after_other_source
+              && std::regex_search( begin(part) + pos, end(part), mtch, activity_expr,
+                                    pos ? std::regex_constants::match_not_bol : std::regex_constants::match_default );
+             pos += mtch.position() + mtch.length() - 1 )
+        {
+          const size_t number_pos = part.find_first_of( "0123456789.", pos + mtch.position() );
+          const bool has_thousands = (mtch[1].matched || mtch[2].matched)
+                                     && commas_are_thousands( before_part + part, before_part.size() + number_pos, mtch.str(1) + mtch.str(2), nuclide );
+          activity = activity_of_match( mtch, false, has_thousands || is_separate_number( part, number_pos, nuclide ), has_separators );
+          has_separators = (has_separators && !has_thousands);
+          after_other_source = (activity > 0.0) && !has_separators && names_other_source( part.substr( 0, number_pos ), nuclide );
+        }//for( loop over numbers with letters after them )
+
+        if( has_separators )
+        {
+          unread_part = part;
+          is_unclear = true;
+          break;
+        }
+
+        answer.spec.activity = after_other_source ? 0.0 : activity;
+        if( !after_other_source && ((activity > 0.0) || !names_other_source( part, nuclide )) )
+          continue;
+
+        // Which of the nuclides an activity after this is of, as in "137Cs, Co60, 5 uCi", is not known
+        for( std::sregex_iterator iter( begin(part_and_rest), end(part_and_rest), activity_expr ), last; iter != last; ++iter )
+        {
+          if( activity_of_match( *iter, false, true, has_separators ) > 0.0 )
+          {
+            unread_part = part_and_rest.substr( 0, iter->position() + iter->length() );
+            has_other_activity = true;
+            break;
+          }
+        }//for( loop over numbers with letters after them )
+        break;
+      }catch( std::exception & )
+      {
+        //The match gives up on some odd texts; there is no activity in them
+      }
+    }//for( loop over the parts of the text )
+
+    // GADRAS shortens curie to "C", as in "137Cs,1C{26,10}".  It may also be a temperature, so it is only used directly after the nuclide,
+    //  and not if there is another activity, as in "137Cs, 22C, 10 uCi"; and after something else, as in "137Cs @ 25 cm, 22C", it is not
+    //  known which it is.  Nor is it for "137Cs, 14C, 10 uCi", as "14C" is also a nuclide.
+    if( (answer.spec.activity <= 0.0) && !is_unclear && nuclide_is_first )
+    {
+      try
+      {
+        std::smatch mtch;
+        if( std::regex_search( first_part, mtch, activity_expr ) )
+        {
+          static const std::regex not_directly_expr( "(?:^|[\\s@=(])\\d|,.*[A-Za-z\\-]" );
+          const size_t number_pos = first_part.find_first_of( "0123456789.", mtch.position() );
+          const string before = text.substr( name_end, activity_pos - name_end ) + first_part.substr( 0, number_pos );
+          const bool is_separate = !std::regex_search( before, not_directly_expr ) && is_separate_number( first_part, number_pos, nuclide );
+          const string part_to_c = first_part.substr( 0, mtch.position() + mtch.length() );
+          const bool is_other_source = has_other_activity && names_other_source( part_to_c, nuclide );
+          const double activity = is_other_source ? 0.0 : activity_of_match( mtch, true, is_separate, is_unclear );
+          if( is_unclear )
+            unread_part = first_part;
+          else
+            answer.spec.activity = activity;
+        }//if( there is a number with letters after it )
+      }catch( std::exception & )
+      {
+        //The match gives up on some odd texts
+      }
+    }//if( there may only be an activity in "C" )
+
+    if( (answer.spec.activity <= 0.0) && !unread_part.empty() )
+    {
+      add_unread( unread_part );
+      answer.unreadActivity = answer.unread.back();
+    }
+  }//if( there may be an activity after a comma )
+
+  return answer;
+}//sourceFromTitle(...)
 
 
 namespace
@@ -1511,23 +2565,13 @@ shared_ptr<SpecMeas> cal_file_spectra( const CalFileInput &input, const bool ren
     if( distance > 0.0 )
     {
       string title = m->title();
-      std::smatch mtch;
-
-      string regexstr = PhysicalUnits::sm_distanceRegex;
-      if( regexstr.size()>1 && regexstr[0]=='^')
-        regexstr = regexstr.substr(1);
-      if( regexstr.size()>1 && regexstr[regexstr.size()-1]=='$')
-        regexstr = regexstr.substr(0,regexstr.size()-1);
-      regexstr = string(".+(@\\s*") + regexstr + ").*?";
-
-      std::regex expr( regexstr, std::regex::icase );
-
-      if( std::regex_match( title, mtch, expr ) )
+      size_t distpos = 0, distlen = 0;
+      double prev_distance = 0.0;
+      if( find_title_distance( title, distpos, distlen, prev_distance ) )
       {
-        size_t distpos = title.find( mtch[1].str() );
         title = SpecUtils::trim_copy( title.substr(0,distpos) )
                 + " @ " + PhysicalUnits::printToBestLengthUnits(distance)
-                + " " + SpecUtils::trim_copy( title.substr(distpos+mtch[1].str().size()) );
+                + " " + SpecUtils::trim_copy( title.substr(distpos + distlen) );
         //the last space we added is sometimes a waste, and results in something like 'U232 @ 33.33 cm , H=100 cm'
       }else if( title.find('@') == string::npos )
       {
@@ -1850,7 +2894,8 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
   if( !effEqnCoefs.empty() && (efficiencyMultiple != 1.0) )
     effEqnCoefs[0] += static_cast<float>( std::log( efficiencyMultiple ) );
   const vector<float> &effEqnCoefsUncerts = input.fit.eff.uncerts;
-  const vector<float> &effEqnCov = input.fit.eff.covRowMajor;
+  const vector<double> effEqnCov  //of the coefficients that are written
+     = DetectorEfficiencyUncert::coefCovarianceInUnits( input.fit.eff.covRowMajor, input.fit.eff.covEnergy, 1.0 );
 
   const vector<EffDataPoint> &data = input.dataPoints;
 
@@ -1935,8 +2980,9 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
   << "#  i.e. equation for probability of gamma that hits the face of the detector being detected in the full energy photopeak." << endline
   << "#  Relative Eff is by IEEE 325: Co-60 1332 keV FEP efficiency 25 cm from the face, relative to 1.2E-3 for a 3x3 NaI"
   << (rel_eff_flat_disk ? " (estimated with the flat-disk model, which ignores the interaction depth)." : ".") << endline
-  << "# Name,Relative Eff,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor,GeometryType" << endline
-  << drfname << " Intrinsic," << rel_eff_field << ",";
+  << "# Name,Relative Eff,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor,GeometryType" << endline;
+  output_csv_field( out, drfname + " Intrinsic" );
+  out << "," << rel_eff_field << ",";
   for( size_t i = 0; i < effEqnCoefs.size(); ++i )
     out << "," << effEqnCoefs[i];
   for( size_t i = effEqnCoefs.size(); i < 12; ++i )
@@ -1986,6 +3032,9 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
     if( input.fit.eff.birgeScale > 1.0 )
       out << ", inflated by chi2/dof = " << input.fit.eff.birgeScale;
     out << endline;
+
+    // In keV, the terms of the variance almost entirely cancel, so all digits are needed
+    const std::streamsize float_precision = out.precision( std::numeric_limits<double>::max_digits10 );
     for( size_t i = 0; i < ncoef; ++i )
     {
       out << "# Cov row " << i;
@@ -1993,6 +3042,7 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
         out << "," << effEqnCov[i*ncoef + j];
       out << endline;
     }
+    out.precision( float_precision );
   }//if( have covariance )
   out << endline;
 
@@ -2008,8 +3058,9 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
     " Eff(x) = exp( C_0 + C_1*log(x) + C_2*log(x)^2 + ...) where x is energy in "
     << (effInMeV ? "MeV" : "keV") << " and at distance of 25 cm" << endline
     << "#  i.e. equation for probability of gamma emitted from source at 25cm being detected in the full energy photopeak." << endline
-    << "# Name,Relative Eff,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor" << endline
-    << drfname << " Absolute," << rel_eff_field << ",";
+    << "# Name,Relative Eff,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor" << endline;
+    output_csv_field( out, drfname + " Absolute" );
+    out << "," << rel_eff_field << ",";
     for( size_t i = 0; i < effEqnCoefs.size(); ++i )
       out << "," << ( (i==0 ? log(solidAngleAt25cm) : 0.0) + effEqnCoefs[i]);  //todo: make sure its not
     for( size_t i = effEqnCoefs.size(); i < 12; ++i )
@@ -2260,7 +3311,8 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
     const float energy = i / (effInMeV ? 1000.0f : 1.0f);
     const float eff = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( energy, effEqnCoefs );
     const float effUncert = (effEqnCoefs.size() == effEqnCoefsUncerts.size())
-                            ? effEqnUncert( energy, effEqnCoefs, effEqnCoefsUncerts, effEqnCov )
+                            ? effEqnUncert( energy, effEqnCoefs, effEqnCoefsUncerts,
+                                            input.fit.eff.covRowMajor, input.fit.eff.covEnergy )
                             : -1.0f;
 
     out << i << "," << 100.0*eff << ",";

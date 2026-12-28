@@ -25,6 +25,7 @@
 
 #include "InterSpec/ReferenceLinePredef.h"
 
+#include <regex>
 #include <iostream>
 #include <stdexcept>
 
@@ -59,11 +60,35 @@ namespace
 }//namespace
 
 
-void load_ref_line_file( const string& filepath, 
+bool parse_generic_shielding( const std::string &text, std::string &an, std::string &ad )
+{
+  static const std::regex an_pattern( R"(an\s*=\s*([0-9]+(?:\.[0-9]+)?))", std::regex_constants::icase );
+  static const std::regex ad_pattern( R"(ad\s*=\s*([0-9]+(?:\.[0-9]+)?))", std::regex_constants::icase );
+  
+  std::smatch an_match, ad_match;
+  if( !std::regex_search(text, an_match, an_pattern) || !std::regex_search(text, ad_match, ad_pattern) )
+    return false;
+  
+  an = an_match[1].str();
+  ad = ad_match[1].str();
+  return true;
+}//bool parse_generic_shielding(...)
+
+
+std::vector<std::string> load_ref_line_file( const string& filepath, 
                         map<string,NucMix>& nuc_mixes, 
                         map<string,CustomSrcLines>& custom_lines,
                         std::vector<IndividualSource> *individual_sources )
 {
+  vector<string> problems;
+  
+  // A mistake in one source shouldnt keep us from using the others
+  const auto add_problem = [&problems,&filepath]( const rapidxml::xml_node<char> *node, const std::exception &e ){
+    problems.push_back( SpecUtils::xml_name_str(node) + " '"
+                       + SpecUtils::xml_value_str( XML_FIRST_ATTRIB(node, "name") ) + "' was not used: " + e.what() );
+    cerr << "Custom ref lines file '" << filepath << "': " << problems.back() << endl;
+  };//add_problem
+  
   try
   {
     const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
@@ -86,6 +111,7 @@ void load_ref_line_file( const string& filepath,
       throw runtime_error( "No RefLineDefinitions node." );
     
     XML_FOREACH_CHILD( nuc_mix, ref_lines, "NucMixture" )
+    try
     {
       const XmlAttribute *mix_name = XML_FIRST_ATTRIB( nuc_mix, "name" );
       const XmlAttribute *def_age = XML_FIRST_ATTRIB( nuc_mix, "default-age" );
@@ -103,6 +129,8 @@ void load_ref_line_file( const string& filepath,
       {
         mix.m_default_age_str = SpecUtils::xml_value_str( def_age );
         mix.m_default_age = PhysicalUnits::stringToTimeDuration( mix.m_default_age_str );
+        if( mix.m_default_age < 0.0 )
+          throw runtime_error( "Negative default age" );
       }
       
       const XmlAttribute *ref_age_attrib = XML_FIRST_ATTRIB( nuc_mix, "reference-age" );
@@ -112,6 +140,8 @@ void load_ref_line_file( const string& filepath,
       {
         mix.m_fixed_act_fractions = false;
         ref_age = PhysicalUnits::stringToTimeDuration( ref_age_str );
+        if( ref_age < 0.0 )
+          throw runtime_error( "Negative reference age" );
       }//if( !ref_age_str.empty() )
       
       
@@ -122,10 +152,12 @@ void load_ref_line_file( const string& filepath,
           cerr << "Failed to parse mixture '" << mix_name_str << "' weight attribute." << endl;
       }
       
+      bool have_act_frac = false, have_mass_frac = false;
       XML_FOREACH_CHILD( nuc, nuc_mix, "Nuc" )
       {
         const XmlAttribute *nuc_name = XML_FIRST_ATTRIB( nuc, "name" );
         const XmlAttribute *nuc_act_frac = XML_FIRST_ATTRIB( nuc, "act-frac" );
+        const XmlAttribute *nuc_mass_frac = XML_FIRST_ATTRIB( nuc, "mass-frac" );
         const XmlAttribute *age_offset = XML_FIRST_ATTRIB( nuc, "age-offset" );
         const XmlAttribute *color = XML_FIRST_ATTRIB( nuc, "color" );
         
@@ -134,9 +166,14 @@ void load_ref_line_file( const string& filepath,
         
         const string nuc_name_str = SpecUtils::xml_value_str( nuc_name );
         
-        if( !nuc_act_frac || !nuc_act_frac->value_size() )
-          throw runtime_error( "No activity fraction for " + nuc_name_str
-                              + " in " + mix_name_str );
+        have_act_frac = (have_act_frac || nuc_act_frac);
+        have_mass_frac = (have_mass_frac || nuc_mass_frac);
+        if( have_act_frac && have_mass_frac )
+          throw runtime_error( "Both 'act-frac' and 'mass-frac' are given; all nuclides must use the same one" );
+        
+        const XmlAttribute * const nuc_frac = nuc_mass_frac ? nuc_mass_frac : nuc_act_frac;
+        if( !nuc_frac || !nuc_frac->value_size() )
+          throw runtime_error( "No 'act-frac' (activity fraction) or 'mass-frac' (mass fraction) for " + nuc_name_str );
         
         NucMixComp comp;
         comp.m_age_offset = 0.0;
@@ -144,10 +181,12 @@ void load_ref_line_file( const string& filepath,
         if( !comp.m_nuclide )
           throw runtime_error( "Invalid nuclide: " + nuc_name_str );
         
-        if( !SpecUtils::parse_double( nuc_act_frac->value(), nuc_act_frac->value_size(),
-                                     comp.m_rel_act )
+        if( !SpecUtils::parse_double( nuc_frac->value(), nuc_frac->value_size(), comp.m_rel_act )
            || (comp.m_rel_act < 0.0) )
-          throw runtime_error( "Invalid activity fraction: " + nuc_name_str );
+          throw runtime_error( string("Invalid ") + (nuc_mass_frac ? "mass" : "activity") + " fraction: " + nuc_name_str );
+        
+        if( nuc_mass_frac )
+          comp.m_rel_act *= comp.m_nuclide->activityPerGram();
         
         if( age_offset && age_offset->value_size() )
         {
@@ -211,10 +250,14 @@ void load_ref_line_file( const string& filepath,
       
       sanitize_label_str( mix_name_str );
       nuc_mixes[mix_name_str] = std::move(mix);
+    }catch( std::exception &e )
+    {
+      add_problem( nuc_mix, e );
     }//XML_FOREACH_CHILD( nuc_mix, ref_lines, "NucMixture" )
     
     
     XML_FOREACH_CHILD( source, ref_lines, "SourceLines" )
+    try
     {
       const XmlAttribute *src_name = XML_FIRST_ATTRIB( source, "name" );
       string src_name_str = SpecUtils::xml_value_str( src_name );
@@ -324,11 +367,15 @@ void load_ref_line_file( const string& filepath,
       
       sanitize_label_str( src_name_str );
       custom_lines[std::move(src_name_str)] = std::move(src_lines);
+    }catch( std::exception &e )
+    {
+      add_problem( source, e );
     }//XML_FOREACH_CHILD( source, ref_lines, "SourceLines" )
     
     if( individual_sources )
     {
       XML_FOREACH_CHILD( ind_src, ref_lines, "IndividualSource" )
+      try
       {
         const XmlAttribute *src_name = XML_FIRST_ATTRIB( ind_src, "name" );
         const XmlAttribute *weight_attrib = XML_FIRST_ATTRIB( ind_src, "weight" );
@@ -383,7 +430,7 @@ void load_ref_line_file( const string& filepath,
         if( color_attrib && color_attrib->value_size() )
         {
           const string color_str = SpecUtils::xml_value_str(color_attrib);
-          Wt::WColor color = Wt::WColor( color_str );
+          const Wt::WColor color = ColorTheme::colorFromText( color_str );  //shared files: no CSS/JS injection
           if( !color.isDefault() )
           {
             src.m_color = color;
@@ -401,13 +448,10 @@ void load_ref_line_file( const string& filepath,
         
         if( is_background_attrib )
         {
-          const string atten_str = SpecUtils::xml_value_str(is_background_attrib);
-          if( !SpecUtils::iequals_ascii(atten_str, "1")
-             && !SpecUtils::iequals_ascii(atten_str, "true")
-             && !SpecUtils::iequals_ascii(atten_str, "yes") )
-          {
-            src.is_background = true;
-          }
+          const string background_str = SpecUtils::xml_value_str(is_background_attrib);
+          src.is_background = (SpecUtils::iequals_ascii(background_str, "1")
+                               || SpecUtils::iequals_ascii(background_str, "true")
+                               || SpecUtils::iequals_ascii(background_str, "yes"));
         }//if( is_background_attrib )
         
         
@@ -416,19 +460,28 @@ void load_ref_line_file( const string& filepath,
         {
           src.shielding_material = material_str;
           const string thickness_str = SpecUtils::xml_value_str(shield_thickness_attrib);
-          if( thickness_str.empty() )
-            throw runtime_error( "Shielding thickness must be specified if shielding material is" );
-          src.shielding_thickness = PhysicalUnits::stringToDistance( thickness_str );
+          string an, ad;
+          if( !thickness_str.empty() )
+            src.shielding_thickness = PhysicalUnits::stringToDistance( thickness_str );
+          else if( !parse_generic_shielding(material_str, an, ad) )
+            throw runtime_error( "Shielding thickness must be specified if shielding material is, unless the material"
+                                " is a generic shielding, like 'AN=26, AD=7.874'" );
         }//if( shield_material_attrib )
         
         individual_sources->push_back( std::move(src) );
+      }catch( std::exception &e )
+      {
+        add_problem( ind_src, e );
       }//XML_FOREACH_CHILD( ind_src, ref_lines, "IndividualSource" )
     }//if( individual_sources )
   }catch( std::exception &e )
   {
+    problems.push_back( e.what() );
     cerr << "Failed to load '" << filepath << "' as custom ref lines: "
     << e.what() << endl;
   }//try / catch to load XML data
+  
+  return problems;
 }//load_ref_line_file(...)
 
 } //namespace ReferenceLinePredef

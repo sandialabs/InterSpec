@@ -47,12 +47,34 @@ namespace PhysicalUnitsLocalized
   Wt::WString timeDurationRegex();
   Wt::WString timeDurationHalfLiveOptionalRegex();
   Wt::WString timeDurationHalfLiveOptionalPosOrNegRegex();
+
+  /** The units of time in the language of the user, for a regular expression; e.g., "secondes|seconde|s|minutes|...|jours|jour|j". */
+  std::string timeUnitsRegex();
+
+  /** If a comma that the user of the current session types may be taken to separate thousands, like in "1,500 cm".
+
+   It may not if the user may mean 1.5 by it: if decimals are written with a comma in the language InterSpec is set to, or in the
+   first language and region the browser asks for (InterSpec has no translation for many of these), or if that is not known.
+   Always true if there is no session, i.e., for the command line.
+   */
+  bool typedCommaMayBeThousands();
+
+  /** #PhysicalUnits::removeThousandsCommas, if #typedCommaMayBeThousands; else returns the text as it is. */
+  std::string removeTypedThousandsCommas( const std::string &str );
  
   
   double stringToTimeDuration( std::string str, double second_def = PhysicalUnits::second );
   double stringToTimeDurationPossibleHalfLife( const std::string &str,
                                                const double halflife,
                                                 double second_def = PhysicalUnits::second );
+
+  /** The text of a time, or age, for a saved state or a link, so it can be read in any language: `str` as it is, if it can be read as English,
+   or is not a time in the language of the user either; else the same time in English units.
+
+   \param halflife The half-life, for a time like "2 half-lives"; negative if there is none.
+   */
+  std::string toEnglishTimeDuration( const std::string &str, const double halflife );
+
   std::string printToBestTimeUnits( double time,
                                     int maxNpostDecimal = 2,
                                     double second_definition = PhysicalUnits::second );

@@ -29,6 +29,9 @@
 #include "InterSpec/InterSpecApp.h"
 
 
+/** Runs `work` in the main thread, and waits for it.  The sessions call this while having their lock, so the main thread
+ must never wait for a session, or for the server to stop.
+ */
 void do_in_main_sync( std::function<void()> work )
 {
   if( [NSThread isMainThread] )

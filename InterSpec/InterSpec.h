@@ -1030,6 +1030,12 @@ public:
   void setAutoRemoteRidResultDialog( SimpleDialog *dialog );
   void handleAutoRemoteRidResultDialogClose();
   void programaticallyCloseAutoRemoteRidResultDialog();
+  
+  /** To be called when an automatic external RID analysis is started; returns the number of this analysis. */
+  int newAutoRemoteRidNumber();
+  
+  /** The number of the last automatic external RID analysis started; the results of the ones before it are of no use anymore. */
+  int lastAutoRemoteRidNumber() const;
 #endif
 
 
@@ -2120,6 +2126,9 @@ protected:
    \sa handleAutoRemoteRidResultDialogClose
    */
   Wt::Core::observing_ptr<SimpleDialog> m_autoRemoteRidResultDialog;
+  
+  /** See #newAutoRemoteRidNumber. */
+  int m_autoRemoteRidNumber;
 #endif
   
   Wt::Core::observing_ptr<GammaXsWindow> m_gammaXsToolWindow;

@@ -135,6 +135,16 @@ TODO: Need to incorporate the following from FRMAC Spectroscopists guide:
       <date>20241205</date>
     </Ref>
     
+    <Ref key="SCIENCEDIRECT-BR76">
+      <desc>ScienceDirect Topics - Bromine-76</desc>
+      <url>https://www.sciencedirect.com/topics/medicine-and-dentistry/bromine-76</url>
+    </Ref>
+    
+    <Ref key="SCIENCEDIRECT-CA47">
+      <desc>ScienceDirect Topics - Calcium-47</desc>
+      <url>https://www.sciencedirect.com/topics/nursing-and-health-professions/calcium-47</url>
+    </Ref>
+    
 
   </References>
 
@@ -299,7 +309,7 @@ Reactor radioisotope. Produces from Ac-225 (10.0 d) based generators [GNRIM].
       <Notes>
 Positron emitter with 57% positron emission and 43% electron capture.  
 
-Has been used to label antibodies and small molecules for PET imaging [https://www.sciencedirect.com/topics/medicine-and-dentistry/bromine-76].
+Has been used to label antibodies and small molecules for PET imaging [SCIENCEDIRECT-BR76].
       </Notes>
     </Nuc>
 
@@ -322,7 +332,7 @@ May be produces though activated potassium bromide (KBr), which may also have K-
     <Nuc name="Ca-47">
       <Associated></Associated>
       <Notes>
-Study of the functions of calcium within the body [https://www.sciencedirect.com/topics/nursing-and-health-professions/calcium-47].
+Study of the functions of calcium within the body [SCIENCEDIRECT-CA47].
       </Notes>
     </Nuc>
 

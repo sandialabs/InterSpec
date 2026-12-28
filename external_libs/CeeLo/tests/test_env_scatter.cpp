@@ -41,7 +41,9 @@
 #include <array>
 #include <cmath>
 #include <fstream>
+#include <iterator>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -811,6 +813,12 @@ BOOST_AUTO_TEST_CASE(kernel_table_round_trips)
     EnvKernelTable back;
     BOOST_REQUIRE(load_env_kernel(back, path));
     BOOST_CHECK_EQUAL(back.kind, t.kind);
+    BOOST_CHECK_EQUAL(back.air_name, t.air_name);
+    BOOST_CHECK_EQUAL(back.air_density, t.air_density);
+    BOOST_CHECK_EQUAL(back.slab_name, t.slab_name);
+    BOOST_CHECK_EQUAL(back.slab_density, t.slab_density);
+    BOOST_CHECK_EQUAL(back.scoring_radius_cm, t.scoring_radius_cm);
+    BOOST_CHECK_EQUAL(back.provenance, t.provenance);
     BOOST_REQUIRE_EQUAL(back.nodes.size(), 1u);
     BOOST_CHECK_CLOSE(back.nodes[0].e0_keV, 662.0, 1e-9);
     BOOST_CHECK_CLOSE(back.nodes[0].direct_transmission, 0.9547, 1e-6);
@@ -944,6 +952,46 @@ BOOST_AUTO_TEST_CASE(kernel_shards_merge_and_report_completeness)
                         merged.nodes[0].energy_edges.size());
     BOOST_CHECK_CLOSE(back.nodes[0].energy_edges.back(), 662.0, 1e-9);
     BOOST_CHECK_CLOSE(back.nodes[0].s_hat[7], 1e-3, 1e-4);
+    std::remove(p.c_str());
+
+    // Shards in the text form carry the same: what they are of, and their nodes' edges.
+    const auto through_text = [&p](const EnvKernelTable& t) {
+        EnvKernelTable read;
+        BOOST_REQUIRE(save_env_kernel(t, p));
+        BOOST_REQUIRE(load_env_kernel(read, p));
+        std::remove(p.c_str());
+        return read;
+    };
+    EnvKernelTable concrete = sh_b;
+    concrete.slab_name = "Concrete, Portland";
+    concrete.slab_density = 2.3;
+    EnvKernelTable text_merged;
+    BOOST_REQUIRE(merge_env_kernel_shard(text_merged, through_text(sh_a)));
+    BOOST_CHECK(!merge_env_kernel_shard(text_merged, through_text(concrete)));
+    BOOST_REQUIRE(merge_env_kernel_shard(text_merged, through_text(sh_b)));
+    BOOST_CHECK_EQUAL(through_text(concrete).slab_name, concrete.slab_name);
+    const std::vector<double>& edges = text_merged.nodes[0].energy_edges;
+    BOOST_REQUIRE_EQUAL(edges.size(), merged.nodes[0].energy_edges.size());
+    for (std::size_t i = 0; i < edges.size(); ++i)
+        BOOST_CHECK_CLOSE(edges[i], merged.nodes[0].energy_edges[i], 1e-7);
+
+    // Text files written before the edges were can not be read: their axis is not known.
+    EnvKernelTable no_edges = merged;
+    for (EnvKernelNode& n : no_edges.nodes) n.energy_edges.clear();
+    BOOST_REQUIRE(save_env_kernel(no_edges, p));
+    BOOST_CHECK(!load_env_kernel(back, p));
+
+    // A text file that was cut off after a node is not a whole table.
+    BOOST_REQUIRE(save_env_kernel(merged, p));
+    std::string text;
+    {
+        std::ifstream in(p);
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    for (const char* cut : {"NODES ", "NODE 662"}) {
+        std::ofstream(p) << text.substr(0, text.rfind(cut));
+        BOOST_CHECK(!load_env_kernel(back, p));
+    }
     std::remove(p.c_str());
 }
 

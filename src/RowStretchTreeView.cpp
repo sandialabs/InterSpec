@@ -24,15 +24,49 @@
 #include "InterSpec_config.h"
 
 #include <cmath>
+#include <memory>
 
 #include <Wt/WTreeView.h>
 #include <Wt/WApplication.h>
+#include <Wt/WItemDelegate.h>
 #include <Wt/WAbstractItemModel.h>
 
 #include "InterSpec/RowStretchTreeView.h"
 
 using namespace Wt;
 using namespace std;
+
+namespace
+{
+  /** Works around a Wt 4 bug (as of 4.15.0) that shifts the cells of a row by one column.
+
+   When a cell gains or loses its check box, link, or icon, `WItemDelegate::update(...)` removes the old widget from the row,
+   and returns a new one.  WTreeView then replaces the widget it finds in that column, which by then is the cell of the next
+   column.  So for these changes we hide the old widget from `WItemDelegate`, and the view then replaces the right one.
+   */
+  class KeepCellsInColumnDelegate : public WItemDelegate
+  {
+  public:
+    virtual std::unique_ptr<WWidget> update( WWidget *widget, const WModelIndex &index,
+                                             WFlags<ViewItemRenderFlag> flags ) override
+    {
+      // The names are those `WItemDelegate` gives its widgets; an editor does not have a "t" (text).
+      const auto comes_or_goes = [widget, &index]( const ItemDataRole role, const char * const name ) -> bool {
+        return (cpp17::any_has_value( index.data(role) ) != (widget->find(name) != nullptr));
+      };
+
+      if( widget && widget->find("t") && !flags.test(ViewItemRenderFlag::Editing)
+          && (comes_or_goes( ItemDataRole::Checked, "c" )
+              || comes_or_goes( ItemDataRole::Link, "a" )
+              || comes_or_goes( ItemDataRole::Decoration, "i" )) )
+      {
+        widget = nullptr;
+      }
+
+      return WItemDelegate::update( widget, index, flags );
+    }//update(...)
+  };//class KeepCellsInColumnDelegate
+}//namespace
 
 WT_DECLARE_WT_MEMBER(TreeViewCheckWidth, Wt::JavaScriptFunction, "TreeViewCheckWidth",
   function(el){
@@ -73,6 +107,36 @@ WT_DECLARE_WT_MEMBER(TreeViewCheckWidth, Wt::JavaScriptFunction, "TreeViewCheckW
 );
 
 
+// Whenever any tree view resizes, Wt (4.12.3 and later) has every tree view in the app save its
+//  column width rule, pin its min/max-width to its current width, and then restore the rule
+//  (startWtResize() in WTreeView.js).  The pin is meant to last only until some timers have run, but
+//  Wt drops the request to remove it if a column adjustment is already pending - and adjustments stay
+//  pending for as long as the tree view is hidden (e.g., is in a tab not being shown).  So a tree view
+//  that starts out hidden gets pinned to a width of zero, and stays blank when its tab is shown.
+//
+// A hidden tree view has no width worth keeping, so remove its pin as soon as Wt is done with it.
+//
+// This needs to be its own function, and not statements passed to doJavaScript(): all the JavaScript of
+//  a server response runs as one function, so a `var` captured there by a callback is shared with, and
+//  changed by, every other widget that happens to use the same variable name.
+WT_DECLARE_WT_MEMBER(TreeViewNoHiddenPin, Wt::JavaScriptFunction, "TreeViewNoHiddenPin",
+  function(el){
+    var obj = el ? el.wtObj : null;
+    // Wt before 4.12.3 does not pin widths, so there is nothing to do.
+    if( !obj || !obj.restoreCWidth || !obj.unfixComputedSize || obj._rstvNoHiddenPin )
+      return;
+
+    obj._rstvNoHiddenPin = true;
+    var restoreCWidth = obj.restoreCWidth;
+    obj.restoreCWidth = function(){
+      restoreCWidth.call( obj );
+      if( Wt.WT.isHidden(el) )
+        obj.unfixComputedSize();
+    };
+  }
+);
+
+
 RowStretchTreeView::RowStretchTreeView()
   : WTreeView(),
     m_rowWidthPx( -1 ),
@@ -90,6 +154,8 @@ RowStretchTreeView::RowStretchTreeView()
 #endif
 #endif
   
+  setItemDelegate( std::make_shared<KeepCellsInColumnDelegate>() );
+
   setLayoutSizeAware( true );
   m_rowWidthChanged.connect( this, &RowStretchTreeView::widthChanged );
   
@@ -97,6 +163,7 @@ RowStretchTreeView::RowStretchTreeView()
   //Signal<int,WLength> & WTreeView::columnResized();
   
   LOAD_JAVASCRIPT(wApp, "src/RowStretchTreeView.cpp", "RowStretchTreeView", wtjsTreeViewCheckWidth);
+  LOAD_JAVASCRIPT(wApp, "src/RowStretchTreeView.cpp", "RowStretchTreeView", wtjsTreeViewNoHiddenPin);
   
 
   //Add a little square in the upper right hand corner, that is the same color
@@ -214,24 +281,8 @@ void RowStretchTreeView::render(	Wt::WFlags<Wt::RenderFlag> flags )
                         "Wt.WT.TreeViewCheckWidth(" + jsRef() + ");"
                         "}");
 
-    // Work around a Wt 4.12.6 hidden-tab bug: whenever any tree view in the app resizes,
-    // WTreeView's JS calls FixComputedSize() on *every* registered tree view, pinning its
-    // inline max/min-width to its current clientWidth.  For a tree view sitting in a tab/stack
-    // that is not currently shown, clientWidth is 0, so it gets stuck at max-width:0 (zero
-    // width, no visible rows) and is never un-pinned (the un-pin only runs in that tree view's
-    // own wtResize, which doesn't fire while it stays hidden).  Make FixComputedSize a no-op
-    // while this element is hidden so the bad zero-width pin can never be set; once the tab is
-    // shown the layout's already-correct width applies.  unfixComputedSize() self-guards, so
-    // calling it while hidden is safe and clears any stale pin from an ordering race.
-    doJavaScript( "var el=" + jsRef() + ";"
-                  "if(el && el.wtObj && !el.wtObj._rstvFcsPatched){"
-                    "el.wtObj._rstvFcsPatched=true;"
-                    "var origFix=el.wtObj.FixComputedSize;"
-                    "el.wtObj.FixComputedSize=function(){"
-                      "if(Wt.WT.isHidden(el)){ el.wtObj.unfixComputedSize(); return; }"
-                      "return origFix.apply(this,arguments);"
-                    "};"
-                  "}" );
+    // Keep Wt from leaving this tree view stuck at zero width, if it is rendered while hidden.
+    doJavaScript( "Wt.WT.TreeViewNoHiddenPin(" + jsRef() + ");" );
   }//if( flags & RenderFull )
   
   //If we added enough entries such that a scroll bar will now apear, we will

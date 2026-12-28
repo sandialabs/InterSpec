@@ -21,6 +21,10 @@
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include <cmath>
+#include <deque>
+#include <limits>
+#include <vector>
 #include <string>
 #include <memory>
 #include <sstream>
@@ -34,8 +38,10 @@
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/EnergyCalibration.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 
@@ -336,6 +342,33 @@ BOOST_AUTO_TEST_CASE( test_url_roundtrip_minimal )
 }//test_url_roundtrip_minimal
 
 
+BOOST_AUTO_TEST_CASE( test_url_roundtrip_roi_independent_skew )
+{
+  PeakFitDetPrefs orig;
+  orig.m_det_type = PeakFitUtils::CoarseResolutionType::High;
+  orig.m_peak_skew_type = PeakDef::ExpGaussExp;
+  orig.m_source = PeakFitDetPrefs::LoadingSource::Default;
+
+  for( const bool independent : { true, false } )
+  {
+    orig.m_roi_independent_skew = independent;
+    const string url_parts = orig.toUrlQueryParts();
+    BOOST_CHECK_EQUAL( (url_parts.find( "RI=" ) != string::npos), independent );  // only written when set
+
+    PeakFitDetPrefs parsed;
+    parsed.fromUrlQueryParts( AppUtils::query_str_key_values( url_parts ) );
+    BOOST_CHECK_EQUAL( parsed.m_roi_independent_skew, independent );
+    BOOST_CHECK( parsed == orig );
+  }//for( const bool independent : { true, false } )
+
+  // Values for the skew only apply if it is shared between ROIs, so, like for XML, they are not kept otherwise
+  PeakFitDetPrefs parsed;
+  parsed.fromUrlQueryParts( { {"DT", "HPGe"}, {"SK", "ExpGaussExp"}, {"RI", "1"}, {"LS0", "1.5"} } );
+  BOOST_CHECK( parsed.m_roi_independent_skew );
+  BOOST_CHECK( !parsed.m_lower_energy_skew[0].has_value() );
+}//test_url_roundtrip_roi_independent_skew
+
+
 BOOST_AUTO_TEST_CASE( test_default_for_detector_type )
 {
   using DT = SpecUtils::DetectorType;
@@ -475,9 +508,84 @@ BOOST_AUTO_TEST_CASE( test_apply_prefs_skew_handling )
 }//test_apply_prefs_skew_handling
 
 
+// The preferences may come from a file or URL with values outside of what a skew can have; peaks get the nearest limit
+BOOST_AUTO_TEST_CASE( test_prefs_skew_outside_of_range )
+{
+  const shared_ptr<const SpecUtils::Measurement> null_data;
+  for( const double value : { -3.0, 500.0, std::numeric_limits<double>::quiet_NaN() } )
+  {
+    PeakFitDetPrefs prefs;
+    prefs.m_peak_skew_type = PeakDef::CrystalBall;
+    prefs.m_lower_energy_skew[0] = value;
+    prefs.m_lower_energy_skew[1] = value;
+
+    PeakDef peak( 661.7, 1.0, 1000.0 );
+    apply_prefs_skew_to_peak( peak, prefs, null_data, nullptr );
+    for( const PeakDef::CoefficientType coef : { PeakDef::CoefficientType::SkewPar0, PeakDef::CoefficientType::SkewPar1 } )
+    {
+      double lower, upper, starting, step;
+      BOOST_REQUIRE( PeakDef::skew_parameter_range( PeakDef::CrystalBall, coef, lower, upper, starting, step ) );
+      BOOST_CHECK( (peak.coefficient(coef) >= lower) && (peak.coefficient(coef) <= upper) );
+    }
+  }//for( const double value : ... )
+}//test_prefs_skew_outside_of_range
+
+
 // The spectrum-file metadata search for detector-type keywords must match whole words; "Original"
 //  (as in "Original file by ...", which InterSpec writes to N42 files) used to match "Nal", making
 //  HPGe files be classified as NaI.
+// The type guessed for a spectrum of an unknown detector, from its peaks' widths
+BOOST_AUTO_TEST_CASE( test_guess_type_from_search_peaks )
+{
+  typedef PeakFitUtils::CoarseResolutionType T;
+  // Peaks of these widths, and a spectrum of them on a flat continuum
+  const auto guess = []( const vector<pair<double,double>> &energies_and_widths, const bool with_data = true ) -> T {
+    const size_t num_channel = 8192;
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( num_channel, { 0.0f, 3000.0f/num_channel }, {} );
+    auto counts = make_shared<vector<float>>( num_channel, 10.0f );
+    deque<shared_ptr<const PeakDef>> peaks;
+    for( const pair<double,double> &p : energies_and_widths )
+    {
+      auto peak = make_shared<PeakDef>( p.first, p.second/2.35482, 5000.0 );
+      peak->setAmplitudeUncert( 80.0 );
+      auto continuum = make_shared<PeakContinuum>();
+      continuum->setType( PeakContinuum::OffsetType::Constant );
+      continuum->setRange( p.first - 2.0*p.second, p.first + 2.0*p.second );
+      continuum->setParameters( p.first, vector<double>{ 10.0*num_channel/3000.0 }, vector<double>{ 1.0 } );
+      peak->setContinuum( continuum );
+      for( size_t i = 0; i < num_channel; ++i )
+        (*counts)[i] += static_cast<float>( peak->gauss_integral( cal->energy_for_channel( i ), cal->energy_for_channel( i + 1 ) ) );
+      peaks.push_back( peak );
+    }
+    for( float &c : *counts )
+      c = std::round( c );
+    auto data = make_shared<SpecUtils::Measurement>();
+    data->set_gamma_counts( counts, 300.0f, 300.0f );
+    data->set_energy_calibration( cal );
+    return PeakFitUtils::guess_type_from_search_peaks( peaks, with_data ? data : nullptr );
+  };
+
+  // An H3D M400 (measured): closer to germanium than to a usual CZT, in keV, but far wider than any germanium detector
+  const vector<pair<double,double>> h3d{ { 153.0, 2.6 }, { 239.0, 3.3 }, { 584.0, 4.4 }, { 766.0, 6.1 }, { 1001.0, 8.6 }, { 2634.0, 50.0 } };
+  BOOST_CHECK( guess( h3d ) == T::CZT );
+  BOOST_CHECK( guess( h3d, false ) == T::High );    // (without the spectrum, as before)
+
+  const double energies[] = { 122.0, 356.0, 662.0, 1173.0, 1461.0, 2614.0 };
+  const auto scaled = [&]( float (*fwhm)( const float ), const double scale ) -> vector<pair<double,double>> {
+    vector<pair<double,double>> answer;
+    for( const double e : energies )
+      answer.emplace_back( e, scale*fwhm( static_cast<float>( e ) ) );
+    return answer;
+  };
+  for( const double scale : { 0.8, 1.0, 1.5, 1.9 } )
+    BOOST_CHECK_MESSAGE( guess( scaled( PeakFitUtils::hpge_fwhm_fcn, scale ) ) == T::High, "germanium, widths times " << scale );
+  BOOST_CHECK( guess( scaled( PeakFitUtils::labr_fwhm_fcn, 1.0 ) ) == T::LaBr );
+  BOOST_CHECK( guess( scaled( PeakFitUtils::czt_fwhm_fcn, 1.0 ) ) == T::CZT );
+  BOOST_CHECK( guess( scaled( PeakFitUtils::nai_fwhm_fcn, 1.0 ) ) == T::Low );
+}//test_guess_type_from_search_peaks
+
+
 BOOST_AUTO_TEST_CASE( test_contains_keyword )
 {
   using PeakFitUtils::contains_keyword;

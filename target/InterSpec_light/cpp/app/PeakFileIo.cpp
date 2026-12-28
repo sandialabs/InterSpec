@@ -22,6 +22,7 @@
  */
 
 #include <cmath>
+#include <mutex>
 #include <cctype>
 #include <limits>
 #include <sstream>
@@ -34,6 +35,7 @@
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/Filesystem.h"
 #include "SpecUtils/ParseUtils.h"
 #include "SpecUtils/RapidXmlUtils.hpp"
 #include "SpecUtils/EnergyCalibration.h"
@@ -55,62 +57,41 @@ namespace
   const char * const sm_spe_marker = "$PEAK_INFO_CSV:";
   const double sm_511 = 510.9989;
 
-  /** The version of the `<DHS:InterSpec>` element (InterSpec's `sm_specMeasSerializationVersion`),
-   and of its `<Peaks>` element (`sm_peakXmlSerializationVersion`). */
-  const char * const sm_interspec_node_version = "2";
+  /** The version of the `<DHS:InterSpec>` element (InterSpec's `sm_specMeasSerializationVersion`;
+   3 added `<AllSampleNumbers>`), and of its `<Peaks>` element (`sm_peakXmlSerializationVersion`). */
+  const char * const sm_interspec_node_version = "3";
   const char * const sm_peaks_node_version = "2";
 
 
   /** Finds the first of `markers` in the file (in blocks, as N42 files can be large); returns false if
    none are present, otherwise the marker's index and file offset.
    */
-  /** Splits a CSV line the way InterSpec's peak CSV reader does (boost::escaped_list_separator with
-   escape "\\", separators ",\t", and quote "\""): quotes toggle quoting and are removed, and a
-   backslash escapes "n", a quote, a separator, or a backslash (anything else throws).  An empty line
-   has no fields; a trailing separator gives an empty last field.
+  /** Splits a CSV line the way InterSpec's peak CSV reader does (see split_csv_line in its PeakModel.cpp): a field can be
+   in quotes, in which two quotes are one, and separators are kept; a backslash is only a backslash.
    */
   vector<string> split_csv_line( const string &line )
   {
-    vector<string> fields;
-    if( line.empty() )
-      return fields;
-
-    string field;
-    bool in_quote = false;
+    vector<string> fields( 1 );
+    bool in_quotes = false;
     for( size_t i = 0; i < line.size(); ++i )
     {
       const char c = line[i];
-      if( c == '\\' )
-      {
-        if( ++i == line.size() )
-          throw runtime_error( "cannot end with escape" );
-        const char next = line[i];
-        if( next == 'n' )
-          field += '\n';
-        else if( (next == '"') || (next == ',') || (next == '\t') || (next == '\\') )
-          field += next;
-        else
-          throw runtime_error( "unknown escape sequence" );
-      }else if( (c == ',') || (c == '\t') )
-      {
-        if( in_quote )
-        {
-          field += c;
-        }else
-        {
-          fields.push_back( field );
-          field.clear();
-        }
-      }else if( c == '"' )
-      {
-        in_quote = !in_quote;
-      }else
-      {
-        field += c;
-      }
-    }//for( loop over characters )
+      string &field = fields.back();
 
-    fields.push_back( field );
+      if( in_quotes && (c == '"') && ((i + 1) < line.size()) && (line[i+1] == '"') )
+        field += line[++i];
+      else if( in_quotes && (c == '"') )
+        in_quotes = false;
+      else if( in_quotes )
+        field += c;
+      else if( (c == ',') || (c == '\t') )
+        fields.push_back( "" );
+      else if( (c == '"') && (field.find_first_not_of(' ') == string::npos) )
+        in_quotes = true;
+      else
+        field += c;
+    }//for( loop over characters of line )
+
     return fields;
   }//split_csv_line(...)
 
@@ -186,14 +167,29 @@ namespace
     if( !version_str.empty() && !(stringstream(version_str) >> version) )
       throw runtime_error( "Peaks element has invalid version '" + version_str + "'" );
 
+    // A peak, or continuum, that can not be read (e.g., with energies that are not numbers) is left out, so the
+    //  other peaks are still loaded; as in InterSpec's SpecMeas::addPeaksFromXml
+    size_t num_unread_peaks = 0;
+    string first_error;
+    const auto note_error = [&first_error]( const std::exception &e ){
+      if( first_error.empty() )
+        first_error = e.what();
+    };
+
     map<int,shared_ptr<PeakContinuum>> continuums;
     for( const xml_node<char> *node = peaks_node->first_node( "PeakContinuum", 13 );
          node; node = node->next_sibling( "PeakContinuum", 13 ) )
     {
-      auto continuum = make_shared<PeakContinuum>();
-      int cont_id;
-      continuum->fromXml( node, cont_id );
-      continuums[cont_id] = continuum;
+      try
+      {
+        auto continuum = make_shared<PeakContinuum>();
+        int cont_id;
+        continuum->fromXml( node, cont_id );
+        continuums[cont_id] = continuum;
+      }catch( std::exception &e )
+      {
+        note_error( e );  //reading its peaks will fail, as they wont have a continuum
+      }
     }//for( loop over PeakContinuum nodes )
 
     const auto sample_nums = []( const xml_node<char> *set_node ) -> set<int> {
@@ -215,9 +211,16 @@ namespace
         for( const xml_node<char> *peak_node = set_node->first_node( "Peak", 4 );
              peak_node; peak_node = peak_node->next_sibling( "Peak", 4 ) )
         {
-          auto peak = make_shared<PeakDef>();
-          peak->fromXml( peak_node, continuums, &warnings );
-          peaks.push_back( peak );
+          try
+          {
+            auto peak = make_shared<PeakDef>();
+            peak->fromXml( peak_node, continuums, &warnings );
+            peaks.push_back( peak );
+          }catch( std::exception &e )
+          {
+            num_unread_peaks += 1;
+            note_error( e );
+          }
         }
         answer[sample_nums( set_node )] = peaks;
       }//for( loop over PeakSet nodes )
@@ -228,14 +231,21 @@ namespace
       for( const xml_node<char> *peak_node = peaks_node->first_node( "Peak", 4 );
            peak_node; peak_node = peak_node->next_sibling( "Peak", 4 ) )
       {
-        auto peak = make_shared<PeakDef>();
-        peak->fromXml( peak_node, continuums, &warnings );
+        try
+        {
+          auto peak = make_shared<PeakDef>();
+          peak->fromXml( peak_node, continuums, &warnings );
 
-        int id = 0;
-        const string id_str = SpecUtils::xml_value_str( peak_node->first_attribute( "id", 2 ) );
-        if( !(stringstream(id_str) >> id) || id_to_peak.count(id) )
-          throw runtime_error( "Peak elements must have a unique, numeric, \"id\" attribute." );
-        id_to_peak[id] = peak;
+          int id = 0;
+          const string id_str = SpecUtils::xml_value_str( peak_node->first_attribute( "id", 2 ) );
+          if( !(stringstream(id_str) >> id) || id_to_peak.count(id) )
+            throw runtime_error( "Peak elements must have a unique, numeric, \"id\" attribute." );
+          id_to_peak[id] = peak;
+        }catch( std::exception &e )
+        {
+          num_unread_peaks += 1;
+          note_error( e );
+        }
       }//for( loop over Peak nodes )
 
       for( const xml_node<char> *set_node = peaks_node->first_node( "PeakSet", 7 );
@@ -255,9 +265,10 @@ namespace
         for( const int id : ids )
         {
           const auto pos = id_to_peak.find( id );
-          if( pos == end(id_to_peak) )
+          if( pos != end(id_to_peak) )
+            peaks.push_back( pos->second );
+          else if( !num_unread_peaks )
             throw runtime_error( "Could not find peak with id " + std::to_string(id) );
-          peaks.push_back( pos->second );
         }
         answer[sample_nums( set_node )] = peaks;
       }//for( loop over PeakSet nodes )
@@ -268,6 +279,10 @@ namespace
 
     for( auto &sp : answer )
       std::sort( begin(sp.second), end(sp.second), &PeakDef::lessThanByMeanShrdPtr );
+
+    if( num_unread_peaks )
+      warnings.push_back( std::to_string(num_unread_peaks) + " of the peaks saved in the file could not be read,"
+                          " and will not be shown: " + first_error );
 
     return answer;
   }//peaks_from_xml(...)
@@ -307,6 +322,24 @@ namespace
     node = interspec_node->first_node( "Peaks", 5 );
     if( node )
       answer.peaks = peaks_from_xml( node, answer.warnings );
+
+    // SampleKeepingSpecFile has restored the sample numbers, if it could
+    const set<int> &file_samples = spec.sample_numbers();
+    node = interspec_node->first_node( "AllSampleNumbers", 16 );
+    if( node && SpecUtils::split_to_ints( node->value(), node->value_size(), samples ) )
+    {
+      const set<int> written( begin(samples), end(samples) );
+      if( !std::includes( begin(written), end(written), begin(file_samples), end(file_samples) ) )
+        answer.warnings.push_back( "The file does not have the sample numbers its peaks were saved with,"
+                                   " so the peaks may be on the wrong samples." );
+    }//if( AllSampleNumbers )
+
+    const bool have_not_shown = std::any_of( begin(answer.peaks), end(answer.peaks), [&file_samples]( const auto &sp ){
+      return !sp.second.empty()
+             && !std::includes( begin(file_samples), end(file_samples), begin(sp.first), end(sp.first) );
+    } );
+    if( have_not_shown )
+      answer.warnings.push_back( "Some of the saved peaks can not be shown, as they are for samples that were not loaded." );
   }//read_n42_peaks(...)
 
 
@@ -476,6 +509,90 @@ void SampleKeepingSpecFile::cleanup_after_load( const unsigned int flags )
 }
 
 
+bool SampleKeepingSpecFile::load_N42_file( const std::string &filename )
+{
+  if( !m_keep_sample_numbers )
+    return SpecUtils::SpecFile::load_N42_file( filename );
+
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+  reset();
+
+  try
+  {
+    // As SpecFile::load_N42_file does, but the XML is still needed after the spectra are read
+    vector<char> data;
+    SpecUtils::load_file_data( filename.c_str(), data );
+    while( !data.empty() && (data.back() == '\0') )
+      data.pop_back();
+    if( data.empty() || !SpecUtils::is_candidate_n42_file( data.data(), data.data() + data.size() ) )
+      return false;
+
+    rapidxml::xml_document<char> doc;
+    doc.parse<rapidxml::parse_trim_whitespace | rapidxml::allow_sloppy_parse>( data.data(), data.data() + data.size() );
+    if( !load_from_N42_document( doc.first_node() ) )
+      throw runtime_error( "Failed to load" );
+
+    reconcile_sample_numbers( doc.first_node() );
+    filename_ = filename;
+  }catch( std::exception & )
+  {
+    reset();
+    return false;
+  }
+
+  return true;
+}//bool load_N42_file( const std::string &filename )
+
+
+void SampleKeepingSpecFile::reconcile_sample_numbers( const rapidxml::xml_node<char> *RadInstrumentData )
+{
+  const rapidxml::xml_node<char> * const interspec_node = RadInstrumentData->first_node( "DHS:InterSpec", 13 );
+  if( !interspec_node || sample_numbers_.empty() )
+    return;
+
+  const rapidxml::xml_node<char> * const samples_node = interspec_node->first_node( "AllSampleNumbers", 16 );
+  if( samples_node )
+  {
+    vector<int> written_vec;
+    SpecUtils::split_to_ints( samples_node->value(), samples_node->value_size(), written_vec );
+    const set<int> written( begin(written_vec), end(written_vec) );
+    if( written.size() != sample_numbers_.size() )
+      return;  //read_n42_peaks(...) will warn, if this is a problem
+
+    // Writing and parsing the N42 keeps the samples in order, so match them up by position.
+    vector<pair<int,int>> from_to_sample_nums;
+    set<int>::const_iterator written_iter = begin( written );
+    for( const int parsed : sample_numbers_ )
+    {
+      if( parsed != *written_iter )
+        from_to_sample_nums.emplace_back( parsed, *written_iter );
+      ++written_iter;
+    }
+
+    change_sample_numbers( from_to_sample_nums );
+    return;
+  }//if( samples_node )
+
+  // InterSpec <= v1.0.14 did not write <AllSampleNumbers>, and gave the spectra of search-mode files that start with a
+  //  long background ids without their sample number, so these parse as samples 0, 1, 2..., while InterSpec had (normally)
+  //  numbered them from 1.
+  if( (*begin(sample_numbers_)) != 0 )
+    return;
+
+  const rapidxml::xml_node<char> * const first_meas = RadInstrumentData->first_node( "RadMeasurement", 14 );
+  if( !first_meas || !SpecUtils::iequals_ascii( SpecUtils::xml_value_str( first_meas->first_attribute("id", 2) ), "Background" ) )
+    return;
+
+  const rapidxml::xml_node<char> *first_child = first_meas->first_node( "Spectrum", 8 );
+  if( !first_child )
+    first_child = first_meas->first_node( "GrossCounts", 11 );
+  if( !first_child || !SpecUtils::istarts_with( SpecUtils::xml_value_str( first_child->first_attribute("id", 2) ), "Background" ) )
+    return;
+
+  SpecUtils::SpecFile::cleanup_after_load( StandardCleanup );
+}//void reconcile_sample_numbers(...)
+
+
 FilePeaks read_file_peaks( const std::string &path, const SavedPeaksLocation &loc,
                            const SpecUtils::SpecFile &spec, const RefLib::Library &lib )
 {
@@ -513,11 +630,14 @@ void write_n42( std::ostream &out, const SpecUtils::SpecFile &spec, const Sample
   RadInstrumentData->append_node( interspec_node );
   interspec_node->append_attribute( doc->allocate_attribute( "version", sm_interspec_node_version ) );
 
-  string samples_str;
-  for( const int sample : displayed_samples )
-    samples_str += (samples_str.empty() ? "" : " ") + std::to_string( sample );
-  interspec_node->append_node( doc->allocate_node( node_element, "DisplayedSampleNumbers",
-                                                   doc->allocate_string( samples_str.c_str() ) ) );
+  const auto add_sample_numbers = [&doc,interspec_node]( const char * const name, const set<int> &samples ){
+    string samples_str;
+    for( const int sample : samples )
+      samples_str += (samples_str.empty() ? "" : " ") + std::to_string( sample );
+    interspec_node->append_node( doc->allocate_node( node_element, name, doc->allocate_string( samples_str.c_str() ) ) );
+  };
+  add_sample_numbers( "AllSampleNumbers", spec.sample_numbers() );
+  add_sample_numbers( "DisplayedSampleNumbers", displayed_samples );
 
   // Names are quoted, so blank names, or leading/trailing spaces, survive the XML
   xml_node<char> *dets_node = doc->allocate_node( node_element, "DisplayedDetectors" );
@@ -768,22 +888,25 @@ std::vector<PeakDef> read_peak_csv( std::istream &csv,
 
       PeakDef peak( centroid, fwhm/2.35482, area );
 
-      if( have(area_uncert_index) )
+      if( have(area_uncert_index) && !fields[area_uncert_index].empty() )
       {
         const float area_uncert = std::stof( fields[area_uncert_index] );
         if( area_uncert > 0.0 )
           peak.setPeakAreaUncert( area_uncert );
       }
 
-      if( have(roi_lower_index) && have(roi_upper_index) )
+      if( have(roi_lower_index) && have(roi_upper_index)
+         && !fields[roi_lower_index].empty() && !fields[roi_upper_index].empty() )
       {
         const float roi_lower = std::max( minenergy, std::stof( fields[roi_lower_index] ) );
         const float roi_upper = std::min( maxenergy, std::stof( fields[roi_upper_index] ) );
-        if( (roi_lower >= roi_upper) || (centroid < roi_lower) || (centroid > roi_upper) )
+        if( !(roi_lower < roi_upper) )
           throw runtime_error( "ROI range invalid." );
 
+        // A fit, or the user, can put the mean of a peak outside of its ROI
+        const float ref_energy = std::min( std::max( centroid, roi_lower ), roi_upper );
         peak.continuum()->setRange( roi_lower, roi_upper );
-        peak.continuum()->calc_linear_continuum_eqn( meas, centroid, roi_lower, roi_upper, 3, 3 );
+        peak.continuum()->calc_linear_continuum_eqn( meas, ref_energy, roi_lower, roi_upper, 3, 3 );
       }else
       {
         const vector<shared_ptr<const PeakDef>> peakv( 1, make_shared<const PeakDef>( peak ) );
@@ -902,7 +1025,7 @@ std::vector<PeakDef> read_peak_csv( std::istream &csv,
         }//if( linear continuum )
 
         double datasum = 0.0, continuumsum = 0.0;
-        if( cal && cal->valid() && !PeakContinuum::is_peak_cdf_step_continuum( peak.continuum()->type() ) )
+        if( cal && cal->valid() )
         {
           datasum = meas->gamma_integral( lx, ux );
           continuumsum = peak.continuum()->offset_integral( lx, ux, meas, nullptr, 0 );

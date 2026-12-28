@@ -24,6 +24,7 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <cmath>
 #include <deque>
 #include <string>
 #include <vector>
@@ -31,6 +32,7 @@
 #include <cctype>
 #include <algorithm>
 
+#include <Wt/Utils.h>
 #include <Wt/WResource.h>
 #include <Wt/WModelIndex.h>
 #include <Wt/Http/Request.h>
@@ -43,7 +45,6 @@
 #pragma warning(disable:4244)  // warning C4244: 'initializing' : conversion from 'std::streamoff' to 'size_t', possible loss of data
 
 #include <Wt/WAny.h>
-#include <boost/tokenizer.hpp>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -60,9 +61,11 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakDists.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/PeakInfoDisplay.h"  //Only for ALLOW_PEAK_COLOR_DELEGATE
 #include "InterSpec/UndoRedoManager.h"
@@ -71,6 +74,194 @@
 
 using namespace std;
 using namespace Wt;
+
+
+namespace
+{
+  /** Splits a line of a peak CSV into its trimmed fields, at commas and tabs.
+
+   A field may be in quotes, with a doubled quote for a quote in it, as `PeakModel::write_peak_csv` and spreadsheets
+   write them.  A backslash is just a character, as user labels and file paths can have them.
+   */
+  vector<string> split_csv_line( const string &line )
+  {
+    vector<string> fields( 1 );
+    bool in_quotes = false;
+    for( size_t i = 0; i < line.size(); ++i )
+    {
+      const char c = line[i];
+      string &field = fields.back();
+
+      if( in_quotes && (c == '"') && ((i + 1) < line.size()) && (line[i+1] == '"') )
+        field += line[++i];
+      else if( in_quotes && (c == '"') )
+        in_quotes = false;
+      else if( in_quotes )
+        field += c;
+      else if( (c == ',') || (c == '\t') )
+        fields.push_back( "" );
+      else if( (c == '"') && (field.find_first_not_of(' ') == string::npos) )
+        in_quotes = true;
+      else
+        field += c;
+    }//for( loop over characters of line )
+
+    for( string &field : fields )
+      SpecUtils::trim( field );
+
+    return fields;
+  }//split_csv_line(...)
+
+
+  /** If the row of a peak CSV starts with a number; column names, units, and notes do not. */
+  bool is_csv_peak_row( const vector<string> &fields )
+  {
+    const char first = fields.empty() || fields[0].empty() ? '\0' : fields[0][0];
+    return std::isdigit( static_cast<unsigned char>(first) ) || (first == '+') || (first == '-');
+  }
+
+
+  /** The number a field of a peak CSV starts with.  Throws if there is none, or if there is a comma in it, as only the 12 of
+   "12,345" would be read; but for counts that comma separates thousands, while an energy of "661,657" may be 661.657 keV. */
+  double csv_number( const string &field, const bool is_counts = false )
+  {
+    const string txt = is_counts ? PhysicalUnits::removeThousandsCommas( field ) : field;
+    size_t num_read = 0;
+    const double value = std::stod( txt, &num_read );
+    if( (num_read < txt.size()) && (txt[num_read] == ',') )
+      throw runtime_error( "there is a comma in the number '" + txt + "'" );
+    return value;
+  }//csv_number(...)
+
+
+  /** Spreadsheets start a "CSV UTF-8" file with a byte order mark. */
+  void remove_utf8_bom( string &line )
+  {
+    if( SpecUtils::starts_with( line, "\xEF\xBB\xBF" ) )
+      line.erase( 0, 3 );
+  }
+
+
+  /** What one step of the last digit of the energy written in `label` is worth, in keV: e.g., 0.1 for "Ba133 383.8 keV",
+   and 1 for "U235 186".
+
+   \param energy The energy, in keV, that `PeakDef::extract_energy_from_peak_source_string` gives for the label.
+   \returns 0 if not determined.
+   */
+  double last_digit_of_energy( const string &label, const double energy )
+  {
+    const char * const digits = "0123456789.";
+    size_t start = label.find_first_of( digits );
+    while( start != string::npos )
+    {
+      const size_t end = label.find_first_not_of( digits, start );
+      const string number = label.substr( start, end - start );
+      const size_t point = number.find( '.' );
+      const size_t num_decimals = (point == string::npos) ? size_t(0) : (number.size() - point - 1);
+
+      double value = 0.0;
+      if( SpecUtils::parse_double( number.c_str(), number.size(), value ) )
+      {
+        for( const double unit : { 1.0, 1000.0, 0.001 } ) //keV, MeV, and eV
+        {
+          if( fabs(value*unit - energy) < 1.0E-9*energy )
+            return unit * std::pow( 10.0, -static_cast<double>(num_decimals) );
+        }
+      }//if( a number )
+
+      start = label.find_first_of( digits, end );
+    }//while( more numbers in label )
+
+    return 0.0;
+  }//last_digit_of_energy(...)
+
+
+  /** Splits text like "1332.5 +- 0.4" into the number, and its uncertainty (empty if there is none). */
+  void split_uncertainty( const string &input, string &value, string &uncert )
+  {
+    string::size_type pos = input.find( "\xC2\xB1" );
+    if( pos == string::npos )
+      pos = input.find( "+-" );
+    if( pos == string::npos )
+      pos = input.find( "-+" );
+
+    value = input.substr( 0, pos );
+    uncert = (pos == string::npos) ? string() : input.substr( pos + 2 ); //All "+-" strings are two bytes long
+    SpecUtils::trim( value );
+    SpecUtils::trim( uncert );
+  }//split_uncertainty(...)
+}//namespace
+
+
+bool PeakModel::read_table_number( std::string txt, const bool is_energy, double &value )
+{
+  double unit = 1.0;
+  if( is_energy )
+  {
+    const pair<string,double> units[] = { {"keV", 1.0}, {"MeV", 1000.0}, {"eV", 0.001} };
+    for( const pair<string,double> &u : units )
+    {
+      if( SpecUtils::iends_with( txt, u.first ) )
+      {
+        txt.erase( txt.size() - u.first.size() );
+        unit = u.second;
+        break;
+      }
+    }//for( loop over units )
+  }//if( is_energy )
+
+  txt = PhysicalUnitsLocalized::removeTypedThousandsCommas( txt );
+  SpecUtils::trim( txt );
+
+  try
+  {
+    size_t num_read = 0;
+    const double number = unit * std::stod( txt, &num_read );
+    if( (num_read != txt.size()) || !std::isfinite(number) )
+      return false;
+    value = number;
+    return true;
+  }catch( std::exception & )
+  {
+    // Not a number, or out of range
+  }
+
+  return false;
+}//read_table_number(...)
+
+
+bool PeakModel::read_table_number( const std::string &txt, const bool is_energy, double &value, double &uncert )
+{
+  string valstr, uncertstr;
+  split_uncertainty( txt, valstr, uncertstr );
+
+  // A unit after only one of the numbers, like "1.3325 +- 0.0004 MeV", is for both
+  const string val_unit = valstr.substr( valstr.find_last_of( "0123456789." ) + 1 );
+  const string uncert_unit = uncertstr.substr( uncertstr.find_last_of( "0123456789." ) + 1 );
+  if( val_unit.empty() )
+    valstr += uncert_unit;
+  else if( uncert_unit.empty() && !uncertstr.empty() )
+    uncertstr += val_unit;
+
+  double val = 0.0, unc = -1.0;
+  if( !read_table_number( valstr, is_energy, val )
+     || (!uncertstr.empty() && (!read_table_number( uncertstr, is_energy, unc ) || (unc < 0.0))) )
+    return false;
+
+  value = val;
+  uncert = unc;
+  return true;
+}//read_table_number(...)
+
+
+Wt::WString PeakModel::mean_outside_spectrum_msg( const double mean, const SpecUtils::Measurement &spectrum )
+{
+  char mean_txt[64], lower_txt[64], upper_txt[64];
+  snprintf( mean_txt, sizeof(mean_txt), "%.2f", mean );
+  snprintf( lower_txt, sizeof(lower_txt), "%.2f", spectrum.gamma_energy_min() );
+  snprintf( upper_txt, sizeof(upper_txt), "%.2f", spectrum.gamma_energy_max() );
+  return WString::tr("pm-err-mean-outside-spectrum").arg( mean_txt ).arg( lower_txt ).arg( upper_txt );
+}//mean_outside_spectrum_msg(...)
 
 
 bool PeakModel::recommendUseForFit( const SandiaDecay::Nuclide *nuc,
@@ -295,12 +486,6 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
   //Info that will be parsed is based on PeakModel::writePeaksCsv(...)
   //  with a few small accommodations for how other programs may save peak CSVs.
   
-  using SpecUtils::trim_copy;
-  using SpecUtils::to_lower_ascii_copy;
-  
-  typedef boost::tokenizer<boost::escaped_list_separator<char> > Tokeniser;
-  boost::escaped_list_separator<char> separator("\\",",\t", "\"");
-  
   if( !meas || !meas->gamma_counts() || meas->gamma_counts()->size() < 7 )
     throw runtime_error( "input data invalid" );
   
@@ -313,6 +498,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
   //Get first non-empty, non-comment ('#') line.
   while( SpecUtils::safe_get_line(csv, line, 2048) )
   {
+    remove_utf8_bom( line );
     SpecUtils::trim(line);
     if( !line.empty() && line[0]!='#' )
       break;
@@ -331,10 +517,9 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
   int sum_energies_index = -1;
   
   {//begin to get field_pos
-    vector<string> headers;
-    Tokeniser t( line, separator );
-    for( Tokeniser::iterator it = t.begin(); it != t.end(); ++it )
-      headers.push_back( to_lower_ascii_copy( trim_copy(*it) ) );
+    vector<string> headers = split_csv_line( line );
+    for( string &header : headers )
+      SpecUtils::to_lower_ascii( header );
     
     const auto centroid_pos = std::find( begin(headers), end(headers), "centroid");
     const auto net_area_pos = std::find( begin(headers), end(headers), "net_area");
@@ -410,6 +595,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
   
   vector<PeakDef> answer;
   set<std::shared_ptr<PeakContinuum>> continuums_with_type_set;
+  shared_ptr<const SpecUtils::Measurement> global_continuum;
 
   /** Continua whose coefficients were read under the pre-version-3 BiLinearStepCDF convention, and
    so must be converted once all the peaks sharing them are known.
@@ -423,54 +609,55 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
     if( SpecUtils::istarts_with(line, "#END ") || SpecUtils::istarts_with(line, "# END ") )
       break;
     
-    if( line.empty() || line[0]=='#' || (!isdigit(line[0]) && line[0]!='+' && line[0]!='-') )
+    vector<string> fields = split_csv_line( line );
+    if( !is_csv_peak_row( fields ) )
       continue;
     
-    vector<string> fields;
-    Tokeniser t( line, separator );
-    int token_col = 0;
-    for( Tokeniser::iterator it = t.begin(); it != t.end(); ++it, ++token_col )
-    {
-      string val = trim_copy(*it);
-      if( token_col != label_index )
-        val = to_lower_ascii_copy( val );
-      fields.push_back( val );
-    }
-    
     const int nfields = static_cast<int>( fields.size() );
+    for( int i = 0; i < nfields; ++i )
+    {
+      if( i != label_index )
+        SpecUtils::to_lower_ascii( fields[i] );
+    }
     
     if( nfields <= mean_index || nfields <= area_index || nfields <= fwhm_index )
       continue;
     
     try
     {
-      const float centroid = std::stof( fields[mean_index] );
-      const float fwhm = std::stof( fields[fwhm_index] );
-      const float area = std::stof( fields[area_index] );
+      const float centroid = csv_number( fields[mean_index] );
+      const float fwhm = csv_number( fields[fwhm_index] );
+      const float area = csv_number( fields[area_index], true );
       
-      if( centroid <= minenergy || centroid >= maxenergy || fwhm <= 0.0 || area <= 0.0 )
+      if( !(centroid > minenergy) || !(centroid < maxenergy) || !(fwhm > 0.0) || !(area > 0.0) //also skips NaNs
+         || !std::isfinite(fwhm) || !std::isfinite(area) )
         continue;
       
       PeakDef peak( centroid, fwhm/2.35482, area );
       
       
-      if( (area_uncert_index >= 0) && (area_uncert_index < nfields) )
+      if( (area_uncert_index >= 0) && (area_uncert_index < nfields) && !fields[area_uncert_index].empty() )
       {
-        const float area_uncert = std::stof( fields[area_uncert_index] );
+        const float area_uncert = csv_number( fields[area_uncert_index], true );
         if( area_uncert > 0.0 )
           peak.setPeakAreaUncert( area_uncert );
       }//if( (area_uncert_index >= 0) && (area_uncert_index < nfields) )
       
       if( roi_lower_index >= 0 && roi_lower_index < nfields
-         && roi_upper_index >= 0 && roi_upper_index < nfields )
+         && roi_upper_index >= 0 && roi_upper_index < nfields
+         && !fields[roi_lower_index].empty() && !fields[roi_upper_index].empty() )
       {
-        const float roi_lower = std::max( minenergy, std::stof( fields[roi_lower_index] ) );
-        const float roi_upper = std::min( maxenergy, std::stof( fields[roi_upper_index] ) );
-        if( roi_lower >= roi_upper || centroid < roi_lower || centroid > roi_upper )
+        const double file_lower = csv_number( fields[roi_lower_index] );
+        const double file_upper = csv_number( fields[roi_upper_index] );
+        const float roi_lower = std::max( minenergy, static_cast<float>(file_lower) );
+        const float roi_upper = std::min( maxenergy, static_cast<float>(file_upper) );
+        if( !(file_lower < file_upper) || !(roi_lower < roi_upper) ) //a NaN would have become the end of the spectrum
           throw runtime_error( "ROI range invalid." );
         
+        // A fit, or the user, can put the mean of a peak outside of its ROI
+        const float ref_energy = std::min( std::max( centroid, roi_lower ), roi_upper );
         peak.continuum()->setRange( roi_lower, roi_upper );
-        peak.continuum()->calc_linear_continuum_eqn( meas, centroid, roi_lower, roi_upper, 3, 3 );
+        peak.continuum()->calc_linear_continuum_eqn( meas, ref_energy, roi_lower, roi_upper, 3, 3 );
       }else
       {
         vector<std::shared_ptr<const PeakDef>> peakv( 1, make_shared<const PeakDef>(peak) );
@@ -518,6 +705,14 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
           peak.continuum()->setType( type );
           continuums_with_type_set.insert( peak.continuum() );
 
+          if( type == PeakContinuum::External )
+          {
+            // The CSV cant have the global continuum itself, so make it as when the user selects this type
+            if( !global_continuum )
+              global_continuum = estimateContinuum( meas );
+            peak.continuum()->setExternalContinuum( global_continuum );
+          }
+
           if( (cont_coef_index >= 0) && (cont_coef_index < nfields) )
           {
             const string &flt_list_str = fields[cont_coef_index];
@@ -527,6 +722,9 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
             SpecUtils::split_to_floats( flt_list_str.c_str(), values, " ,\r\n\t;", false );
             
             const size_t num_cont_par = PeakContinuum::num_parameters( type );
+
+            if( std::any_of( begin(values), end(values), []( const float val ){ return !std::isfinite(val); } ) )
+              throw runtime_error( "a coefficient is not a finite number" );
 
             if( values.size() == (1 + num_cont_par) )
             {
@@ -583,14 +781,18 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
           const PeakDef::SkewType type = PeakDef::skew_from_string( strval );
           peak.setSkewType( type );
 
-          // The CSV doesnt carry fit-for flags, so use the defaults (e.g., GADRAS powers/extents fixed)
+          // The CSV doesnt carry fit-for flags, so use the defaults (e.g., GADRAS powers/extents fixed).  It may also not
+          //  have the values, and with zeros the shape of most types is not defined.
           for( size_t i = 0; i < PeakDef::num_skew_parameters(type); ++i )
           {
             const auto coef = PeakDef::CoefficientType(PeakDef::SkewPar0 + i);
+            double lower = 0.0, upper = 0.0, starting = 0.0, step = 0.0;
+            PeakDef::skew_parameter_range( type, coef, lower, upper, starting, step );
+            peak.set_coefficient( starting, coef );
             peak.setFitFor( coef, PeakDef::skew_parameter_fit_by_default( type, coef ) );
           }
 
-          if( (skew_coef_index >= 0) && (skew_coef_index < nfields) )
+          if( (skew_coef_index >= 0) && (skew_coef_index < nfields) && !fields[skew_coef_index].empty() )
           {
             const string &flt_list_str = fields[skew_coef_index];
             vector<float> values;
@@ -624,6 +826,14 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
           log_developer_error( __func__, msg.c_str() );
 #endif
         }//try / catch
+
+        for( size_t i = 0; i < PeakDef::num_skew_parameters( peak.skewType() ); ++i )
+        {
+          const auto coef = PeakDef::CoefficientType(PeakDef::SkewPar0 + i);
+          const double val = peak.coefficient( coef );
+          if( !PeakDef::is_valid_skew_value( peak.skewType(), coef, val ) )
+            throw runtime_error( "the skew coefficient " + SpecUtils::printCompact( val, 7 ) + " is outside of its range" );
+        }//for( loop over skew coefficients )
       }//if( (skew_type_index >= 0) && (skew_type_index < nfields) )
       
       // A sum peak has its energies, like "1173.2280+1332.4920", in the "Sum_Energies" column, and an
@@ -683,19 +893,12 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
       
       if( (color_index >= 0) && (color_index < nfields) && !fields[color_index].empty() )
       {
-        try
-        {
-          // I dont think WColor will throw, but we'll wrap in try/catch, just in case
-          //  Also, we need to remove leading/trailing quotes
-          peak.setLineColor( WColor( WString::fromUTF8( fields[color_index] ) ) );
-        }catch( std::exception & )
-        {
-        }
+        // The file may be someone elses, so only accept plain colors (no CSS/JS injection)
+        peak.setLineColor( ColorTheme::colorFromText( fields[color_index] ) );
       }//if( we have color index )
       
       if( (label_index >= 0) && (label_index < nfields) && !fields[label_index].empty() )
       {
-        // TODO: it looks like all double quote characters never make it here, even if they are in the file correctly
         peak.setUserLabel( fields[label_index] );
       }
       
@@ -716,6 +919,11 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
             case PeakDef::DefintionType::DataDefined:
             {
               peak.m_type = peak_type;
+              
+              // The global continuum may not be exactly the one the area was calculated with, so keep the area as read
+              if( peak.continuum()->type() == PeakContinuum::OffsetType::External )
+                break;
+              
               const auto energycal = meas ? meas->energy_calibration() : nullptr;
               const double lx = peak.lowerX(), ux = peak.upperX();
               
@@ -750,15 +958,11 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
                 datasum = meas->gamma_integral( lx, ux );
 
                 assert( peak_type == PeakDef::DefintionType::DataDefined );
-                // A data-defined peak should never have a CDF-step continuum; if it somehow did,
-                //  and its coefficients were the pre-version-3 BiLinearStepCDF ones, this area
-                //  would be computed before the conversion pass below runs.
-                assert( !PeakContinuum::is_peak_cdf_step_continuum( peak.continuum()->type() ) );
 
                 if( PeakContinuum::is_peak_cdf_step_continuum( peak.continuum()->type() ) )
                 {
-                  // Collect ROI peers that share the same continuum
-                  //. The offset type shouldnt be a step-CDF type, so we dont really need to do this, but we will in case of bad input.
+                  // Collect ROI peers that share the same continuum; as a data-defined peak makes no step itself,
+                  //  this normally only gives the polynomial part, as `PeakDef::netAreaFromData(...)` does.
                   vector<shared_ptr<const PeakDef>> roi_peaks;
                   for( const PeakDef &p : answer )
                   {
@@ -885,14 +1089,6 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
   if( !meas || !meas->gamma_counts() || (meas->gamma_counts()->size() < 7) || !csv )
     throw runtime_error( "input data invalid" );
   
-  // TODO: switch to using escaped fields - e.g.:
-  //typedef boost::tokenizer<boost::escaped_list_separator<char> > Tokeniser;
-  //boost::escaped_list_separator<char> separator("\\",",\t", "\"");
-  //vector<string> fields;
-  //Tokeniser t( line, separator );
-  //for( Tokeniser::iterator it = t.begin(); it != t.end(); ++it )
-  //  fields.push_back( to_lower_ascii_copy( trim_copy(*it) ) );
-  
   enum class PeakCsvFormat{ PeakEasy, Gadras, Unknown };
  
   using SpecUtils::trim;
@@ -904,15 +1100,13 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
   string line;
   while( std::getline( csv, line ) )
   {
+    remove_utf8_bom( line );
     trim( line );
     if( line.empty() || line[0] == '#' )
       continue;
     
     // Line should either be "Energy(keV),sigma,Rate(cps)...", or "Centroid,  Net_Area,   Net_Area"
-    vector<string> fields;
-    SpecUtils::split_no_delim_compress( fields, line, "," );
-    if( fields.empty() )
-      continue;
+    vector<string> fields = split_csv_line( line );
     
     if( fields.size() < 4 )
       throw runtime_error( "Invalid Peak CSV header line: '" + line + "'" );
@@ -928,7 +1122,7 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
       if( !std::getline( csv, line ) )
         throw runtime_error( "Failed to get second line of PeakEasy CSV" );
       
-      SpecUtils::split_no_delim_compress( fields, line, "," );
+      fields = split_csv_line( line );
       
       if( (fields.size() < 9) 
          || (SpecUtils::trim_copy(fields[0]) != "keV")
@@ -954,15 +1148,11 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
   while( std::getline(csv, line) )
   {
     trim(line);
-    if( line.empty() || line[0]=='#' || (!isdigit(line[0]) && line[0]!='+' && line[0]!='-') )
+    const vector<string> fields = split_csv_line( line );
+    if( !is_csv_peak_row( fields ) )
       continue;
-    
-    vector<string> fields;
-    SpecUtils::split_no_delim_compress(fields, line, ",");
     
     const size_t nfields = fields.size();
-    if( nfields == 0 )
-      continue;
     
     if( nfields < 9 )
       throw runtime_error( "Encountered line in GADRAS CSV file with only "
@@ -978,17 +1168,14 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
       {
         case PeakCsvFormat::PeakEasy:
         {
-          for( string &v : fields )
-            SpecUtils::trim( v );
-          
-          energy = std::stod( fields[0] );
+          energy = csv_number( fields[0] );
           energy_uncert = -1.0;
-          counts = std::stod( fields[1] );
-          counts_uncert = std::stod( fields[2] );
-          fwhm = std::stod( fields[4] );
+          counts = csv_number( fields[1], true );
+          counts_uncert = csv_number( fields[2], true );
+          fwhm = csv_number( fields[4] );
           fwhm_uncert = -1.0;
           
-          const double live_time = ((fields.size() > 10) ? std::stod(fields[10]) : meas_live_time );
+          const double live_time = ((fields.size() > 10) ? csv_number(fields[10]) : meas_live_time );
           if( live_time > 0.0 )
           {
             counts /= live_time;
@@ -1004,12 +1191,12 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
           
         case PeakCsvFormat::Gadras:
         {
-          energy = std::stod( fields[0] );
-          energy_uncert = std::stod( fields[1] );
-          counts = std::stod( fields[2] );
-          counts_uncert = std::stod( fields[3] );
-          fwhm = std::stod( fields[4] );
-          fwhm_uncert = std::stod( fields[5] );
+          energy = csv_number( fields[0] );
+          energy_uncert = csv_number( fields[1] );
+          counts = csv_number( fields[2], true );
+          counts_uncert = csv_number( fields[3], true );
+          fwhm = csv_number( fields[4] );
+          fwhm_uncert = csv_number( fields[5] );
           
           //const size_t leakage_per_second_index = 6, centroid_index = 7, filename_index = 8;
           //const size_t record_idx_index = 9, title_index = 10, date_time_index = 11;
@@ -1021,6 +1208,11 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
           throw runtime_error( "Not a peak CSV file." );
           break;
       }//switch( csv_format )
+      
+      // As in `csv_to_candidate_fit_peaks`, leave out peaks that can not be in the spectrum; also skips NaNs
+      if( !(energy > meas->gamma_energy_min()) || !(energy < meas->gamma_energy_max())
+         || !(fwhm > 0.0) || !std::isfinite(fwhm) || !std::isfinite(counts) )
+        continue;
       
       counts *= meas_live_time;
       counts_uncert *= meas_live_time;
@@ -1048,7 +1240,7 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
   }//while( SpecUtils::safe_get_line(csv, line, 2048) )
 
   if( answer.empty() )
-    throw runtime_error( "No peak rows found in file." );
+    throw runtime_error( "No peaks in the energy range of the spectrum found in file." );
   
   return answer;
 }//gadras_peak_csv_to_peaks(...)
@@ -1271,7 +1463,7 @@ PeakModel::PeakShrdPtr PeakModel::peakPtr( const size_t peakn ) const
 
 PeakModel::PeakShrdPtr PeakModel::nearestPeak( double energy ) const
 {
-  if( !m_peaks || m_peaks->empty() )
+  if( !m_peaks || m_peaks->empty() || IsNan(energy) || IsInf(energy) )
     return nullptr;
   
   const shared_ptr<const SpecUtils::Measurement> &data = m_foreground;
@@ -1442,6 +1634,12 @@ void PeakModel::notifySpecMeasOfPeakChange()
   std::shared_ptr<SpecMeas> meas = m_measurment.lock();
   if( meas )
     meas->setModified();
+
+  // If the same spectrum is also displayed as the background or secondary, then their peaks changed too
+  if( m_peaks && (m_peaks == m_background_peaks) )
+    m_backgroundPeaksChanged.emit();
+  if( m_peaks && (m_peaks == m_secondary_peaks) )
+    m_secondaryPeaksChanged.emit();
 }//void notifySpeakMeasOfPeakChange();
 
 
@@ -1459,8 +1657,6 @@ std::pair<std::shared_ptr<const PeakDef>,Wt::WModelIndex> PeakModel::addNewPeakI
   if( !isWithinRange( peak ) )
     return { nullptr, WModelIndex{} };
 
-  notifySpecMeasOfPeakChange();
-  
   PeakDef *new_peak_ptr = new PeakDef( peak );
   PeakShrdPtr peak_ptr( new_peak_ptr );
 
@@ -1488,6 +1684,8 @@ std::pair<std::shared_ptr<const PeakDef>,Wt::WModelIndex> PeakModel::addNewPeakI
   m_peaks->insert( mean_pos, peak_ptr );
   m_sortedPeaks.insert( sort_pos, peak_ptr );
   endInsertRows();
+  
+  notifySpecMeasOfPeakChange();
   
   return {peak_ptr, index( indexpos, 0 )};
   //return index( indexpos, 0 );
@@ -1741,14 +1939,33 @@ void PeakModel::setPeaks( const deque<shared_ptr<const PeakDef>> &peakdeque, con
     throw runtime_error( "PeakModel::setPeaks(...) for " + std::string(is_background ? "background" : "secondary")
                         + " doesnt have peaks set.");
   
+  if( peaks == m_peaks )
+  {
+    // The same spectrum is also displayed as the foreground, so the rows of this model have to change too; this also emits
+    //  the signals of the background and secondary, see #notifySpecMeasOfPeakChange
+    setPeaks( vector<shared_ptr<const PeakDef>>( begin(peakdeque), end(peakdeque) ) );
+    return;
+  }
+  
   const bool was_empty = peaks->empty();
+  if( *peaks != peakdeque )
+  {
+    const shared_ptr<SpecMeas> meas = meas_wk.lock();
+    if( meas )
+      meas->setModified();
+  }
+  
   peaks->clear();
   peaks->insert( begin(*peaks), begin(peakdeque), end(peakdeque) );
   
   if( !was_empty || !peaks->empty() )
   {
-    Wt::Signal<> &signal = (type == SpecUtils::SpectrumType::Background) ? m_backgroundPeaksChanged : m_secondaryPeaksChanged;
-    signal.emit();
+    // The background and secondary may also be the same spectrum
+    const bool background_changed = (peaks == m_background_peaks), secondary_changed = (peaks == m_secondary_peaks);
+    if( background_changed )
+      m_backgroundPeaksChanged.emit();
+    if( secondary_changed )
+      m_secondaryPeaksChanged.emit();
   }
 }//void setPeaks( peakdeque, SpectrumType );
 
@@ -1821,6 +2038,10 @@ void PeakModel::removePeakInternal( PeakModel::PeakShrdPtr peak )
 
 void PeakModel::removeAllPeaks()
 {
+  // Without a spectrum there can not be any peaks to remove, and #setPeaks would throw.
+  if( !m_peaks )
+    return;
+
   setPeaks( vector<PeakDef>{} );
 }//void removeAllPeaks()
 
@@ -2036,7 +2257,6 @@ size_t PeakModel::setAllPeaksUseForShieldingSourceFit( const bool use )
 
   // Batch the whole change into a single undo step, and notify the SpecMeas once.
   UndoRedoManager::PeakModelChange peak_undo_creator;
-  notifySpecMeasOfPeakChange();
 
   size_t nchanged = 0;
 
@@ -2044,7 +2264,7 @@ size_t PeakModel::setAllPeaksUseForShieldingSourceFit( const bool use )
   //  and (by identity) m_peaks - see the same idiom in setContinuumPolynomialFitFor(...).
   for( PeakShrdPtr &p : m_sortedPeaks )
   {
-    if( !p || !p->parentNuclide() || (p->useForShieldingSourceFit() == use) )
+    if( !p || !p->parentNuclide() || (p->useForShieldingSourceFitUserPreference() == use) )
       continue;
 
     auto new_peak = std::make_shared<PeakDef>( *p );
@@ -2060,6 +2280,8 @@ size_t PeakModel::setAllPeaksUseForShieldingSourceFit( const bool use )
     p = new_peak;
     nchanged += 1;
   }//for( PeakShrdPtr &p : m_sortedPeaks )
+
+  notifySpecMeasOfPeakChange();
 
   // Emit a single refresh.  Doing this per-peak (via setData) instead triggers a re-sort /
   //  layoutChanged / dataChanged storm that leaves the tree view's checkboxes visually stale.
@@ -2185,38 +2407,10 @@ Wt::cpp17::any PeakModel::data( const WModelIndex &index, Wt::ItemDataRole role 
         if( !m_foreground )
           return Wt::cpp17::any();
         
-        double contArea = 0.0;
-        const std::shared_ptr<const SpecUtils::Measurement> &dataH = m_foreground;
-        
-        if( !dataH )
-          return Wt::cpp17::any();
-        
         assert( peak->continuum()->energyRangeDefined() );
-        const double lowx = peak->lowerX();
-        const double upperx = peak->upperX();
-        
         assert( peak->continuum()->parametersProbablySet() );
-        if( peak->continuum()->parametersProbablySet() )
-        {
-          {
-            // Collect ROI peers sharing the same continuum
-            vector<shared_ptr<const PeakDef>> roi_peaks;
-            for( const PeakShrdPtr &p : *m_peaks )
-            {
-              if( p && (p->continuum() == peak->continuum()) )
-                roi_peaks.push_back( p );
-            }
-
-            contArea = peak->continuum()->offset_integral( lowx, upperx, dataH, roi_peaks );
-          }
-        }
         
-        
-        const size_t lower_channel = dataH->find_gamma_channel( lowx );
-        const size_t upper_channel = dataH->find_gamma_channel( upperx - 0.00001 );
-        const double dataArea = dataH->gamma_channels_sum( lower_channel, upper_channel );
-        
-        return (dataArea - contArea);
+        return peak->netAreaFromData( m_foreground );
       }//case PeakDef::DataDefined:
     }//switch( peak->type() )
 
@@ -2395,11 +2589,15 @@ Wt::cpp17::any PeakModel::data( const WModelIndex &index, Wt::ItemDataRole role 
             prefix = "S.E. ";
             if( peak->decayParticle() )
               energy = peak->decayParticle()->energy;
+            else if( peak->reaction() )
+              energy = peak->reactionEnergy();
           break;
           case PeakDef::DoubleEscapeGamma:
             prefix = "D.E. ";
             if( peak->decayParticle() )
               energy = peak->decayParticle()->energy;
+            else if( peak->reaction() )
+              energy = peak->reactionEnergy();
           break;
           case PeakDef::XrayGamma:
             postfix = " xray";
@@ -2667,17 +2865,12 @@ PeakModel::SetGammaSource PeakModel::setNuclide( PeakDef &peak,
       break;
 
     case PeakDef::SumPeak:   //Sum peaks are set with PeakModel::setSumPeak(...)
-      peak.clearSources();
       return SetGammaSource::FailedSourceChange;
   }//switch( src_type )
   
   
   if( !transition && (sourceGammaType != PeakDef::AnnihilationGamma) )
-  {
-    peak.clearSources();
-    
     return SetGammaSource::FailedSourceChange;
-  }
   
   
   bool changedFit = false, shouldFit = false, shouldUseForRe = false;
@@ -2764,7 +2957,8 @@ PeakModel::SetGammaSource PeakModel::setReaction( PeakDef &peak,
                                   std::string label,
                                   const PeakDef::SourceGammaType src_type,
                                   const double ref_energy,
-                                  const double windowHalfWidth )
+                                  const double windowHalfWidth,
+                                  const double max_delta_e )
 {
   const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() || peak.isSumPeak());
   assert( label.empty() || (ref_energy > 1.0) );
@@ -2799,8 +2993,9 @@ PeakModel::SetGammaSource PeakModel::setReaction( PeakDef &peak,
   for( const ReactionGamma::ReactionPhotopeak &line : possible_rctns )
     max_abundance = std::max( max_abundance, static_cast<double>(line.abundance) );
   
-  const ReactionGamma::Reaction *rctn = nullptr;
-  double best_delta_e = std::numeric_limits<double>::max(), nearestE = 0.0;
+  // The best line within `max_delta_e` when weighted by abundance, and the closest of all the lines
+  const ReactionGamma::ReactionPhotopeak *weighted = nullptr, *closest = nullptr;
+  double best_scaled_delta_e = std::numeric_limits<double>::max(), best_delta_e = std::numeric_limits<double>::max();
   for( const ReactionGamma::ReactionPhotopeak &line : possible_rctns )
   {
     // A line the data has no yield for is still a candidate; weight it as the reference line
@@ -2811,20 +3006,26 @@ PeakModel::SetGammaSource PeakModel::setReaction( PeakDef &peak,
       continue;
     
     const double delta_e = fabs( line.energy - ref_energy );
-    double scaleDeltaE = (0.1*windowHalfWidth + delta_e) / abundance;
-    if( windowHalfWidth <= 0.0 )
-      scaleDeltaE = delta_e;
-    
-    if( scaleDeltaE <= best_delta_e )
+    if( delta_e <= best_delta_e )
     {
-      rctn = line.reaction;
-      nearestE = line.energy;
-      best_delta_e = scaleDeltaE;
+      closest = &line;
+      best_delta_e = delta_e;
+    }
+    
+    const double scaled_delta_e = (0.1*windowHalfWidth + delta_e) / abundance;
+    if( (windowHalfWidth > 0.0) && (delta_e <= max_delta_e) && (scaled_delta_e <= best_scaled_delta_e) )
+    {
+      weighted = &line;
+      best_scaled_delta_e = scaled_delta_e;
     }
   }//for( const ReactionGamma::ReactionPhotopeak &line : possible_rctns )
   
-  if( !rctn || (nearestE == 0.0) )
+  const ReactionGamma::ReactionPhotopeak * const best_line = weighted ? weighted : closest;
+  if( !best_line || (best_line->energy == 0.0f) )
     return SetGammaSource::FailedSourceChange;
+  
+  const ReactionGamma::Reaction * const rctn = best_line->reaction;
+  const double nearestE = best_line->energy;
   
   const bool same_rctn = ((rctn == peak.reaction())
                           && (src_type == peak.sourceGammaType())
@@ -2999,8 +3200,33 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
   PeakDef::gammaTypeFromUserInput( label, srcType );
   
   // This next line removes the reference energy text from `label`
+  const string label_with_energy = label;
   double ref_energy = PeakDef::extract_energy_from_peak_source_string( label );
-  if( ref_energy < std::numeric_limits<float>::epsilon() )
+  
+  // How to choose between the lines of a nuclide or reaction near `ref_energy`; see `setNuclide(...)` and
+  //  `setReaction(...)`
+  double nuclide_window = nsigma_window, reaction_window = nsigma_window;
+  double reaction_max_delta_e = std::numeric_limits<double>::max();
+  
+  if( ref_energy > std::numeric_limits<float>::epsilon() )
+  {
+    // The energy in the label says which line it is, so a stronger one nearby must not be used instead.  So only the
+    //  lines that the energy may have been rounded, or cut off, from are weighted by intensity; if there are none, the
+    //  closest line is used.
+    if( nsigma_window > 0.0 )
+    {
+      const double last_digit = last_digit_of_energy( label_with_energy, ref_energy );
+      const double sigma = peak.gausPeak() ? peak.sigma() : 0.125*peak.roiWidth();  //what `setNuclide(...)` uses
+      nuclide_window = (sigma > 0.0) ? (last_digit / sigma) : 0.0;
+      reaction_window = reaction_max_delta_e = last_digit;
+    }
+    
+    // As for peaks read from an N42 file: e.g., the 870.7 keV that O(a,n) had is of N(a,p)
+    string new_reaction;
+    float new_energy = 0.0f;
+    if( PeakDef::replacedReactionLine( SpecUtils::trim_copy(label), static_cast<float>(ref_energy), srcType, new_reaction, new_energy ) )
+      return setReaction( peak, new_reaction, srcType, new_energy, 0.0 );
+  }else
   {
     ref_energy = peak.mean();
     
@@ -3023,7 +3249,7 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
       case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
         break;
     }//switch( src_type )
-  }//if( input string didnt contain energy )
+  }//if( input string contained energy ) / else
   
   
   // A reaction named by an isotope, like "W182(n,n)" or "Pu239(n,g)", would otherwise be taken
@@ -3032,7 +3258,8 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
   if( (paren_pos != string::npos) && (label.find( '(' ) < paren_pos) )
   {
     const string rctstr = SpecUtils::trim_copy( label.substr( 0, paren_pos+1 ) );
-    const SetGammaSource rctn_result = PeakModel::setReaction( peak, rctstr, srcType, ref_energy, nsigma_window );
+    const SetGammaSource rctn_result = PeakModel::setReaction( peak, rctstr, srcType, ref_energy,
+                                                                reaction_window, reaction_max_delta_e );
     if( rctn_result != SetGammaSource::FailedSourceChange )
       return rctn_result;
   }//if( label looks like a reaction )
@@ -3058,7 +3285,13 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
     if( number_start != string::npos )
       number_stop = nuclabel.find_first_not_of( "0123456789", number_start );
 
-    if( number_stop != string::npos )
+    if( (number_start == 0) && std::isalpha( static_cast<unsigned char>(nuclabel.back()) ) )
+    {
+      // The mass number is first, like "137cs", "137-cs", or "99mtc", which SandiaDecay reads, except it needs
+      //  the "m" to be separate from the element.
+      if( (nuclabel[number_stop] == 'm') && !db->nuclide( nuclabel ) )
+        nuclabel.insert( number_stop + 1, " " );
+    }else if( number_stop != string::npos )
     {
       vector<string> after_words;
       const string afterstr = nuclabel.substr( number_stop );
@@ -3095,17 +3328,17 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
 
   const SandiaDecay::Nuclide *nuclide = db->nuclide( nuclabel );
   if( nuclide )
-    return setNuclide( peak, srcType, nuclide, ref_energy, nsigma_window );
+    return setNuclide( peak, srcType, nuclide, ref_energy, nuclide_window );
   
   // The annihilation reaction is named just "Annihilation", without a "(...)"
   if( SpecUtils::istarts_with( label, "annih" ) )
-    return PeakModel::setReaction( peak, "annihilation", srcType, ref_energy, nsigma_window );
+    return PeakModel::setReaction( peak, "annihilation", srcType, ref_energy, reaction_window, reaction_max_delta_e );
 
   //lets check for a reaction
   if( paren_pos != string::npos )
   {
     const string rctstr = SpecUtils::trim_copy( label.substr( 0, paren_pos+1 ) );
-    return PeakModel::setReaction( peak, rctstr, srcType, ref_energy, nsigma_window );
+    return PeakModel::setReaction( peak, rctstr, srcType, ref_energy, reaction_window, reaction_max_delta_e );
   }//if( paren_pos != string::npos )
   
   
@@ -3152,8 +3385,6 @@ bool PeakModel::setData( const WModelIndex &index,
     throw runtime_error( "Set a primary spectrum before setting peak data" );
 
   UndoRedoManager::PeakModelChange peak_undo_creator;
-  
-  notifySpecMeasOfPeakChange();
   
   try
   {
@@ -3225,31 +3456,21 @@ bool PeakModel::setData( const WModelIndex &index,
         {
           const string strval = txt_val.toUTF8();
           
-          const auto parseValWithUncert = []( const string &input, string &value, string &uncert ){
-            string::size_type pos = input.find( "\xC2\xB1" );
-            if( pos == string::npos )
-              pos = input.find( "+-" );
-            if( pos == string::npos )
-              pos = input.find( "-+" );
-            if( pos == string::npos )
-            {
-              value = input;
-              SpecUtils::trim(value);
-              return;
-            }
-            
-            value = input.substr(0, pos);
-            uncert = input.substr(pos + 2); //All "+-" strings are two bytes long
-            SpecUtils::trim(value);
-            SpecUtils::trim(uncert);
-          };
+          if( !read_table_number( strval, (column != kAmplitude), dbl_val, uncert_val ) )
+          {
+            passMessage( WString::tr("pm-err-not-a-number").arg( Wt::Utils::htmlEncode(txt_val) ),
+                         WarningWidget::WarningMsgHigh );
+            return false;
+          }
+          
+          if( (column == kFwhm) && (dbl_val <= 0.0) )
+          {
+            passMessage( WString::tr("pm-err-fwhm-not-positive"), WarningWidget::WarningMsgHigh );
+            return false;
+          }
           
           string valstr, uncertstr;
-          parseValWithUncert( strval, valstr, uncertstr );
-          
-          dbl_val = std::stod( valstr );
-          if( !uncertstr.empty() )
-            uncert_val = std::stod( uncertstr );
+          split_uncertainty( strval, valstr, uncertstr );
           
           // There could be some rounding in the string representation of the uncertainty, or the
           //  area so lets avoid this if the user hasnt changed that part of it
@@ -3262,7 +3483,7 @@ bool PeakModel::setData( const WModelIndex &index,
             const PeakShrdPtr &peak = m_sortedPeaks[row];
             
             string prevValStr, prevUncertStr;
-            parseValWithUncert( prevDataWstr.toUTF8(), prevValStr, prevUncertStr );
+            split_uncertainty( prevDataWstr.toUTF8(), prevValStr, prevUncertStr );
             
             if( prevValStr == valstr )
             {
@@ -3295,6 +3516,17 @@ bool PeakModel::setData( const WModelIndex &index,
           return false;
         }//try / catch
       break;
+        
+      case kIsotope: case kPhotoPeakEnergy:
+      {
+        // The editor starts with the text of the cell, which may not say which line the peak has, or that it is an
+        //  escape peak; so when an editor is closed without a change, the source must not be set again from its text.
+        const Wt::cpp17::any prevData = data( index, Wt::ItemDataRole::Edit );
+        if( prevData.has_value() && (Wt::asString( prevData ) == txt_val) )
+          return false;
+        break;
+      }//case kIsotope: case kPhotoPeakEnergy:
+        
       default:
         break;
     }//switch( column )
@@ -3316,6 +3548,13 @@ bool PeakModel::setData( const WModelIndex &index,
             new_peak.setMean( dbl_val );
             if( uncert_val > 0.0 )
               new_peak.setMeanUncert( uncert_val );
+            
+            // A peak that is not in the spectrum can not be in this model
+            if( m_foreground && (dbl_val != old_peak->mean()) && !isWithinRange( new_peak ) )
+            {
+              passMessage( mean_outside_spectrum_msg( dbl_val, *m_foreground ), WarningWidget::WarningMsgHigh );
+              return false;
+            }
           break;
             
           case PeakDef::DataDefined:
@@ -3358,6 +3597,12 @@ bool PeakModel::setData( const WModelIndex &index,
       {
         const std::string srctxt = txt_val.toUTF8();
         const SetGammaSource result = setNuclideXrayReaction( new_peak, srctxt, 4.0 );
+        if( result == SetGammaSource::FailedSourceChange )
+        {
+          passMessage( WString::tr("pm-err-source-not-set").arg( Wt::Utils::htmlEncode(txt_val) ),
+                       WarningWidget::WarningMsgHigh );
+          return false;
+        }
         changedFit |= (result==SetGammaSource::SourceAndUseChanged);
         
         //Lambda to see if any peaks, other than the ignorePeak, that has the
@@ -3415,7 +3660,6 @@ bool PeakModel::setData( const WModelIndex &index,
 
       case kPhotoPeakEnergy:
       {
-        const SandiaDecay::Transition *trans = new_peak.nuclearTransition();
         const SandiaDecay::Element *el = new_peak.xrayElement();
         const ReactionGamma::Reaction *rctn = new_peak.reaction();
         
@@ -3439,17 +3683,10 @@ bool PeakModel::setData( const WModelIndex &index,
         PeakDef::SourceGammaType srcType;
         PeakDef::gammaTypeFromUserInput( text, srcType );
         
-        double unit = 1.0;
-        if( text.find("mev") != string::npos )
-          unit = 1000.0;
-        else if( (text.find("kev") == string::npos)
-                 && (text.find("ev") != string::npos) )
-          unit = 0.001;
-
         SpecUtils::trim( text );
 
         double energy = -999.0;
-        if( !(stringstream(text) >> energy) )
+        if( text.empty() )
         {
           switch( srcType )
           {
@@ -3473,14 +3710,18 @@ bool PeakModel::setData( const WModelIndex &index,
             case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
               return false;
           }//switch( srcType )
-        }//if( !(convertstr >> energy) )
+        }else if( !read_table_number( text, true, energy ) )
+        {
+          passMessage( WString::tr("pm-err-not-a-number").arg( Wt::Utils::htmlEncode(txt_val) ),
+                       WarningWidget::WarningMsgHigh );
+          return false;
+        }//if( no energy given ) / else if( not a number )
         
-        energy *= unit;
-        
-        if( trans && trans->parent )
+        // An annihilation peak may not have a transition
+        const SandiaDecay::Nuclide * const nuclide = new_peak.parentNuclide();
+        if( nuclide )
         {
           size_t trans_index = 0;
-          const SandiaDecay::Nuclide *nuclide = new_peak.parentNuclide();
           const SandiaDecay::Transition *transition = NULL;
         
           //The 0.0 below means find the actual closest in energy, and not the
@@ -3492,6 +3733,10 @@ bool PeakModel::setData( const WModelIndex &index,
           
           if( !transition && (sourceGammaType!=PeakDef::AnnihilationGamma) )
             return false;
+          
+          // The text does not say that a 511 keV line is from annihilation, and there may not be a transition for it
+          if( sourceGammaType == PeakDef::AnnihilationGamma )
+            srcType = PeakDef::AnnihilationGamma;
           
           switch( srcType )
           {
@@ -3508,8 +3753,7 @@ bool PeakModel::setData( const WModelIndex &index,
               return false;
           }//switch( srcType )
           
-          new_peak.setNuclearTransition( new_peak.parentNuclide(), transition,
-                                         int(trans_index), sourceGammaType );
+          new_peak.setNuclearTransition( nuclide, transition, int(trans_index), sourceGammaType );
           
           bool shouldFit = false, shouldUseForRe = false;
           switch( srcType )
@@ -3561,6 +3805,9 @@ bool PeakModel::setData( const WModelIndex &index,
           return false;
         }
         
+        // Escape peaks do not have the use-for check boxes that the other types have
+        changedFit |= (new_peak.sourceGammaType() != old_peak->sourceGammaType());
+        
         break;
       }//case kPhotoPeakEnergy:
 
@@ -3593,11 +3840,9 @@ bool PeakModel::setData( const WModelIndex &index,
           if( use && !new_peak.parentNuclide() && !new_peak.isSumPeak() )
             passMessage( WString::tr("pm-err-use-fit-no-nuc"), WarningWidget::WarningMsgHigh );
           
-          // A sum peak is never reported as used by `useForShieldingSourceFit()`, so compare its
-          //  own flag.
-          const bool current = new_peak.isSumPeak() ? new_peak.useForShieldingSourceFitAsSumPeak()
-                                                    : new_peak.useForShieldingSourceFit();
-          if( current == use )
+          // `useForShieldingSourceFit()` is false for a peak the fit can not use (e.g., without a nuclide),
+          //  and for a sum peak, whatever its mark, so compare the mark.
+          if( new_peak.useForShieldingSourceFitUserPreference() == use )
             return false;
 
           // Note: using x-ray peaks in the activity/shielding fit is now reported as a warning on
@@ -3698,12 +3943,18 @@ bool PeakModel::setData( const WModelIndex &index,
         double newUpper = (column == kUpperX) ? dbl_val : oldUpper;
 
         if( newLower >= newUpper )
+        {
+          passMessage( WString::tr("pm-err-roi-limits-reversed"), WarningWidget::WarningMsgHigh );
           return false;
+        }
 
         // If the ROI previously contained the peak mean, the new bounds must still contain it
         const bool meanWasInRoi = (peakMean >= oldLower) && (peakMean <= oldUpper);
         if( meanWasInRoi && ((peakMean < newLower) || (peakMean > newUpper)) )
+        {
+          passMessage( WString::tr("pm-err-roi-without-peak"), WarningWidget::WarningMsgHigh );
           return false;
+        }
 
         // Get all peaks sharing this ROI and update them all
         const vector<shared_ptr<const PeakDef>> oldPeaksInRoi = peaksSharingRoi( old_peak );
@@ -3713,7 +3964,10 @@ bool PeakModel::setData( const WModelIndex &index,
         {
           const double pm = p->mean();
           if( (pm >= oldLower) && (pm <= oldUpper) && ((pm < newLower) || (pm > newUpper)) )
+          {
+            passMessage( WString::tr("pm-err-roi-without-peak"), WarningWidget::WarningMsgHigh );
             return false;
+          }
         }//for( check all ROI peers )
 
         auto newContinuum = make_shared<PeakContinuum>( *old_peak->continuum() );
@@ -3747,10 +4001,13 @@ bool PeakModel::setData( const WModelIndex &index,
           updatePeaks( oldPeaksInRoi, newPeaks );
         }else
         {
-          // Refit failed - just update the range without refitting
+          // Refit failed, or not Gaussian peaks - just update the range without refitting
           vector<PeakDef> newPeaks;
           for( const auto &p : newCandidatePeaks )
+          {
             newPeaks.push_back( *p );
+            newPeaks.back().setAreaFromData( m_foreground );
+          }
           updatePeaks( oldPeaksInRoi, newPeaks );
         }
 
@@ -3805,7 +4062,10 @@ bool PeakModel::setData( const WModelIndex &index,
         {
           vector<PeakDef> newPeaks;
           for( const auto &p : newCandidatePeaks )
+          {
             newPeaks.push_back( *p );
+            newPeaks.back().setAreaFromData( m_foreground );
+          }
           updatePeaks( oldPeaksInRoi, newPeaks );
           return true;
         }
@@ -3833,7 +4093,10 @@ bool PeakModel::setData( const WModelIndex &index,
           // Refit failed - just update the type without refitting
           vector<PeakDef> newPeaks;
           for( const auto &p : newCandidatePeaks )
+          {
             newPeaks.push_back( *p );
+            newPeaks.back().setAreaFromData( m_foreground );  //only for a region peak
+          }
           updatePeaks( oldPeaksInRoi, newPeaks );
         }
 
@@ -3848,6 +4111,8 @@ bool PeakModel::setData( const WModelIndex &index,
 
     m_sortedPeaks[row] = std::make_shared<const PeakDef>( new_peak );
     (*energy_pos) = m_sortedPeaks[row];
+    
+    notifySpecMeasOfPeakChange();
 
     if( column != kIsotope
         && column != kPhotoPeakEnergy
@@ -3875,14 +4140,16 @@ bool PeakModel::setData( const WModelIndex &index,
         dataChanged().emit( index, PeakModel::index(row, kPhotoPeakEnergy) );
       else
         dataChanged().emit( index, index );
+      
+      if( new_peak.hasSourceGammaAssigned() )
+        dataChanged().emit( PeakModel::index(row, kDifference), PeakModel::index(row, kDifference) );
     }else
     {
       // column == kIsotope: a nuclide change updates the isotope name, its assigned gamma energy,
       //  the difference columns, and the use-for flags (which also depend on the source type).  Emit
       //  these as narrow, separate ranges rather than one wide kIsotope..kUserLabel range - a model
       //  should only signal the cells that actually changed.
-      dataChanged().emit( index, index ); // kIsotope
-      dataChanged().emit( PeakModel::index(row, kUseForManualRelEff), PeakModel::index(row, kUseForManualRelEff) );
+      dataChanged().emit( index, PeakModel::index(row, kUseForManualRelEff) ); // kIsotope, kUseForCalibration, kUseForManualRelEff
       dataChanged().emit( PeakModel::index(row, kPhotoPeakEnergy), PeakModel::index(row, kUseForShieldingSourceFit) );
     }
 
@@ -4381,6 +4648,17 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
   const size_t npeaks = peaks.size();
   const string eol_char = "\r\n"; //for windows - could potentially customize this for the users operating system
   
+  // Leave no characters in the file name that split, or change, a field for a program (or earlier version of
+  //  InterSpec) that reads the CSV.
+  specfilename = SpecUtils::filename( specfilename );
+  for( char &c : specfilename )
+  {
+    if( string(",\"\\\t\r\n").find(c) != string::npos )
+      c = '-';
+  }
+  if( write_html )
+    specfilename = Wt::Utils::htmlEncode( specfilename );
+  
   if( write_html )
   {
     outstrm << "<table>" << eol_char;
@@ -4599,9 +4877,6 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
     while( numstr.size() < 3 )
       numstr = " " + numstr;
     
-    specfilename = "  ";
-    SpecUtils::ireplace_all( specfilename, ",", "-" );
-    
     string live_time_str;
     if( live_time > 0.0f )
     {
@@ -4644,6 +4919,9 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
     const Wt::WColor &color = peak.lineColor();
     string color_str = color.isDefault() ? string("") : color.cssText(false);
     string user_label = peak.userLabel();
+    // The CSV, and the SPE files it is put in, are read line by line
+    for( const char * const line_break : { "\r\n", "\r", "\n" } )
+      SpecUtils::ireplace_all( user_label, line_break, " " );
     csvEscape( color_str );
     csvEscape( user_label );
 

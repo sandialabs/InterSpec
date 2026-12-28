@@ -246,7 +246,7 @@ protected:
   Wt::WCheckBox *m_boreRounded;  //in the bore row, so it follows its visibility
   Wt::WTableRow *m_boreRow;   //shown only for coaxial
   Wt::WLabel *m_deadLabel;
-  Wt::WLineEdit *m_deadFront, *m_deadSide;
+  Wt::WLineEdit *m_deadFront, *m_deadSide, *m_deadBack;
   Wt::WTableRow *m_deadRow;   //every shape (behind "More geometry" when compact)
 
   Wt::WTable *m_layersTable;

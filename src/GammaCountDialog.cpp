@@ -23,21 +23,21 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
 #include <string>
 #include <iostream>
 #include <stdexcept>
 
-
 #include <Wt/WText.h>
-#include <Wt/WLabel.h>
 #include <Wt/WImage.h>
-#include <Wt/WGridLayout.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WTableRow.h>
+#include <Wt/WTableCell.h>
 #include <Wt/WPushButton.h>
-#include <Wt/WEnvironment.h>
 #include <Wt/WApplication.h>
-#include <Wt/WSelectionBox.h>
+#include <Wt/WEnvironment.h>
 #include <Wt/WContainerWidget.h>
-
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
@@ -71,14 +71,12 @@ GammaCountDialog::GammaCountDialog( InterSpec *specViewer )
               | AuxWindowProperties::DisableCollapse) ),
     m_specViewer( specViewer ),
     m_highlightRegionId( 0 ),
-    m_lowerEnergy( NULL ),
-    m_upperEnergy( NULL ),
-    m_primaryGammaCount( NULL ),
-    m_secondaryGammaCount( NULL ),
-    m_backgroundGammaCount( NULL ),
-    m_liveTimeScaleNote( NULL ),
-    m_sigmaAboveBackground( NULL ),
-    m_nsigmaHelp( NULL )
+    m_lowerEnergy( nullptr ),
+    m_upperEnergy( nullptr ),
+    m_summary( nullptr ),
+    m_results( nullptr ),
+    m_sigmaAboveBackground( nullptr ),
+    m_sigmaTxt( nullptr )
 {
   init();
   
@@ -140,8 +138,6 @@ void GammaCountDialog::init()
   m_specViewer->useMessageResourceBundle( "GammaCountDialog" );
   
   wApp->useStyleSheet( "InterSpec_resources/GammaCountDialog.css" );
-  wApp->useStyleSheet( "InterSpec_resources/GridLayoutHelpers.css" );
-  const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", m_specViewer );
   
   if( !m_specViewer )
     throw runtime_error( "GammaCountDialog: you must pass in valid InterSpec pointer" );
@@ -150,41 +146,35 @@ void GammaCountDialog::init()
   const double xlow = hist ? std::min( hist->gamma_energy_min() - 10.0, 0.0 ) : 0.0;
   const double xhigh = hist ? 2.0 * hist->gamma_energy_max() : 15000.0;
   
-  WContainerWidget *body = contents();
-  body->addStyleClass( "GammaCountDialog" );
+  contents()->addStyleClass( "GammaCountDialog" );
 
-  WText *text = body->addNew<WText>( WString::tr("gcd-summary") );
-  text->setInline( true );
-  text->setStyleClass( "line-below" );
+  // Everything goes in a fixed width container, so the text wraps, rather than widening the window
+  WContainerWidget * const body = contents()->addNew<WContainerWidget>();
+  body->addStyleClass( "GcdBody" );
 
-  WContainerWidget *inputs = body->addNew<WContainerWidget>();
-  inputs->addStyleClass( "inputs" );
+  // The two energies are side by side, so they read as a range, with their labels above them, so long
+  //  (e.g., translated) labels do not push the inputs apart.
+  WContainerWidget * const inputs = body->addNew<WContainerWidget>();
+  inputs->addStyleClass( "GcdInputs" );
 
-  WLabel *label = inputs->addNew<WLabel>( WString::tr("gcd-lower-energy-label") );
-  label->addStyleClass( "GridFirstRow GridFirstCol EnergyLabel" );
-  m_lowerEnergy = inputs->addNew<NativeFloatSpinBox>();
-  m_lowerEnergy->addStyleClass( "GridFirstRow GridSecondCol" );
-  m_lowerEnergy->setSpinnerHidden();
-  label->setBuddy( m_lowerEnergy );
-  label = inputs->addNew<WLabel>( "keV" );
-  label->addStyleClass( "GridFirstRow GridThirdCol GridJustifyStart" );
-  m_lowerEnergy->setRange( xlow, xhigh );
+  auto addEnergyInput = [this,inputs,xlow,xhigh]( const char * const label_key ) -> NativeFloatSpinBox * {
+    WContainerWidget * const field = inputs->addNew<WContainerWidget>();
+    field->addStyleClass( "GcdEnergy" );
+    WLabel * const label = field->addNew<WLabel>( WString::tr(label_key) );
+    NativeFloatSpinBox * const input = field->addNew<NativeFloatSpinBox>();
+    input->setSpinnerHidden();
+    input->setRange( xlow, xhigh );
+    label->setBuddy( input );
+    input->valueChanged().connect( this, &GammaCountDialog::handleEnergyRangeChange );
+    return input;
+  };//addEnergyInput
 
-  label = inputs->addNew<WLabel>( WString::tr("gcd-upper-energy-label") );
-  label->addStyleClass( "GridSecondRow GridFirstCol EnergyLabel" );
-  m_upperEnergy = inputs->addNew<NativeFloatSpinBox>();
-  label->setBuddy( m_upperEnergy );
-  m_upperEnergy->addStyleClass( "GridSecondRow GridSecondCol" );
-  m_upperEnergy->setSpinnerHidden();
-  label = inputs->addNew<WLabel>( "keV" );
-  label->addStyleClass( "GridSecondRow GridThirdCol GridJustifyStart" );
-  m_upperEnergy->setRange( xlow, xhigh );
-  
-  
-  if( m_specViewer->isMobile() )
-  {
-    inputs->addStyleClass( "line-below" );
-  }else
+  m_lowerEnergy = addEnergyInput( "gcd-lower-energy-label" );
+  inputs->addNew<WText>( WString::fromUTF8("\xE2\x80\x93") ); //en-dash
+  m_upperEnergy = addEnergyInput( "gcd-upper-energy-label" );
+  inputs->addNew<WText>( "keV" );
+
+  if( !m_specViewer->isMobile() )
   {
     WString key_sequence = WString::tr("gcd-shift-alt-drag");  // Linux / Windows
     const string &user_agent = wApp->environment().userAgent();
@@ -197,70 +187,38 @@ void GammaCountDialog::init()
       key_sequence = WString::tr("gcd-shift-option-drag"); //Apple
     }
     
-    text = body->addNew<WText>( WString::tr("gcd-select-shortcut").arg(key_sequence) );
-    text->setInline( false );
-    text->setStyleClass( "line-below shortcut-info" );
+    WText * const hint = body->addNew<WText>( WString::tr("gcd-select-shortcut").arg(key_sequence) );
+    hint->setInline( false );
+    hint->addStyleClass( "GcdHint SecondaryTxt" );
   }//if( !mobile )
-  
-    
-//  if( m_specViewer->isMobile() )
-//  {
-//20150123: on android at least, calling setNativeControl() causes
-//  a javascript exception (having to do with the validate)
-//    m_lowerEnergy->setNativeControl(true); //mobile should not show spinner
-//    m_upperEnergy->setNativeControl(true); //mobile should not show spinner
-//  } //(isMobile())
-  
-  WContainerWidget *answers = body->addNew<WContainerWidget>();
-  answers->addStyleClass( "answers" );
 
-  label = answers->addNew<WLabel>( WString::tr("gcd-foreground-counts-label") );
-  label->addStyleClass( "GridFirstRow GridFirstCol" );
-  m_primaryGammaCount = answers->addNew<WText>();
-  m_primaryGammaCount->addStyleClass( "GridFirstRow GridSecondCol" );
-  m_primaryGammaCount->addStyleClass( "SelectAllTxt" );
+  // Says what the tool does, until there are results to show in its place.
+  m_summary = body->addNew<WText>( WString::tr("gcd-summary") );
+  m_summary->setInline( false );
+  m_summary->addStyleClass( "GcdSection" );
 
-  label = answers->addNew<WLabel>( WString::tr("gcd-secondary-counts-label") );
-  label->addStyleClass( "GridSecondRow GridFirstCol" );
-  m_secondaryGammaCount = answers->addNew<WText>();
-  m_secondaryGammaCount->addStyleClass( "GridSecondRow GridSecondCol" );
-  m_secondaryGammaCount->addStyleClass( "SelectAllTxt" );
+  m_results = body->addNew<WContainerWidget>();
+  m_results->addStyleClass( "GcdSection" );
 
-  label = answers->addNew<WLabel>( WString::tr("gcd-background-counts-label") );
-  label->addStyleClass( "GridThirdRow GridFirstCol" );
-  m_backgroundGammaCount = answers->addNew<WText>();
-  m_backgroundGammaCount->addStyleClass( "GridThirdRow GridSecondCol" );
-  m_backgroundGammaCount->addStyleClass( "SelectAllTxt" );
+  WTable * const table = m_results->addNew<WTable>();
+  table->addStyleClass( "GcdCounts" );
+  m_foregroundRow = addCountRow( table, "gcd-foreground-counts-label" );
+  m_secondaryRow = addCountRow( table, "gcd-secondary-counts-label" );
+  m_backgroundRow = addCountRow( table, "gcd-background-counts-label" );
+  m_netRow = addCountRow( table, "gcd-net-counts-label" );
+  m_netRow.row->addStyleClass( "GcdNet" );
 
-  m_sigmaAboveBackground = answers->addNew<WText>( "", Wt::TextFormat::XHTML );
-  m_sigmaAboveBackground->addStyleClass( "line-above GridFourthRow GridFirstCol GridJustifyCenter GridSpanTwoCol nsigma" );
-  m_sigmaAboveBackground->addStyleClass( "SelectableTxt" );
+  m_sigmaAboveBackground = m_results->addNew<WContainerWidget>();
+  m_sigmaAboveBackground->addStyleClass( "GcdSigma" );
+  m_sigmaTxt = m_sigmaAboveBackground->addNew<WText>();
+  m_sigmaTxt->addStyleClass( "SelectableTxt" );
 
-  m_nsigmaHelp = answers->addNew<WImage>();
-  m_nsigmaHelp->setImageLink(Wt::WLink("InterSpec_resources/images/help_minimal.svg") );
-  m_nsigmaHelp->setStyleClass("Wt-icon GridFourthRow GridThirdCol GridJustifyEnd");
-  m_nsigmaHelp->decorationStyle().setCursor( Wt::Cursor::WhatsThis );
-  m_nsigmaHelp->setHidden( true );
-
-  HelpSystem::attachToolTipOn( m_nsigmaHelp, WString::tr("gcd-tt-n-sigma"), true,
+  WImage * const sigma_help = m_sigmaAboveBackground->addNew<WImage>();
+  sigma_help->setImageLink( Wt::WLink("InterSpec_resources/images/help_minimal.svg") );
+  sigma_help->setStyleClass( "Wt-icon" );
+  sigma_help->decorationStyle().setCursor( Wt::Cursor::WhatsThis );
+  HelpSystem::attachToolTipOn( sigma_help, WString::tr("gcd-tt-n-sigma"), true,
                               HelpSystem::ToolTipPrefOverride::AlwaysShow );
-
-  m_liveTimeScaleNote = answers->addNew<WText>( "", Wt::TextFormat::XHTML );
-  m_liveTimeScaleNote->addStyleClass( "GridFifthRow GridFirstCol GridJustifyCenter GridSpanThreeCol line-above LiveTimeScaleNote" );  //""
-  m_liveTimeScaleNote->addStyleClass( "SelectableTxt" );
-  m_liveTimeScaleNote->hide();
-  
-  
-  m_lowerEnergy->valueChanged().connect( this, &GammaCountDialog::handleEnergyRangeChange );
-  m_upperEnergy->valueChanged().connect( this, &GammaCountDialog::handleEnergyRangeChange );
-  m_specViewer->displayedSpectrumChanged().connect( this,
-    [this]( SpecUtils::SpectrumType type,
-            const std::shared_ptr<SpecMeas> &meas,
-            const std::set<int> &samples,
-            const std::vector<std::string> &dets ){
-      handleSpectrumChange( type, meas, samples, dets );
-    }
-  );
   
 #if( USE_QR_CODES )
   WPushButton *qr_btn = footer()->addNew<WPushButton>();
@@ -284,6 +242,28 @@ void GammaCountDialog::init()
   WPushButton *closeButton = addCloseButtonToFooter();
   closeButton->clicked().connect( this, &GammaCountDialog::emitFinished );
 }//GammaCountDialog::init()
+
+
+GammaCountDialog::CountRow GammaCountDialog::addCountRow( Wt::WTable *table, const char *label_key )
+{
+  const int row = table->rowCount();
+
+  CountRow answer;
+  WTableCell * const label = table->elementAt( row, 0 );
+  label->addNew<WText>( WString::tr(label_key) );
+  answer.scale = label->addNew<WText>();
+  answer.scale->addStyleClass( "GcdScale SecondaryTxt" );
+
+  answer.counts = table->elementAt( row, 1 )->addNew<WText>();
+  answer.counts->addStyleClass( "SelectAllTxt" );
+
+  answer.uncert = table->elementAt( row, 2 )->addNew<WText>();
+  answer.uncert->addStyleClass( "SecondaryTxt SelectableTxt" );
+
+  answer.row = table->rowAt( row );
+
+  return answer;
+}//CountRow addCountRow( Wt::WTable *table, const char *label_key )
 
 
 void GammaCountDialog::emitFinished()
@@ -438,65 +418,14 @@ void GammaCountDialog::handleEnergyRangeChange()
     WColor color( 255, 255, 0, 155 );
     m_highlightRegionId = m_specViewer->addHighlightedEnergyRange( low, high, color );
 
-    //Now need to do all the computations and such
-    std::shared_ptr<const SpecUtils::Measurement> primary, secondary, background;
-    primary    = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
-    secondary  = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::SecondForeground );
-    background = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Background );
+    updateResults( low, high );
 
-    const double secondarySF = m_specViewer->displayScaleFactor( SpecUtils::SpectrumType::SecondForeground );
-    const double backgroundSF = m_specViewer->displayScaleFactor( SpecUtils::SpectrumType::Background );
+    const shared_ptr<const SpecUtils::Measurement> primary = hist;
+    const shared_ptr<const SpecUtils::Measurement> secondary
+                    = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::SecondForeground );
+    const shared_ptr<const SpecUtils::Measurement> background
+                    = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Background );
 
-    setGammaCountText( m_primaryGammaCount,    primary, 1.0f, low, high );
-    setGammaCountText( m_secondaryGammaCount,  secondary, secondarySF, low, high );
-    setGammaCountText( m_backgroundGammaCount, background, backgroundSF, low, high );
-
-    string secondarySfStr = "--", backgroundSfStr = "--";
-    string livetimescale = "Note: ";
-    char onstack[64];
-
-    if( background )
-    {
-      if( backgroundSF > 0.1 )
-        snprintf( onstack, sizeof(onstack), "%.2f", backgroundSF );
-      else
-        snprintf( onstack, sizeof(onstack), "%.2g", backgroundSF );
-      backgroundSfStr = onstack;
-      
-      livetimescale += WString::tr("gcd-background-scale-note").arg(backgroundSfStr).toUTF8();
-    }//if( background )
-
-    if( secondary )
-    {
-      if( secondarySF > 0.1 )
-        snprintf( onstack, sizeof(onstack), "%.2f", secondarySF );
-      else
-        snprintf( onstack, sizeof(onstack), "%.2g", secondarySF );
-      
-      secondarySfStr = onstack;
-      
-      if( background )
-        livetimescale += WString::tr("gcd-and-secondary-scaled").toUTF8();
-      else
-        livetimescale += WString::tr("gcd-secondary-scale-note").toUTF8();
-      
-      livetimescale += secondarySfStr;
-    }//if( secondary )
-
-      
-    if( secondary || background )
-    {
-      livetimescale += ".";
-      m_liveTimeScaleNote->setText( livetimescale );
-      m_liveTimeScaleNote->show();
-    }else
-    {
-      m_liveTimeScaleNote->setText("");
-      m_liveTimeScaleNote->hide();
-    }
-    
-    setUnceraintyText( primary, background, backgroundSF, low, high );
-    
     double lowEnergy = 9999999.9, upEnergy = -9999999.9;
     if( primary )
     {
@@ -504,11 +433,7 @@ void GammaCountDialog::handleEnergyRangeChange()
       const double higheste = primary->gamma_channel_energies()->back();
       lowEnergy = std::min( lowEnergy, loweste );
       upEnergy = std::max( upEnergy, higheste );
-    }else
-    {
-      m_sigmaAboveBackground->setText("");
-      m_nsigmaHelp->hide();
-    }
+    }//if( primary )
 
     if( secondary )
     {
@@ -536,81 +461,84 @@ void GammaCountDialog::handleEnergyRangeChange()
 }//void handleEnergyRangeChange()
 
 
-void GammaCountDialog::setUnceraintyText( std::shared_ptr<const SpecUtils::Measurement> foreground,
-                                          std::shared_ptr<const SpecUtils::Measurement> background,
-                                          const double backSF,
-                                          const float minEnergy,
-                                          const float maxEnergy )
+void GammaCountDialog::setCounts( const CountRow &row, const double counts, const double uncert,
+                                  const double scale_factor )
 {
-  if( !foreground || !background )
+  // Shown in full, rather than rounded, so the user can copy the number out to use elsewhere.
+  char buffer[64];
+  snprintf( buffer, sizeof(buffer), "%.1f", counts );
+  row.counts->setText( buffer );
+
+  snprintf( buffer, sizeof(buffer), "\xC2\xB1 %.1f", uncert );
+  row.uncert->setText( WString::fromUTF8(buffer) );
+
+  snprintf( buffer, sizeof(buffer), ((scale_factor > 0.1) ? "%.2f" : "%.2g"), scale_factor );
+  const bool is_scaled = (string(buffer) != "1.00");
+  row.scale->setHidden( !is_scaled );
+  if( is_scaled )
   {
-    m_sigmaAboveBackground->setText("");
-    m_nsigmaHelp->hide();
-    return;
-  }//if( !foreground || !background )
-  
-  const double nfore = gamma_integral( foreground, minEnergy, maxEnergy );
-  const double nback = gamma_integral( background, minEnergy, maxEnergy );
-  const double scaleback = nback * backSF;
-  const double backsigma = sqrt(nback);
-  const double forsigma = sqrt(nfore);
-  const double backscalesigma = backSF * backsigma;
-  const double total_back_fore_sigma = sqrt(backscalesigma*backscalesigma + forsigma*forsigma);
-  const double nsigma = fabs(nfore - scaleback) / total_back_fore_sigma;
-  const bool isneg = (scaleback > nfore);
-  
-  char onstack[32];
-  snprintf( onstack, sizeof(onstack), "%.5g ", nsigma );
-  string sigmatxt = onstack;
-  
-  const char *key = isneg ? "gcd-foreground-below-background" : "gcd-foreground-above-background";
-  WString txt = WString::tr(key).arg(sigmatxt);
-  
-  if( nback == 0 )
-  {
-    //Shouldnt normally happen
-    m_sigmaAboveBackground->setText("");
-    m_nsigmaHelp->hide();
-  }else
-  {
-    m_sigmaAboveBackground->setText( txt );
-    m_nsigmaHelp->show();
-  }
-}//void GammaCountDialog::setUnceraintyText(...)
+    row.scale->setText( WString::fromUTF8( string("\xC3\x97") + buffer ) ); //multiplication sign
+    row.scale->setToolTip( WString::tr("gcd-tt-scaled").arg(buffer) );
+  }//if( is_scaled )
+
+  row.row->show();
+}//void setCounts(...)
 
 
-void GammaCountDialog::setGammaCountText( Wt::WText *text, std::shared_ptr<const SpecUtils::Measurement> hist,
-                                          const double scale_factor,
-                                          const float minEnergy,
-                                          const float maxEnergy )
+void GammaCountDialog::updateResults( const float low, const float high )
 {
-  if( !hist || maxEnergy <= minEnergy )
-  {
-    text->setText( "--" );
-    return;
-  }//if( !hist )
+  const shared_ptr<const SpecUtils::Measurement> foreground
+                    = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> secondary
+                    = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::SecondForeground );
+  const shared_ptr<const SpecUtils::Measurement> background
+                    = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Background );
 
-  const double count = scale_factor * gamma_integral( hist, minEnergy, maxEnergy );
-  
+  for( const CountRow *row : { &m_foregroundRow, &m_secondaryRow, &m_backgroundRow, &m_netRow } )
+    row->row->hide();
+  m_sigmaAboveBackground->hide();
+
+  const bool have_results = ((high > low) && (foreground || secondary || background));
+  m_results->setHidden( !have_results );
+  m_summary->setHidden( have_results );
+  if( !have_results )
+    return;
+
+  const double nfore = foreground ? gamma_integral( foreground, low, high ) : 0.0;
+  if( foreground )
+    setCounts( m_foregroundRow, nfore, sqrt(nfore), 1.0 );
+
+  if( secondary )
+  {
+    const double scale = m_specViewer->displayScaleFactor( SpecUtils::SpectrumType::SecondForeground );
+    const double nsecond = gamma_integral( secondary, low, high );
+    setCounts( m_secondaryRow, scale*nsecond, scale*sqrt(nsecond), scale );
+  }//if( secondary )
+
+  if( !background )
+    return;
+
+  const double scale = m_specViewer->displayScaleFactor( SpecUtils::SpectrumType::Background );
+  const double nback = gamma_integral( background, low, high );
+  setCounts( m_backgroundRow, scale*nback, scale*sqrt(nback), scale );
+
+  if( !foreground )
+    return;
+
+  // The foreground and scaled background uncertainties are independent, so add in quadrature.
+  const double net = nfore - scale*nback;
+  const double net_uncert = sqrt( nfore + scale*scale*nback );
+  setCounts( m_netRow, net, net_uncert, 1.0 );
+
+  // With no background counts, the background uncertainty is not zero, as we would be assuming
+  if( (nback <= 0.0) || (net_uncert <= 0.0) )
+    return;
+
+  const double nsigma = fabs(net) / net_uncert;
   char buffer[32];
-  if( count > 1.0E5 )
-    snprintf( buffer, sizeof(buffer), "%.5g", count );
-  else
-    snprintf( buffer, sizeof(buffer), "%.1f", count );
-  
-  text->setText( buffer );
-}//void setGammaCountText( Wt::WText *text, std::shared_ptr<const SpecUtils::Measurement> hist, double minEnergy, double maxEnergy )
-
-
-
-
-
-
-void GammaCountDialog::handleSpectrumChange( const SpecUtils::SpectrumType /*type*/,
-                                             const std::shared_ptr<SpecMeas> &/*meas*/,
-                                             const std::set<int> &/*displaySample*/,
-                                             const std::vector<std::string> & /*detectors*/)
-{
-  handleEnergyRangeChange();
-}//void handleSpectrumChange(...)
-
+  snprintf( buffer, sizeof(buffer), ((nsigma < 10.0) ? "%.2f" : "%.1f"), nsigma );
+  const char * const key = (net < 0.0) ? "gcd-foreground-below-background"
+                                       : "gcd-foreground-above-background";
+  m_sigmaTxt->setText( WString::tr(key).arg(buffer) );
+  m_sigmaAboveBackground->show();
+}//void updateResults( const float low, const float high )

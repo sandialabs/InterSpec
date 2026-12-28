@@ -42,3 +42,24 @@
 {"method":"exportFile","params":{"format":"N42-2012","path":"pf_gapped.n42"}}
 # ... which now open showing sample 9 (the displayed samples are saved)
 {"method":"loadFile","params":{"path":"pf_gapped.n42","name":"pf_gapped.n42","type":"FOREGROUND"},"expectPeaks":"gapped","match":"exact","expectSamples":[9]}
+# Search-mode file InterSpec v1.0.14 wrote, whose N42 does not have the sample numbers (1 to 11) its two peaks are keyed by:
+#  one is on samples 2 to 11, and the other on sample 6
+{"method":"loadFile","params":{"path":"@REPO@/target/testing/test_data/SpecMeasN42RoundTrip/legacy_v2_search_bg_peaks.n42","name":"legacy.n42","type":"FOREGROUND"},"save":"legacy","expectPeakCount":1,"expectSamples":[2,3,4,5,6,7,8,9,10,11]}
+{"method":"setSamples","params":{"type":"FOREGROUND","samples":[6]},"save":"legacy_6","expectPeakCount":1}
+{"method":"exportFile","params":{"format":"N42-2012","path":"pf_legacy.n42"}}
+{"method":"loadFile","params":{"path":"pf_legacy.n42","name":"pf_legacy.n42","type":"FOREGROUND"},"expectPeaks":"legacy_6","match":"exact","expectSamples":[6]}
+{"method":"setSamples","params":{"type":"FOREGROUND","samples":[2,3,4,5,6,7,8,9,10,11]},"expectPeaks":"legacy","match":"exact"}
+# Text that is not UTF-8 (the instrument model, and a label), and labels with a backslash, quotes, and a comma
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/latin1_labels.n42","name":"labels.n42","type":"FOREGROUND"},"save":"labels","expectPeakCount":3}
+{"method":"exportFile","params":{"format":"SPE","path":"pf_labels.spe"}}
+{"method":"loadFile","params":{"path":"pf_labels.spe","name":"pf_labels.spe","type":"FOREGROUND"},"expectPeaks":"labels","match":"csv"}
+# A peak with its mean (741.5 keV) just outside of its region (595.5 to 739.5 keV), as a fit can give
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/mean_outside_roi.n42","name":"outside.n42","type":"FOREGROUND"},"save":"outside","expectPeakCount":3}
+{"method":"exportFile","params":{"format":"SPE","path":"pf_outside.spe"}}
+{"method":"loadFile","params":{"path":"pf_outside.spe","name":"pf_outside.spe","type":"FOREGROUND"},"expectPeaks":"outside","match":"csv"}
+# Labels with a line break: "two\nlines", and "two\n3 lines".  The line break may become a space
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/line_break_labels.n42","name":"breaks.n42","type":"FOREGROUND"},"save":"breaks","expectPeakCount":3}
+{"method":"exportFile","params":{"format":"SPE","path":"pf_breaks.spe"}}
+{"method":"loadFile","params":{"path":"pf_breaks.spe","name":"pf_breaks.spe","type":"FOREGROUND"},"expectPeakCount":3,"expectPeakValues":[{"mean":331.5,"fwhm":27.97,"area":3956.9},{"mean":664.5,"fwhm":35.13,"area":7474.1},{"mean":901.51,"fwhm":42.05,"area":4465.9}]}
+# A peak without an uncertainty, and one without the limits of its region
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/blank_peak_fields.spe","name":"blank.spe","type":"FOREGROUND"},"expectPeakCount":3,"expectPeakValues":[{"mean":331.5,"fwhm":27.97,"area":3956.9},{"mean":664.5,"fwhm":35.13,"area":7474.1},{"mean":901.51,"fwhm":42.05,"area":4465.9}]}

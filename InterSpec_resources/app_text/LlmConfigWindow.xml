@@ -94,6 +94,8 @@
   <message id="lcw-max-tokens">Max tokens</message>
   <message id="lcw-context-limit">Context limit</message>
   <message id="lcw-temperature">Temperature</message>
+  <message id="lcw-bad-token-count">&quot;{1}&quot; was not used, as it is not a number of tokens; please enter one like 32000, 128k, or 1M.</message>
+  <message id="lcw-bad-temperature">&quot;{1}&quot; was not used, as it is not a number; please enter a temperature from 0 to 2, like 0.5.</message>
   <message id="lcw-api-default">API default</message>
   <message id="lcw-default">default</message>
   <message id="lcw-supports-images">Supports images</message>
@@ -110,7 +112,7 @@
   <message id="lcw-tier-small">Small</message>
   <message id="lcw-tier-medium">Medium</message>
   <message id="lcw-tier-frontier">Frontier</message>
-  <message id="lcw-tier-tip">The capability tier the assistant's instructions are tailored to: smaller models get more explicit, step-by-step instructions. Auto uses the tier InterSpec knows for this model (shown in parentheses), or Medium if it does not know the model.</message>
+  <message id="lcw-tier-tip">The capability tier the assistant's instructions are tailored to: smaller models get more explicit, step-by-step instructions. Auto uses the tier InterSpec knows for this model (shown in parentheses), or if it does not know the model, one guessed from the size in its name (e.g. "31b") and whether it is run locally.</message>
   <message id="lcw-anthropic-needs-max"><![CDATA[Anthropic requires <strong>Max tokens</strong> &mdash; set a value above.]]></message>
 
   <!-- MCP -->
@@ -147,6 +149,7 @@
   <!-- Confirmation shown when importing a config file would overwrite the existing one -->
   <message id="lcw-overwrite-title">Overwrite LLM configuration?</message>
   <message id="lcw-overwrite-msg"><![CDATA[You already have an LLM configuration saved. Accepting will <strong>overwrite</strong> it with this file.]]></message>
+  <message id="lcw-overwrite-unreadable-msg"><![CDATA[Your saved LLM configuration could not be read, so its settings are not shown here. Accepting will <strong>overwrite</strong> it, including any API keys in it.]]></message>
   <message id="lcw-overwrite-confirm">Overwrite</message>
 
   <!-- Validation warnings (shown in the footer tooltip) -->
@@ -162,6 +165,7 @@
   <!-- Used by the LLM assistant when not configured (LlmToolGui) -->
   <message id="lcw-configure-menu">Configure LLM Provider&#8230;</message>
   <message id="lcw-configure-btn">Configure LLM Provider</message>
+  <message id="lcw-config-invalid"><![CDATA[The settings of the LLM assistant could not be read, so it is not available.<br/>{1}]]></message>
   <message id="lcw-not-configured"><![CDATA[The LLM assistant is not configured.<br/>Add an API provider, model, and key to get started.]]></message>
 
   <!-- Getting-started / welcome panel shown in the empty conversation area (LlmToolGui) -->
@@ -210,6 +214,8 @@
   <message id="lcw-summary-cache-written">{1}, {2} written</message>
   <message id="lcw-summary-cost">Cost: ${1}</message>
   <message id="lcw-response-duration"> | Duration: {1}</message>
+  <!-- Under an answer that is missing its end; "Max tokens" is lcw-max-tokens. -->
+  <message id="lcw-answer-cut-off">This reply was cut off at the limit on its length, so it is not complete. If this keeps happening, set a larger &quot;Max tokens&quot; for the model in the settings of the assistant.</message>
   <message id="lcw-tool-duration">({1})</message>
   <message id="lcw-subagent-ended">This agent has ended (e.g., a new question was asked), so it can no longer be retried or cancelled.</message>
   <!-- The buttons on an error in the conversation.  An agent's error pauses it, and the agent that

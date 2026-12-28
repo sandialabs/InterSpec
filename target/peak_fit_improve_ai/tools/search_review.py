@@ -51,7 +51,7 @@ def main():
     ap.add_argument( '--verdict', default = 'unexplained,real_untabulated' )
     ap.add_argument( '--per-page', type = int, default = 24 )
     args = ap.parse_args()
-    work = os.environ.get( 'FPR_WORK', os.path.expanduser( '~/fit_peaks_work' ) )
+    work = os.environ.get( 'FPR_WORK', os.path.join( os.path.dirname( os.path.abspath( __file__ ) ), '..', '..', '..', 'scratch', 'fit_peaks_work' ) )
     verdicts = set( args.verdict.split( ',' ) )
 
     panels = []

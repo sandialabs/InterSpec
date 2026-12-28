@@ -749,16 +749,16 @@ Shielding2DView.prototype.render = function() {
               return arc();
           } else if (data.geometry === "CylinderEndOn") {
               // Just the outer rectangle outline
-              var outerR = d.outerDims[0] * scale;
-              var outerL = d.outerDims[1] * scale;
+              var outerR = d.outerDims[0];
+              var outerL = d.outerDims[1];
               return "M " + scaleX(-outerL) + " " + scaleY(-outerR) + 
                      " L " + scaleX(outerL) + " " + scaleY(-outerR) +
                      " L " + scaleX(outerL) + " " + scaleY(outerR) +
                      " L " + scaleX(-outerL) + " " + scaleY(outerR) + " Z";
           } else if (data.geometry === "Rectangular") {
               // Just the outer rectangle outline
-              var outerW = d.outerDims[0] * scale;
-              var outerD = d.outerDims[2] * scale;
+              var outerW = d.outerDims[0];
+              var outerD = d.outerDims[2];
               return "M " + scaleX(-outerD) + " " + scaleY(-outerW) + 
                      " L " + scaleX(outerD) + " " + scaleY(-outerW) +
                      " L " + scaleX(outerD) + " " + scaleY(outerW) +

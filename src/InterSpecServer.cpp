@@ -26,6 +26,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 #include <chrono>
 #include <thread>
 #include <fstream>
@@ -116,6 +117,14 @@ struct SessionState
   /** Either a file-system path, or app-url to open when the session is first constructed. */
   std::string initial_file_to_open;
   
+  /** File-system paths and app-urls given to us while the session was starting, for it to open once it has; an entry for
+   each time we were given some.
+   */
+  std::vector<std::vector<std::string>> open_once_started;
+  
+  /** If #InterSpecServer::session_started has been called for the session. */
+  bool started;
+  
   std::chrono::system_clock::time_point auth_time;
   std::chrono::system_clock::time_point load_time;
   std::chrono::system_clock::time_point deauth_time;
@@ -125,6 +134,7 @@ struct SessionState
   SessionState()
   : current_state( State::Invalid ),
     session_type( InterSpecServer::SessionType::ExternalBrowserInstance ),
+    started( false ),
     auth_time(),
     load_time(),
     deauth_time(),
@@ -142,6 +152,38 @@ bool ns_allow_untokened_sessions = true;
   {
     return std::make_unique<InterSpecApp>( env );
   }// unique_ptr<Wt::WApplication> create_application(const Wt::WEnvironment& env)
+  
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+  /** Finds the session to open files and app-urls in.
+   
+   If the session is still starting, they are kept for it to open once it has started, and `kept` is set to true.
+   
+   @returns the id of the session, for #InterSpecApp::runInSession; empty if there is none, or it is still starting.
+   */
+  string session_to_open_in( const string &token, const vector<string> &files_and_urls, bool &kept )
+  {
+    kept = false;
+    const string session_id = InterSpecApp::sessionIdFromExternalToken( token );
+    if( !session_id.empty() )
+      return session_id;
+    
+    {
+      lock_guard<mutex> lock( ns_sessions_mutex );
+      const auto pos = ns_sessions.find( token );
+      if( (pos != end(ns_sessions)) && !pos->second.started
+         && ((pos->second.current_state == SessionState::State::AuthorizedNotLoaded)
+             || (pos->second.current_state == SessionState::State::AuthorizedLoaded)) )
+      {
+        pos->second.open_once_started.push_back( files_and_urls );
+        kept = true;
+        return "";
+      }
+    }
+    
+    // It may have finished starting since we looked for it
+    return InterSpecApp::sessionIdFromExternalToken( token );
+  }//session_to_open_in(...)
+#endif
 }
 
 namespace InterSpecServer
@@ -186,6 +228,12 @@ namespace InterSpecServer
     return sm_urlServedOn;
   }
 
+  std::shared_ptr<std::atomic_bool> closingFlag()
+  {
+    static const std::shared_ptr<std::atomic_bool> s_closing = std::make_shared<std::atomic_bool>( false );
+    return s_closing;
+  }
+
 #if( !NO_WT_HTTP_SERVER )
   Wt::WServer *get_wt_server()
   {
@@ -199,13 +247,11 @@ namespace InterSpecServer
   {
     for( int i = 0; i < (argc-1); ++i )
     {
-      if( strcmp(argv[i],"-c") == 0 )
+      if( (strcmp(argv[i],"-c") == 0) || (strcmp(argv[i],"--config") == 0) )
         return argv[i+1];
-      if( strcmp(argv[i+1],"--config") == 0 )
-        return argv[i];
     }//for( int i = 0; i < argc; ++i )
     
-#if( BUILD_OSX_APP )
+#if( BUILD_AS_OSX_APP )
     if( boost::filesystem::exists( "data/config/wt_config_desktop.xml" ) )
       return (boost::filesystem::current_path() / boost::filesystem::path("data/config/wt_config_desktop.xml")).string<std::string>();
 #endif
@@ -232,7 +278,11 @@ namespace InterSpecServer
   {
     try
     {
+#ifdef _WIN32
+      std::ifstream file( SpecUtils::convert_from_utf8_to_utf16(xml_config_path).c_str() );
+#else
       std::ifstream file( xml_config_path );
+#endif
       if( !file )
         return "";
 
@@ -569,7 +619,9 @@ void startWebServer( string name,
       
   const int port = ns_server->httpPort();
   assert( !server_port_num || (server_port_num == port) );
-  std::string this_url = "http://" + http_addr_str + ":" + std::to_string(port);
+  const bool is_ipv6 = (http_addr_str.find( ':' ) != string::npos);
+  std::string this_url = "http://" + (is_ipv6 ? ("[" + http_addr_str + "]") : http_addr_str)
+                         + ":" + std::to_string(port);
       
   {
     std::lock_guard<std::mutex> lock( sm_servedOnMutex );
@@ -617,10 +669,8 @@ void startWebServer( string name,
 
           // Sessions are opened by a browser on this machine; use loopback when bound to all
           //  interfaces, as the browser can reach nothing else (see CdpBrowser).
-          const bool any_addr = (http_addr_str == "0.0.0.0") || (http_addr_str == "::") || http_addr_str.empty();
-          const string browser_host = any_addr ? string("127.0.0.1") : http_addr_str;
           McpSessionManager::start( config->mcpServer.agentServer.value_or( LlmConfig::McpServer::AgentServer{} ),
-                                    browser_host, port ); //throws on error
+                                    McpSessionManager::browserHost( http_addr_str ), port ); //throws on error
         }
 #endif //BUILD_AS_MCP_HTTP_SERVER
 
@@ -846,12 +896,43 @@ int start_server( const char *process_name,
   
   return InterSpecServer::portBeingServedOn();
 }//int start_server( ... )
+
+
+std::string start_server_error( const int error_code )
+{
+  switch( error_code )
+  {
+    case -2: return "The folder for your data could not be created.";
+    case -3:
+    case -6: return "The database with your preferences and saved work could not be opened or updated;"
+                    " it may be in use by another program.";
+    case -4: return "The file 'serial_to_model.csv' could not be used.";
+    case -5: return "The folder for your data could not be used.";
+    case -8: return "The folder with the data InterSpec comes with could not be used.";
+    case -9: return "The file 'sandia.decay.xml' in the folder for your data could not be used.";
+    case -10: return "The file 'sandia.reactiongamma.xml' in the folder for your data could not be used.";
+    default: break;
+  }//switch( error_code )
+
+  return "The web-server that InterSpec uses could not be started.";
+}//std::string start_server_error( const int error_code )
   
 void killServer()
 {
+  closingFlag()->store( true );
+  
 #if( BUILD_AS_MCP_HTTP_SERVER )
   // Ends the agent sessions (and removes their directories), and stops the browser.
   McpSessionManager::stop();
+#endif
+
+#if( USE_MCP_SERVER )
+  {
+    // The clients still waiting on a call need to be answered while their connections are open.
+    std::lock_guard<std::mutex> mcp_lock( ns_mcp_mutex );
+    if( ns_mcp_resource )
+      ns_mcp_resource->endWaiting();
+  }
 #endif
 
   std::lock_guard<std::mutex> serverlock( ns_servermutex );
@@ -871,6 +952,8 @@ void killServer()
       std::cerr << "Got exception stopping server: " << e.what() << std::endl;
     }
   }//if( ns_server )
+  
+  closingFlag()->store( false );
 }//void killServer()
   
 
@@ -1112,30 +1195,21 @@ void killServer()
     //Look for session with 'externalid' and open file...
     string externalid = sessionToken;
     
-    InterSpecApp *app = InterSpecApp::instanceFromExtenalToken( externalid );
-    if( app )
+    vector<string> files_and_urls = files;
+    files_and_urls.insert( end(files_and_urls), begin(appurls), end(appurls) );
+    
+    bool kept = false;
+    const string session_id = session_to_open_in( externalid, files_and_urls, kept );
+    if( kept )
+      return static_cast<int>( files_and_urls.size() );
+    
+    int numopened = 0;
+    const bool had_session = InterSpecApp::runInSession( session_id, [&]( InterSpecApp *app ){
+      numopened = app->userOpenAllAtOnce( files_and_urls );
+    } );
+    
+    if( had_session )
     {
-      int numopened = 0;
-      Wt::WApplication::UpdateLock applock( app );
-      
-      for( const string &filename : files )
-      {
-        if( app->userOpenFromFileSystem( filename ) )
-          numopened += 1;
-        else
-          cerr << "InterSpec failed to open file: '" << filename << "'" << endl;
-      }
-      
-      for( const string &url : appurls )
-      {
-        if( app->handleAppUrl( url ) )
-          numopened += 1;
-        else
-          cerr << "InterSpec failed to open app-url: '" << url << "'"  << endl;
-      }
-
-      app->triggerUpdate();
-      
       return numopened;
     }else
     {
@@ -1151,7 +1225,7 @@ void killServer()
       {
         cerr << "Will ask ALL current sesssions to open file." << endl;
         
-        server->postAll( std::bind( [files](){
+        server->postAll( std::bind( [files_and_urls](){
           Wt::WApplication *wtap = wApp;
           if( !wtap )
           {
@@ -1163,22 +1237,14 @@ void killServer()
           InterSpecApp *app = dynamic_cast<InterSpecApp *>( wtap );
           assert( app );
           
-          InterSpec *interspec = app->viewer();
-          assert( interspec );
-          
-          for( auto filename : files )
-          {
-            if( !app->userOpenFromFileSystem( filename ) )
-              cerr << "InterSpec failed to open file filename" << endl;
-          }
-          
+          app->userOpenAllAtOnce( files_and_urls );
           app->triggerUpdate();
         }) );
       }else
       {
         cerr << "There is no server running, not opening file." << endl;
       }
-    }//if( app ) / else
+    }//if( had_session ) / else
     
     return -2;
   }
@@ -1186,14 +1252,13 @@ void killServer()
   bool pass_app_url_to_session( const char *session_token, const std::string &url )
   {
     bool used = false;
-    InterSpecApp *app = InterSpecApp::instanceFromExtenalToken( session_token );
-    if( app )
-    {
+    const string session_id = session_to_open_in( session_token, {url}, used );
+    const bool had_session = InterSpecApp::runInSession( session_id, [&used,&url]( InterSpecApp *app ){
       // TODO: need to figure out which platforms go through here, and if they are encoded.
-      Wt::WApplication::UpdateLock applock( app );
       used = app->handleAppUrl( url );
-      app->triggerUpdate();
-    }else
+    } );
+    
+    if( !had_session && !used )
     {
       cerr << "Failed to find session with token '" << session_token << "'" << endl;
     }
@@ -1238,8 +1303,24 @@ void clear_file_to_open_on_load( const std::string &session_token )
   lock_guard<mutex> lock( ns_sessions_mutex );
   auto pos = ns_sessions.find( session_token );
   if( pos != end(ns_sessions) )
-    ns_sessions.erase( pos );
+    pos->second.initial_file_to_open.clear();
 }//void clear_file_to_open_on_load( const std::string &session_token )
+
+
+std::vector<std::vector<std::string>> session_started( const std::string &session_token )
+{
+  vector<vector<string>> waiting;
+  
+  lock_guard<mutex> lock( ns_sessions_mutex );
+  auto pos = ns_sessions.find( session_token );
+  if( pos != end(ns_sessions) )
+  {
+    pos->second.started = true;
+    waiting.swap( pos->second.open_once_started );
+  }
+  
+  return waiting;
+}//std::vector<std::vector<std::string>> session_started( const std::string &session_token )
 
 
 #if( !NO_WT_HTTP_SERVER )
@@ -1345,7 +1426,11 @@ void download_to_native_save( const std::string &url )
     //  a file has in it.  If file not present, just returns.  Throws
     //  exception if JSON invalid, or data type is incorrect.
     auto update_config_from_json_file = [&config]( const string &filename ){
+#ifdef _WIN32
+      std::ifstream infile( SpecUtils::convert_from_utf8_to_utf16(filename).c_str(), ios::in | ios::binary );
+#else
       std::ifstream infile( filename.c_str(), ios::in | ios::binary );
+#endif
       if( !infile )
         return;
 

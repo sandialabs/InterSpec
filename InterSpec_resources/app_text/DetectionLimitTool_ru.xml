@@ -67,6 +67,7 @@
   <message id="dlt-err-distance-invalid">Расстояние некорректно</message>
   <message id="dlt-err-min-rel-intensity">Мин. относительная интенсивность для отображения некорректна.</message>
   <message id="dlt-err-shielding">Ошибка вычисления эффектов экранирования</message>
+  <message id="dlt-err-state-shielding">Не удалось использовать экранирование из загруженного состояния, поэтому пределы рассчитываются без экранирования: {1}</message>
   <message id="dlt-err-gamma-yields">Ошибка выходов гамма - все интенсивности равны нулю.</message>
   <message id="dlt-err-no-peaks-selected">Нет выбранных пиков</message>
   <message id="dlt-err-calculating-chi2">Ошибка вычисления Chi2: {1}</message>

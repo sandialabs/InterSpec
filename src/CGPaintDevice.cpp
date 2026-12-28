@@ -43,6 +43,7 @@
 #include <Wt/WFontMetrics.h>
 #include <Wt/WAbstractDataInfo.h>
 
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/CGPaintDevice.h"
 
 using namespace Wt;
@@ -148,8 +149,9 @@ CGContextRef CGPaintDevice::cgContext() const
 }//cgContext()
 
 
-void CGPaintDevice::fill( const WColor &color )
+void CGPaintDevice::fill( const WColor &fill_color )
 {
+  const WColor color = ColorTheme::withRgb( fill_color );
   CGContextSaveGState( m_ctx );
   CGContextSetRGBFillColor( m_ctx, color.red() / 255.0, color.green() / 255.0,
                             color.blue() / 255.0, color.alpha() / 255.0 );
@@ -319,7 +321,7 @@ void CGPaintDevice::setChanged( WFlags<PainterChangeFlag> flags )
 
     if( pen.style() != PenStyle::None )
     {
-      const WColor &c = pen.color();
+      const WColor c = ColorTheme::withRgb( pen.color() );
       CGContextSetRGBStrokeColor( m_ctx,
                                    c.red() / 255.0, c.green() / 255.0,
                                    c.blue() / 255.0, c.alpha() / 255.0 );
@@ -382,7 +384,7 @@ void CGPaintDevice::setChanged( WFlags<PainterChangeFlag> flags )
     const WBrush &brush = m_painter->brush();
     if( brush.style() != BrushStyle::None )
     {
-      const WColor &c = brush.color();
+      const WColor c = ColorTheme::withRgb( brush.color() );
       CGContextSetRGBFillColor( m_ctx,
                                  c.red() / 255.0, c.green() / 255.0,
                                  c.blue() / 255.0, c.alpha() / 255.0 );
@@ -726,7 +728,7 @@ void CGPaintDevice::drawText( const WRectF &rect, WFlags<AlignmentFlag> flags,
     return;
 
   // Build attributed string with current font and stroke color for text
-  const WColor &c = m_painter->pen().color();
+  const WColor c = ColorTheme::withRgb( m_painter->pen().color() );
   CGFloat colorComponents[4] = {
     c.red() / 255.0, c.green() / 255.0,
     c.blue() / 255.0, c.alpha() / 255.0

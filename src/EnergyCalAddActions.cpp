@@ -1124,7 +1124,7 @@ LinearizeCalTool::LinearizeCalTool( shared_ptr<vector<MeasToApplyCoefChangeTo>> 
     //nchannelSB->setNativeControl( true );
     //nchannelSB->removeStyleClass( "Wt-spinbox" ); //
     nchannelSB->setTextSize( input_nchar );
-    nchannelSB->setWidth( input_width_px - 16 );
+    nchannelSB->setWidth( input_width_px - 20 ); //its arrows take 20px more padding than the other inputs have
     nchannelSB->valueChanged().connect( this, &LinearizeCalTool::numberOfChannelsUpdatedCallback );
     label->setBuddy( nchannelSB );
 

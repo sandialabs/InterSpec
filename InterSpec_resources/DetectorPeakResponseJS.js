@@ -1,17 +1,17 @@
-// Akima interpolation helper function
+// Akima interpolation helper function; the slope at point `i`, which must have two points on each side.
+//  Must match calcA(...) in DetectorPeakResponse.cpp.
 function calcA(i, xy) {
-  if (xy.length < 4) return 0;
+  const slope = (lhs, rhs) => {
+    const dx = rhs.energy - lhs.energy;
+    return (dx === 0) ? 0 : (rhs.efficiency - lhs.efficiency) / dx;
+  };
+
+  const m0 = slope(xy[i-2], xy[i-1]);
+  const m1 = slope(xy[i-1], xy[i]);
+  const m2 = slope(xy[i], xy[i+1]);
+  const m3 = slope(xy[i+1], xy[i+2]);
   
-  const n = xy.length;
-  if (i <= 1 || i >= n - 2) return 0;
-  
-  const m1 = (xy[i].efficiency - xy[i-1].efficiency) / (xy[i].energy - xy[i-1].energy);
-  const m2 = (xy[i+1].efficiency - xy[i].efficiency) / (xy[i+1].energy - xy[i].energy);
-  const m3 = (xy[i+2].efficiency - xy[i+1].efficiency) / (xy[i+2].energy - xy[i+1].energy);
-  const m0 = i >= 2 ? (xy[i-1].efficiency - xy[i-2].efficiency) / (xy[i-1].energy - xy[i-2].energy) : m1;
-  
-  const dm1 = Math.abs(m2 - m1);
-  const dm2 = Math.abs(m0 - m1);
+  const dm1 = Math.abs(m1 - m0);
   const dm3 = Math.abs(m3 - m2);
   
   if (dm1 + dm3 === 0) {
@@ -21,7 +21,7 @@ function calcA(i, xy) {
   return (dm3 * m1 + dm1 * m2) / (dm1 + dm3);
 }
 
-// Akima interpolation function
+// Akima interpolation function; must match DetectorPeakResponse::akimaInterpolate(...)
 function akimaInterpolate(z, xy) {
   if (!xy || xy.length === 0) return 0;
   if (xy.length === 1) return xy[0].efficiency;
@@ -44,6 +44,11 @@ function akimaInterpolate(z, xy) {
   if (h === 0) return y0;
   
   const t = (z - x0) / h;
+  
+  const n = xy.length;
+  if (n < 6 || i < 2 || (n - i) <= 3) {
+    return y0 + t * (y1 - y0);
+  }
   
   const a0 = calcA(i, xy);
   const a1 = calcA(i + 1, xy);

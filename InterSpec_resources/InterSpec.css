@@ -21,6 +21,12 @@ body {
   color: var(--interspec-text-color);
 }
 
+/* Shows through a WPanel's title bar when a component makes that transparent; wt.css has it a
+   fixed #EEEEEE. */
+.Wt-panel {
+  background-color: var(--interspec-panel-background);
+}
+
 
 /* For when the app requests to go fullscreen in our JS. */
 /* On Safari if we out .Wt-domRoot:fullscreen in with the list of the above, it makes the statement
@@ -63,6 +69,12 @@ input.InputValueError, textarea.InputValueError, select.InputValueError {
 /* Anything else Wt-invalid is toggled on by hand (e.g. a table of values) */
 .Wt-invalid:not(input):not(textarea):not(select) {
   background-color: var(--interspec-error-background);
+}
+
+/* Wt's WSpinBox.js treats a click in the right-most 22px of the box as one on the up/down arrows, but
+   wt.css only keeps the text clear of 16px of that. */
+.Wt-spinbox {
+  padding-inline-end: 22px;
 }
 
 /* A short message beside or under the input it is about */
@@ -1005,6 +1017,13 @@ button.Wt-btn.LinkBtn.Wt-disabled, button.Wt-btn.LinkBtn.Wt-disabled:hover
 
 
 
+/* Set by AuxWindow::setHidden() - see the note there.  `!important`, and the descendants, because Wt's
+   JavaScript makes dialogs, and the layouts in them, visible through their inline styles. */
+.AuxWindowHidden, .AuxWindowHidden *
+{
+  visibility: hidden !important;
+}
+
 .AuxWindow-content
 {
 padding: 0px;
@@ -1812,12 +1831,6 @@ button.Wt-btn.with-label.LightButton,
   }
 
   /* Customize WTabWidget to look a little more modern/flat */
-  br.Wt-tabs-clear
-  {
-    /*Fix an undesired display issue with WTabWidget (at least Wt pre 3.3.4)*/
-    display: none;
-  }
-  
   .Wt-tabs {
     display: -webkit-box;
     display: -ms-flexbox;
@@ -2039,8 +2052,7 @@ button.Wt-btn.with-label.LightButton,
   max-height: 15em; /* A bit of a workaround, to make sure the whole popup is visible */
 }
 
-.Wt-suggest.nuclide-suggest li,
-.Wt-suggest.nuclide-suggest .Wt-suggest-item
+.Wt-suggest.nuclide-suggest li
 {
   min-width: 80px;
   width: 100%;

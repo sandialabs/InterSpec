@@ -76,7 +76,7 @@
   <message id="ctwidget-time-background">خلفية مخطط الوقت</message>
   <message id="ctwidget-time-background-desc">لون خلفية مخطط الوقت</message>
   <message id="ctwidget-time-margins">هوامش مخطط الوقت</message>
-  <message id="ctwidget-time-margins-desc">لون هوامش مخطط الطيف</message>
+  <message id="ctwidget-time-margins-desc">لون هوامش مخطط الوقت</message>
   <message id="ctwidget-same-as-background">نفس الخلفية</message>
   <message id="ctwidget-time-text">نص مخطط الوقت</message>
   <message id="ctwidget-time-text-desc">لون نص مخطط الوقت (تسميات محور x و y)</message>

@@ -924,6 +924,13 @@ public:
                                    double &lower_value, double &upper_value,
                                    double &starting_value, double &step_size );
   
+  /** Returns if a skew parameter may have this value, e.g., when read from a file.
+
+   That is, if `value` is within #skew_parameter_range, or only as far outside of it as InterSpec itself gives to peaks.
+   Returns false if the parameter is not applicable to the skew type.
+   */
+  static bool is_valid_skew_value( const SkewType skew_type, const CoefficientType coefficient, const double value );
+  
   /** Returns the number of parameters required to describe the skew type.
    Will return 0, 1, 2, 3, 4, or 6 (the GADRAS types use 6).
    */
@@ -1055,6 +1062,21 @@ public:
    batch report's `AreaBetweenContinuumAndData` field.
    */
   double areaFromData( std::shared_ptr<const SpecUtils::Measurement> data ) const;
+  
+  /** Returns the counts of `data` in the ROI, minus the counts of the continuum; the area of a data-defined peak.
+
+   Unlike for #areaFromData, channels with fewer counts than the continuum are subtracted, so noise averages out.
+   Only the part of the ROI that is within the spectrum is used.
+
+   @param data_counts If not null, set to the counts of `data`, without the continuum being subtracted.
+   */
+  double netAreaFromData( const std::shared_ptr<const SpecUtils::Measurement> &data,
+                          double *data_counts = nullptr ) const;
+  
+  /** Sets the area of a data-defined peak, and its uncertainty, using #netAreaFromData.  To be called when the ROI,
+   continuum, or spectrum of the peak changes; does nothing for Gaussian peaks, whose area is fit.
+   */
+  void setAreaFromData( const std::shared_ptr<const SpecUtils::Measurement> &data );
   
   
   inline double meanUncert() const;
@@ -1431,11 +1453,24 @@ public:
               rapidxml::xml_node<char> *continuum_parent,
               std::map<std::shared_ptr<PeakContinuum>,int> &continuums ) const;
   
+  /** If `energy` of `reaction` is a line the reaction data had, before it was corrected in December 2026, but not any more,
+   gives the line that peaks with it are really of.
+
+   @param type The type of the peak, which is changed if the old line was an escape peak of the new one.
+   @returns false, with nothing changed, if it is not such a line, or the reaction data (still) has a line within 1 keV of it.
+   */
+  static bool replacedReactionLine( const std::string &reaction, const float energy, SourceGammaType &type,
+                                    std::string &new_reaction, float &new_energy );
+
   //fromXml(...) reverses toXml, with the exception of if the continuum ID isnt
   //  in continuums, an exeption will be thrown.
   //An exception will be thrown if errors are ran into
+  //If the peak was saved with a reaction line that has since been removed from the reaction data,
+  //  it is given the line now thought to be behind the peak, and a description of the change, like
+  //  "O(a,n) 870.7 keV is now N(a,p) 870.73 keV", is added to `source_updates` (if not nullptr).
   void fromXml( const rapidxml::xml_node<char> *node,
-            const std::map<int,std::shared_ptr<PeakContinuum> > &continuums );
+            const std::map<int,std::shared_ptr<PeakContinuum> > &continuums,
+            std::vector<std::string> *source_updates = nullptr );
   
 
 #if( SpecUtils_ENABLE_D3_CHART )

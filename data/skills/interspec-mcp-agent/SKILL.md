@@ -28,7 +28,8 @@ your back-end; do not give it to browsers.
    - `userSession`: pass it to every session tool;
    - `session_dir`: the session's directory under the exchange root (`<YYYY-MM-DD>_<userSession>`);
    - `upload_url`: where to upload files for this session;
-   - `expires_at`, and `limits` (upload, storage, and image sizes; idle timeout).
+   - `expires_at` (null if the server sets no maximum lifetime), and `limits` (upload, storage, and
+     image sizes; idle timeout, 0 for none).
 2. Work with it (below).
 3. **`close_session`** when done.  A session also ends after `idle_timeout_seconds` without calls,
    or at `expires_at`.  When a session ends its URLs stop working, and its directory is deleted

@@ -24,8 +24,11 @@
 #include "InterSpec_config.h"
 
 #include <mutex>
+#include <future>
+#include <memory>
 #include <string>
 #include <stdio.h>
+#include <algorithm>
 
 #if( !(defined(WIN32) || defined(UNDER_CE) || defined(_WIN32) || defined(WIN64)) )
 #include <pwd.h>
@@ -70,8 +73,10 @@
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/WarningWidget.h"
+#include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
+#include "InterSpec/FileDragUploadResource.h"
 
 #if( BUILD_AS_ELECTRON_APP )
 #include "target/electron/ElectronUtils.h"
@@ -87,6 +92,10 @@
 
 #if( USE_REMOTE_RID )
 #include "InterSpec/RemoteRid.h"
+#endif
+
+#if( USE_MCP_SERVER )
+#include "InterSpec/LlmMcpDispatcher.h"
 #endif
 
 #if( BUILD_AS_MCP_HTTP_SERVER )
@@ -134,7 +143,7 @@ namespace
 {
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   std::mutex AppInstancesMutex;
-  std::set<InterSpecApp *> AppInstances;
+  std::map<const InterSpecApp *,InterSpecApp::RunningSession> AppInstances;  //the pointer is only used as a key
   //note: could potentially use Wt::WServer::instance()->sessions() to retrieve
   //      sessionIds.
 #endif
@@ -182,11 +191,9 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   if( !checkExternalTokenFromUrl() )
   {
-#if( BUILD_AS_MCP_HTTP_SERVER )
     // The token may belong to a live session (this is then a duplicate), which the destructor
     //  must not mark as ended.
     m_externalToken.clear();
-#endif
     setTitle( "Error loading" );
     root()->addNew<WText>( "Invalid 'apptoken' specified, not loading" );
     WApplication::quit( "InterSpec is configured to not allow arbitrary sessions" );
@@ -198,6 +205,12 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
   setupDomEnvironment();
   setupWidgets( true );
 
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+  // Open what the user asked us to while we were starting.
+  for( const vector<string> &files_and_urls : InterSpecServer::session_started( m_externalToken ) )
+    userOpenAllAtOnce( files_and_urls );
+#endif
+
   Wt::log("debug") << "Done in InterSpecApp constructor.";
 }//InterSpecApp constructor
 
@@ -205,6 +218,13 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
 InterSpecApp::~InterSpecApp()
 {
   Wt::log("debug") << "Entering ~InterSpecApp() destructor.";
+
+  // ~WApplication would destroy these after the page is gone, which crashes, as Wt then has no application any more.
+  while( !m_widgetsToDestroy.empty() )
+  {
+    const std::unique_ptr<Wt::WWidget> widget = std::move( m_widgetsToDestroy.back() );
+    m_widgetsToDestroy.pop_back();
+  }
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   if( !m_externalToken.empty() )
@@ -217,6 +237,10 @@ InterSpecApp::~InterSpecApp()
     if( manager && !m_externalToken.empty() )
       manager->appEnded( m_externalToken, sessionId() );
   }
+#endif
+
+#if( USE_MCP_SERVER )
+  LlmMcpDispatcher::sessionEnded( sessionId() );
 #endif
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
@@ -557,18 +581,6 @@ void InterSpecApp::setupDomEnvironment()
       useStyleSheet( "InterSpec_resources/InterSpecMobileDroid.css" );
     else
       useStyleSheet( "InterSpec_resources/InterSpecMobileApple.css" );
-    
-    //Prevent mobile from showing spinner
-    const char *prevent_spinner_js = INLINE_JAVASCRIPT(
-      var s = document.createElement('style');
-      s.textContent = '.Wt-spinbox {background-image: inherit !important; '
-        + 'background-repeat: inherit !important; '
-        + 'background-position: inherit !important; '
-        + 'padding-right: inherit !important; }';
-      document.head.appendChild(s);
-    );
-
-    doJavaScript( prevent_spinner_js );
   }//if( isMobile() )
 
   
@@ -793,8 +805,9 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
   // Allow having an "internal" path where URI data is represented as part of the URL, for
   //   example https://interspec.example.com/?_=/G0/3000/eNrV...
   //  It probably doesnt make sense to support "drf", "specsum", "flux", "specexport", "detection-limit", and "simple-mda" here.
+  //  (Not after "Clear Session", when `attemptStateLoad` is false, as the path is still the original one.)
   const string &internal_path = environment().internalPath();
-  if( !loadedSpecFile
+  if( attemptStateLoad && !loadedSpecFile
      && (SpecUtils::istarts_with(internal_path, "/G0/")
          || SpecUtils::istarts_with(internal_path, "/decay/")
          || SpecUtils::istarts_with(internal_path, "/decaybatch/")
@@ -1072,7 +1085,7 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   {
     std::lock_guard<std::mutex> lock( AppInstancesMutex );
-    AppInstances.insert( this );
+    AppInstances[this] = RunningSession{ sessionId(), m_externalToken, m_startTime };
   }
 #endif
 
@@ -1317,23 +1330,73 @@ bool InterSpecApp::clientWindowClosed() const
 }//bool clientWindowClosed() const
 
 
-InterSpecApp *InterSpecApp::instanceFromExtenalToken( const std::string &idstr )
+std::vector<InterSpecApp::RunningSession> InterSpecApp::runningSessions()
 {
-  if( idstr.empty() )
-    return (InterSpecApp *)0;
+  std::vector<RunningSession> sessions;
   
   std::lock_guard<std::mutex> lock( AppInstancesMutex );
-  //Wt::log("debug") << "There are AppInstances=" << AppInstances.size() << "; we want session: '" << idstr << "'";
-  for( InterSpecApp *app : AppInstances )
+  for( const auto &app_session : AppInstances )
+    sessions.push_back( app_session.second );
+  
+  return sessions;
+}//std::vector<RunningSession> runningSessions()
+
+
+std::string InterSpecApp::sessionIdFromExternalToken( const std::string &idstr )
+{
+  if( idstr.empty() )
+    return "";
+  
+  for( const RunningSession &session : runningSessions() )
   {
-    Wt::WApplication::UpdateLock lock( app );
-    //Wt::log("debug") << "\tSession '" << idstr << "' An instance=" << app->externalToken();
-    if( app->externalToken() == idstr )
-      return app;
+    if( session.external_token == idstr )
+      return session.session_id;
   }
   
-  return nullptr;
-}//InterSpecApp *instanceFromExtenalToken( const std::string &idstr )
+  return "";
+}//std::string sessionIdFromExternalToken( const std::string &idstr )
+
+
+bool InterSpecApp::runInSession( const std::string &session_id, const std::function<void(InterSpecApp *)> &fcn )
+{
+  assert( !WApplication::instance() );
+  
+  WServer * const server = WServer::instance();
+  if( !server || session_id.empty() )
+    return false;
+  
+  // If the session ends before `fcn` gets run, the promise is destroyed without having been set
+  auto done = std::make_shared<std::promise<void>>();
+  std::future<void> result = done->get_future();
+  
+  // A delayed schedule() rather than post(), as Wt runs posts, of all sessions, one after the other, and `fcn` may
+  //  take a while (e.g., to open a file).
+  server->schedule( std::chrono::milliseconds(1), session_id, [fcn, done = std::move(done)](){
+    try
+    {
+      InterSpecApp * const app = dynamic_cast<InterSpecApp *>( WApplication::instance() );
+      if( !app )
+        throw std::runtime_error( "Not an InterSpec session" );
+      
+      fcn( app );
+      app->triggerUpdate();
+      done->set_value();
+    }catch( ... )
+    {
+      done->set_exception( std::current_exception() );
+    }
+  } );
+  
+  try
+  {
+    result.get();
+  }catch( std::future_error & )
+  {
+    return false;
+  }
+  
+  return true;
+}//bool runInSession(...)
 
 
 bool InterSpecApp::userOpenFromFileSystem( const std::string &path )
@@ -1344,11 +1407,79 @@ bool InterSpecApp::userOpenFromFileSystem( const std::string &path )
 }//bool userOpenFromFileSystem(...)
 
 
-std::set<InterSpecApp *> InterSpecApp::runningInstances()
+std::vector<std::string> InterSpecApp::filesForBatchTool( const std::vector<std::string> &files_and_urls )
 {
-  std::lock_guard<std::mutex> lock( AppInstancesMutex );
-  return AppInstances;
-}//set<InterSpecApp *> runningInstances()
+  vector<string> spectra;
+  
+#if( USE_BATCH_GUI_TOOLS )
+  // Names of other files InterSpec opens, or gets asked to, that `SpecUtils::likely_not_spec_file(...)` doesnt know
+  const char * const other_endings[] = {
+    ".ispkg", ".json", ".calp", ".act.shield.xml", "_releff.xml",
+    "drf.xml", "drfinfo.csv", "efficiency.csv", ".tsv", ".ecc", ".gis", ".par", ".outx", ".savx", ".detx",
+    ".svg", ".heic", ".7z", ".rar", ".tar"
+  };
+  
+  for( const string &path : files_and_urls )
+  {
+    // ".lis" is taken to not be a spectrum file, but we do open ORTEC list mode files
+    bool is_other = !SpecUtils::is_file( path )
+                    || (SpecUtils::likely_not_spec_file( path ) && !SpecUtils::iends_with( path, ".lis" ));
+    for( const char * const ending : other_endings )
+      is_other = (is_other || SpecUtils::iends_with( path, ending ));
+    
+    if( !is_other )
+      spectra.push_back( path );
+  }//for( const string &path : files_and_urls )
+  
+  if( spectra.size() < 4 )
+    spectra.clear();
+#endif //USE_BATCH_GUI_TOOLS
+  
+  return spectra;
+}//std::vector<std::string> filesForBatchTool(...)
+
+
+int InterSpecApp::userOpenAllAtOnce( const std::vector<std::string> &files_and_urls )
+{
+  if( !m_viewer )
+    return 0;
+  
+  const vector<string> batch_files = filesForBatchTool( files_and_urls );
+  int num_opened = static_cast<int>( batch_files.size() );
+  
+  for( const string &to_open : files_and_urls )
+  {
+    if( std::find( begin(batch_files), end(batch_files), to_open ) != end(batch_files) )
+      continue;
+    
+    const bool is_url = (SpecUtils::istarts_with( to_open, "interspec:" ) || SpecUtils::istarts_with( to_open, "raddata:" ));
+    if( is_url ? handleAppUrl( to_open ) : userOpenFromFileSystem( to_open ) )
+      num_opened += 1;
+    else
+      cerr << "InterSpec failed to open " << (is_url ? "app-url" : "file") << ": '" << to_open << "'" << endl;
+  }//for( const string &to_open : files_and_urls )
+  
+#if( USE_BATCH_GUI_TOOLS )
+  // Last, as the others may open modal windows (e.g., to select a file from a ZIP), and only the one opened last reacts
+  m_viewer->fileManager()->batchDragNDrop()->addLocalFiles( batch_files );
+#endif
+  
+  return num_opened;
+}//int userOpenAllAtOnce(...)
+
+
+void InterSpecApp::saveStateOfSession( const std::string &externalToken )
+{
+  WServer * const server = WServer::instance();
+  if( !server || externalToken.empty() )
+    return;
+  
+  server->postAll( [externalToken](){
+    InterSpecApp * const app = dynamic_cast<InterSpecApp *>( WApplication::instance() );
+    if( app && (app->m_externalToken == externalToken) )
+      app->prepareForEndOfSession();
+  } );
+}//void saveStateOfSession( const std::string &externalToken )
 
 #endif //#if( !BUILD_FOR_WEB_DEPLOYMENT )
 
@@ -1859,7 +1990,7 @@ const set<string> &InterSpecApp::languagesAvailable()
   
   static bool s_have_inited = false;
   static set<string> s_languages;
-  std::mutex s_languages_mutex;
+  static std::mutex s_languages_mutex;
   
   std::lock_guard<std::mutex> lock( s_languages_mutex );
   
@@ -1944,6 +2075,12 @@ bool InterSpecApp::removeGlobalCssRule( const std::string &rulename )
 
   return true;
 }//bool removeGlobalCssRule(...)
+
+
+std::vector<std::unique_ptr<Wt::WWidget>> &InterSpecApp::widgetsToDestroy()
+{
+  return m_widgetsToDestroy;
+}//widgetsToDestroy()
 
 
 #if( USING_ELECTRON_NATIVE_MENU )

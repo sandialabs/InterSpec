@@ -230,8 +230,13 @@ struct Objective
   string name;
   Wt::WFlags<PeakFitLM::PeakFitLMOptions> flags;
   /** Report the area uncertainty conditional on the fitted shapes (amplitude over
-   `PeakFitLM::peak_detection_significance` with chi2 weights) instead of the fit's marginal one. */
+   `PeakFitLM::peak_detection_significance`, with the weights of the fit's objective) instead of the
+   fit's marginal one. */
   bool conditional_uncert = false;
+  /** "mean", "fwhm" or "both": after the fit, refit with each peak's mean and/or FWHM held at its fitted
+   value, and report that refit - its area uncertainty is marginal over the other shape parameters but
+   not the held ones, which separates their contributions ("both" should reproduce the conditional one). */
+  string hold;
 };
 
 
@@ -249,6 +254,12 @@ vector<Objective> available_objectives()
   // The chi2 fit with area uncertainties conditional on the means/widths/skew (the pre-2026-10
   //  reported uncertainty), for comparing uncertainty calibration.
   answer.push_back( { "chi2-cond", neyman, true } );
+
+  // Decomposition of the default fit's marginal area uncertainty (see Objective::hold).
+  answer.push_back( { "default-cond", Wt::WFlags<PeakFitLM::PeakFitLMOptions>(), true } );
+  answer.push_back( { "default-holdmean", Wt::WFlags<PeakFitLM::PeakFitLMOptions>(), false, "mean" } );
+  answer.push_back( { "default-holdfwhm", Wt::WFlags<PeakFitLM::PeakFitLMOptions>(), false, "fwhm" } );
+  answer.push_back( { "default-holdboth", Wt::WFlags<PeakFitLM::PeakFitLMOptions>(), false, "both" } );
   return answer;
 }
 
@@ -684,6 +695,15 @@ vector<Problem> build_synthetic_problems( const set<string> &suites )
     }//for( det_fwhm )
   }//if( primary )
 
+  // No peak in the data: how often a test keeps a peak fit to noise (the area-0 study of the
+  //  significance tests).
+  if( suites.count( "null" ) )
+  {
+    for( const pair<DetClass,double> &df : vector<pair<DetClass,double>>{ { sm_det_hpge, 6.0 }, { sm_det_hpge, 15.0 }, { sm_det_nai, 15.0 } } )
+      for( const double level : { 0.1, 0.3, 1.0, 3.0, 10.0, 100.0 } )
+        add( make_synthetic_problem( "null", df.first, df.second, 0.0, level, "Linear", noskew, true, "single" ) );
+  }//if( null )
+
   const vector<pair<DetClass,double>> reduced_det{ { sm_det_hpge, 6.0 }, { sm_det_nai, 15.0 } };
   const vector<double> reduced_areas{ 30.0, 300.0, 1.0E4 };
   const vector<double> reduced_levels{ 0.1, 1.0, 10.0, 100.0 };
@@ -1003,6 +1023,13 @@ struct FitRecord
 
   // The solver's work, also from the diagnostics
   PeakFitLM::FitObjectiveDiagnostics solver;
+
+  // chi2_significance_test on the matched peak (its ROI's other peaks not passed, as fit_peaks_LM calls it):
+  //  whether its gates pass, and the with/without-peak statistics of the Neyman and the deviance versions.
+  int sig_gates = -1;
+  double sig_chi2_with = NAN, sig_chi2_without = NAN, sig_dev_with = NAN, sig_dev_without = NAN;
+  int roi_sparse = -1;   // PeakFitLM::is_sparse_roi of the fit
+  double det_z = NAN;    // PeakFitLM::peak_detection_significance, weights of the default fit (BatchPeak's gate)
 };
 
 
@@ -1143,13 +1170,36 @@ vector<FitRecord> run_one( const vector<Problem> &problems, const size_t prob_in
     const PeakFitLM::FitObjectiveDiagnostics diag = PeakFitLM::take_fit_objective_diagnostics();
 
     fit = sorted_by_mean( fit );
+    if( !objectives[oi].hold.empty() && !fit.empty() )
+    {
+      vector<shared_ptr<const PeakDef>> held;
+      for( const shared_ptr<const PeakDef> &p : fit )
+      {
+        auto copy = make_shared<PeakDef>( *p );
+        if( objectives[oi].hold != "fwhm" )
+          copy->setFitFor( PeakDef::Mean, false );
+        if( objectives[oi].hold != "mean" )
+          copy->setFitFor( PeakDef::Sigma, false );
+        held.push_back( copy );
+      }
+      try
+      {
+        fit = sorted_by_mean( PeakFitLM::fit_peaks_in_roi_LM( held, data, prob.det_type, objectives[oi].flags ) );
+      }catch( std::exception &e )
+      {
+        error = e.what();
+        fit.clear();
+      }
+    }//if( refit with shape parameters held )
+
     if( objectives[oi].conditional_uncert )
     {
+      const bool chi2_weights = objectives[oi].flags.test( PeakFitLM::PeakFitLMOptions::NoSparseDataLikelihood );
       vector<shared_ptr<const PeakDef>> conditional;
       for( const shared_ptr<const PeakDef> &p : fit )
       {
         auto copy = make_shared<PeakDef>( *p );
-        const double z = PeakFitLM::peak_detection_significance( *p, fit, data, /*chi2_weights=*/ true );
+        const double z = PeakFitLM::peak_detection_significance( *p, fit, data, chi2_weights );
         if( (z != 0.0) && std::isfinite( z ) )
           copy->setAmplitudeUncert( std::fabs( p->amplitude() / z ) );
         conditional.push_back( copy );
@@ -1243,6 +1293,24 @@ vector<FitRecord> run_one( const vector<Problem> &problems, const size_t prob_in
       r.neyman_chi2 = neyman;
       r.deviance = deviance;
       const shared_ptr<const PeakDef> &p = matched[pi];
+      if( p && error.empty() )
+      {
+        try
+        {
+          r.roi_sparse = PeakFitLM::is_sparse_roi( fit, data ) ? 1 : 0;
+          r.det_z = PeakFitLM::peak_detection_significance( *p, fit, data, false );
+          r.sig_gates = chi2_significance_test( *p, 0.0, 0.0, {}, data ) ? 1 : 0;
+          SignificanceTestStatistics chi2_stats{ NAN, NAN }, dev_stats{ NAN, NAN };
+          chi2_significance_test( *p, 0.0, 1.0, {}, data, false, &chi2_stats );
+          chi2_significance_test( *p, 0.0, 1.0, {}, data, true, &dev_stats );
+          r.sig_chi2_with = chi2_stats.with_peak;
+          r.sig_chi2_without = chi2_stats.without_peak;
+          r.sig_dev_with = dev_stats.with_peak;
+          r.sig_dev_without = dev_stats.without_peak;
+        }catch( std::exception & )
+        {
+        }
+      }//if( p && error.empty() )
       if( !error.empty() )
       {
         r.status = "throw";
@@ -1367,7 +1435,8 @@ void write_outputs( const string &out_dir, const vector<Problem> &problems, cons
            "\tarea\tarea_unc\tmean\tmean_unc\tfwhm\tfwhm_unc\tchi2dof_stamp\tneyman_chi2\tdeviance\tnchan\tcpu_s\tmessage"
            "\tfell_back\tirls_passes\tirls_converged\tsp_min\tsp_mean\tsp_roi\tsp_peak\tsp_nt\tsparse_rois"
            "\tsolves\tsteps_ok\tsteps_bad\tevals_d\tevals_j\tls_steps\tretries\tnumdiff\ton_bound"
-           "\tsolver_res\tsolver_jac\tsolver_s\n";
+           "\tsolver_res\tsolver_jac\tsolver_s"
+           "\troi_sparse\tdet_z\tsig_gates\tsig_chi2_with\tsig_chi2_without\tsig_dev_with\tsig_dev_without\n";
     for( const FitRecord &r : records )
     {
       const Problem &prob = problems[r.problem];
@@ -1390,7 +1459,9 @@ void write_outputs( const string &out_dir, const vector<Problem> &problems, cons
           << "\t" << r.solver.num_jet_evals << "\t" << r.solver.num_line_search_steps
           << "\t" << r.solver.num_iteration_limit_retries << "\t" << r.solver.num_numeric_diff_fallbacks
           << "\t" << r.solver.num_pars_on_bound << "\t" << r.solver.num_residual_evals
-          << "\t" << r.solver.num_jacobian_evals << "\t" << fmt(r.solver.solver_seconds) << "\n";
+          << "\t" << r.solver.num_jacobian_evals << "\t" << fmt(r.solver.solver_seconds)
+          << "\t" << r.roi_sparse << "\t" << fmt(r.det_z) << "\t" << r.sig_gates << "\t" << fmt(r.sig_chi2_with) << "\t" << fmt(r.sig_chi2_without)
+          << "\t" << fmt(r.sig_dev_with) << "\t" << fmt(r.sig_dev_without) << "\n";
     }
   }
 
@@ -1580,8 +1651,8 @@ void print_usage()
           "  --no-pseudo                   skip the noise-free pseudo-truth fits\n"
           "  --datadir=DIR                 InterSpec data directory (default: searched for)\n"
           " synthetic:\n"
-          "  --suites=primary,cont,skew,topo,skewall,contall\n"
-          "                                which parts of the grid (default all)\n"
+          "  --suites=primary,cont,skew,topo,skewall,contall,null\n"
+          "                                which parts of the grid (default all but null: area-0 problems)\n"
           " inject:\n"
           "  --inject-dir=DIR              peak_fit_accuracy_inject_compact directory\n"
           "  --dets=A,B,...                detector directories (default: a 10-detector subset)\n"

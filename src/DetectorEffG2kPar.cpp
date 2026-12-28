@@ -135,7 +135,7 @@ double DetectorDef::d( int i ) const
 
 namespace
 {
-/** Parses one comma-separated token to a number, or returns NaN (mirrors the
+/** Parses one comma-separated token to a finite number, or returns NaN (mirrors the
  Python `_num`, which returns None). */
 double parse_num( const std::string &tok )
 {
@@ -150,12 +150,20 @@ double parse_num( const std::string &tok )
     // Reject trailing garbage so "12abc" is not silently accepted as 12.
     while( pos < t.size() && std::isspace( static_cast<unsigned char>(t[pos]) ) )
       ++pos;
-    return (pos == t.size()) ? v : std::numeric_limits<double>::quiet_NaN();
+    return ((pos == t.size()) && std::isfinite( v )) ? v : std::numeric_limits<double>::quiet_NaN();
   }catch( const std::exception & )
   {
     return std::numeric_limits<double>::quiet_NaN();
   }
 }//parse_num(...)
+
+
+/** Parses one of the constants next to the .par field; zero if it is not a number that fits an int. */
+int parse_code( const std::string &tok )
+{
+  const double v = parse_num( tok );
+  return (std::fabs( v ) < std::numeric_limits<int>::max()) ? static_cast<int>( v ) : 0;  //false for NaN
+}//parse_code(...)
 
 
 /** Best-effort serial number from a "# ..." comment line: the token following
@@ -287,17 +295,15 @@ std::vector<DetectorDef> parseDetectorTxt( std::istream &input )
 
     // Numeric fields between the name and the .par token: D1..D7 then the
     //  "26" type code (8 values in every observed file; keep whatever is there).
-    std::vector<double> scalars;
-    for( size_t k = 1; k < par_idx; ++k )
-    {
-      const double v = parse_num( parts[k] );
-      if( !std::isnan( v ) )
-        scalars.push_back( v );
-    }
+    //  A blank field is NaN, and does not move the ones after it.  Text in front
+    //  of the 8 values is the rest of a name with a comma in it.
+    size_t first_scalar = 1;
+    while( ((first_scalar + 8) < par_idx) && std::isnan( parse_num( parts[first_scalar] ) ) )
+      ++first_scalar;
     auto scalar = [&]( size_t idx ) -> double
     {
-      return (idx < scalars.size()) ? scalars[idx]
-                                    : std::numeric_limits<double>::quiet_NaN();
+      return ((first_scalar + idx) < par_idx) ? parse_num( parts[first_scalar + idx] )
+                                              : std::numeric_limits<double>::quiet_NaN();
     };
     rec.d1_crystal_diam_mm = scalar( 0 );
     rec.d2_crystal_len_mm  = scalar( 1 );
@@ -306,15 +312,10 @@ std::vector<DetectorDef> parseDetectorTxt( std::istream &input )
     rec.d5_endcap_len_mm   = scalar( 4 );
     rec.d6_mm              = scalar( 5 );
     rec.d7_mm              = scalar( 6 );
-    {
-      const double tc = scalar( 7 );
-      rec.typeCode = std::isnan( tc ) ? 0 : static_cast<int>( tc );
-    }
+    if( (first_scalar + 7) < par_idx )
+      rec.typeCode = parse_code( parts[first_scalar + 7] );
     if( par_idx + 1 < parts.size() )
-    {
-      const double kv = parse_num( parts[par_idx + 1] );
-      rec.kCode = std::isnan( kv ) ? 0 : static_cast<int>( kv );
-    }
+      rec.kCode = parse_code( parts[par_idx + 1] );
 
     ++i;
 
@@ -411,6 +412,14 @@ bool isCandidateDetectorTxt( const std::string &headerText )
 }//isCandidateDetectorTxt(...)
 
 
+bool startsWithDetectorTxtComment( const std::string &headerText )
+{
+  const size_t start = SpecUtils::starts_with( headerText, "\xEF\xBB\xBF" ) ? 3 : 0;
+  const size_t pos = headerText.find_first_not_of( " \t\r\n\v\f", start );
+  return (pos != std::string::npos) && (headerText[pos] == '#');
+}//startsWithDetectorTxtComment(...)
+
+
 //=============================================================================
 //  .PAR  (binary spatial-efficiency grid)   - a port of par_decode.py
 //=============================================================================
@@ -496,10 +505,12 @@ ParFile parseParFile( const std::vector<uint8_t> &bytes )
     if( std::fabs( marker - sm_record_marker ) > 1e-3 )
       throw std::runtime_error( "parseParFile: record marker missing (framing derivation failed)." );
 
-    if( g.ncols == 0 || g.nrows == 0 )
+    // Interpolation needs two rows and columns, and steps that give an index which fits an int.
+    if( g.ncols < 2 || g.nrows < 2 )
       throw std::runtime_error( "parseParFile: degenerate grid dimensions." );
-    if( g.theta_step_rad <= 0.0 || g.r_step <= 0.0 )
-      throw std::runtime_error( "parseParFile: non-positive grid step." );
+    if( !(g.theta_step_rad > 1.0e-6) || !(g.r_step > 1.0e-6)
+        || !std::isfinite( g.theta_step_rad ) || !std::isfinite( g.r_step ) )
+      throw std::runtime_error( "parseParFile: invalid grid step." );
 
     const size_t ncell = static_cast<size_t>(g.nrows) * g.ncols;
     if( 28 + 2 * ncell != record_bytes )
@@ -1258,6 +1269,20 @@ ceelo::GeometryDescriptor geometryFromDetectorDef( const DetectorDef &def,
   const double len_mm = def.d2_crystal_len_mm;
   if( !(diam_mm > 0.0) || !(len_mm > 0.0) )
     throw std::runtime_error( "makeDrf: DETECTOR.txt is missing the crystal diameter/length." );
+
+  // A field that is blank, or not a number, is NaN; it has no part in the geometry below.
+  std::string missing;
+  for( const std::pair<double,const char *> &field
+       : { std::make_pair( def.d3_window_diam_mm, "window diameter" ),
+           std::make_pair( def.d5_endcap_len_mm, "endcap length" ),
+           std::make_pair( def.d6_mm, "D6 field" ),
+           std::make_pair( def.d7_mm, "depth of the crystal behind the endcap" ) } )
+  {
+    if( std::isnan( field.first ) )
+      missing += std::string( missing.empty() ? "" : ", " ) + field.second;
+  }
+  if( !missing.empty() )
+    warnings.push_back( "DETECTOR.txt has no value for: " + missing + "; the geometry is made without" );
 
   const double radius_cm = 0.05 * diam_mm;    // (diam/2)/10
   const double length_cm = 0.1 * len_mm;

@@ -320,6 +320,12 @@ private:
      */
     std::map<const SandiaDecay::Element *,std::vector<std::tuple<const SandiaDecay::Nuclide *,double,bool>>> m_nuclideFractions_;
     
+    /** The elements whose nuclides added up to more than 101% of the element in the XML read by #deSerialize, and what they added
+     up to (e.g., 1.13); they were scaled to add up to one.  What uses the shielding should tell the user, as activities are lower
+     than when it was saved.  Only happens for XML from before version 0.4; not written by #serialize.
+     */
+    std::map<const SandiaDecay::Element *,double> m_scaledFractionSums;
+    
     // Trace-source stuff
     std::vector<TraceSourceInfo> m_traceSources;
     
@@ -327,7 +333,15 @@ private:
     ShieldingInfo();
     
     rapidxml::xml_node<char> *serialize( rapidxml::xml_node<char> *parent_node ) const;
-    void deSerialize( const rapidxml::xml_node<char> *shield_node );
+    
+    /** Reads what #serialize wrote.
+     
+     @param scaled_nuclides If non-null, the self-attenuating source nuclides whose mass fractions had to be scaled down are
+            added to it, with the factor they were scaled by.  This only happens for XML from before version 0.4, whose fractions
+            could come to more than all of the element; an activity saved with that XML must be scaled the same.
+     */
+    void deSerialize( const rapidxml::xml_node<char> *shield_node,
+                      std::map<const SandiaDecay::Nuclide *,double> *scaled_nuclides = nullptr );
     
     /** Encodes current tool state to app-url format.  Returned string is just the query portion of URL;
      so will look something like "V=1&G=S&D1=1.2cm", and it will not be url-encoded.
@@ -1223,6 +1237,14 @@ private:
 
   /** The nuclide that defines the (possibly shared) age of `src`: `src.ageDefiningNuc` if set, else `src.nuclide`. */
   const SandiaDecay::Nuclide *age_definer( const SourceFitDef &src );
+
+  /** Makes sure every age-defining nuclide in `sources` is itself one of `sources`, and defines its own age; without this
+   the age of the others can not be looked up.  Call after removing sources.
+
+   If the nuclide that defined a shared age is missing, the first of those sharing it takes over, with the age, and age fit
+   flag, the missing one has in `previous` (or else its own).
+   */
+  void reassign_age_definers( std::vector<SourceFitDef> &sources, const std::vector<SourceFitDef> &previous );
 
   /** How well the age shared by the sources whose age `definer` defines can be determined from the
    peaks (those with `useForShieldingSourceFit()`) of those sources.

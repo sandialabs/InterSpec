@@ -24,6 +24,7 @@
 
 #include <regex>
 #include <iostream>
+#include <algorithm>
 
 #include <boost/program_options.hpp>
 
@@ -51,6 +52,9 @@ using namespace std;
 
 namespace
 {
+  const char * const sm_none_succeeded_msg = "None of the input files could be analyzed.";
+
+
   set<int> sequenceStrToSampleNums( string fulltxt )
   {
     //Lets replace numbers seperated by spaces, to be seperated by commas.
@@ -95,11 +99,18 @@ namespace
           if( last < first )
             std::swap( last, first );
 
-          for( int i = first; i <= last; ++i )
-            sampleNumToLoad.insert( i );
+          // No file has anywhere near this many samples, but all the numbers would be put in memory.
+          if( (last - first) > 1000000 )
+            throw runtime_error( "Range is too large" );
+
+          for( int64_t i = first; i <= last; ++i )  // `last` can be the largest int
+            sampleNumToLoad.insert( static_cast<int>(i) );
         }else
         {
-          const int sample = std::stoi( textStr );
+          size_t num_chars = 0;
+          const int sample = std::stoi( textStr, &num_chars );
+          if( num_chars != textStr.size() )
+            throw runtime_error( "Not just a number" );
 
           sampleNumToLoad.insert( sample );
         }//if( is sample range ) / else
@@ -111,7 +122,163 @@ namespace
     
     return sampleNumToLoad;
   }//set<int> sequenceStrToSampleNums( string fulltxt )
-  
+
+
+  /** Changes option names that are synonyms to the main name of the option.
+
+   With both names in the variables map, which value gets used would depend on alphabetical order, so the
+   (empty) default of "drf-file" would replace the value given for "det-eff-file".
+   */
+  void use_main_option_names( boost::program_options::parsed_options &opts )
+  {
+    for( boost::program_options::option &opt : opts.options )
+    {
+      if( opt.string_key == "det-eff-file" )
+        opt.string_key = "drf-file";
+      else if( opt.string_key == "det-eff-name" )
+        opt.string_key = "drf-name";
+    }
+  }//void use_main_option_names( parsed_options &opts )
+
+
+  /** The options of the program itself, and of the batch modes that can use an INI file.
+
+   A mode is given the whole command line of the program, and the same INI file can be used for all the modes, so the
+   ones of these that a mode does not have are ignored.  Any other name is a mistake, such as a misspelled option.
+   */
+  const char * const ns_known_options[] = {
+    // The program (see main.cpp and BatchMain.cpp)
+    "help", "config", "docroot", "userdatadir", "static-data-dir", "http-port", "http-address", "llm-config-dir",
+    "batch-peak-fit", "batch-act-fit", "batch-iso-from-nucs", "batch-cascade-factors",
+    // batch-peak-fit and batch-act-fit
+    "ini-file", "exemplar", "exemplar-sample-nums", "input-file", "fit-all-peaks", "refit-energy-cal",
+    "use-exemplar-energy-cal", "use-exemplar-energy-cal-for-background", "peak-stat-threshold", "peak-shape-threshold",
+    "write-n42-with-results", "overwrite-output-files", "peak-csv-output", "result-json-output", "concatenate-to-n42",
+    "multi-sample-handling", "print", "out-dir", "back-sub-file", "background-sample-nums",
+    "use-existing-background-peaks", "include-nonfit-peaks", "not-fit-peak-mda", "mda-confidence-level",
+    "mda-side-channels", "mda-roi-num-fwhm", "file-report-template", "summary-report-template",
+    "report-template-include-dir",
+    // batch-act-fit
+    "drf-file", "det-eff-file", "drf-name", "det-eff-name", "distance", "use-bq", "hard-background-subtract",
+    // batch-iso-from-nucs, besides the ones above that it has too
+    "rel-eff-config-file", "energy-cal-type", "background-subtract", "fwhm-form", "skew-type",
+    "auto-profile-weak-mass-fractions", "profile-mass-fraction", "robust-solve"
+  };//ns_known_options
+
+
+  /** The ones of #ns_known_options that do not need a value; all except "help" can be given a boolean value. */
+  const char * const ns_known_switches[] = {
+    "help", "batch-peak-fit", "batch-act-fit", "batch-iso-from-nucs", "batch-cascade-factors",
+    "fit-all-peaks", "refit-energy-cal", "use-exemplar-energy-cal", "use-exemplar-energy-cal-for-background",
+    "write-n42-with-results", "overwrite-output-files", "peak-csv-output", "result-json-output", "concatenate-to-n42",
+    "print", "use-existing-background-peaks", "use-bq", "hard-background-subtract", "auto-profile-weak-mass-fractions",
+    "robust-solve"
+  };//ns_known_switches
+
+
+  /** Checks the parts of the command line that are not for the options of a mode; `opts` is what the mode made of it,
+   using all of its options at once.  Nothing is checked if the help is asked for.
+
+   Throws exception if there is an option that is not in #ns_known_options, or a value that no option takes.
+   */
+  void check_unused_arguments( const boost::program_options::parsed_options &opts )
+  {
+    // The help is all that will be shown.  Also, "-help" is read as "-h", followed by an "-e" that no mode has.
+    for( const boost::program_options::option &opt : opts.options )
+    {
+      if( opt.string_key == "help" )
+        return;
+    }
+
+    // The start of a name will do, the same as for the options of a mode
+    const auto is_start_of = []( const string &name ){
+      return [&name]( const char *known ){ return SpecUtils::starts_with( known, name.c_str() ); };
+    };
+
+    string other_option;  //the option before the value, if it is not one of this mode, and does not have its value yet
+    for( const boost::program_options::option &opt : opts.options )
+    {
+      // The first of joined one-letter switches, like the "-a" of "-ab", does not have its text
+      const string &name = opt.string_key, &txt = (opt.original_tokens.empty() ? name : opt.original_tokens[0]);
+      const string prev_option = other_option;
+      other_option.clear();
+
+      const bool after_switch = !prev_option.empty()
+                                && std::any_of( begin(ns_known_switches), end(ns_known_switches), is_start_of(prev_option) );
+
+      // Values like "-.5", or "-my.csv", look like options
+      const bool is_number = (name.size() == 2) && (name[0] == '-') && (name.find_first_of( "0123456789." ) == 1);
+      const bool is_value = name.empty()
+                            || (!prev_option.empty() && (is_number || ((name[0] == '-') && !after_switch)));
+      if( is_value )
+      {
+        bool is_used = !prev_option.empty();
+        if( after_switch && !is_number )
+        {
+          const auto is_txt = [&txt]( const char *word ){ return SpecUtils::iequals_ascii( txt, word ); };
+          const auto yes = { "true", "yes", "on", "1" }, no = { "false", "no", "off", "0" };
+          is_used = std::any_of( begin(yes), end(yes), is_txt )
+                    || (!SpecUtils::starts_with( prev_option, "batch-" ) && std::any_of( begin(no), end(no), is_txt ));
+        }
+
+        if( !is_used && !txt.empty() )
+          throw runtime_error( "'" + txt + "' was given without an option before it that can use it" );
+        continue;
+      }//if( a value, and not an option )
+
+      if( !opt.unregistered )
+        continue;
+
+      const bool is_known = (name == "-h") || (name == "-c") || (name == "-i")
+                            || std::any_of( begin(ns_known_options), end(ns_known_options), is_start_of(name) );
+      if( !is_known )
+        throw runtime_error( "unknown option '" + txt.substr( 0, txt.find('=') ) + "'" );
+
+      if( opt.value.empty() )  // not like "--name=value"
+        other_option = name;
+    }//for( loop over the options, and the values that no option took )
+  }//void check_unused_arguments( const parsed_options &opts )
+
+
+  /** Adds the options in the INI file to `vm`; the ones already in it (e.g., from the command line) are kept.
+   The options in #ns_known_options that are not in `desc` are ignored.
+
+   Throws exception if the file, or the value of one of its options, can not be read, or it has an unknown option.
+   */
+  void store_ini_file( const string &path, const boost::program_options::options_description &desc,
+                       boost::program_options::variables_map &vm )
+  {
+    try
+    {
+#ifdef _WIN32
+      ifstream input( SpecUtils::convert_from_utf8_to_utf16( path ).c_str() );
+#else
+      ifstream input( path.c_str() );
+#endif
+      if( !input )
+        throw runtime_error( "could not open file" );
+
+      // Some text editors start a UTF-8 file with a byte-order mark, which is not part of the first option
+      if( input.peek() == 0xEF )
+        input.ignore( 3 );
+
+      boost::program_options::parsed_options opts = boost::program_options::parse_config_file( input, desc, true );
+      for( const boost::program_options::option &opt : opts.options )
+      {
+        if( opt.unregistered && (std::find( begin(ns_known_options), end(ns_known_options), opt.string_key ) == end(ns_known_options)) )
+          throw runtime_error( "unknown option '" + opt.string_key + "'" );
+      }
+
+      use_main_option_names( opts );
+      boost::program_options::store( opts, vm );
+    }catch( std::exception &e )
+    {
+      throw runtime_error( "Error reading INI file '" + path + "': " + e.what() );
+    }
+
+    cout << "Using settings from '" << path << "'" << endl;
+  }//void store_ini_file(...)
+
 }//namespace
 
 namespace BatchCommandLine
@@ -378,7 +545,7 @@ int run_batch_command( int argc, char **argv )
       ("drf-name",  po::value<string>(&drf_name)->default_value(""),
                     "The name of a DRF to use; either within the file specified by 'drf-file'"
                     " (which may have multiple DRFs)"
-                    ", or built-in, or previously used in InterSpec "
+                    ", or built-in, or in the 'drfs' folder of your InterSpec data folder "
                     "(overrides DRF contained in exemplar N42 file)."
                     "  Synonym: --det-eff-name.")
       ("det-eff-name", po::value<string>(&drf_name),
@@ -395,26 +562,24 @@ int run_batch_command( int argc, char **argv )
        "from the foreground, before fitting for peaks.")
       ;
       
+      // The options are all parsed at once, so that the value of one is never taken for another option.
+      po::options_description mode_desc;
+      mode_desc.add( peak_cl_desc );
+      if( batch_act_fit )
+        mode_desc.add( activity_cl_desc );
+      
       po::variables_map cl_vm;
       try
       {
-        po::parsed_options parsed_peak_opts
+        po::parsed_options parsed_opts
         = po::command_line_parser(argc,argv)
           .allow_unregistered()
-          .options(peak_cl_desc)
+          .options(mode_desc)
           .run();
         
-        po::store( parsed_peak_opts, cl_vm );
-        
-        if( batch_act_fit )
-        {
-          po::parsed_options parsed_act_opts
-          = po::command_line_parser(argc,argv)
-            .allow_unregistered()
-            .options(activity_cl_desc)
-            .run();
-          po::store( parsed_act_opts, cl_vm );
-        }//if( batch_act_fit )
+        check_unused_arguments( parsed_opts );
+        use_main_option_names( parsed_opts );
+        po::store( parsed_opts, cl_vm );
         
         // The variables bound to options arent filled out until `po::notify(...)` is called, which
         //  cant happen until after the INI file has been read, so get the INI file path straight
@@ -426,30 +591,7 @@ int run_batch_command( int argc, char **argv )
           ini_file_path = "InterSpec_batch.ini";
         
         if( !ini_file_path.empty() )
-        {
-          try 
-          {
-            ifstream input( ini_file_path.c_str() );
-            if( !input )
-              throw runtime_error( "Could not open config file '" + ini_file_path + "'" );
-           
-            // It *looks* like the INI file will NOT overwrite the values from the command line
-            po::store( po::parse_config_file( input, peak_cl_desc, true), cl_vm );
-            input.seekg( 0 );
-            po::store( po::parse_config_file( input, activity_cl_desc, true), cl_vm );
-            input.seekg( 0 );
-            if( batch_act_fit )
-            {
-              input.seekg( 0 );
-              po::store( po::parse_config_file(input, activity_cl_desc, true), cl_vm );
-            }
-            
-            std::cout << "Using settings from '" << ini_file_path << "'" << endl;
-          }catch( const std::exception & e )
-          {
-            std::cerr << "Error reading INI file: " << e.what() << " - skipping." << std::endl;
-          }
-        }//if( ini_file_path.empty() )
+          store_ini_file( ini_file_path, mode_desc, cl_vm );
         
         po::notify( cl_vm );
       }catch( std::exception &e )
@@ -547,7 +689,7 @@ int run_batch_command( int argc, char **argv )
       if( exemplar_path.empty() && !fit_all_peaks )
         throw runtime_error( "You must specify a exemplar spectrum file path, or the 'fit-all-peaks' option to be true." );
 
-      if( use_exemplar_energy_cal && exemplar_path.empty() )
+      if( (use_exemplar_energy_cal || use_exemplar_energy_cal_for_background) && exemplar_path.empty() )
         throw runtime_error( "You must specify a exemplar spectrum file path when specifying to use the exemplar energy calibration" );
 
       if( fit_all_peaks && refit_energy_cal )
@@ -570,6 +712,8 @@ int run_batch_command( int argc, char **argv )
         double distance = -1.0;
         try
         {
+          distance_override = PhysicalUnits::removeThousandsCommas( distance_override );
+          
           // If no units specified, default to cm
           if( distance_override.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos )
             distance_override += " cm";
@@ -641,18 +785,22 @@ int run_batch_command( int argc, char **argv )
       options.distance_override = distance_override_val;
       options.hard_background_sub = hard_background_sub;
       
+      size_t num_succeeded = 0;
       if( batch_peak_fit )
       {
-        BatchPeak::fit_peaks_in_files( exemplar_path, nullptr, exemplar_sample_nums, 
+        num_succeeded = BatchPeak::fit_peaks_in_files( exemplar_path, nullptr, exemplar_sample_nums, 
                                       expanded_input_files, {}, options );
       }//if( batch_peak_fit )
       
       if( batch_act_fit )
       {
         options.drf_override = BatchActivity::init_drf_from_name( drf_file, drf_name );
-        BatchActivity::fit_activities_in_files( exemplar_path, nullptr, exemplar_sample_nums,
+        num_succeeded = BatchActivity::fit_activities_in_files( exemplar_path, nullptr, exemplar_sample_nums,
                                                expanded_input_files, {}, options, nullptr );
       }//if( batch_act_fit )
+      
+      if( !num_succeeded )
+        throw runtime_error( sm_none_succeeded_msg );
     }catch( std::exception &e )
     {
       successful = false;
@@ -738,8 +886,8 @@ int run_batch_command( int argc, char **argv )
       ("det-eff-file", po::value<string>(&drf_file),
         "Synonym for --drf-file.")
       ("drf-name", po::value<string>(&drf_name)->default_value(""),
-        "Name of a DRF to use (within --drf-file, built-in, or previously seen in"
-        " InterSpec).  Synonym: --det-eff-name.")
+        "Name of a DRF to use (within --drf-file, built-in, or in the 'drfs' folder of"
+        " your InterSpec data folder).  Synonym: --det-eff-name.")
       ("det-eff-name", po::value<string>(&drf_name),
         "Synonym for --drf-name.")
       ("energy-cal-type", po::value<string>(&energy_cal_type_str)->default_value(""),
@@ -772,6 +920,8 @@ int run_batch_command( int argc, char **argv )
               .allow_unregistered()
               .options(iso_cl_desc)
               .run();
+        check_unused_arguments( parsed_iso_opts );
+        use_main_option_names( parsed_iso_opts );
         po::store( parsed_iso_opts, cl_vm );
 
         // The variables bound to options arent filled out until `po::notify(...)` is called, which
@@ -784,19 +934,7 @@ int run_batch_command( int argc, char **argv )
           ini_file_path = "InterSpec_batch.ini";
 
         if( !ini_file_path.empty() )
-        {
-          try
-          {
-            ifstream input( ini_file_path.c_str() );
-            if( !input )
-              throw runtime_error( "Could not open config file '" + ini_file_path + "'" );
-            po::store( po::parse_config_file( input, iso_cl_desc, true ), cl_vm );
-            std::cout << "Using settings from '" << ini_file_path << "'" << endl;
-          }catch( std::exception &e )
-          {
-            std::cerr << "Error reading INI file: " << e.what() << " - skipping." << std::endl;
-          }
-        }
+          store_ini_file( ini_file_path, iso_cl_desc, cl_vm );
 
         po::notify( cl_vm );
       }catch( std::exception &e )
@@ -962,8 +1100,10 @@ int run_batch_command( int argc, char **argv )
                                + "'. Use 'true' or 'false'." );
       }
 
-      BatchRelActAuto::run_in_files( exemplar_path, nullptr, exemplar_sample_nums,
+      const size_t num_succeeded = BatchRelActAuto::run_in_files( exemplar_path, nullptr, exemplar_sample_nums,
                                      expanded_input_files, {}, options, nullptr );
+      if( !num_succeeded )
+        throw runtime_error( sm_none_succeeded_msg );
     }catch( std::exception &e )
     {
       successful = false;

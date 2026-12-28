@@ -24,10 +24,12 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <sstream>
 #include <cassert>
+#include <algorithm>
 #include <stdexcept>
 
 #include "rapidxml/rapidxml.hpp"
@@ -395,6 +397,9 @@ string PeakFitDetPrefs::toUrlQueryParts() const
     result += to_str( m_fwhm_method );
   }
 
+  if( m_roi_independent_skew )
+    result += "&RI=1";
+
 #if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
   if( m_legacy_roi_rules )
     result += "&LR=1";
@@ -443,6 +448,12 @@ void PeakFitDetPrefs::fromUrlQueryParts( const map<string,string> &parts )
     m_peak_skew_type = PeakDef::skew_from_string( it->second );
   }
 
+  // ROI-independent skew (optional, defaults to false)
+  {
+    const auto it = parts.find( "RI" );
+    m_roi_independent_skew = ((it != parts.end()) && ((it->second == "1") || SpecUtils::iequals_ascii( it->second, "true" )));
+  }
+
   // Reset and parse optional skew parameters
   for( int i = 0; i < 6; ++i )
   {
@@ -453,7 +464,8 @@ void PeakFitDetPrefs::fromUrlQueryParts( const map<string,string> &parts )
   static const char * const lower_keys[] = { "LS0", "LS1", "LS2", "LS3", "LS4", "LS5" };
   static const char * const upper_keys[] = { "US0", "US1", "US2", "US3", "US4", "US5" };
 
-  for( int i = 0; i < 6; ++i )
+  // When ROI-independent, skew values don't apply (see #fromXml)
+  for( int i = 0; !m_roi_independent_skew && (i < 6); ++i )
   {
     {
       const auto it = parts.find( lower_keys[i] );
@@ -697,6 +709,21 @@ void apply_fit_prefs_to_peaks(
 }//apply_fit_prefs_to_peaks
 
 
+namespace
+{
+/** Moves a skew value of the preferences that is outside of the range of its parameter to the limit, so a peak given it can
+ be drawn, and be read back from a file.
+ */
+double limit_skew_value( const PeakDef::SkewType skew_type, const PeakDef::CoefficientType coef, const double value )
+{
+  double lower = 0.0, upper = 0.0, starting = 0.0, step = 0.0;
+  if( !PeakDef::skew_parameter_range( skew_type, coef, lower, upper, starting, step ) )
+    return value;
+  return std::isfinite(value) ? std::clamp( value, lower, upper ) : starting;
+}//limit_skew_value(...)
+}//namespace
+
+
 void apply_prefs_skew_to_peak( PeakDef &peak, const PeakFitDetPrefs &prefs,
                                const std::shared_ptr<const SpecUtils::Measurement> &data,
                                const PeakFitDetPrefs *drf_prefs )
@@ -730,7 +757,7 @@ void apply_prefs_skew_to_peak( PeakDef &peak, const PeakFitDetPrefs &prefs,
         val += frac * (prefs.m_upper_energy_skew[i].value() - val);
       }
 
-      peak.set_coefficient( val, ct );
+      peak.set_coefficient( limit_skew_value( prefs_skew, ct, val ), ct );
       peak.setFitFor( ct, false );
     }else if( !PeakDef::skew_parameter_fit_by_default( prefs_skew, ct ) )
     {
@@ -754,7 +781,7 @@ double skew_starting_value( const PeakDef::SkewType skew_type, const PeakDef::Co
   {
     const optional<double> value = prefs ? prefs->fixed_skew_value( skew_type, coef ) : optional<double>{};
     if( value.has_value() )
-      return value.value();
+      return limit_skew_value( skew_type, coef, value.value() );
   }
 
   double lower = 0.0, upper = 0.0, starting = 0.0, step = 0.0;

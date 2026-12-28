@@ -59,10 +59,10 @@ struct DetectorGeometryState
   /** Cylinder/coaxial: diameter, length.  Rectangular: width, height, length (along the axis). */
   std::string dim1, dim2, dim3;
 
-  /** Front edge fillet radius, bore diameter and depth, and front and side dead layer thicknesses;
+  /** Front edge fillet radius, bore diameter and depth, and front, side, and back dead layer thicknesses;
    each blank for none.  The fillet and bore do not apply to a rectangular crystal, and the bore only
    to a coaxial one; the dead layer applies to every shape (for a box, side is on all four side faces). */
-  std::string bulletRadius, boreDiam, boreDepth, deadFront, deadSide;
+  std::string bulletRadius, boreDiam, boreDepth, deadFront, deadSide, deadBack;
   bool boreRounded = false;
 
   bool hasCollimator = false;
@@ -78,7 +78,8 @@ struct DetectorGeometryState
 
     /** The material a layer taken from a descriptor came with, used while `material` still equals
      `seededName` - so a composition MaterialDB has no name for (an ANGLE file's own material, say)
-     survives. */
+     survives.  For a generic attenuator, whose density depends on the thickness, also only while the
+     thickness still gives its areal density. */
     std::shared_ptr<const ceelo::MaterialSpec> seeded;
     std::string seededName;
 
@@ -104,8 +105,8 @@ namespace DetectorGeometryCalc
   /** An input of DetectorGeometryState. */
   enum class Field
   {
-    None, Shape, CrystalMaterial, Dim1, Dim2, Dim3, BulletRadius, BoreDiameter, BoreDepth, DeadFront, DeadSide,
-    LayerMaterial, LayerFront, LayerSide, LayerBack,
+    None, Shape, CrystalMaterial, Dim1, Dim2, Dim3, BulletRadius, BoreDiameter, BoreDepth,
+    DeadFront, DeadSide, DeadBack, LayerMaterial, LayerFront, LayerSide, LayerBack,
     CollimatorMaterial, CollimatorThickness, CollimatorExtension
   };//enum class Field
 
@@ -150,7 +151,8 @@ namespace DetectorGeometryCalc
 
   /** The state that describes `gd` - the inverse of #toDescriptor, to `lengthDecimals` decimal
    places of the length unit chosen (so not exact: use the descriptor itself when nothing is edited).
-   Each layer carries the material it came with (DetectorGeometryState::Layer::seeded).
+   Each layer carries the material it came with (DetectorGeometryState::Layer::seeded).  Aperture
+   plates, which a state does not have, are left out.
 
    A crystal that is not one of CeeLoUtils::crystalMaterialNames() is replaced by NaI, and its name
    put in `substitutedCrystal` (if not null; cleared otherwise).

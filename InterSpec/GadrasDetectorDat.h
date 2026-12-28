@@ -115,6 +115,11 @@ struct GadrasDetectorDat
    "anti_coincidence_shield/material").  Populated only when parsing XML. */
   std::map<std::string,std::string> m_xml_extras;
 
+  /** Messages for the user about values of the file that could not be used: NaN, infinite, too large,
+   or not a number.  A field InterSpec does not use is then NaN, and a field it can do without is zero;
+   the file is refused if the value is needed. */
+  std::vector<std::string> m_warnings;
+
 
   //=============================== Raw parameter access ===============================
 

@@ -458,6 +458,13 @@ BOOST_AUTO_TEST_CASE( shielding_age_sanitize )
                                     chain_peak( "U238", "Pa234m", 1001.0, 1.0E6, 1.0E3 ) };
     ShieldingSourceFitCalc::sanitize_age_fits( srcs, pointers(peaks), 1.25 );
     BOOST_CHECK( !srcs[0].fitAge );
+
+    // An age that isotopes share is then fit for none of them
+    srcs = { point_source( "U234", true ), point_source( "U238", true ) };
+    srcs[0].ageDefiningNuc = srcs[1].nuclide;
+    ShieldingSourceFitCalc::sanitize_age_fits( srcs, pointers(peaks), 1.25 );
+    BOOST_CHECK( !srcs[0].fitAge );
+    BOOST_CHECK( !srcs[1].fitAge );
   }
 
   // ... but U238's own 49.55 keV line with good statistics makes the age fittable.

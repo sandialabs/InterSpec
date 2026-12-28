@@ -58,6 +58,7 @@
 #include "SpecUtils/EnergyCalibration.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/EnergyCal.h"
 #include "InterSpec/PeakModel.h"
@@ -176,9 +177,7 @@ public:
       
       //Note that disp_detectors has both gamma and neutron detectors, but we only care about gamma
       const vector<string> &gamma_detectors = meas->gamma_detector_names();
-      const vector<string> &detectors = meas->detector_names();
       const vector<string> disp_detectors = m_interspec->detectorsToDisplay(type);
-      const vector<string> &neut_dets = meas->neutron_detector_names();
       
       for( const int sample : m_interspec->displayedSamples(type) )
       {
@@ -192,9 +191,8 @@ public:
           
           if( !cal || !cal->valid() || (cal->num_channels() < 3) )
           {
-            // We'll assume that a detector that only has neutrons, will always only have neutrons...
-            //  TODO: this may not actually be that good of an assumptions; re-evaluate later.
-            if( std::find(begin(neut_dets), end(neut_dets), det) != end(neut_dets) )
+            // Other samples may have a calibration for the detector, unless it is only for neutrons
+            if( std::find(begin(gamma_detectors), end(gamma_detectors), det) == end(gamma_detectors) )
               dets_so_far.insert( det );
             
             continue;
@@ -216,36 +214,32 @@ public:
           break;
       }//for( const int sample : m_interspec->displayedSamples(type) )
       
-      if( disp_detectors.size() != dets_so_far.size() )
+      // Now pick up the detectors that arent displayed.  Note that we are going over all samples and
+      //  detectors here - being super thorough - we could probably tighten this up a lot.
+      for( const int sample : meas->sample_numbers() )
       {
-        // Note that we are going over all samples and detectors here - being super thorough - we
-        //  could probably tighten this up a lot.
-        
-        for( const int sample : meas->sample_numbers() )
+        for( const string &det : gamma_detectors )
         {
-          for( const string &det : detectors )
+          if( dets_so_far.count(det) )
+            continue;
+          
+          const shared_ptr<const SpecUtils::Measurement> m = meas->measurement( sample, det );
+          shared_ptr<const SpecUtils::EnergyCalibration> cal = m ? m->energy_calibration() : nullptr;
+          
+          if( !cal || !cal->valid() || (cal->num_channels() < 3) )
           {
-            if( dets_so_far.count(det) )
-              continue;
-            
-            const shared_ptr<const SpecUtils::Measurement> m = meas->measurement( sample, det );
-            shared_ptr<const SpecUtils::EnergyCalibration> cal = m ? m->energy_calibration() : nullptr;
-            
-            if( !cal || !cal->valid() || (cal->num_channels() < 3) )
-            {
-              continue;
-            }//if( energy cal is not valid )
-            
-            if( SpecUtils::write_CALp_file(response.out(), cal, det) )
-            {
-              dets_so_far.insert( det );
-            }else
-            {
-              log("error") << "Error writing CALp file to WResource output stream (2).";
-            }
-          }//for( const string &det : gamma_dets )
-        }//for( const int sample : meas->sample_numbers() )
-      }//if( disp_detectors.size() != dets_so_far.size() )
+            continue;
+          }//if( energy cal is not valid )
+          
+          if( SpecUtils::write_CALp_file(response.out(), cal, det) )
+          {
+            dets_so_far.insert( det );
+          }else
+          {
+            log("error") << "Error writing CALp file to WResource output stream (2).";
+          }
+        }//for( const string &det : gamma_detectors )
+      }//for( const int sample : meas->sample_numbers() )
     }catch( std::exception &e )
     {
       log("error") << "Error handling request for CalFileDownloadResource: " << e.what();
@@ -1385,7 +1379,7 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
   
   
   
-  auto dblDelagate = std::make_shared<WItemDelegate>();
+  auto dblDelagate = std::make_shared<SaveChangedOnBlurDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
   m_peakTable->setItemDelegateForColumn( PeakModel::kMean, dblDelagate );
   
@@ -2052,8 +2046,26 @@ void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<con
     //  input to have info for every relevant detector.  All the detectors are changed together, so
     //  the peaks get translated (by #applyNewCalibrations) only once, according to the new
     //  calibration of the detector they are displayed with.
+    //  Detectors without a spectrum (e.g., a GM tube, with only a gross count) dont need a calibration, and arent changed.
+    set<string> spectrum_dets;
+    for( const string &det : tochange.detectors )
+    {
+      for( const int sample : tochange.sample_numbers )
+      {
+        const shared_ptr<const SpecUtils::Measurement> m = measurment->measurement( sample, det );
+        if( m && (m->num_gamma_channels() > 4) )
+        {
+          spectrum_dets.insert( det );
+          break;
+        }
+      }//for( const int sample : tochange.sample_numbers )
+    }//for( const string &det : tochange.detectors )
+    
+    if( spectrum_dets.empty() )
+      throw runtime_error( WString::tr("ect-CALp-not-applic-det").arg(desc).toUTF8() );
+    
     string missing_dets, extra_dets;
-    for( const auto &det : tochange.detectors )
+    for( const auto &det : spectrum_dets )
     {
       const auto pos = det_to_cal.find(det);
       
@@ -2081,7 +2093,7 @@ void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<con
     }//if( missing_dets.size() )
     
     MeasToNewCalMap new_cals;
-    for( const string &det : tochange.detectors )
+    for( const string &det : spectrum_dets )
     {
       const auto pos = det_to_cal.find(det);
       
@@ -2102,7 +2114,7 @@ void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<con
       for( const int sample : tochange.sample_numbers )
       {
         const auto m = measurment->measurement( sample, det );
-        const auto cal = m ? m->energy_calibration() : nullptr;
+        const auto cal = (m && (m->num_gamma_channels() > 4)) ? m->energy_calibration() : nullptr;
         if( cal && cal->valid() )
         {
           old_cal = cal;
@@ -2125,7 +2137,7 @@ void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<con
       
       const MeasToNewCalMap det_cals = absolute_cal_changes( det_specific_tochange, new_cal );
       new_cals.insert( begin(det_cals), end(det_cals) );
-    }//for( const string &det : tochange.detectors )
+    }//for( const string &det : spectrum_dets )
     
     applyNewCalibrations( {tochange}, new_cals );
   }//if( det_to_cal.size() == 1 ) / else
@@ -2241,7 +2253,7 @@ void EnergyCalTool::handleRequestToUploadCALp()
     if( !measmn )
       return;
     
-    const string calp_spool_path = upload->spoolFileName();
+    const string calp_spool_path = AppUtils::utf8_spool_path( upload->spoolFileName() );
     const size_t calp_file_size = SpecUtils::file_size( calp_spool_path );
     if( calp_file_size > 10 * 1024 * 1024 )
     {

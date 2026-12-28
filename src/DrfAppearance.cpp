@@ -55,11 +55,19 @@ using namespace std;
 namespace
 {
   const size_t ns_max_svg_bytes = 64*1024;
-  const size_t ns_max_gltf_bytes = 2*1024*1024;
 
-  // Deeper SVG nesting than any drawing needs; rapidxml parses recursively, so a crafted file with
-  //  thousands of levels could otherwise overflow a (small, non-main thread) stack.
+  // The data of a .glb is stored as base64 text, which is a third larger
+  const size_t ns_max_glb_bytes = 2*1024*1024;
+  const size_t ns_max_gltf_bytes = 3*1024*1024;
+
+  // Deeper nesting than any drawing or model needs; both are walked recursively, so a crafted file
+  //  with a thousand levels could otherwise overflow a (small, non-main thread) stack.
   const size_t ns_max_svg_depth = 64;
+  const size_t ns_max_gltf_depth = 128;
+
+  const char * const ns_svg_size_error = "The SVG is larger than 64 kB; please simplify it, or save it as a plain or"
+                                         " optimized SVG.";
+  const char * const ns_gltf_size_error = "The model is larger than 2 MB; please reduce its number of triangles.";
 
   /** Lower-cased local name (any namespace prefix removed) of an XML element or attribute. */
   string local_name( const char *name, const size_t len )
@@ -74,12 +82,33 @@ namespace
 
 
   /** Throws unless every `url(...)` in CSS (or an attribute like `fill="url(#g)"`) is a fragment
-   within the document; also refuses `@import`. */
+   within the document; also refuses `@import`, and the other functions that take an address. */
   void check_css_urls( string css )
   {
+    // An escape is the same as the character it stands for, so "u\72 l(" is "url("
+    for( size_t pos = css.find( '\\' ); pos != string::npos; pos = css.find( '\\', pos + 1 ) )
+    {
+      const string next = css.substr( pos + 1, 8 );
+      const size_t num_digits = std::min( next.find_first_not_of( "0123456789abcdefABCDEF" ), std::min( next.size(), size_t(6) ) );
+      if( num_digits )
+      {
+        const unsigned long code = std::stoul( next.substr( 0, num_digits ), nullptr, 16 );
+        const bool ends_with_space = (num_digits < next.size()) && isspace( static_cast<unsigned char>(next[num_digits]) );
+        const size_t space_size = (next.compare( num_digits, 2, "\r\n" ) == 0) ? 2 : (ends_with_space ? 1 : 0);
+        css.replace( pos, 1 + num_digits + space_size, 1, (code < 128) ? static_cast<char>(code) : '?' );
+      }else
+      {
+        css.erase( pos, 1 );
+      }
+    }//for( loop over backslashes )
+
     SpecUtils::to_lower_ascii( css );
     if( css.find( "@import" ) != string::npos )
       throw runtime_error( "SVG icons can not import style sheets." );
+
+    // The address may be just a string in these
+    if( (css.find( "image-set(" ) != string::npos) || (css.find( "src(" ) != string::npos) )
+      throw runtime_error( "SVG icons can not refer to anything outside themselves." );
 
     size_t pos = 0;
     while( (pos = css.find( "url(", pos )) != string::npos )
@@ -94,53 +123,18 @@ namespace
   }//check_css_urls(...)
 
 
-  /** The deepest element nesting in an XML text, found without parsing it (quoted attribute values,
-   comments, and <!...> / <?...?> sections are skipped). */
-  size_t max_element_depth( const string &xml )
+  /** Throws unless a link is to a part of the document, or is an embedded raster image. */
+  void check_link( string link )
   {
-    size_t depth = 0, max_depth = 0, pos = 0;
-    while( (pos = xml.find( '<', pos )) != string::npos )
-    {
-      const char next = ((pos + 1) < xml.size()) ? xml[pos + 1] : '\0';
-      if( (next == '!') || (next == '?') )
-      {
-        const bool comment = (xml.compare( pos, 4, "<!--" ) == 0);
-        const size_t end = comment ? xml.find( "-->", pos ) : xml.find( '>', pos );
-        if( end == string::npos )
-          break;
-        pos = end + 1;
-        continue;
-      }
-
-      if( next == '/' )
-      {
-        depth = depth ? (depth - 1) : 0;
-        ++pos;
-        continue;
-      }
-
-      // An opening tag: find its end, skipping quoted values, to see whether it closes itself.
-      char quote = '\0';
-      size_t i = pos + 1;
-      for( ; i < xml.size(); ++i )
-      {
-        if( quote )
-          quote = (xml[i] == quote) ? '\0' : quote;
-        else if( (xml[i] == '"') || (xml[i] == '\'') )
-          quote = xml[i];
-        else if( xml[i] == '>' )
-          break;
-      }
-      if( i >= xml.size() )
-        break;
-
-      if( xml[i - 1] != '/' )
-        max_depth = std::max( max_depth, ++depth );
-      pos = i + 1;
-    }//while( more tags )
-
-    return max_depth;
-  }//max_element_depth(...)
+    SpecUtils::trim( link );
+    SpecUtils::to_lower_ascii( link );
+    const bool local = SpecUtils::starts_with( link, "#" );
+    const bool raster = SpecUtils::starts_with( link, "data:image/png" )
+                        || SpecUtils::starts_with( link, "data:image/jpeg" )
+                        || SpecUtils::starts_with( link, "data:image/gif" );
+    if( !local && !raster )
+      throw runtime_error( "SVG icons can not refer to anything outside themselves." );
+  }//check_link(...)
 
 
   /** The namespace prefix of an XML name ("" if none), lower-cased. */
@@ -156,9 +150,13 @@ namespace
 
   /** Removes what drawing editors store but nothing draws - `<metadata>` (author, licence), and
    Inkscape/Sodipodi elements and attributes (window sizes, local file paths) - since the icon
-   travels inside shared DRF and spectrum files. */
-  void strip_editor_data( rapidxml::xml_node<char> *el )
+   travels inside shared DRF and spectrum files.  Throws if what is left is nested too deeply;
+   `depth` is that of `el`. */
+  void strip_editor_data( rapidxml::xml_node<char> *el, const size_t depth )
   {
+    if( depth > ns_max_svg_depth )
+      throw runtime_error( "The SVG nests its elements too deeply." );
+
     for( rapidxml::xml_attribute<char> *attr = el->first_attribute(); attr; )
     {
       rapidxml::xml_attribute<char> *next = attr->next_attribute();
@@ -181,7 +179,7 @@ namespace
             || (!prefix.empty() && (prefix != "svg")) )
           el->remove_node( child );
         else
-          strip_editor_data( child );
+          strip_editor_data( child, depth + 1 );
       }
       child = next;
     }
@@ -197,6 +195,18 @@ namespace
     if( forbidden.count( name ) )
       throw runtime_error( "SVG icons can not contain '" + name + "' elements." );
 
+    // An animation can set the link of the element it is in
+    bool animates_link = false;
+    for( const rapidxml::xml_attribute<char> *attr = el->first_attribute(); attr;
+        attr = attr->next_attribute() )
+    {
+      if( local_name( attr->name(), attr->name_size() ) == "attributename" )
+      {
+        const string target = SpecUtils::trim_copy( local_name( attr->value(), attr->value_size() ) );
+        animates_link = ((target == "href") || (target == "src"));
+      }
+    }//for( loop over attributes )
+
     for( const rapidxml::xml_attribute<char> *attr = el->first_attribute(); attr;
         attr = attr->next_attribute() )
     {
@@ -206,23 +216,22 @@ namespace
       if( SpecUtils::istarts_with( aname, "on" ) )
         throw runtime_error( "SVG icons can not have event handlers (" + aname + ")." );
 
-      if( (aname == "href") || (aname == "src") )
+      if( (aname == "href") || (aname == "src")
+          || (animates_link && ((aname == "to") || (aname == "from") || (aname == "by"))) )
       {
-        string lvalue = value;
-        SpecUtils::trim( lvalue );
-        SpecUtils::to_lower_ascii( lvalue );
-        const bool local = SpecUtils::starts_with( lvalue, "#" );
-        const bool raster = SpecUtils::starts_with( lvalue, "data:image/png" )
-                            || SpecUtils::starts_with( lvalue, "data:image/jpeg" )
-                            || SpecUtils::starts_with( lvalue, "data:image/gif" );
-        if( !local && !raster )
-          throw runtime_error( "SVG icons can not refer to anything outside themselves." );
-      }//if( a link )
+        check_link( value );
+      }else if( animates_link && (aname == "values") )
+      {
+        vector<string> links;
+        SpecUtils::split( links, value, ";" );
+        for( const string &link : links )
+          check_link( link );
+      }//if( a link ) / else if( the links of an animation )
 
-      if( value.find( "url(" ) != string::npos )
-        check_css_urls( value );
+      check_css_urls( value );
     }//for( loop over attributes )
 
+    string style;  //all of it, since a comment within it splits the text, but is not kept
     for( const rapidxml::xml_node<char> *child = el->first_node(); child;
         child = child->next_sibling() )
     {
@@ -235,13 +244,15 @@ namespace
         case rapidxml::node_data:
         case rapidxml::node_cdata:
           if( name == "style" )
-            check_css_urls( string( child->value(), child->value_size() ) );
+            style.append( child->value(), child->value_size() );
           break;
 
         default:
           break;
       }//switch( child->type() )
     }//for( loop over child nodes )
+
+    check_css_urls( style );
   }//check_svg_element(...)
 
 
@@ -569,16 +580,28 @@ namespace
     }//for( each buffer )
 
     // A node may have only one parent (as glTF requires): then walking the tree visits each node once.
-    vector<int> parents( clean["nodes"].size(), 0 );
-    for( const nlohmann::json &node : clean["nodes"] )
+    const size_t num_nodes = clean["nodes"].size();
+    vector<size_t> parents( num_nodes, num_nodes );
+    for( size_t parent = 0; parent < num_nodes; ++parent )
     {
-      for( const nlohmann::json &child : node.value( "children", nlohmann::json::array() ) )
+      for( const nlohmann::json &child : clean["nodes"][parent].value( "children", nlohmann::json::array() ) )
       {
         const size_t i = child.get<size_t>();
-        if( (i >= parents.size()) || (++parents[i] > 1) )
+        if( (i >= num_nodes) || (parents[i] != num_nodes) )
           throw runtime_error( "The glTF model's node tree is malformed." );
+        parents[i] = parent;
       }
     }
+
+    for( size_t node = 0; node < num_nodes; ++node )
+    {
+      size_t depth = 1;
+      for( size_t i = parents[node]; i != num_nodes; i = parents[i] )  //without an end, if a node is its own ancestor
+      {
+        if( ++depth > ns_max_gltf_depth )
+          throw runtime_error( "The glTF model nests its nodes too deeply." );
+      }
+    }//for( size_t node = 0; node < num_nodes; ++node )
 
     return clean;
   }//rebuilt_gltf(...)
@@ -796,16 +819,12 @@ bool DrfAppearance::model_bounds_m( array<double,6> &bounds ) const
 string DrfAppearance::validated_svg( const string &svg )
 {
   if( svg.size() > ns_max_svg_bytes )
-    throw runtime_error( "The SVG is larger than 64 kB; please simplify it, or save it as a plain or"
-                         " optimized SVG." );
+    throw runtime_error( ns_svg_size_error );
 
   string lower = svg;
   SpecUtils::to_lower_ascii( lower );
   if( lower.find( "<!entity" ) != string::npos )
     throw runtime_error( "SVG icons can not define XML entities." );
-
-  if( max_element_depth( svg ) > ns_max_svg_depth )
-    throw runtime_error( "The SVG nests its elements too deeply." );
 
   vector<char> buffer( begin(svg), end(svg) );
   buffer.push_back( '\0' );
@@ -831,7 +850,7 @@ string DrfAppearance::validated_svg( const string &svg )
                          " and where the detector face is." );
   parse_view_box( string( vb->value(), vb->value_size() ) );  //throws if not usable
 
-  strip_editor_data( root );
+  strip_editor_data( root, 1 );
   check_svg_element( root );
 
   // An SVG shown as an image is only rendered with the SVG namespace declared.
@@ -841,19 +860,23 @@ string DrfAppearance::validated_svg( const string &svg )
   string answer;
   rapidxml::print( std::back_inserter( answer ), doc, rapidxml::print_no_indenting );
 
+  // It can be a little larger than the file, but must pass the check above when it is read back
+  if( answer.size() > ns_max_svg_bytes )
+    throw runtime_error( ns_svg_size_error );
+
   return answer;
 }//validated_svg(...)
 
 
 string DrfAppearance::validated_gltf( const string &gltf_or_glb )
 {
-  if( gltf_or_glb.size() > ns_max_gltf_bytes )
-    throw runtime_error( "The model is larger than 2 MB; please reduce its number of triangles." );
+  const bool is_glb = (gltf_or_glb.size() >= 4) && (gltf_or_glb.compare( 0, 4, "glTF" ) == 0);
+  if( gltf_or_glb.size() > (is_glb ? ns_max_glb_bytes : ns_max_gltf_bytes) )
+    throw runtime_error( ns_gltf_size_error );
 
   nlohmann::json doc;
   try
   {
-    const bool is_glb = (gltf_or_glb.size() >= 4) && (gltf_or_glb.compare( 0, 4, "glTF" ) == 0);
     doc = is_glb ? glb_to_json( gltf_or_glb ) : nlohmann::json::parse( gltf_or_glb );
   }catch( nlohmann::json::exception &e )
   {
@@ -917,7 +940,12 @@ string DrfAppearance::validated_gltf( const string &gltf_or_glb )
     throw runtime_error( "The glTF model is malformed (" + string( e.what() ) + ")." );
   }
 
-  return clean.dump();
+  // What is stored must pass the check above when it is read back
+  const string answer = clean.dump();
+  if( answer.size() > ns_max_gltf_bytes )
+    throw runtime_error( ns_gltf_size_error );
+
+  return answer;
 }//validated_gltf(...)
 
 

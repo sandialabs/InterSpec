@@ -48,29 +48,26 @@
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/MathFormula.h"
 
 
 //Forward declarations
 class InterSpec;
 namespace SpecUtils{ class Measurement; }
 
-namespace mup
-{
-  class Value;
-  class ParserX;
-  class ICallback;
-}
-
 
 // Useful typedefs
-typedef std::map<std::string, mup::Value*> VariableMap;
+typedef std::map<std::string, double> VariableMap;
 typedef std::map<std::string, int>  CommandMap;
 
 class TerminalModel {
 public:     // Main methods
     TerminalModel( InterSpec* viewer );
-    ~TerminalModel();
     
+    /** Does what the user entered: evaluates an expression, assigns a variable, or runs a command.
+
+     Returns the text to show the user, which for an error starts with "Error: "; does not throw.
+     */
     std::string evaluate( std::string input );
     void setViewer( InterSpec* spectViewer );
     
@@ -83,10 +80,8 @@ protected:  // Input Types
     InputType inputType(const std::string& input);
     
     
-public:  // Function methods (for parser, can combine with expressions)
-    // To add a new function in the Terminal tool, please see the instructions underneath the TerminalModel class declaration.
-    void addFunction( mup::ICallback* function, const std::string& tags="", const std::string& toolTip="" );
-    
+public:  // Function methods (can be used in expressions)
+    // To add a new function in the Terminal tool, please see the instructions near the top of TerminalModel.cpp.
     double nuclideIntensity(  const double energy );
     double nuclideIntensityForParticle( std::string particle, const double energy );
     double nuclideEnergy( const double intensity );
@@ -133,6 +128,10 @@ public:  // Function methods (for parser, can combine with expressions)
   double drfIntrinsicEff( const double energy );
   double drfGeometricEff( const std::string &distance );
   double drfEfficiency( const double energy, const std::string &distance );
+  
+  double pValueFromChiSquare( const double chiSquareScore, const double df );
+  double toAngle( const double radians );
+  double toRadians( const double angle );
   
 protected:  /* Command methods (complete actions on Spectrum, cannot be used with parser)
              To add a new command in the Terminal tool:
@@ -194,6 +193,23 @@ protected:  // Internal helper methods
     void addDropDownListSeparator();
     void addDropDownListItem( const std::string& command, const std::string& tags="", const std::string& tooltip="" );
     
+    /** Makes a member function, whose arguments are all doubles or strings, available in expressions, and adds it to
+     the drop-down list.  See the instructions near the top of TerminalModel.cpp.
+     */
+    template<typename... Args>
+    void addFunction( const std::string &description, double (TerminalModel::*function)( Args... ),
+                      const std::string &tags, const std::string &toolTip );
+    
+    /** Evaluates an expression, which may use the variables the user has assigned.
+
+     Throws #MathFormula::Error if the expression isnt valid, or other std::exception if it cant be evaluated (e.g., a
+     function needs a spectrum, but there isnt one).
+     */
+    double evaluateExpression( const std::string &expression );
+    
+    /** Same as #evaluateExpression, but for the arguments of commands: also throws if the value is not finite. */
+    double evaluateCommandArgument( const std::string &expression );
+    
     // Variable helpers
     bool isVariable(const std::string& inputVariable);
     
@@ -209,12 +225,12 @@ protected:  // Internal helper methods
     double backgroundRealTime();
     
     float gammaFunctionOneArg( const double energy, float (TerminalModel::*func)(std::shared_ptr<const SpecUtils::Measurement> histogram, const double arg) );
-    float gammaFunctionTwoArg( const double arg1, const double arg2, float (TerminalModel::*func)(std::shared_ptr<const SpecUtils::Measurement> histogram, const double arg1, const double arg2 ) );
+    double gammaFunctionTwoArg( const double arg1, const double arg2, double (TerminalModel::*func)(std::shared_ptr<const SpecUtils::Measurement> histogram, const double arg1, const double arg2 ) );
     
     float gammaFunctionOneArgFor( const std::string& histogram, const double arg,
                                         float (TerminalModel::*func)(std::shared_ptr<const SpecUtils::Measurement> histogram, const double arg) );
-    float gammaFunctionTwoArgFor( const std::string& histogram, const double arg1, const double arg2,
-                                        float (TerminalModel::*func)(std::shared_ptr<const SpecUtils::Measurement> histogram, const double arg1, const double arg2) );
+    double gammaFunctionTwoArgFor( const std::string& histogram, const double arg1, const double arg2,
+                                        double (TerminalModel::*func)(std::shared_ptr<const SpecUtils::Measurement> histogram, const double arg1, const double arg2) );
     
     float gammaChannel( std::shared_ptr<const SpecUtils::Measurement> histogram, const double energy );
     float gammaChannelContent( std::shared_ptr<const SpecUtils::Measurement> histogram, const double energy );
@@ -223,14 +239,14 @@ protected:  // Internal helper methods
     float gammaChannelHigherEnergy( std::shared_ptr<const SpecUtils::Measurement> histogram, const double channel );
     float gammaChannelWidth( std::shared_ptr<const SpecUtils::Measurement> histogram, const double channel );
     float gammaEnergyForChannel( std::shared_ptr<const SpecUtils::Measurement> histogram, const double channel );
-    float gammaIntegral( std::shared_ptr<const SpecUtils::Measurement> histogram, const double energyLow, const double energyHigh );  // continous sum (energy)
-    float gammaSum( std::shared_ptr<const SpecUtils::Measurement> histogram, const double startBin, const double endBin );            // discrete sum (bins)
+    double gammaIntegral( std::shared_ptr<const SpecUtils::Measurement> histogram, const double energyLow, const double energyHigh );  // continous sum (energy)
+    double gammaSum( std::shared_ptr<const SpecUtils::Measurement> histogram, const double startBin, const double endBin );            // discrete sum (bins)
     
     bool energyIsWithinPeak( PeakModel::PeakShrdPtr peak, const double energy );
     
 private:
     // Terminal Model Members
-    std::unique_ptr<mup::ParserX>   m_parser;
+    MathFormula::Syntax m_syntax;   // what expressions can use, besides what #MathFormula always has
     CommandMap     m_commandMap;
     VariableMap    m_variables;
     
@@ -246,14 +262,7 @@ private:
             2.  Call the TerminalModel's addDropDownListItem( item, tags, toolTip ) method with your desired function specifications passed in the 'item' argument. Make
                 sure that the case block ends with a 'break' statement.
      
-    FOR FUNCTIONS ONLY:
-            1.  In order to provide a function callback description inside the drop down list, you MUST overload a function class' GetDesc() method.
-                Return the desired callback description for the function inside this method.
-            2.  For including search tags for your function, you must define a tags function inside the function class. This function, for consistency, should be defined as "std::string tags() const" and return a string value for all the search tags for that specific function. Tags are separated by spaces.
-            3. For including a tool-tip for a function, you must define a tool-tip function inside the function class. This function, for consistency, should be defined as "std::string toolTip() const" and return a string value for the text inside the command's tool-tip.
-            4.  Calling the void TerminalModel::addFunction( mup::ICallback* function, const std::string& tags ) will automatically add the callback description into the drop down list.
-            
-            For more information on creating functions and their tags, refer to the instructions comment above the namespace where all class functions and commands are located in the TerminalModel.cpp.
+    FUNCTIONS are added to the list by TerminalModel::addFunction; see the instructions near the top of TerminalModel.cpp.
     */
     CommandHelperList m_dropDownList;
 };

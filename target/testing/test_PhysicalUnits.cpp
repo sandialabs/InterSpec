@@ -23,10 +23,12 @@
 #include <map>
 #include <tuple>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
 #include <cstdlib>
+#include <functional>
 
 
 //#define BOOST_TEST_DYN_LINK
@@ -95,6 +97,50 @@ BOOST_AUTO_TEST_CASE( testStringToActivity ) {
   validCases["1.27e-06ci"] = 1.27e-06 * curie;
   validCases["1.27E+03mci"] = 1.27*curie;
 
+  // Spelled-out prefixes, in any case (a lower-case "mega" used to be read as milli)
+  validCases["5 megabq"] = 5.0E6*becquerel;
+  validCases["5 mega-Ci"] = 5.0E6*curie;
+  validCases[".5 mega bq"] = 0.5E6*becquerel;
+  validCases["5 megabecquerel"] = 5.0E6*becquerel;
+  validCases["5 Megabecquerel"] = 5.0E6*becquerel;
+  validCases["5 gigabq"] = 5.0E9*becquerel;
+  validCases["5 gBq"] = 5.0E9*becquerel;
+  validCases["5 GBq"] = 5.0E9*becquerel;
+  validCases["5 tera-bq"] = 5.0E12*becquerel;
+  validCases["5 terra-bq"] = 5.0E12*becquerel;
+  validCases["5 TBq"] = 5.0E12*becquerel;
+  validCases["5 KBQ"] = 5.0E3*becquerel;
+  validCases["5 killoBq"] = 5.0E3*becquerel;  //the help text of the Units Converter used to say to use "killo"
+  validCases["5 killo-ci"] = 5.0E3*curie;
+  validCases["5 microcuries"] = 5.0E-6*curie;
+  validCases["5 MICROCI"] = 5.0E-6*curie;
+  validCases["5 UCI"] = 5.0E-6*curie;
+  validCases["5 femtoCi"] = 5.0E-15*curie;
+
+  // Upper-case P is peta for becquerel; but no one has a peta-curie
+  validCases["2 PBq"] = 2.0E15*becquerel;
+  validCases["2 petabecquerel"] = 2.0E15*becquerel;
+  validCases["2 pBq"] = 2.0E-12*becquerel;
+  validCases["2 pCi"] = 2.0E-12*curie;
+  validCases["2 PCI"] = 2.0E-12*curie;
+
+  // Both UTF-8 micro characters, and the "c" for curie that GADRAS uses
+  validCases["5 \xC2\xB5" "Ci"] = 5.0E-6*curie;
+  validCases["5\xCE\xBC" "Ci"] = 5.0E-6*curie;
+  validCases["5 \xC2\xB5" "Bq"] = 5.0E-6*becquerel;
+  validCases["10uC"] = 10.0E-6*curie;
+  validCases["3.2mC"] = 3.2E-3*curie;
+  validCases["5 c"] = 5.0*curie;
+
+  // Spaces within the number
+  validCases["5 E3 uCi"] = 5.0E-3*curie;
+  validCases["1 e6 Bq"] = 1.0E6*becquerel;
+  validCases["5\tE3 uCi"] = 5.0E-3*curie;
+  validCases["+ 5 uCi"] = 5.0E-6*curie;
+
+  // Letters after the unit are ignored
+  validCases["5 curies"] = 5.0*curie;
+  validCases["5 uCi assay"] = 5.0E-6*curie;
 
   //need to make this more complete 
   
@@ -118,7 +164,8 @@ BOOST_AUTO_TEST_CASE( testStringToActivity ) {
 BOOST_AUTO_TEST_CASE( testStringToActivityShouldFail ) {
   const char * invalidCases[] =
     {
-      "a33", "m33", "3", "5 micro-gram", "5 ugram", "5 microgram"
+      "a33", "m33", "3", "5 micro-gram", "5 ugram", "5 microgram",
+      "5 million Ci", "5 uuCi", "5 Facility", "5 cm", "25 C ambient", ". uCi", "5 bq ci"
     };
     //Need to make this list more complete!
   const size_t ncases = sizeof(invalidCases) / sizeof(invalidCases[0]);
@@ -166,10 +213,19 @@ BOOST_AUTO_TEST_CASE( testStringToDistance ) {
   BOOST_CHECK_CLOSE_FRACTION( stringToDistance("1000000.1 '"), 1000000.1*foot, 1.0E-6 );
   BOOST_CHECK_CLOSE_FRACTION( stringToDistance(".3m"), 0.3*m, 1.0E-6 );
   BOOST_CHECK_CLOSE_FRACTION( stringToDistance("8m + 9cm"), 8*m + 9*cm, 1.0E-6 );
+  BOOST_CHECK_CLOSE_FRACTION( stringToDistance("5\tE-1 m"), 0.5*m, 1.0E-6 );
+  BOOST_CHECK_CLOSE_FRACTION( stringToDistance("41.3 (+-19.9) cm 1.0 (+-0.1) cm"), 42.3*cm, 1.0E-6 );
+
+  // Plurals, and the other spelling of meter
+  for( const string val : { "2 meter", "2 meters", "2 metre", "2 Metres", "1meters 100cms", "2000mms", "0.002 kms" } )
+    BOOST_CHECK_CLOSE_FRACTION( stringToDistance( val ), 2*m, 1.0E-6 );
+  BOOST_CHECK_CLOSE_FRACTION( stringToDistance( "4 ins" ), 4*inch, 1.0E-6 );
+  BOOST_CHECK_CLOSE_FRACTION( stringToDistance( "4 inchs" ), 4*inch, 1.0E-6 );
 
   const string shouldFailDist[] ={
     "8", "+8", "8m 3", "m8", "e.3m", "+-0.3m", "+-0.3m", "", "*1m", "1m ?",
-    "1m +- 3cm", "1m \\xC2\\xB1 3cm", "8a1m", "0 4m"
+    "1m +- 3cm", "1m \\xC2\\xB1 3cm", "8a1m", "0 4m",
+    "5' 10", "5 ft 10", "5 ft 6.5", "1 m 50", "8m 30", "6 ft 2 1/2 in", "5 cm 10 widgets", "2 millimeters", "2 metric"
   };
   
   for( const string &val : shouldFailDist )
@@ -177,6 +233,33 @@ BOOST_AUTO_TEST_CASE( testStringToDistance ) {
     BOOST_CHECK_THROW( stringToDistance( val ), std::exception );
   }
 }//BOOST_AUTO_TEST_CASE( testStringToDistance )
+
+
+// Text saved by InterSpec v1.0.14, and before, that is not read any more, must give the distance that was used then
+BOOST_AUTO_TEST_CASE( test_savedDistanceText )
+{
+  using PhysicalUnits::savedDistanceText;
+
+  // What can be read is not changed
+  for( const string val : { "5 cm", "-5 cm", "0", "5' 10\"", " 1m 2ft ", "41.3 (+-19.9) cm" } )
+    BOOST_CHECK_EQUAL( savedDistanceText( val ), val );
+
+  const pair<string,string> cases[] = {
+    {"5' 10", "1.524 m"}, {"5 ft 10", "1.524 m"}, {"1 cm 50", "1 cm"}, {"1 m 50", "1 m"}, {"5 cm 10 widgets", "5 cm"},
+    {"6 ft 2 1/2 in", "1.8288 m"}, {"1 m 2 cm 50", "1.02 m"}
+  };
+  for( const pair<string,string> &val : cases )
+  {
+    string txt;
+    BOOST_CHECK_NO_THROW( txt = savedDistanceText( val.first ) );
+    BOOST_CHECK_EQUAL( txt, val.second );
+    BOOST_CHECK_THROW( stringToDistance( val.first ), std::exception );
+    BOOST_CHECK_NO_THROW( stringToDistance( txt ) );
+  }
+
+  for( const string val : { "widgets", "5", "", "1 cm +- 2 cm" } )
+    BOOST_CHECK_THROW( savedDistanceText( val ), std::exception );
+}//BOOST_AUTO_TEST_CASE( test_savedDistanceText )
 
 
 // Positions (a source behind the detector-face plane) can be negative: the plain parser still refuses
@@ -250,6 +333,14 @@ BOOST_AUTO_TEST_CASE( testStringToTimeDuration ) {
   validCases["-P1.1YT0S"] = -1.1*year;
   validCases["PT3H5M2.343S"] = 3*hour + 5*minute + 2.343*second;
   validCases["PT3m5h2s"] = 3*minute + 5*hour + 2*second;
+  validCases["6 months"] = 6*month;
+  validCases["36 hr"] = 36*hour;
+  validCases["36hr 30mins 5 secs"] = 36*hour + 30*minute + 5*second;
+  validCases["2 yrs"] = 2*year;
+  validCases["1month"] = month;
+  validCases["1y6months 3m"] = 18*month + 3*minute;
+  validCases["5 \xC2\xB5" "s"] = 5*microsecond;
+  validCases["5\xCE\xBC" "s"] = 5*microsecond;
   
 
 
@@ -279,11 +370,54 @@ BOOST_AUTO_TEST_CASE( testStringToTimeDuration ) {
 }
 
 
+/** The plural of a unit, and "hr", must work for each unit, and not only for some of them. */
+BOOST_AUTO_TEST_CASE( testStringToTimeDurationPlurals )
+{
+  const vector<pair<string,double>> cases{
+    {"10 mins", 10*minute}, {"10 secs", 10*second}, {"5 hr", 5*hour}, {"5 hrs", 5*hour}, {"1 hr 5 mins 8 secs", hour + 5*minute + 8*second},
+    {"100 milliseconds", 100*millisecond}, {"100 microseconds", 100*microsecond}, {"20 nanoseconds", 20*nanosecond},
+    {"20 nano-seconds", 20*nanosecond}, {"8 picoseconds", 8*picosecond}, {"10 mins + 3 s", 10*minute + 3*second}
+  };
+
+  for( const pair<string,double> &val : cases )
+  {
+    for( const double half_life : { -1.0, 30*year } )  // "hr" is an hour, also if half lives can be used
+    {
+      double parsed = -1.0;
+      BOOST_CHECK_NO_THROW( parsed = stringToTimeDurationPossibleHalfLife( val.first, half_life ) );
+      BOOST_CHECK_MESSAGE( fabs(parsed - val.second) <= 1.0E-9*val.second, "'" << val.first << "' is read as " << parsed << " s" );
+    }
+  }
+
+  // The fields for a time must accept the same units, and a text they accept must be understood
+  const boost::regex field_regex( PhysicalUnits::sm_timeDurationRegex, boost::regex::ECMAScript | boost::regex::icase );
+  for( const char *unit : { "years", "year", "yrs", "yr", "y", "months", "month", "days", "day", "d", "hours", "hour", "hrs", "hr", "h",
+                            "minutes", "minute", "mins", "min", "m", "seconds", "second", "secs", "sec", "s", "milliseconds", "ms",
+                            "microseconds", "us", "nanoseconds", "nanosecond", "nano-seconds", "ns", "picoseconds", "ps" } )
+  {
+    const string txt = string("3 ") + unit;
+    BOOST_CHECK_MESSAGE( boost::regex_match( txt, field_regex ), "'" << txt << "' is not accepted" );
+    BOOST_CHECK_NO_THROW( stringToTimeDuration( txt ) );
+  }
+
+  const boost::regex half_life_field_regex( PhysicalUnits::sm_timeDurationHalfLiveOptionalRegex, boost::regex::ECMAScript | boost::regex::icase );
+  for( const char *unit : { "hl", "halflife", "halflives", "half-life", "half-lives", "half lives", "half lifes", "half live", "halflive", "half life" } )
+  {
+    const string txt = string("3 ") + unit;
+    BOOST_CHECK_MESSAGE( boost::regex_match( txt, half_life_field_regex ), "'" << txt << "' is not accepted" );
+    double parsed = -1.0;
+    BOOST_CHECK_NO_THROW( parsed = stringToTimeDurationPossibleHalfLife( txt, 30*year ) );
+    BOOST_CHECK_MESSAGE( fabs(parsed - 90*year) <= 1.0E-9*year, "'" << txt << "' is read as " << parsed << " s" );
+    BOOST_CHECK_THROW( stringToTimeDuration( txt ), std::exception );
+  }
+}//BOOST_AUTO_TEST_CASE( testStringToTimeDurationPlurals )
+
+
 BOOST_AUTO_TEST_CASE( testStringToTimeDurationShouldFail ) {
   const char * invalidCases[] =
     {
       "a33", "m33", "33m 5", "3 19m", "3 3", "3 9 m sec", "minute", "second",
-      "1 secd", "1.0.0 s", ".0E-6ss", "+5 + y", "23:59:59.100 10",
+      "1 secd", "2 hrz", "2 minsk", "2 mos", "1.0.0 s", ".0E-6ss", "+5 + y", "23:59:59.100 10",
       "23:59:59.100m", "23:59:59.100 m", "a23:59:59.100", "5 23:59:59.100",
       "3hl", "2.3 hl", ".01 hl", "3halflives", "3 halflives", "3half lives",
       "P", "P5YT", "P-5Y" "PT-3h"
@@ -364,7 +498,7 @@ BOOST_AUTO_TEST_CASE( userInputDistanceRegexTest ) {
     "8ft+4m", "8 ft+4 m", "8\tft\t+\t4.3\tm", "1.2E-10m", "1.2E-10 m", 
     "1.2e-10 m", "1.2e+10feet", "1.2e+1ft 3.1cm", "3.1cm 1.2e+1ft", ".3m",
     ".3E-1m", "1000000.1 '", "1m", ".1m", "1.m", "0", "1m 2ft 3' 18cm",
-    "1m + 2ft +3' +18cm", "+1m+2ft+3'+18cm"
+    "1m + 2ft +3' +18cm", "+1m+2ft+3'+18cm", "2 meters", "2 metres", "2metre 25cms"
   };
 
   const string shouldFailDist[] ={
@@ -446,10 +580,11 @@ BOOST_AUTO_TEST_CASE( userInputDurationRegexTest ) {
   //could probably add even more formats to the checks.
   const string shouldMatchNoHl[] = {
     "3h", "4m 3 hour", "8s", "01:22:13.2", "8s 01:22:13.2", 
-    "4m3h 01:22:13.2 8s", "01:22:13", "01:22:1.2", "+01:22:1.2", 
+    "4m3h 01:22:13.2 8s", "01:22:13", "01:22:1.2", "+01:22:1.2", "5 \xC2\xB5" "s",
     "4m3h 01:22:13 8s", "4m3h 01:22:13.1 8s",
     "+4m + 3h", "01:22:13.1", 
-    "+4m + 3h + 01:22:13.1 + 8s", "+32423:22:1.4334"
+    "+4m + 3h + 01:22:13.1 + 8s", "+32423:22:1.4334", "6 months", "1y6months 3m",
+    "36 hr", "2hr 30 mins 5secs"
   };
   
   const string shouldMatchHl[] = {
@@ -516,7 +651,7 @@ BOOST_AUTO_TEST_CASE( userInputActivityRegexTest ) {
     "5.0 u bq", "5. p bq", "5.3 n bq", "5.1milli bq", "5micro ci", "5 pico bq", 
     "5 nano  bq", "5.2 kilo\tbq", ".5 mega\t bq", "0.35 terra \tbq",
     "5 bq", "+5 bq", "+.5 bq", "+0.5 bq",
-    "1.4E-6 C", "1.4E-6 bq", "1.4E-6 mbq"
+    "1.4E-6 C", "1.4E-6 bq", "1.4E-6 mbq", "5 terabq", "5 petabq", "5 PBq", "5 \xC2\xB5" "Ci", "5 killobq"
   };
 
   const string shouldFailUnits[] ={
@@ -539,6 +674,8 @@ BOOST_AUTO_TEST_CASE( userInputActivityRegexTest ) {
                          "sm_activityRegex failed to match '" << str << "'" );
     BOOST_CHECK_MESSAGE( boost::regex_match( str, testregexUnitOpt ), 
                          "sm_activityUnitOptionalRegex failed to match '" << str << "'" );
+    // What a field accepts must be readable
+    BOOST_CHECK_NO_THROW( stringToActivity( str ) );
   }
   
   for( const string str : noUnitShouldMatch )
@@ -592,7 +729,12 @@ BOOST_AUTO_TEST_CASE( test_stringToMass )
     {"0oz", 0},
     {"2kg - 1g", 2000*gram - gram},
     {"-1.3E-01 kg + 10lbs", -130*gram + 10*pound},
-    {"-5kg", -5000*gram}
+    {"-5kg", -5000*gram},
+    {"5 KG", 5000*gram},
+    {"5 Kg", 5000*gram},
+    {"5 Kilogram", 5000*gram},
+    {"5 fg", 5E-15*gram},
+    {"5\tE3 kg", 5E6*gram}
   };
   
   
@@ -618,6 +760,7 @@ BOOST_AUTO_TEST_CASE( test_stringToMass )
     "oz 1",
     "1.a gram",
     "1g 3",
+    "5 ukg",
     ""
   };
   
@@ -693,3 +836,286 @@ BOOST_AUTO_TEST_CASE( test_printValueWithUncertainty )
     }
   }
 }//BOOST_AUTO_TEST_CASE( test_printValueWithUncertainty )
+
+
+BOOST_AUTO_TEST_CASE( test_stringToDose )
+{
+  using PhysicalUnits::rad;
+  using PhysicalUnits::rem;
+  using PhysicalUnits::gray;
+  using PhysicalUnits::sievert;
+  using PhysicalUnits::stringToAbsorbedDose;
+  using PhysicalUnits::stringToEquivalentDose;
+
+  const pair<string,double> absorbed[] = {
+    {"1.123 gray", 1.123*gray}, {"1.1E-3 Gy", 1.1E-3*gray}, {"1.1krad", 1100*rad}, {"100 milli-rad", 0.1*rad},
+    {"8\xCE\xBC" "gy", 8E-6*gray}, {"13 erg/g", 13E-4*gray}, {"1.4gy 20 rad", 1.6*gray}, {"1 gray 1 Gy", 2*gray},
+    {".25 uGy", 0.25E-6*gray}, {"3 GGy", 3E9*gray}, {"3 gGy", 3E9*gray}, {"2 TGy", 2E12*gray}, {"5 KRAD", 5E3*rad},
+    {"2 teragray", 2E12*gray}, {"5 E3 rad", 5E3*rad}, {"1 Gy .5 Gy", 1.5*gray}, {"1 Gy 3 GGy", 3000000001.0*gray},
+    {"5 mrad", 5E-3*rad}, {"5 Mrad", 5E6*rad}
+  };
+
+  for( const pair<string,double> &val : absorbed )
+  {
+    double dose = -1.0;
+    BOOST_CHECK_NO_THROW( dose = stringToAbsorbedDose( val.first ) );
+    BOOST_CHECK_MESSAGE( fabs(dose - val.second) <= 1.0E-9*val.second, "'" << val.first << "' was read as "
+                         << (dose/gray) << " Gy, not " << (val.second/gray) << " Gy" );
+  }
+
+  const pair<string,double> equivalent[] = {
+    {"1.2 sv", 1.2*sievert}, {"1.23 urem", 1.23E-6*rem}, {"100 kilo-rem", 1E5*rem}, {"1 gigasv", 1E9*sievert},
+    {"1gsv", 1E9*sievert}, {"1.2mrem", 1.2E-3*rem}, {"1.2Mrem", 1.2E6*rem}, {".5 mSv", 0.5E-3*sievert},
+    {".5 rem", 0.5*rem}, {"3 GSv", 3E9*sievert}, {"1 MicroSv", 1E-6*sievert}, {"1 e2 rem", 100*rem}
+  };
+
+  for( const pair<string,double> &val : equivalent )
+  {
+    double dose = -1.0;
+    BOOST_CHECK_NO_THROW( dose = stringToEquivalentDose( val.first ) );
+    BOOST_CHECK_MESSAGE( fabs(dose - val.second) <= 1.0E-9*val.second, "'" << val.first << "' was read as "
+                         << (dose/sievert) << " Sv, not " << (val.second/sievert) << " Sv" );
+  }
+
+  // An end that can not be read must not be dropped
+  for( const string val : { "1 rad 50", "1 rad 5", "1 rad 50 rem", "1 rad 3 widgets", "rad", "1 ukrad", "5 PGy", "" } )
+    BOOST_CHECK_THROW( stringToAbsorbedDose( val ), std::exception );
+  for( const string val : { "1 rem 50", "1 rem 5", "1 rem 50 rad", "rem", "1 mksv", "" } )
+    BOOST_CHECK_THROW( stringToEquivalentDose( val ), std::exception );
+}//BOOST_AUTO_TEST_CASE( test_stringToDose )
+
+
+BOOST_AUTO_TEST_CASE( test_stringToEnergy )
+{
+  using PhysicalUnits::stringToEnergy;
+
+  const pair<string,double> valid[] = {
+    {"185 keV", 185.0}, {"1.011MeV", 1011.0}, {"2614 keV - 511 keV", 2103.0}, {"5000 eV", 5.0},
+    {"1.332 mev", 1332.0}, {"1.332 MEV", 1332.0}, {"1.332 meV", 1332.0}, {"661 KeV", 661.0}, {"661 KEV", 661.0},
+    {"661 kiloelectronvolts", 661.0}, {"1.332 megaelectronvolts", 1332.0},
+    {"1.2 E3 keV", 1200.0}, {"- 511 keV", -511.0}, {"+ 511 keV", 511.0}
+  };
+
+  for( const pair<string,double> &val : valid )
+  {
+    double energy = -999.9;
+    BOOST_CHECK_NO_THROW( energy = stringToEnergy( val.first ) );
+    BOOST_CHECK_MESSAGE( fabs(energy - val.second) <= 1.0E-9*fabs(val.second), "'" << val.first << "' was read as "
+                         << energy << " keV, not " << val.second << " keV" );
+  }
+
+  for( const string val : { "185", "keV", "185 keV 5", ". keV", "185 gev", "" } )
+    BOOST_CHECK_THROW( stringToEnergy( val ), std::exception );
+}//BOOST_AUTO_TEST_CASE( test_stringToEnergy )
+
+
+// Each further "number unit" pair is read by a recursive call, which thousands of them would overflow the stack with.
+BOOST_AUTO_TEST_CASE( test_tooManyPairs )
+{
+  string times, distances, masses, doses, rems, energies;
+  for( size_t i = 0; i < 2000; ++i )
+  {
+    times += "1s";
+    distances += "1m";
+    masses += "1g";
+    doses += "1rad ";
+    rems += "1rem ";
+    energies += "1keV ";
+  }
+
+  BOOST_CHECK_THROW( stringToTimeDuration( times ), std::exception );
+  BOOST_CHECK_THROW( stringToTimeDurationPossibleHalfLife( times, hour ), std::exception );
+  BOOST_CHECK_THROW( stringToDistance( distances ), std::exception );
+  BOOST_CHECK_THROW( PhysicalUnits::stringToMass( masses ), std::exception );
+  BOOST_CHECK_THROW( PhysicalUnits::stringToAbsorbedDose( doses ), std::exception );
+  BOOST_CHECK_THROW( PhysicalUnits::stringToEquivalentDose( rems ), std::exception );
+  BOOST_CHECK_THROW( PhysicalUnits::stringToEnergy( energies ), std::exception );
+
+  BOOST_CHECK_CLOSE_FRACTION( stringToTimeDuration( times.substr(0,40) ), 20.0*second, 1.0E-9 );
+  BOOST_CHECK_CLOSE_FRACTION( stringToDistance( distances.substr(0,40) ), 20.0*PhysicalUnits::m, 1.0E-9 );
+}//BOOST_AUTO_TEST_CASE( test_tooManyPairs )
+
+
+BOOST_AUTO_TEST_CASE( test_printToBestTimeUnits )
+{
+  using PhysicalUnits::printToBestTimeUnits;
+
+  BOOST_CHECK_EQUAL( printToBestTimeUnits( 20*year ), "20.00 y" );
+  BOOST_CHECK_EQUAL( printToBestTimeUnits( 999.5*year ), "999.50 y" );
+
+  // Above 1000 years this used to give only two significant figures
+  BOOST_CHECK_EQUAL( printToBestTimeUnits( 1234*year ), "1234 y" );
+  BOOST_CHECK_EQUAL( printToBestTimeUnits( 1234.5678*year ), "1234.57 y" );
+  BOOST_CHECK_EQUAL( printToBestTimeUnits( 5730*year ), "5730 y" );
+  BOOST_CHECK_EQUAL( printToBestTimeUnits( 24110*year ), "24110 y" );
+  BOOST_CHECK_EQUAL( printToBestTimeUnits( 4.468E9*year ), "4.468e+09 y" );
+  BOOST_CHECK_CLOSE_FRACTION( stringToTimeDuration( printToBestTimeUnits( 1234*year ) ), 1234*year, 1.0E-9 );
+}//BOOST_AUTO_TEST_CASE( test_printToBestTimeUnits )
+
+
+// The unit used to be picked without regard to the sign; e.g., -2.268 kg was printed as "-2268000000000000.00 pg"
+BOOST_AUTO_TEST_CASE( test_printNegativeValues )
+{
+  using namespace PhysicalUnits;
+
+  BOOST_CHECK_EQUAL( printToBestMassUnits( -2.268*kilogram, 3 ), "-2.268 kg" );
+  BOOST_CHECK_EQUAL( printToBestActivityUnits( -5.0*MBq, 2, false ), "-5.00 MBq" );
+  BOOST_CHECK_EQUAL( printToBestActivityUnits( 0.0, 2, false ), "0 Bq" );
+  BOOST_CHECK_EQUAL( printToBestActivityUnitsWithUncert( -5.0*MBq, 1.0*MBq, 2, false ), "-5.00 \xC2\xB1 1.00 MBq" );
+
+  for( double value = 1.234E-14; value < 1.0E14; value *= 10.0 )
+  {
+    BOOST_CHECK_EQUAL( printToBestMassUnits( -value*gram, 3 ), "-" + printToBestMassUnits( value*gram, 3 ) );
+    for( const bool flag : { true, false } )
+    {
+      BOOST_CHECK_EQUAL( printToBestActivityUnits( -value*bq, 3, flag ), "-" + printToBestActivityUnits( value*bq, 3, flag ) );
+      BOOST_CHECK_EQUAL( printToBestActivityUnitsWithUncert( -value*bq, 0.1*value*bq, 3, flag ),
+                         "-" + printToBestActivityUnitsWithUncert( value*bq, 0.1*value*bq, 3, flag ) );
+      BOOST_CHECK_EQUAL( printToBestEquivalentDoseRateUnits( -value*sievert/hour, 3, flag ),
+                         "-" + printToBestEquivalentDoseRateUnits( value*sievert/hour, 3, flag ) );
+      BOOST_CHECK_EQUAL( printToBestEquivalentDoseUnits( -value*sievert, 3, flag ),
+                         "-" + printToBestEquivalentDoseUnits( value*sievert, 3, flag ) );
+      BOOST_CHECK_EQUAL( printToBestAbsorbedDoseUnits( -value*gray, 3, flag ),
+                         "-" + printToBestAbsorbedDoseUnits( value*gray, 3, flag ) );
+    }
+  }//for( loop over orders of magnitude )
+}//BOOST_AUTO_TEST_CASE( test_printNegativeValues )
+
+
+BOOST_AUTO_TEST_CASE( test_numDecimalsToKeepTime )
+{
+  using PhysicalUnits::printToBestTimeUnits;
+  using PhysicalUnits::numDecimalsToKeepTime;
+
+  BOOST_CHECK_EQUAL( numDecimalsToKeepTime( 20*year ), 2 );
+  BOOST_CHECK_EQUAL( numDecimalsToKeepTime( 5730*year ), 2 );
+  BOOST_CHECK_EQUAL( numDecimalsToKeepTime( 0.0 ), 2 );
+  BOOST_CHECK_EQUAL( numDecimalsToKeepTime( std::numeric_limits<double>::infinity() ), 2 );
+
+  const pair<double,string> cases[] = {
+    {1.01*year, "1.01 y"}, {1.007*year, "1.0070 y"}, {1234567*year, "1234567 y"}, {-1.007*year, "-1.0070 y"}
+  };
+  for( const pair<double,string> &val : cases )
+    BOOST_CHECK_EQUAL( printToBestTimeUnits( val.first, numDecimalsToKeepTime( val.first ) ), val.second );
+
+  for( const double age : { 1.23456E-7*second, 0.0123456*second, 12.3456*second, 100.001*minute, 1.23456*day, 8.02525*day,
+                            30.0799*year, 999.123*year, 5730.12*year, 704.123E6*year, 1.40512E10*year } )
+  {
+    const string txt = printToBestTimeUnits( age, numDecimalsToKeepTime( age ) );
+    BOOST_CHECK_MESSAGE( fabs( stringToTimeDuration( txt ) - age ) <= 1.0E-6*age, "'" << txt << "' is not "
+                         << (age/second) << " s" );
+  }
+}//BOOST_AUTO_TEST_CASE( test_numDecimalsToKeepTime )
+
+
+// A comma that separates thousands is accepted: one to three digits, the first not a zero, and then groups of three.  There is no
+//  session here, as for text from a file or the command line, so the locale does not matter.
+BOOST_AUTO_TEST_CASE( test_thousandsSeparators )
+{
+  const double uCi = PhysicalUnits::microCi, cm = PhysicalUnits::cm, m = PhysicalUnits::m;
+  const auto check = []( const string &txt, const std::function<double(const string &)> &read, const double expected ){
+    double value = -1.0;
+    BOOST_CHECK_NO_THROW( value = read( txt ) );
+    BOOST_CHECK_MESSAGE( fabs(value - expected) <= 1.0E-9*fabs(expected), "'" << txt << "' is read as " << value << ", not " << expected );
+  };
+
+  const auto activity = []( const string &txt ){ return stringToActivity( txt ); };
+  check( "1,500 uCi", activity, 1500.0*uCi );
+  check( "1,500uCi", activity, 1500.0*uCi );
+  check( "+1,500 uCi", activity, 1500.0*uCi );
+  check( "12,500.5 uCi", activity, 12500.5*uCi );
+  check( "999,999 bq", activity, 999999.0*becquerel );
+  check( "1,234,567 Bq", activity, 1234567.0*becquerel );
+  check( "100,000 kilo-becquerel", activity, 1.0E8*becquerel );
+
+  const auto distance = []( const string &txt ){ return stringToDistance( txt ); };
+  check( "1,500 cm", distance, 1500.0*cm );
+  check( "1,500.25cm", distance, 1500.25*cm );
+  check( "1,000 m 1,500 cm", distance, 1015.0*m );
+  check( "2 m 1,500 mm", distance, 3.5*m );
+  check( "-1,500 cm", []( const string &txt ){ return PhysicalUnits::stringToSignedDistance( txt ); }, -1500.0*cm );
+
+  const auto time = []( const string &txt ){ return stringToTimeDuration( txt ); };
+  check( "1,500 s", time, 1500.0*second );
+  check( "1,000 years 1,500 days", time, 1000.0*year + 1500.0*day );
+  check( "2 h 1,800 s", time, 2.5*hour );
+  check( "1,000 hl", []( const string &txt ){ return stringToTimeDurationPossibleHalfLife( txt, 2.0*hour ); }, 2000.0*hour );
+
+  check( "1,500 rad", []( const string &txt ){ return PhysicalUnits::stringToAbsorbedDose( txt ); }, 1500.0*PhysicalUnits::rad );
+  check( "1,500 mrem", []( const string &txt ){ return PhysicalUnits::stringToEquivalentDose( txt ); }, 1.5*PhysicalUnits::rem );
+  check( "1,500 g", []( const string &txt ){ return PhysicalUnits::stringToMass( txt ); }, 1500.0*PhysicalUnits::gram );
+  check( "1,332.5 keV", []( const string &txt ){ return PhysicalUnits::stringToEnergy( txt ); }, 1332.5*PhysicalUnits::keV );
+}//BOOST_AUTO_TEST_CASE( test_thousandsSeparators )
+
+
+// Any other comma may be a decimal one, or separate two values, so the text is refused, and never read in part
+BOOST_AUTO_TEST_CASE( test_otherCommasAreRefused )
+{
+  for( const string number : { "2,5", "1,50", "0,500", "00,500", "01,500", "1,5000", "1,500,5", "1,500,50", "1500,500", "1234,567,890", ",500", "1,,500",
+                               "1,500,", "1, 500", "1 ,500", "1,500,000,", "1.5,500", "1.500,5", "1,500.5,5", "1,500.500,000", "1,5E3", "3x1,500" } )
+  {
+    BOOST_CHECK_THROW( stringToActivity( number + " uCi" ), std::exception );
+    BOOST_CHECK_THROW( stringToDistance( number + " cm" ), std::exception );
+    BOOST_CHECK_THROW( stringToDistance( "2 m " + number + " cm" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToSignedDistance( "-" + number + " cm" ), std::exception );
+    BOOST_CHECK_THROW( stringToTimeDuration( number + " s" ), std::exception );
+    BOOST_CHECK_THROW( stringToTimeDuration( "2 h " + number + " s" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToAbsorbedDose( number + " rad" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToEquivalentDose( number + " rem" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToMass( number + " g" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToEnergy( number + " keV" ), std::exception );
+  }//for( loop over numbers )
+
+  // Values with a comma between them are not one value
+  for( const string txt : { "5 m, 3 cm", "5 m,300 cm", "5 m,3 cm", "300 cm, 500 cm" } )
+    BOOST_CHECK_THROW( stringToDistance( txt ), std::exception );
+  for( const string txt : { "5 h, 3 s", "5 h,300 s", "1:00:00,500", "PT1,500S" } )
+    BOOST_CHECK_THROW( stringToTimeDuration( txt ), std::exception );
+}//BOOST_AUTO_TEST_CASE( test_otherCommasAreRefused )
+
+
+// Weeks used to only be read in the ISO form, "P2W"
+BOOST_AUTO_TEST_CASE( test_weeks )
+{
+  const double week = 7.0*day;
+  const vector<pair<string,double>> times{ {"1 week", week}, {"2 weeks", 2.0*week}, {"1.5 wk", 1.5*week}, {"3 wks", 3.0*week}, {"2weeks", 2.0*week},
+    {"2 WEEKS", 2.0*week}, {"1 Week", week}, {"2 weeks 3 days", 17.0*day}, {"2 weeks 3 d 4 h", 17.0*day + 4.0*hour}, {"1 y 2 weeks", year + 2.0*week},
+    {"2 wk 3 months", 2.0*week + 3.0*month}, {"1week 2wk", 3.0*week}, {"+1 wk + 2 d", 9.0*day} };
+  const boost::regex duration( PhysicalUnits::sm_timeDurationRegex, boost::regex::ECMAScript | boost::regex::icase );
+  const boost::regex with_half_life( PhysicalUnits::sm_timeDurationHalfLiveOptionalRegex, boost::regex::ECMAScript | boost::regex::icase );
+  const boost::regex with_negative( PhysicalUnits::sm_timeDurationHalfLiveOptionalPosOrNegRegex, boost::regex::ECMAScript | boost::regex::icase );
+  for( const pair<string,double> &time : times )
+  {
+    BOOST_TEST_CONTEXT( time.first )
+    {
+      double value = -1.0;
+      BOOST_CHECK_NO_THROW( value = stringToTimeDuration( time.first ) );
+      BOOST_CHECK_CLOSE_FRACTION( value, time.second, 1.0E-9 );
+      BOOST_CHECK( boost::regex_match( time.first, duration ) );
+      BOOST_CHECK( boost::regex_match( time.first, with_half_life ) );
+      if( time.first[0] != '+' )
+        BOOST_CHECK( boost::regex_match( time.first, with_negative ) );
+    }
+  }//for( loop over times )
+
+  double value = -1.0;
+  BOOST_CHECK_NO_THROW( value = stringToTimeDurationPossibleHalfLife( "2 hl 1 week", 3.0*hour ) );
+  BOOST_CHECK_CLOSE_FRACTION( value, 6.0*hour + week, 1.0E-9 );
+}//BOOST_AUTO_TEST_CASE( test_weeks )
+
+
+// The words for a week do not change what the other texts are read as
+BOOST_AUTO_TEST_CASE( test_timesWithoutWeeks )
+{
+  for( const string txt : { "2 w", "2w 3 d", "2 weekdays", "2 weekend", "1 wky", "week", "2 we" } )
+    BOOST_CHECK_THROW( stringToTimeDuration( txt ), std::exception );
+
+  const vector<pair<string,double>> times{ {"P2W", 14.0*day}, {"P1Y2W3D", year + 17.0*day}, {"2 d", 2.0*day}, {"36 hr", 36.0*hour}, {"30 mins", 30.0*minute},
+    {"5 m", 5.0*minute}, {"6 months", 6.0*month}, {"5 ms", 5.0*millisecond}, {"3 yrs 2 hrs", 3.0*year + 2.0*hour} };
+  for( const pair<string,double> &time : times )
+  {
+    double value = -1.0;
+    BOOST_CHECK_NO_THROW( value = stringToTimeDuration( time.first ) );
+    BOOST_CHECK_MESSAGE( fabs(value - time.second) <= 1.0E-9*time.second, "'" << time.first << "' is " << value/second << " s" );
+  }
+}//BOOST_AUTO_TEST_CASE( test_timesWithoutWeeks )

@@ -109,11 +109,13 @@ public:
   
   /** Set the coefficients to draw the detector efficiency response with.
       Setting with zero coefficients will remove line from chart.
-      The uncertainty band is drawn only when the coefficient covariance (row-major) is given.
+      The uncertainty band is drawn only when the coefficient covariance (row-major) is given; see
+      MakeDrfFit::EffFitResult for it and `cov_energy`.
    */
   void setEfficiencyCoefficients( const std::vector<float> &coeffs,
                                   const std::vector<float> &uncerts,
-                                  const std::vector<float> &covariance,
+                                  const std::vector<double> &covariance,
+                                  const double cov_energy,
                                   const EqnEnergyUnits units );
   
   /**
@@ -205,7 +207,10 @@ protected:
   std::vector<float> m_efficiencyCoefUncerts;
 
   /** Row-major covariance of #m_efficiencyCoefs; empty if not known (then no band is drawn). */
-  std::vector<float> m_efficiencyCoefCov;
+  std::vector<double> m_efficiencyCoefCov;
+
+  /** See MakeDrfFit::EffFitResult::covEnergy. */
+  double m_efficiencyCovEnergy;
   
   FwhmCoefType m_fwhmEqnType;
   

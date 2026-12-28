@@ -50,7 +50,6 @@
 #include <Wt/WGridLayout.h>
 #include <Wt/WComboBox.h>
 #include <Wt/WLineEdit.h>
-#include <Wt/WGroupBox.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/WProgressBar.h>
@@ -68,6 +67,7 @@
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/DrfChart.h"
+#include "InterSpec/GroupBox.h"
 #include "InterSpec/DrfImport.h"
 #include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpec.h"
@@ -435,7 +435,7 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
   }//if( the seed carries an imported grid )
 
   //Geometry
-  WGroupBox *geomBox = addNew<WGroupBox>( WString::tr("mmr-geometry-title") );
+  GroupBox *geomBox = addNew<GroupBox>( WString::tr("mmr-geometry-title") );
   geomBox->addStyleClass( "McGeomBox" );
   m_geometry = geomBox->addNew<DetectorGeometryInput>( m_interspec );
   setFormBaseline( m_geometry->seedFromDrf( m_seedDrf ) );  //the DRFs own geometry, when it has one
@@ -464,7 +464,7 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
 
   //Characterization options - a label/input table, so the inputs line up with each other and with
   //  the geometry form above (see `DgiTable` in DetectorGeometryInput).
-  WGroupBox *optsBox = addNew<WGroupBox>( WString::tr("mmr-options-title") );
+  GroupBox *optsBox = addNew<GroupBox>( WString::tr("mmr-options-title") );
   optsBox->addStyleClass( "McOptsBox" );
 
   WTable *optsTable = optsBox->addNew<WTable>();
@@ -577,6 +577,7 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     {
       edit->setTextSize( 6 );
       edit->setValidator( std::make_shared<WDoubleValidator>( 10.0, 10000.0 ) );
+      WidgetUtils::acceptThousandsCommas( edit );
       edit->changed().connect( this, &MakeMcResponseForDrf::handleOptionChanged );
       HelpSystem::attachToolTipOn( edit, WString::tr("mmr-tt-energy-range"), true );
     }
@@ -622,6 +623,8 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     validator->setInvalidNoMatchText( WString::tr("dgi-tt-dist-format") );
     m_refDistance->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_refDistance );
+    WidgetUtils::addMissingDistanceUnit( m_refDistance );
   }
   m_refDistance->changed().connect( this, &MakeMcResponseForDrf::handleGeometryChanged );
   HelpSystem::attachToolTipOn( m_refDistance, WString::tr("mmr-tt-ref-distance"), true );
@@ -659,7 +662,7 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
 
   // Response preview: per-angle efficiency curves for the generated response.
   //  Hidden until a response exists.
-  m_chartBox = addNew<WGroupBox>( WString::tr("mmr-chart-title") );
+  m_chartBox = addNew<GroupBox>( WString::tr("mmr-chart-title") );
   m_chartBox->addStyleClass( "McChartBox" );
 
   WContainerWidget *chartCtrlRow = m_chartBox->addNew<WContainerWidget>();
@@ -675,6 +678,8 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
   m_chartDistance = chartCtrlRow->addNew<WLineEdit>( "25 cm" );
   m_chartDistance->setTextSize( 8 );
   distLabel->setBuddy( m_chartDistance );
+  WidgetUtils::addMissingDistanceUnit( m_chartDistance );
+  WidgetUtils::acceptThousandsCommas( m_chartDistance );
   m_chartDistance->changed().connect( this, &MakeMcResponseForDrf::handleChartOptionChanged );
   m_chartDistance->enterPressed().connect( this, &MakeMcResponseForDrf::handleChartOptionChanged );
   HelpSystem::attachToolTipOn( m_chartDistance, WString::tr("mmr-tt-chart-distance"), true );

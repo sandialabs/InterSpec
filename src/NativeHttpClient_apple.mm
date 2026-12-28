@@ -189,8 +189,10 @@ NSArray *load_pem_certificates( const std::string &path )
 
   for( NSString *file in files )
   {
+    // As Latin-1, which accepts any bytes: the certificates themselves are ASCII, but the text allowed
+    //  around them may be in any encoding, and one invalid UTF-8 byte would lose the whole file.
     NSString * const contents = [NSString stringWithContentsOfFile:file
-                                                         encoding:NSUTF8StringEncoding
+                                                         encoding:NSISOLatin1StringEncoding
                                                             error:nil];
     if( !contents )
       continue;
@@ -467,9 +469,13 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     return;
   }
 
+  // Cancelling the challenge ends the task as merely "cancelled", so the reason is reported first (the
+  //  cancellation's own completion is then ignored).
   NSArray * const anchors = load_pem_certificates( req.caBundlePath );
   if( [anchors count] == 0 )
   {
+    _state->deliverComplete( NativeHttp::Error::TlsCertificateUntrusted,
+                             "No PEM certificates could be read from '" + req.caBundlePath + "'" );
     completionHandler( NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil );
     return;
   }
@@ -481,14 +487,18 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 
   CFErrorRef trustError = NULL;
   const bool trusted = SecTrustEvaluateWithError( trust, &trustError );
-  if( trustError )
-    CFRelease( trustError );
+  NSError * const error = (__bridge_transfer NSError *)trustError;
 
   if( trusted )
+  {
     completionHandler( NSURLSessionAuthChallengeUseCredential,
                        [NSURLCredential credentialForTrust:trust] );
-  else
+  }else
+  {
+    _state->deliverComplete( NativeHttp::Error::TlsCertificateUntrusted,
+                             to_std_string( [error localizedDescription] ) );
     completionHandler( NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil );
+  }
 }//didReceiveChallenge
 
 @end

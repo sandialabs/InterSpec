@@ -59,6 +59,7 @@
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PopupDiv.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
@@ -128,6 +129,121 @@ namespace
     return (pos != end(srcs));
   }//bool is_already_in( const std::vector<SrcLibLineInfo> &srcs, const SrcLibLineInfo &candidate )
   
+  /** Reads an activity of a Source.lib: a plain number is in becquerel, but it may also have units (e.g., "10uCi").
+   Throws exception if it is neither (e.g., for the "5E+03 Cu backing" of a comment; see MakeDrfCalc::activityInText). */
+  double src_lib_activity( const string &file_text )
+  {
+    const string text = PhysicalUnits::removeThousandsCommas( file_text );
+    double activity = 0.0;
+    if( XmlUtils::parse_number( text, activity ) )
+      return activity * PhysicalUnits::bq;
+    
+    return MakeDrfCalc::activityInText( text );
+  }//double src_lib_activity( const string &text )
+  
+  
+  /** Reads the date of a line of a Source.lib; gives a special value (see SpecUtils::is_special) if it is not a date.
+
+   SpecUtils::time_from_string(...) reads most of them, but takes "8/5/22" as May 8, although "8/5/2022" is August 5, and does not know
+   "08-25-2022" or "25-Aug-22"; it is also used for spectrum files, so these are taken care of here.
+   */
+  SpecUtils::time_point_t src_lib_date( const string &field )
+  {
+    static const std::regex numbers_expr( "(\\d{1,2})(?:/(\\d{1,2})/(\\d{2}|\\d{4})|-(\\d{1,2})-(\\d{4}))[,;]*" );
+    static const std::regex month_name_expr( "(\\d{1,2}-[A-Za-z]{3}-)(\\d{2})[,;]*" );
+    
+    // As for SpecUtils, "69" to "99" are of the last century
+    const auto full_year = []( const string &year ) -> string {
+      return ((year.size() == 4) ? "" : ((year >= "69") ? "19" : "20")) + year;
+    };//full_year
+    
+    string text = field;
+    std::smatch mtch;
+    if( std::regex_match( field, mtch, numbers_expr ) )
+      text = mtch.str(1) + "/" + mtch.str(2) + mtch.str(4) + "/" + full_year( mtch.str(3) + mtch.str(5) );
+    else if( std::regex_match( field, mtch, month_name_expr ) )
+      text = mtch.str(1) + full_year( mtch.str(2) );
+    
+    // Month first, or day first if it is not possible otherwise
+    return SpecUtils::time_from_string( text, SpecUtils::DateParseEndianType::MiddleEndianFirst );
+  }//src_lib_date(...)
+  
+  
+  /** If a line of a Source.lib, with no spaces before its text, is a comment, such as a source that is commented out. */
+  bool is_comment_line( const string &line )
+  {
+    return !line.empty() && ((string("#;!").find( line.front() ) != string::npos) || SpecUtils::starts_with( line, "//" ));
+  }
+  
+  
+  /** Parses a line of a Source.lib; see `SrcLibLineInfo::sources_in_lib(...)` for the format.
+   Returns false if any field, but the comment, is not valid. */
+  bool parse_src_lib_line( string line, SrcLibLineInfo &src_info )
+  {
+    SpecUtils::trim( line );
+    if( is_comment_line( line ) )
+      return false;
+    
+    vector<string> fields;
+    // We will allow for a space, a tab, or the U+2002 (Unicode En Space) character to separate
+    //  fields.  In order to do this properly, we need to use `split_regex`, and then manually
+    //  remove empty fields
+    boost::algorithm::split_regex( fields, line, boost::regex( "\\s|\xe2\x80\x82" ) );
+    fields.erase( std::remove_if(begin(fields), end(fields),
+                    [](const string &v){return v.empty();}), end(fields) );
+    
+    if( fields.size() < 3 )
+      return false;
+    
+    const string::size_type underscore_pos = fields[0].find("_");
+    if( underscore_pos == string::npos )
+      return false;
+    
+    src_info.m_nuclide = MakeDrfCalc::nuclideWithName( fields[0].substr(0,underscore_pos) );
+    if( !src_info.m_nuclide )
+      return false;
+    
+    src_info.m_source_name = fields[0];
+    
+    try
+    {
+      // Some may have put commas between the fields
+      src_info.m_activity = src_lib_activity( fields[1].substr( 0, fields[1].find_last_not_of(",;") + 1 ) );
+    }catch( std::exception & )
+    {
+      return false;
+    }
+    
+    if( (src_info.m_activity <= 0.0) || IsNan(src_info.m_activity) || IsInf(src_info.m_activity) )
+      return false;
+    
+    // `to_ptime(...)` gives 1970-Jan-01 for the special value a string that is not a date is read as
+    const SpecUtils::time_point_t datestr = src_lib_date( fields[2] );
+    if( SpecUtils::is_special( datestr ) )
+      return false;
+    src_info.m_activity_date = to_ptime( datestr );
+    
+    for( size_t i = 3; i < fields.size(); ++i )
+      src_info.m_comments += ((i==3) ? "" : " ") + fields[i];
+    
+    src_info.m_distance
+          = MakeDrfCalc::keyedValue( src_info.m_comments, {"distance", "dist"}, MakeDrfCalc::distanceInText ).value_or( -1.0 );
+    
+    const auto to_activity_uncert = [&src_info]( const string &text ) -> double {
+      double percent = 0.0;
+      if( !text.empty() && (text.back() == '%') && XmlUtils::parse_number( text.substr(0,text.size()-1), percent ) )
+        return 0.01 * percent * src_info.m_activity;
+      return src_lib_activity( text );
+    };//to_activity_uncert lambda
+    
+    const vector<string> uncert_keys{ "actuncert", "actuncertainty", "activityuncert", "activityuncertainty" };
+    src_info.m_activity_uncert
+          = MakeDrfCalc::keyedValue( src_info.m_comments, uncert_keys, to_activity_uncert, "=:" ).value_or( -1.0 );
+    
+    src_info.m_line = std::move(line);
+    
+    return true;
+  }//bool parse_src_lib_line( string line, SrcLibLineInfo &src_info )
 }//namespace
 
 
@@ -146,98 +262,17 @@ SrcLibLineInfo::SrcLibLineInfo()
 
 vector<SrcLibLineInfo> SrcLibLineInfo::sources_in_lib( std::istream &file )
 {
-  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-  
   vector<SrcLibLineInfo> answer;
   
-  if( !file || !db )
+  if( !file )
     return answer;
   
   string line;
   while( SpecUtils::safe_get_line( file, line) )
   {
-    SpecUtils::trim( line );
-    
-    vector<string> fields;
-    // We will allow for a space, a tab, or the U+2002 (Unicode En Space) character to separate
-    //  fields.  In order to do this properly, we need to use `split_regex`, and then manually
-    //  remove empty fields
-    boost::algorithm::split_regex( fields, line, boost::regex( "\\s|\xe2\x80\x82" ) );
-    fields.erase( std::remove_if(begin(fields), end(fields), 
-                    [](const string &v){return v.empty();}), end(fields) );
-    
-    if( fields.size() < 3 )
-      continue;
-    
-    const string::size_type underscore_pos = fields[0].find("_");
-    if( underscore_pos == string::npos )
-      continue;
-    const string nuc_str = fields[0].substr(0,underscore_pos);
-    
     SrcLibLineInfo src_info;
-    src_info.m_nuclide = db->nuclide( nuc_str );
-    if( !src_info.m_nuclide )
-      continue;
-    
-    src_info.m_source_name = fields[0];
-    
-    try
-    {
-      src_info.m_activity = stod(fields[1]) * PhysicalUnits::bq;
-    }catch(...)
-    {
-      continue;
-    }
-    
-    if( (src_info.m_activity <= 0.0) || IsNan(src_info.m_activity) || IsInf(src_info.m_activity) )
-      continue;
-    
-    const SpecUtils::time_point_t datestr = SpecUtils::time_from_string( fields[2] );
-    src_info.m_activity_date = to_ptime(datestr);
-    if( src_info.m_activity_date.is_special() )
-      continue;
-    
-    for( size_t i = 3; i < fields.size(); ++i )
-      src_info.m_comments += ((i==3) ? "" : " ") + fields[i];
-    
-    
-    // By default PhysicalUnits::sm_distanceRegex has a "^" character at beginning, and "$"
-    //  character at end - lets get rid of these
-    string dist_regex = PhysicalUnits::sm_distanceRegex;
-    SpecUtils::ireplace_all( dist_regex, "^", "" );
-    SpecUtils::ireplace_all( dist_regex, "$", "" );
-    
-    std::smatch dist_mtch;
-    std::regex dist_expr( string(".+([dist|distance]\\s*\\=\\s*(") 
-                         + dist_regex
-                         + ")).*?", std::regex::icase );
-    if( std::regex_match( src_info.m_comments, dist_mtch, dist_expr ) )
-    {
-      try
-      {
-        src_info.m_distance = PhysicalUnits::stringToDistance( dist_mtch[2].str() );
-      }catch( std::exception & )
-      {
-        src_info.m_distance = -1.0;
-      }
-    }//if( std::regex_match( remark, dist_mtch, dist_expr ) )
-    
-    std::smatch act_uncert_mtch;
-    const string act_uncert_expr_str = string(".*((Act|Activity)(Uncert|Uncertainty)\\s*[\\=:]\\s*(")
-                                        + PhysicalUnits::sm_positiveDecimalRegex + ")).*?";
-    
-    std::regex act_uncert_expr( act_uncert_expr_str, std::regex::icase );
-    if( std::regex_match( src_info.m_comments, act_uncert_mtch, act_uncert_expr ) )
-    {
-      string strval = act_uncert_mtch[4].str();
-      if( !SpecUtils::parse_double( strval.c_str(), strval.size(), src_info.m_activity_uncert ) )
-        src_info.m_activity_uncert = -1.0;
-    }//if( std::regex_match( remark, dist_mtch, dist_expr ) )
-    
-    
-    src_info.m_line = std::move(line);
-    
-    answer.push_back( std::move(src_info) );
+    if( parse_src_lib_line( line, src_info ) )
+      answer.push_back( std::move(src_info) );
   }//while( SpecUtils::safe_get_line( file, line) )
   
   return answer;
@@ -268,38 +303,11 @@ bool SrcLibLineInfo::is_candidate_src_lib( std::istream &file )
       return false;
     
     SpecUtils::trim( line );
-    if( (line.size() < 5) || (line.front() == '#') )
+    if( (line.size() < 5) || is_comment_line( line ) )
       continue;
     
-    vector<string> fields;
-    SpecUtils::split( fields, line, " \t" );
-    if( fields.size() < 3 )
-      return false;
-    
-    const auto underscore_pos = fields[0].find( "_" );
-    if( (underscore_pos == string::npos) || (underscore_pos < 2) )
-      return false;
-    
-    const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-    const SandiaDecay::Nuclide *nuc = db->nuclide( fields[0].substr(0,underscore_pos) );
-    if( !nuc )
-      return false;
-    
-    try
-    {
-      double activity = stod(fields[1]);
-      if( (activity <= 0) || IsNan(activity) || IsInf(activity) )
-        return false;
-    }catch(...)
-    {
-      return false;
-    }
-    
-    const SpecUtils::time_point_t datestr = SpecUtils::time_from_string( fields[2] );
-    if( SpecUtils::is_special( datestr ) )
-      return false;
-    
-    return true;
+    SrcLibLineInfo src_info;
+    return parse_src_lib_line( line, src_info );
   }//while( SpecUtils::safe_get_line( file, line) )
   
   return false;
@@ -372,12 +380,40 @@ std::vector<SrcLibLineInfo> SrcLibLineInfo::sources_in_all_libs()
 }//sources_in_all_libs()
 
 
+const SrcLibLineInfo *SrcLibLineInfo::source_named_in( const std::vector<SrcLibLineInfo> &srcs, const std::string &text )
+{
+  const string lower_text = SpecUtils::to_lower_ascii_copy( text );
+  const auto is_word_char = [&lower_text]( const size_t pos ) -> bool {
+    return (pos < lower_text.size()) && isalnum( static_cast<unsigned char>(lower_text[pos]) );
+  };
+  
+  const SrcLibLineInfo *answer = nullptr;
+  for( const SrcLibLineInfo &src : srcs )
+  {
+    if( answer && (src.m_source_name.size() <= answer->m_source_name.size()) )
+      continue;
+    
+    const string name = SpecUtils::to_lower_ascii_copy( src.m_source_name );
+    for( size_t pos = lower_text.find(name); !name.empty() && (pos != string::npos); pos = lower_text.find(name, pos + 1) )
+    {
+      if( (pos && is_word_char(pos - 1)) || is_word_char(pos + name.size()) )
+        continue;
+      answer = &src;
+      break;
+    }//for( loop over places the name is in the text )
+  }//for( const SrcLibLineInfo &src : srcs )
+  
+  return answer;
+}//source_named_in(...)
+
+
 MakeDrfSrcDef::MakeDrfSrcDef( const SandiaDecay::Nuclide *nuc,
               const boost::posix_time::ptime &measDate )
 : WContainerWidget(),
   m_table( nullptr ),
   m_effGeomType( static_cast<int>(DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic) ),
   m_problemsTxt( nullptr ),
+  m_unreadText{},
   m_nuclide( nuc ),
   m_nuclideLabel( nullptr ),
   m_distanceLabel( nullptr ),
@@ -579,7 +615,9 @@ void MakeDrfSrcDef::create()
   distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   distValidator->setInvalidNoMatchText( WString::tr("msd-tt-dist-format") );
   m_distanceEdit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_distanceEdit );
   m_distanceEdit->setText( "50 cm" );
+  WidgetUtils::addMissingDistanceUnit( m_distanceEdit );
   m_distanceEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
   m_distanceEdit->enterPressed().connect( this, &MakeDrfSrcDef::handleUserInput );
 
@@ -597,7 +635,9 @@ void MakeDrfSrcDef::create()
 #endif
   m_distanceUncertLabel->setBuddy( m_distanceUncertEdit );
   m_distanceUncertEdit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_distanceUncertEdit );
   m_distanceUncertEdit->setPlaceholderText( WString::tr("msd-distance-uncert-ph") );
+  WidgetUtils::addMissingDistanceUnit( m_distanceUncertEdit );
   m_distanceUncertEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
   m_distanceUncertEdit->enterPressed().connect( this, &MakeDrfSrcDef::handleUserInput );
   
@@ -620,6 +660,7 @@ void MakeDrfSrcDef::create()
   val->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   val->setInvalidNoMatchText( WString::tr("msd-tt-act-format") );
   m_activityEdit->setValidator( val );
+  WidgetUtils::acceptThousandsCommas( m_activityEdit );
   const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
   m_activityEdit->setText( useCi ? "100 uCi" : "3.7 MBq" );
   m_activityEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
@@ -686,6 +727,7 @@ void MakeDrfSrcDef::create()
   val->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   val->setInvalidNoMatchText( WString::tr("msd-tt-age-format") );
   m_sourceAgeAtAssay->setValidator( val );
+  WidgetUtils::acceptThousandsCommas( m_sourceAgeAtAssay );
   m_sourceAgeAtAssay->setText( "0s" );
   
   
@@ -827,6 +869,7 @@ void MakeDrfSrcDef::updateAgedText()
 
 void MakeDrfSrcDef::handleUserInput()
 {
+  m_unreadText.clear();
   validate();
   updateAgedText();
   m_updated.emit();
@@ -986,9 +1029,15 @@ std::vector<MakeDrfSrcDef::InputProblem> MakeDrfSrcDef::validate()
   {
     if( m_shieldingSelect->isGenericMaterial() )
     {
+      // With both blank there is no shielding, but else both are needed
+      const bool incomplete = m_shieldingSelect->isIncompleteGeneric();
+      const bool blank_an = (incomplete && m_shieldingSelect->atomicNumberEdit()->text().empty());
+      
       try
       {
         m_shieldingSelect->atomicNumber();
+        if( blank_an )
+          throw runtime_error( "Blank atomic number" );
       }catch( std::exception & )
       {
         add( m_shieldingSelect->atomicNumberEdit(), WString::tr("msd-err-shield-an") );
@@ -997,6 +1046,8 @@ std::vector<MakeDrfSrcDef::InputProblem> MakeDrfSrcDef::validate()
       try
       {
         m_shieldingSelect->arealDensity();
+        if( incomplete && !blank_an )
+          throw runtime_error( "Blank areal density" );
       }catch( std::exception & )
       {
         add( m_shieldingSelect->arealDensityEdit(), WString::tr("msd-err-shield-ad") );
@@ -1015,6 +1066,12 @@ std::vector<MakeDrfSrcDef::InputProblem> MakeDrfSrcDef::validate()
       }
     }//if( generic material ) / else
   }//if( shielding is used )
+
+  for( const string &txt : m_unreadText )
+  {
+    add( nullptr, WString::tr("msd-warn-unread-text").arg( WString::fromUTF8(txt) ) );
+    problems.back().blocking = false;
+  }
 
   // Mark the fields.  Text a fields own validator rejects is marked by Wt itself ("Wt-invalid", as
   //  the user types); a field whose text is well-formed, but whose value is not usable, gets
@@ -1347,6 +1404,13 @@ void MakeDrfSrcDef::setShielding( const float atomic_number, const float areal_d
   m_shieldingSelect->setAtomicNumberAndArealDensity( atomic_number, areal_density );
   validate();
 }//void setShielding( const float atomic_number, const float areal_density )
+
+
+void MakeDrfSrcDef::setUnreadText( const std::vector<std::string> &parts )
+{
+  m_unreadText = parts;
+  validate();
+}//void setUnreadText( const std::vector<std::string> &parts )
 
 
 void MakeDrfSrcDef::setIsEffGeometryType( const int drf_eff_geom_type )

@@ -1016,6 +1016,13 @@ BOOST_AUTO_TEST_CASE( EditedGeometryPersists )
     BOOST_CHECK( received.description().find( "efficiency grid not included" ) != string::npos );
     BOOST_REQUIRE( received.storedGeometry() );
     BOOST_CHECK_EQUAL( received.storedGeometry()->to_xml_string(), corrected.to_xml_string() );
+
+    // ... also when the description is too long to send all of it.
+    DetectorPeakResponse wordy( *drf ), trimmed;
+    wordy.setDescription( string( 900, 'd' ) );
+    BOOST_REQUIRE_NO_THROW( trimmed.fromAppUrl( wordy.toAppUrl() ) );
+    BOOST_CHECK( SpecUtils::starts_with( trimmed.description(), "dddddddddd" ) );
+    BOOST_CHECK( trimmed.description().find( "efficiency grid not included" ) != string::npos );
   }
 
   // Detaching the grid (Flat Disk) keeps the edited geometry, as Modify's buildWorkingDrf does.

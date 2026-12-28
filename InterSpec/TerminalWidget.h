@@ -61,6 +61,9 @@ class TerminalWidget : public Wt::WContainerWidget
   protected:
   void handleEnterKey(); //an example function that gets called when user pressed the enter key
   void handleButtonClickedSignal( std::string argument );  //example function that gets called via m_buttonClickedSignal with the psosible JS filtered input text
+  
+  /** Evaluates what the user entered, and adds it, and the answer, to the history. */
+  void handleInput( const std::string &input );
   void commandMenuItemSelected( Wt::WMenuItem *item );
   void commandMenuSearchInput();
   void handleTextInput();
@@ -78,7 +81,6 @@ class TerminalWidget : public Wt::WContainerWidget
   std::string darkenState();
   std::string lightenState();
     
-  std::string searchToRegexLiteral( const std::string& search );
   void addHeaderToCommandSearchList( Wt::WMenuItem* header );
     
   private:

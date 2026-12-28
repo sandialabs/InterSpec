@@ -34,6 +34,7 @@
 #include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/LlmApiProtocol.h"
+#include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/LlmConversationHistory.h"
 
 using namespace std;
@@ -45,6 +46,9 @@ namespace
 {
 /** Anthropic requires `max_tokens`; used when the active model leaves MaxTokens unset (0). */
 const int sm_anthropic_default_max_tokens = 4096;
+
+/** The host of Anthropic's own API; other servers can also speak its format. */
+const char * const sm_anthropic_host = "api.anthropic.com";
 
 /** The family ("opus", "sonnet", "haiku", "fable", ...) and version of a Claude model id. */
 struct ClaudeModelVersion
@@ -145,17 +149,60 @@ bool claude_rejects_forced_tool_choice( const ClaudeModelVersion &claude )
 }
 
 
-/** Extract a non-negative integer token count from a usage field, if present and numeric.
- Read as 64-bit (or via double for float-encoded counts) so large counts do not overflow a 32-bit int. */
+/** Whether a Claude model checks that everything ahead of its thinking is as it was when it gave that thinking: Opus, Sonnet,
+ and Haiku 5.5+, and Fable / Mythos 5.1+.  These all think if a request does not say whether to.  Unrecognized ids are taken
+ to be newer models. */
+bool claude_checks_thinking( const ClaudeModelVersion &claude )
+{
+  if( claude.version == 0 )
+    return true;
+  if( (claude.family == "fable") || (claude.family == "mythos") )
+    return (claude.version >= 501);
+  return (claude.version >= 505);
+}
+
+
+/** The string member `key` of an object, or an empty string if it is absent, or is not a string; e.g., some servers give
+ null for what they have no value for, which `json::value(...)` throws an exception for.  Also if `obj` is not an object. */
+std::string string_member( const json &obj, const char *key )
+{
+  const json value = obj.is_object() ? obj.value( key, json() ) : json();
+  return value.is_string() ? value.get<string>() : string();
+}//string_member(...)
+
+
+/** The text of a content block of type "thinking"; Mistral gives a list of texts for it, instead of a string. */
+std::string thinking_text( const json &block )
+{
+  std::string text = string_member( block, "thinking" );
+  if( block.contains( "thinking" ) && block["thinking"].is_array() )
+  {
+    for( const json &part : block["thinking"] )
+      text += string_member( part, "text" );
+  }
+  return text;
+}//thinking_text(...)
+
+
+/** The "arguments" of an OpenAI tool call, as JSON text; some servers give the JSON itself, instead of a string of it. */
+std::string tool_call_arguments( const json &call )
+{
+  const json args = call.value( "arguments", json() );
+  if( args.is_null() )
+    return "";
+  return args.is_string() ? args.get<string>() : args.dump();
+}//tool_call_arguments(...)
+
+
+/** Extract a non-negative integer token count from a usage field, if present, numeric, and possible. */
 std::optional<size_t> get_usage_count( const json &usage, const char *key )
 {
   if( !usage.contains(key) || !usage[key].is_number() )
     return std::nullopt;
 
-  const json &v = usage[key];
-  const long long count = v.is_number_float() ? static_cast<long long>( v.get<double>() )
-                                              : v.get<long long>();
-  if( count < 0 )
+  // The limit is far above what any model takes, but lets the sum of a few counts still fit in an `int`.
+  const double count = usage[key].get<double>();
+  if( !(count >= 0.0) || (count > 5.0E8) )
     return std::nullopt;
   return static_cast<size_t>( count );
 }//get_usage_count(...)
@@ -188,6 +235,38 @@ std::optional<double> get_usage_cost( const json &usage )
 
   return cost;
 }//get_usage_cost(...)
+
+
+/** Sets `refused` and `cutOff` of `response` from its stop reason, and `cutOff` of its last tool call - the only one that
+ can be incomplete - if its arguments are not (all of) a JSON value.  To be called once the rest of `response` is filled in.
+ */
+void interpret_stop_reason( ParsedLlmResponse &response )
+{
+  for( const char *reason : { "refusal", "content_filter" } )
+    response.refused = (response.refused || SpecUtils::iequals_ascii( response.stopReason, reason ));
+
+  // What the OpenAI chat, Mistral, Anthropic, and OpenAI Responses APIs give
+  for( const char *reason : { "length", "model_length", "max_tokens", "max_output_tokens", "model_context_window_exceeded", "incomplete" } )
+    response.cutOff = (response.cutOff || SpecUtils::iequals_ascii( response.stopReason, reason ));
+
+  if( response.cutOff && !response.toolCalls.empty() )
+    response.toolCalls.back().cutOff = !json::accept( response.toolCalls.back().argsRaw );
+}//interpret_stop_reason(...)
+
+
+/** Adds a "thinking" or "redacted_thinking" content block of a reply to `out`, for display, and to `sendBack`, unchanged, if
+ it is to be sent back.  The text of a block is often empty (its signature then holds the reasoning), but a block without a
+ signature, as when the reply was cut off part way through it, would be rejected. */
+void add_thinking_block( const json &block, ParsedLlmResponse &out, json &sendBack )
+{
+  out.hasThinking = true;
+  const string thinking = thinking_text( block );
+  if( !thinking.empty() )
+    out.thinkingContent += (out.thinkingContent.empty() ? "" : "\n\n") + thinking;
+
+  if( (string_member( block, "type" ) == "redacted_thinking") || !string_member( block, "signature" ).empty() )
+    sendBack.push_back( block );
+}//add_thinking_block(...)
 
 
 /** Attach a 5-minute ephemeral cache breakpoint to the last content block of `msg`, promoting
@@ -344,7 +423,7 @@ class OpenAiChatProtocol : public LlmApiProtocol
 {
 public:
   nlohmann::json serializeConversations(
-      const std::vector<std::shared_ptr<LlmInteraction>> &convos ) const override
+      const std::vector<std::shared_ptr<LlmInteraction>> &convos, const bool forClaude ) const override
   {
     // Delegate to the existing, well-exercised OpenAI-Chat serializer so this format stays
     // byte-for-byte identical to the pre-refactor behavior.
@@ -352,7 +431,7 @@ public:
     for( const std::shared_ptr<LlmInteraction> &c : convos )
     {
       if( c )
-        LlmConversationHistory::addConversationToLlmApiHistory( *c, messages );
+        LlmConversationHistory::addConversationToLlmApiHistory( *c, messages, forClaude );
     }
     return messages;
   }
@@ -490,14 +569,16 @@ public:
     {
       for( const json &tc : toolCalls )
       {
+        if( !tc.is_object() )
+          continue;
+
         ParsedLlmResponse::ToolCall call;
-        call.id = tc.value("id","");
+        call.id = string_member( tc, "id" );
         if( tc.contains("function") && tc["function"].is_object() )
         {
           const json &fn = tc["function"];
-          call.name = fn.value("name","");
-          if( fn.contains("arguments") && fn["arguments"].is_string() )
-            call.argsRaw = fn["arguments"].get<string>();
+          call.name = string_member( fn, "name" );
+          call.argsRaw = tool_call_arguments( fn );
         }
         if( tc.contains("extra_content") )
           call.extra = tc["extra_content"];
@@ -524,20 +605,30 @@ public:
             out.content = message["content"].get<string>();
           }else if( message["content"].is_array() )
           {
+            json signedThinking = json::array();
             for( const json &block : message["content"] )
             {
-              const string blockType = block.value("type","");
-              if( blockType == "thinking" )
+              const string blockType = string_member( block, "type" );
+              if( (blockType == "thinking") || (blockType == "redacted_thinking") )
               {
-                out.thinkingContent = block.value("thinking","");
-                out.thinkingSignature = block.value("signature","");
+                add_thinking_block( block, out, signedThinking );
               }else if( blockType == "text" )
               {
-                out.content += block.value("text","");
+                out.content += string_member( block, "text" );
+              }else if( block.is_string() )
+              {
+                out.content += block.get<string>();
               }
             }
+
+            // The type tells it from thinking of the Anthropic API, which is not to be sent to an API of this format.
+            if( !signedThinking.empty() )
+              out.reasoningDetails = json::array( { json{ {"type", "chat_thinking"}, {"blocks", signedThinking} } } ).dump();
           }
         }//if( message.contains("content") )
+
+        if( out.content.empty() )
+          out.content = string_member( message, "refusal" );
 
         if( message.contains("reasoning_content") && message["reasoning_content"].is_string() )
         {
@@ -552,11 +643,13 @@ public:
           if( out.thinkingContent.empty() )
             out.thinkingContent = reasoning;
         }
+        out.hasThinking = (out.hasThinking || !out.thinkingContent.empty());
 
         // OpenRouter reasoning_details: store the array verbatim (must be passed back unmodified),
         // and use its text only for display when we have nothing else.
         if( message.contains("reasoning_details") && message["reasoning_details"].is_array() )
         {
+          out.hasThinking = (out.hasThinking || !message["reasoning_details"].empty());
           out.reasoningDetails = message["reasoning_details"].dump();
           if( out.thinkingContent.empty() )
           {
@@ -564,7 +657,7 @@ public:
             {
               if( !detail.is_object() )
                 continue;
-              const string detailType = detail.value("type","");
+              const string detailType = string_member( detail, "type" );
               if( (detailType == "reasoning.text") && detail.contains("text") && detail["text"].is_string() )
               {
                 const string text = detail["text"].get<string>();
@@ -598,12 +691,14 @@ public:
       out.content = responseJson["message"].get<string>();
     }
 
+    interpret_stop_reason( out );
+
     return out;
   }//parseResponse(...)
 
 
   std::vector<std::pair<std::string,std::string>> headers(
-      const std::string &endpoint, const std::string &bearerToken ) const override
+      const std::string &endpoint, const std::string &bearerToken, const nlohmann::json &/*request*/ ) const override
   {
     std::vector<std::pair<std::string,std::string>> hdrs;
     if( !bearerToken.empty() )
@@ -632,6 +727,33 @@ public:
 //==============================================================================
 class AnthropicProtocol : public LlmApiProtocol
 {
+  /** The content of a reply of the Anthropic API, exactly as `parseResponse(...)` got it, if it was kept (in
+   `reasoningDetails()`, which can also be reasoning of another API, that the conversation was started with); else empty.
+
+   Claude checks that everything ahead of its thinking is as it was, so this goes back instead of what we understood of it.
+   */
+  static json received_content( const LlmInteractionTurn &turn )
+  {
+    const json blocks = LlmTools::parse_json( turn.reasoningDetails(), false );
+    if( LlmConversationHistory::isAnthropicContent( blocks ) )
+      return blocks;
+
+    // Conversations saved before the content was kept have at most a single thinking block, in these.
+    json content = json::array();
+    if( !turn.thinkingSignature().empty() && !turn.thinkingContent().empty() )
+      content.push_back( { {"type", "thinking"}, {"thinking", turn.thinkingContent()}, {"signature", turn.thinkingSignature()} } );
+    return content;
+  }//received_content(...)
+
+
+  static bool has_block( const json &content, const string &type, const string &id = "" )
+  {
+    return std::any_of( begin(content), end(content), [&]( const json &block ){
+      return (string_member( block, "type" ) == type) && (id.empty() || (string_member( block, "id" ) == id));
+    } );
+  }//has_block(...)
+
+
   static void addConversation( const LlmInteraction &conv, json &messages )
   {
     for( const std::shared_ptr<LlmInteractionTurn> &response : conv.responses )
@@ -692,17 +814,10 @@ class AnthropicProtocol : public LlmApiProtocol
             break;
           json msg;
           msg["role"] = "assistant";
-          const string &sig = resp->thinkingSignature();
-          const string &think = resp->thinkingContent();
-          if( !sig.empty() && !think.empty() )
+          json arr = received_content( *resp );
+          if( !arr.empty() )
           {
-            json arr = json::array();
-            json thinkingBlock;
-            thinkingBlock["type"] = "thinking";
-            thinkingBlock["thinking"] = think;
-            thinkingBlock["signature"] = sig;
-            arr.push_back( thinkingBlock );
-            if( !resp->content().empty() )
+            if( !resp->content().empty() && !has_block( arr, "text" ) )
             {
               json textBlock;
               textBlock["type"] = "text";
@@ -712,9 +827,9 @@ class AnthropicProtocol : public LlmApiProtocol
             msg["content"] = arr;
           }else
           {
-            // Skip a FinalLlmResponse with no text and no (signed) thinking: Anthropic rejects an
+            // Skip a FinalLlmResponse with no text and no thinking to send back: Anthropic rejects an
             // assistant message with empty content (can happen for an empty model turn, or a
-            // signatureless/redacted thinking response).
+            // signatureless thinking response).
             if( resp->content().empty() )
               break;
             msg["content"] = resp->content();
@@ -731,18 +846,30 @@ class AnthropicProtocol : public LlmApiProtocol
           json msg;
           msg["role"] = "assistant";
           json arr = json::array();
-          const string &sig = req->thinkingSignature();
-          const string &think = req->thinkingContent();
-          if( !sig.empty() && !think.empty() )
+          for( const json &received : received_content( *req ) )
           {
-            json thinkingBlock;
-            thinkingBlock["type"] = "thinking";
-            thinkingBlock["thinking"] = think;
-            thinkingBlock["signature"] = sig;
-            arr.push_back( thinkingBlock );
+            // A call with an id that was already used got another one (some local servers use the same again), and is added below
+            const bool is_call = (string_member( received, "type" ) == "tool_use");
+            const string id = string_member( received, "id" );
+            if( !is_call || (!has_block( arr, "tool_use", id )
+                             && std::any_of( begin(req->toolCalls()), end(req->toolCalls()), [&id]( const LlmToolCall &tc ){
+                                  return tc.invocationId == id; } )) )
+              arr.push_back( received );
+          }//for( const json &received : received_content( *req ) )
+
+          if( !req->content().empty() && !has_block( arr, "text" ) )
+          {
+            json textBlock;
+            textBlock["type"] = "text";
+            textBlock["text"] = req->content();
+            arr.push_back( textBlock );
           }
           for( const LlmToolCall &tc : req->toolCalls() )
           {
+            // Calls that we found in the text of the reply, or gave another id, are not in what was received.
+            if( has_block( arr, "tool_use", tc.invocationId ) )
+              continue;
+
             json toolUse;
             toolUse["type"] = "tool_use";
             toolUse["id"] = tc.invocationId;
@@ -840,7 +967,7 @@ class AnthropicProtocol : public LlmApiProtocol
 
 public:
   nlohmann::json serializeConversations(
-      const std::vector<std::shared_ptr<LlmInteraction>> &convos ) const override
+      const std::vector<std::shared_ptr<LlmInteraction>> &convos, const bool /*forClaude*/ ) const override
   {
     json messages = json::array();
     for( const std::shared_ptr<LlmInteraction> &c : convos )
@@ -1018,6 +1145,20 @@ public:
   }//buildRequestBody(...)
 
 
+  bool dropMismatchedThinking( const std::string &endpoint, nlohmann::json &request ) const override
+  {
+    // Another server may not pass the setting, or the header it needs, on to Claude; and older models (which a conversation
+    //  can be continued with) do not need it, and may not accept it.
+    if( !SpecUtils::icontains( endpoint, sm_anthropic_host )
+       || !claude_checks_thinking( claude_model_version( request.value( "model", "" ) ) ) )
+      return false;
+
+    request["thinking"]["type"] = "adaptive";
+    request["thinking"]["block_binding"]["prefix_mismatch_behavior"] = "drop_block";
+    return true;
+  }//dropMismatchedThinking(...)
+
+
   ParsedLlmResponse parseResponse( const nlohmann::json &responseJson ) const override
   {
     ParsedLlmResponse out;
@@ -1043,48 +1184,71 @@ public:
         out.totalTokens = out.promptTokens.value() + out.completionTokens.value();
     }
 
-    out.stopReason = responseJson.value("stop_reason","");
+    out.stopReason = string_member( responseJson, "stop_reason" );
 
     if( responseJson.contains("content") && responseJson["content"].is_array() )
     {
+      json content = json::array();  // What to send back
       for( const json &block : responseJson["content"] )
       {
-        const string blockType = block.value("type","");
+        const string blockType = string_member( block, "type" );
         if( blockType == "text" )
         {
-          out.content += block.value("text","");
-        }else if( blockType == "thinking" )
+          const string text = string_member( block, "text" );
+          out.content += text;
+          if( !text.empty() )  // Empty text is rejected
+            content.push_back( block );
+        }else if( block.is_string() )
         {
-          out.thinkingContent = block.value("thinking","");
-          out.thinkingSignature = block.value("signature","");
+          out.content += block.get<string>();
+          if( !block.get<string>().empty() )
+            content.push_back( json{ {"type", "text"}, {"text", block} } );
+        }else if( (blockType == "thinking") || (blockType == "redacted_thinking") )
+        {
+          add_thinking_block( block, out, content );
         }else if( blockType == "tool_use" )
         {
           ParsedLlmResponse::ToolCall call;
-          call.id = block.value("id","");
-          call.name = block.value("name","");
+          call.id = string_member( block, "id" );
+          call.name = string_member( block, "name" );
+          if( !call.id.empty() && !call.name.empty() && block.contains("input") && block["input"].is_object() )
+            content.push_back( block );  // otherwise the turn's own call is sent back
           call.argsRaw = block.contains("input") ? block["input"].dump() : string("{}");
           out.toolCalls.push_back( std::move(call) );
         }
       }
+
+      // Of just text, the turn it becomes has all there is to send back.
+      if( std::any_of( begin(content), end(content), []( const json &block ){ return block["type"] != "text"; } ) )
+        out.reasoningDetails = content.dump();
     }//if( content array )
+
+    interpret_stop_reason( out );
+
+    // Here the arguments are always valid JSON, but can still be missing what was not written yet.
+    if( out.cutOff && !out.toolCalls.empty() && (string_member( responseJson["content"].back(), "type" ) == "tool_use") )
+      out.toolCalls.back().cutOff = true;
 
     return out;
   }//parseResponse(...)
 
 
   std::vector<std::pair<std::string,std::string>> headers(
-      const std::string &endpoint, const std::string &bearerToken ) const override
+      const std::string &endpoint, const std::string &bearerToken, const nlohmann::json &request ) const override
   {
     // The native Anthropic API (api.anthropic.com) authenticates with x-api-key, requires a version
     // header, and needs the "dangerous-direct-browser-access" opt-in so the browser's fetch() is
     // permitted cross-origin.  Those three headers are specific to api.anthropic.com.
-    if( SpecUtils::icontains( endpoint, "api.anthropic.com" ) )
+    if( SpecUtils::icontains( endpoint, sm_anthropic_host ) )
     {
-      return {
+      std::vector<std::pair<std::string,std::string>> hdrs{
         { "x-api-key", bearerToken },
         { "anthropic-version", "2023-06-01" },
         { "anthropic-dangerous-direct-browser-access", "true" }
       };
+      if( request.contains("thinking") && request["thinking"].contains("block_binding") )
+        hdrs.emplace_back( "anthropic-beta", "thinking-binding-controls-2026-08-01" );
+      return hdrs;
     }
 
     // Other providers that merely speak the Anthropic Messages *format* (e.g. OpenRouter's
@@ -1119,13 +1283,16 @@ class OpenAiResponsesProtocol : public LlmApiProtocol
       if( rd.empty() )
         return;
       try {
-        const json items = json::parse( rd );
+        const json items = LlmTools::parse_json( rd );
         if( items.is_array() )
         {
           for( const json &it : items )
-            out.push_back( it );
+          {
+            if( string_member( it, "type" ) == "reasoning" )
+              out.push_back( it );
+          }
         }
-      } catch( ... ) { /* not Responses reasoning items (e.g. cross-provider history) - skip */ }
+      } catch( ... ) { /* not JSON - skip */ }
     };
 
     for( const std::shared_ptr<LlmInteractionTurn> &response : conv.responses )
@@ -1182,6 +1349,11 @@ class OpenAiResponsesProtocol : public LlmApiProtocol
             = dynamic_cast<const LlmInteractionFinalResponse*>( response.get() );
           if( !resp )
             break;
+
+          // Without an answer (i.e., only reasoning), there is nothing that the reasoning could go ahead of, as it has to.
+          if( resp->content().empty() )
+            break;
+
           echo_reasoning( *resp, input );
           json item;
           item["role"] = "assistant";
@@ -1198,6 +1370,13 @@ class OpenAiResponsesProtocol : public LlmApiProtocol
           // Replay the reasoning items that preceded these tool calls (required when store=false),
           // then emit each tool call as its own function_call input item.
           echo_reasoning( *req, input );
+          if( !req->content().empty() )
+          {
+            json item;
+            item["role"] = "assistant";
+            item["content"] = req->content();
+            input.push_back( item );
+          }
           for( const LlmToolCall &tc : req->toolCalls() )
           {
             json item;
@@ -1267,7 +1446,7 @@ class OpenAiResponsesProtocol : public LlmApiProtocol
 
 public:
   nlohmann::json serializeConversations(
-      const std::vector<std::shared_ptr<LlmInteraction>> &convos ) const override
+      const std::vector<std::shared_ptr<LlmInteraction>> &convos, const bool /*forClaude*/ ) const override
   {
     json input = json::array();
     for( const std::shared_ptr<LlmInteraction> &c : convos )
@@ -1386,14 +1565,14 @@ public:
         out.cachedTokens = get_usage_count( usage["input_tokens_details"], "cached_tokens" );
     }
 
-    out.stopReason = responseJson.value("status","");
+    out.stopReason = string_member( responseJson, "status" );
     // An incomplete reply says why (e.g., "max_output_tokens" or "content_filter").
-    if( (out.stopReason == "incomplete") && responseJson.contains("incomplete_details")
-       && responseJson["incomplete_details"].is_object()
-       && responseJson["incomplete_details"].contains("reason")
-       && responseJson["incomplete_details"]["reason"].is_string() )
+    if( (out.stopReason == "incomplete") && responseJson.contains("incomplete_details") )
     {
-      out.stopReason = responseJson["incomplete_details"]["reason"].get<string>();
+      const string reason = string_member( responseJson["incomplete_details"], "reason" );
+      if( !reason.empty() )
+        out.stopReason = reason;
+      out.cutOff = (reason != "content_filter");  // also for a reason not known here
     }
 
     if( responseJson.contains("output") && responseJson["output"].is_array() )
@@ -1401,16 +1580,20 @@ public:
       json reasoningItems = json::array();
       for( const json &item : responseJson["output"] )
       {
-        const string itemType = item.value("type","");
+        const string itemType = string_member( item, "type" );
         if( itemType == "message" )
         {
           if( item.contains("content") && item["content"].is_array() )
           {
             for( const json &block : item["content"] )
             {
-              const string blockType = block.value("type","");
+              const string blockType = string_member( block, "type" );
               if( (blockType == "output_text") || (blockType == "text") )
-                out.content += block.value("text","");
+                out.content += string_member( block, "text" );
+              else if( blockType == "refusal" )
+                out.content += string_member( block, "refusal" );
+              else if( block.is_string() )
+                out.content += block.get<string>();
             }
           }else if( item.contains("content") && item["content"].is_string() )
           {
@@ -1419,16 +1602,16 @@ public:
         }else if( itemType == "function_call" )
         {
           ParsedLlmResponse::ToolCall call;
-          call.id = item.contains("call_id") ? item.value("call_id","") : item.value("id","");
-          call.name = item.value("name","");
-          if( item.contains("arguments") )
-            call.argsRaw = item["arguments"].is_string() ? item["arguments"].get<string>() : item["arguments"].dump();
+          call.id = string_member( item, item.contains("call_id") ? "call_id" : "id" );
+          call.name = string_member( item, "name" );
+          call.argsRaw = tool_call_arguments( item );
           out.toolCalls.push_back( std::move(call) );
         }else if( itemType == "reasoning" )
         {
           // Capture the reasoning item verbatim (incl. id + encrypted_content, requested via
           // include=["reasoning.encrypted_content"]) so it can be echoed back across tool rounds when
           // store=false (see addConversation).  Also surface any summary text for display.
+          out.hasThinking = true;
           reasoningItems.push_back( item );
           if( item.contains("summary") && item["summary"].is_array() )
           {
@@ -1453,12 +1636,14 @@ public:
       out.content = responseJson["output_text"].get<string>();
     }
 
+    interpret_stop_reason( out );
+
     return out;
   }//parseResponse(...)
 
 
   std::vector<std::pair<std::string,std::string>> headers(
-      const std::string & /*endpoint*/, const std::string &bearerToken ) const override
+      const std::string & /*endpoint*/, const std::string &bearerToken, const nlohmann::json &/*request*/ ) const override
   {
     std::vector<std::pair<std::string,std::string>> hdrs;
     if( !bearerToken.empty() )

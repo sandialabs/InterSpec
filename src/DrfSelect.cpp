@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <regex>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -92,6 +93,7 @@
 #include "InterSpec/DrfSelect.h"
 #include "InterSpec/DrfLibrary.h"
 #include "InterSpec/UserLibrary.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/WidgetUtils.h"
 #include "InterSpec/DrfLibraryWidgets.h"
 #include "InterSpec/InterSpec.h"
@@ -166,147 +168,456 @@ namespace
     string m_source_to_face_distance;    // Empty if not user specified; from the detector face
     float m_lower_energy = 0.0f;         // Will be zero if not user-specified
     float m_upper_energy = 0.0f;         // Will be zero if not user-specified
-    bool m_fixed_geom = false;           // Currently not used, but set if known
+
+    // What the efficiency is; far-field intrinsic if not user specified
+    DetectorPeakResponse::EffGeometryType m_geom_type = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
+
+    string m_invalid_cell;               // A cell of a spreadsheet row that should be a positive number, but isnt; else empty
+    bool m_unused_numbers = false;       // If there are numbers before the energy units, but they arent a spreadsheet row
+    bool m_several_detectors = false;    // If more than one row or column was pasted; then nothing else is filled in
+    bool m_blank_coefficient = false;    // If a cell before the last coefficient is blank
   };//struct CoefToFormulaInfo
   
   
+  /** Splits a list of numbers, that can be separated by commas, semicolons, or whitespace.
+
+   If the commas can only be decimal points, as in "-6,21; -1,12; -0,23", they are changed to points, and `decimal_comma`
+   set to true.  That is, something else separates the numbers, and there are no points in them.
+   */
+  vector<string> split_coefficients( const string &txt, bool &decimal_comma )
+  {
+    vector<string> answer;
+    SpecUtils::split( answer, txt, "; \t\n\r" );
+
+    decimal_comma = false;
+    bool all_numbers = (answer.size() > 1) && !SpecUtils::contains( txt, "." );
+    for( string &value : answer )
+    {
+      if( !value.empty() && (value.back() == ',') )
+        value.pop_back();  // "-6,21, -1,12"
+
+      const size_t pos = value.find( ',' );
+      if( pos != string::npos )
+      {
+        value[pos] = '.';
+        decimal_comma = true;
+      }
+
+      double dummy;
+      all_numbers = (all_numbers && XmlUtils::parse_number( value, dummy ));
+    }//for( string &value : answer )
+
+    decimal_comma = (decimal_comma && all_numbers);
+    if( !decimal_comma )
+      SpecUtils::split( answer, txt, ",; \t\n\r" );
+
+    return answer;
+  }//split_coefficients(...)
+
+
+  /** If there is a blank cell before the last number of a list, like the second one of "-6.21<tab><tab>-0.23".  More than one space
+   is not a blank cell, nor is a blank line, unless `cells_are_lines`, as in a column of a spreadsheet.
+   */
+  bool has_blank_cell( const string &txt, const bool cells_are_lines )
+  {
+    const size_t length = txt.find_last_not_of( ",; \t\n\r" ) + 1;  //zero if there is nothing else
+
+    char last_separator = txt.empty() ? '\0' : txt.front();  //the cell before a separator at the start is blank too
+    for( size_t i = 0; i < length; ++i )
+    {
+      const char c = txt[i];
+      const bool is_separator = ((c == ',') || (c == ';') || (c == '\t') || (cells_are_lines && (c == '\n')));
+      if( is_separator && (c == last_separator) )
+        return true;
+
+      if( is_separator )
+        last_separator = c;
+      else if( (c != ' ') && (c != '\r') && (c != '\n') )
+        last_separator = '\0';
+    }//for( loop over characters )
+
+    return false;
+  }//has_blank_cell(...)
+
+
   /** Function to check if someone copy-pasted in coefficiecnts from a spreadsheet, instead
    of entering a mathematical formula.  If this is the case, we will assume the standard functional form
    f(x) = exp( C_0 + C_1*log(x)  + C_2*log(x)^2 + ... ).
    
-   Returns true if coefficients were entered, and also changes the input string to have the proper
-   mathematical function.
+   If `is_coefs` is true, the user has said they are entering coefficients, so there can be any number of them; otherwise
+   there must be at least three, unless the text has more about the detector.
    */
-  CoefToFormulaInfo check_if_coef_for_formula( const string &fcn )
+  CoefToFormulaInfo check_if_coef_for_formula( const string &fcn, const bool is_coefs )
   {
     CoefToFormulaInfo results;
     
-    //  We will allow space tab, comma, semicolon, newline seperators
-    vector<string> potential_coefs;
-    SpecUtils::split( potential_coefs, fcn, ",\t; \n\r" );
+    const auto is_yes_no = []( const string &txt ) -> bool {
+      return SpecUtils::iequals_ascii( txt, "Yes" ) || SpecUtils::iequals_ascii( txt, "No" );
+    };
     
-    // There is an Excel sheet that users could copy-paste an entire column of
+    // There is an Excel sheet that users could copy-paste an entire row, or column, of
     //  data from, that would like like:
     //  { `visible?`, `Det. Name`, `cal. desc`, `Comment`, `far-field/fixed-geom`, `Det Rad(cm)`,
-    //    `Source to det dist (cm)`, `Det Setback (cm)`, `Det Area`, `Source to crystal face`,
-    //   `Lower Energy`, `Upper Energy`, `keV/MeV`, coefficients... }
-    
-    vector<string> add_info;
-    for( size_t i = 0; i < potential_coefs.size(); ++i )
+    //    `Source to det dist (cm)`, `Source radius (cm)`, `Det Setback (cm)`, `Det Area`,
+    //    `Source to crystal face`, `Relative Efficiency (%)`, `Lower Energy`, `Upper Energy`, `keV/MeV`, coefficients... }
+    //
+    // First look for the last "keV" or "MeV" that is a word by itself - names and comments can also have one, but only the
+    //  coefficients come after the unit.  It can also be after the coefficients, if they are all there is.
+    const char * const word_delims = ",; \t\n\r";
+    size_t unit_pos = string::npos;
+    vector<size_t> earlier_units;
+    for( size_t start = 0, end = 0; (start = fcn.find_first_not_of( word_delims, end )) != string::npos; )
     {
-      const bool is_keV = SpecUtils::iequals_ascii(potential_coefs[i], "keV");
-      const bool is_MeV = SpecUtils::iequals_ascii(potential_coefs[i], "MeV");
+      end = std::min( fcn.find_first_of( word_delims, start ), fcn.size() );
+      const string word = fcn.substr( start, end - start );
+      const bool is_MeV = SpecUtils::iequals_ascii( word, "MeV" );
+      if( !is_MeV && !SpecUtils::iequals_ascii( word, "keV" ) )
+        continue;
       
-      if( is_keV || is_MeV )
+      if( unit_pos != string::npos )
+        earlier_units.push_back( unit_pos );
+      unit_pos = start;
+      results.m_energy_units = is_MeV ? PhysicalUnits::MeV : PhysicalUnits::keV;
+    }//for( loop over words )
+    
+    string coef_txt = fcn, info_txt;
+    string coef_cells = fcn;  //the coefficients, and the unit if it is before them
+    if( unit_pos != string::npos )
+    {
+      coef_txt = coef_cells = fcn.substr( 0, unit_pos );
+      const size_t coef_pos = fcn.find_first_not_of( word_delims, unit_pos + 3 );
+      if( coef_pos != string::npos )
       {
-        const auto first_coef_iter = begin(potential_coefs) + i;
-        add_info.insert( end(add_info), begin(potential_coefs), first_coef_iter );
-        potential_coefs.erase( begin(potential_coefs), first_coef_iter );
-        
-        // We *could* have the first entry as Yes/No, to indicate if DRF is visible or not;
-        //  we will discard this entry.
-        if( !add_info.empty()
-            && (SpecUtils::iequals_ascii(add_info[0], "Yes")
-                || SpecUtils::iequals_ascii(add_info[0], "No")) )
-        {
-          add_info.erase( begin(add_info) );
-        }//
-        
-        // Now find the next "Yes" or "No" - which indicates if it is a far-field point source
-        //   calibration, or if "No", then a fixed geometry DRF
-        //  Before it, the name, source description, or comments can all have delimiters in them,
-        //  or be empty, so we don't know how to use this info super easily.
-        for( size_t i = 0; i < add_info.size(); ++i )
-        {
-          if( (SpecUtils::iequals_ascii(add_info[i], "Yes")
-               || SpecUtils::iequals_ascii(add_info[i], "No")) )
-          {
-            float dummy;
-            if( (i > 0) && !add_info[0].empty() &&
-               !SpecUtils::parse_float(add_info[0].c_str(), add_info[0].size(), dummy) )
-            {
-              results.m_det_name = add_info[0];
-            }
-            
-            add_info.erase( begin(add_info), begin(add_info) + i );
-            break;
-          }//
-        }
-        
-        break;
-      }//if( is_keV || is_MeV )
-    }//for( int i = 0; i < static_cast<int>(potential_coefs.size()); ++i )
+        info_txt = coef_txt;
+        info_txt.erase( info_txt.find_last_not_of( ' ' ) + 1 );
+        coef_txt = fcn.substr( coef_pos );
+        coef_cells = fcn.substr( unit_pos );
+      }
+    }//if( unit_pos != string::npos )
     
+    bool decimal_comma = false;
+    vector<string> potential_coefs = split_coefficients( coef_txt, decimal_comma );
     
-    if( ((add_info.size() == 9) || (add_info.size() == 10))
-       && (SpecUtils::iequals_ascii( add_info[0], "No" )
-           || SpecUtils::iequals_ascii( add_info[0], "Yes" )) )
+    // Then split what is before the unit into cells.  A comma between two digits can be a part of the number, as in
+    //  "2,5 25 0", or separate cells, as in "2.5,25,0".
+    const auto is_in_number = [&info_txt]( const size_t pos ) -> bool {
+      const auto is_digit = []( const char c ) -> bool { return (c >= '0') && (c <= '9'); };
+      return (pos > 0) && (pos < info_txt.size()) && ((pos + 1) < info_txt.size())
+             && (info_txt[pos] == ',') && is_digit( info_txt[pos-1] ) && is_digit( info_txt[pos+1] );
+    };
+    
+    const auto split_cells = [&]( const char * const delims, const bool split_numbers, const size_t start_pos = 0 ) -> vector<string> {
+      vector<string> cells;
+      for( size_t start = start_pos, end = 0; start < info_txt.size(); start = end + 1 )
+      {
+        end = info_txt.find_first_of( delims, start );
+        while( !split_numbers && is_in_number( end ) )
+          end = info_txt.find_first_of( delims, end + 1 );
+        end = std::min( end, info_txt.size() );
+        cells.push_back( SpecUtils::trim_copy( info_txt.substr( start, end - start ) ) );
+        if( cells.back().empty() && (delims == word_delims) )
+          cells.pop_back();
+      }
+      return cells;
+    };//split_cells
+    
+    // If most commas do not have a space after them, as in "Yes,DetX,,2.5,25", all of them separate cells; else they can
+    //  be like in "Yes, DetX, , 2,5, 25".
+    int num_without_space = 0;
+    for( size_t pos = info_txt.find( ',' ); pos != string::npos; pos = info_txt.find( ',', pos + 1 ) )
     {
-      results.m_fixed_geom = SpecUtils::iequals_ascii( add_info[0], "No" );
+      if( !is_in_number( pos ) && ((pos + 1) < info_txt.size()) )
+        num_without_space += ((info_txt[pos+1] == ' ') ? -1 : 1);
+    }
+    const bool only_commas = (!decimal_comma && (num_without_space > 0));
+    
+    const auto dim_value = [&decimal_comma]( string txt, double &value ) -> bool {
+      if( decimal_comma )
+        SpecUtils::ireplace_all( txt, ",", "." );
+      return XmlUtils::parse_number( txt, value );
+    };//dim_value
+    
+    // Use the first separator that gives a row
+    const vector<pair<const char *,bool>> delims_and_split_numbers = {
+      { "\t", true }, { "\n", true }, { ";", true }, { ",", only_commas }, { ",", true }, { word_delims, false }, { word_delims, true }
+    };
+    vector<string> description, dims;
+    const char *cell_delims = word_delims;
+    bool have_dims = false, have_energies = false, is_fixed_geom = false, cells_split_numbers = false;
+    for( size_t i = 0; !have_dims && (i < delims_and_split_numbers.size()); ++i )
+    {
+      const char * const delims = delims_and_split_numbers[i].first;
+      const bool split_numbers = delims_and_split_numbers[i].second;
+      const vector<string> cells = split_cells( delims, split_numbers );
+      cell_delims = delims;
+      cells_split_numbers = split_numbers;
       
-      double det_radius = 0, src_to_det_face = 0, det_setback = 0;
-      double src_to_crystal = 0, low_energy = 0, up_energy = 0;
+      // Find the last "Yes" or "No" - which indicates if it is a far-field point source
+      //   calibration, or if "No", then a fixed geometry DRF.  Only numbers follow it.
+      const auto far_field_riter = std::find_if( cells.rbegin(), cells.rend(), is_yes_no );
+      if( far_field_riter == cells.rend() )
+        continue;
       
-      if( SpecUtils::parse_double(add_info[1].c_str(), add_info[1].size(), det_radius) )
-        results.m_det_diam = PhysicalUnits::printToBestLengthUnits( 2.0 * det_radius * PhysicalUnits::cm, 5 );
+      is_fixed_geom = SpecUtils::iequals_ascii( *far_field_riter, "No" );
+      description.assign( begin(cells), far_field_riter.base() - 1 );
+      dims.assign( far_field_riter.base(), end(cells) );
       
-      const bool have_face_dist = SpecUtils::parse_double( add_info[2].c_str(), add_info[2].size(),
-                                                           src_to_det_face );
+      // A row has 8 or 9 of these cells (the relative efficiency is optional).  A column also has blank cells after
+      //  the "Yes" or "No", and before and after the energies: 14 cells if it is all there.
+      const bool is_column = (dims.size() > 9);
+      const auto is_blank = [&dims]( const size_t pos ) -> bool { return dims[pos].empty(); };
+      if( (dims.size() == 14) && is_blank(0) && is_blank(8) && is_blank(9) && is_blank(12) && is_blank(13) )
+      {
+        dims.erase( begin(dims) + 12, end(dims) );
+        dims.erase( begin(dims) + 8, begin(dims) + 10 );
+        dims.erase( begin(dims) );
+      }else
+      {
+        while( is_column && !dims.empty() && dims.front().empty() )
+          dims.erase( begin(dims) );
+        while( is_column && !dims.empty() && dims.back().empty() )
+          dims.pop_back();
+      }//if( all cells of a column ) / else
       
-      // 3 - source radius
+      const size_t num_dims = dims.size();
+      have_energies = (num_dims >= 8);
+      have_dims = have_energies
+                       ? ((num_dims - std::count( begin(dims) + 6, end(dims) - 2, string() )) <= 9)
+                       : (is_column && (num_dims >= 6));
       
-      if( SpecUtils::parse_double(add_info[4].c_str(), add_info[4].size(), det_setback)
-         && (det_setback > 0.0) )
-        results.m_detector_setback = add_info[4] + " cm";
+      // Blank cells can not be seen if there are spaces between the cells, and a decimal comma may have been taken as
+      //  a separator, so check that the numbers are not in the wrong cells: the area is the one of a circle with the
+      //  radius, and the distance to the crystal is the one to the face plus the setback.
+      if( have_dims && !is_fixed_geom && ((delims == word_delims) || (split_numbers && (delims[0] == ',') && !only_commas)) )
+      {
+        double radius = 0.0, face_distance = 0.0, setback = 0.0, area = 0.0, crystal_distance = 0.0;
+        const auto differ = []( const double lhs, const double rhs ) -> bool {
+          return fabs( lhs - rhs ) > 0.1*std::max( fabs(lhs), fabs(rhs) );
+        };
+        if( (dim_value( dims[0], radius ) && dim_value( dims[4], area ) && differ( area, PhysicalUnits::pi*radius*radius ))
+            || (dim_value( dims[1], face_distance ) && dim_value( dims[3], setback )
+                && dim_value( dims[5], crystal_distance ) && differ( crystal_distance, face_distance + setback )) )
+        {
+          have_dims = false;
+          break;
+        }
+      }//if( the cells may be the wrong ones )
+    }//for( loop over what can separate the cells )
+    
+    if( !have_dims )
+    {
+      // Words before the unit are fine, but if there are numbers, the user should know that they are not used
+      cell_delims = word_delims;
+      for( const char * const separator : { ",", ";", "\n", "\t" } )
+        cell_delims = SpecUtils::contains( info_txt, separator ) ? separator : cell_delims;
       
-      // 5 - Detector Area
+      for( const string &cell : split_cells( cell_delims, true ) )
+      {
+        vector<string> words;
+        SpecUtils::split( words, cell, word_delims );
+        double dummy;
+        const bool numbers = std::all_of( begin(words), end(words), [&dummy]( const string &word ){
+          return XmlUtils::parse_number( word, dummy );
+        } );
+        results.m_unused_numbers = (results.m_unused_numbers || (numbers && !words.empty()));
+      }//for( loop over cells )
+    }//if( !have_dims )
+    
+    // If an earlier unit is also a cell by itself, or has coefficients after it, more than one row or column was pasted.  In
+    //  a name or comment it can have numbers after it too, as in "cal at 60 keV, 662, 1332", but then the last unit has its
+    //  own cell; if only lines separate the cells, as in a column, that is if it is alone on its line.
+    const string cell_ends = (cell_delims == word_delims) ? string("\r\n") : (string("\r\n") + cell_delims);
+    const auto starts_cell = [&fcn, &cell_ends]( const size_t unit ) -> bool {
+      const size_t pos = (unit == 0) ? string::npos : fcn.find_last_not_of( ' ', unit - 1 );
+      return (pos == string::npos) || (cell_ends.find( fcn[pos] ) != string::npos);
+    };
+    const auto ends_cell = [&fcn, &cell_ends, unit_pos]( const size_t unit ) -> bool {
+      const size_t pos = fcn.find_first_not_of( ' ', unit + 3 );
+      return (pos == string::npos) || (pos == unit_pos) || (cell_ends.find( fcn[pos] ) != string::npos);
+    };
+    const bool only_lines = ((cell_delims == word_delims) || (cell_delims[0] == '\n'));
+    const bool unit_has_cell = (starts_cell( unit_pos ) && (!only_lines || ends_cell( unit_pos )));
+    for( const size_t unit : earlier_units )
+    {
+      vector<string> words;
+      SpecUtils::split( words, fcn.substr( unit, fcn.find_first_of( "\r\n", unit ) - unit ), word_delims );
+      double dummy;
+      const bool has_coefs = (words.size() > 2) && XmlUtils::parse_number( words[1], dummy )
+                             && XmlUtils::parse_number( words[2], dummy );
       
-      const bool have_crystal_dist = SpecUtils::parse_double( add_info[6].c_str(), add_info[6].size(),
-                                                              src_to_crystal );
+      if( (starts_cell( unit ) && (ends_cell( unit ) || has_coefs))
+          || (has_coefs && !unit_has_cell) )
+      {
+        results = CoefToFormulaInfo();
+        results.m_several_detectors = true;
+        return results;
+      }
+    }//for( const size_t unit : earlier_units )
+    
+    const bool cells_are_lines = (have_dims && (cell_delims[0] == '\n'));
+    results.m_blank_coefficient = has_blank_cell( coef_cells, cells_are_lines );
+    
+    if( have_dims )
+    {
+      // If a "Yes" or "No" before the row has numbers after it, they are of another detector, unless there are so few that they
+      //  can be a name, calibration, and comment.  In a column, these can only be after the "Yes" or "No" if it is one of the first cells.
+      bool several_detectors = false, after_yes_no = false;
+      size_t num_numbers = 0, max_num_numbers = 3;
+      for( size_t i = 0; i < description.size(); ++i )
+      {
+        const string &cell = description[i];
+        double dummy;
+        if( is_yes_no( cell ) || (!cell.empty() && !dim_value( cell, dummy )) )
+        {
+          after_yes_no = is_yes_no( cell );
+          max_num_numbers = (cells_are_lines && (i >= 3)) ? 0 : 3;
+          num_numbers = 0;
+        }else if( !cell.empty() )
+        {
+          num_numbers += 1;
+        }
+        several_detectors = (several_detectors || (after_yes_no && (num_numbers > max_num_numbers)));
+      }//for( loop over description )
       
-      // The Distance field is measured from the detector FACE, as every InterSpec distance is (the
-      //  setback goes in its own field), so use the "Source to Detector Face" column; the "Source to
-      //  Crystal Face" one is that plus the setback.  (Same as DetectorPeakResponse's relative
-      //  efficiency CSV parser.)
-      if( have_face_dist && (src_to_det_face > 0.0) )
-        results.m_source_to_face_distance = add_info[2] + " cm";
-      else if( have_crystal_dist && (src_to_crystal > 0.0) )
-        results.m_source_to_face_distance
-                   = SpecUtils::printCompact( std::max( 0.0, src_to_crystal - std::max( 0.0, det_setback ) ), 6 ) + " cm";
+      // The lines before the row, like one with the titles of the spreadsheet, are not a part of it.  A cell can have more than one
+      //  line too, so the row is only taken to start on a line that has at least the name, calibration, and comment.  Spreadsheets
+      //  put such a cell in double quotes, so new lines within these are not looked at.
+      const bool is_words = (cell_delims == word_delims);
+      const string separators = string("\r\n") + cell_delims;
+      const auto is_cell_end = [&info_txt, &separators, is_words]( const size_t pos ) -> bool {
+        const size_t next = is_words ? pos : info_txt.find_first_not_of( ' ', pos );
+        return (next >= info_txt.size()) || (separators.find( info_txt[next] ) != string::npos);
+      };//is_cell_end lambda
       
-      // 7 - Relative Efficiency (%) - doesnt seem to
+      vector<size_t> line_starts;
+      bool at_cell_start = true;
+      for( size_t pos = 0; !cells_are_lines && (pos < info_txt.size()); ++pos )
+      {
+        const char c = info_txt[pos];
+        if( at_cell_start && (c == '"') )
+        {
+          // Quotes that are in the text of such a cell are doubled; if not, they are only of a part of the text, as in "HPGe" 40%
+          size_t end = info_txt.find( '"', pos + 1 );
+          while( (end != string::npos) && (info_txt.compare( end, 2, "\"\"" ) == 0) )
+            end = info_txt.find( '"', end + 2 );
+          if( (end != string::npos) && is_cell_end( end + 1 ) )
+            pos = end;
+        }else if( c == '\n' )
+        {
+          line_starts.push_back( pos + 1 );
+        }
+        at_cell_start = ((separators.find( c ) != string::npos) || (at_cell_start && (c == ' ')));
+      }//for( loop over characters )
       
-      // Second to last element, lower energy
-      const string &low_energy_str = add_info[add_info.size()-2];
-      if( SpecUtils::parse_double(low_energy_str.c_str(), low_energy_str.size(), low_energy) )
-        results.m_lower_energy = low_energy * PhysicalUnits::keV;
+      for( auto line_start = line_starts.rbegin(); line_start != line_starts.rend(); ++line_start )
+      {
+        vector<string> cells = split_cells( cell_delims, cells_split_numbers, *line_start );
+        const size_t num_to_far_field = cells.rend() - std::find_if( cells.rbegin(), cells.rend(), is_yes_no );
+        if( num_to_far_field < 4 )
+          continue;
+        
+        if( is_words && !is_yes_no( cells[0] ) )
+          break;  //a comment can have this many words
+        
+        cells.resize( num_to_far_field - 1 );
+        const auto last_line_is_yes_no = [&is_yes_no]( const string &cell ) -> bool {
+          return is_yes_no( cell.substr( cell.rfind( '\n' ) + 1 ) );
+        };
+        
+        // If the "Yes" or "No" for visible, which is the first cell of a line, is directly before, the new line is in the name
+        const auto cells_before_end = end(description) - cells.size();
+        if( !is_words && (cells.size() == 3) && (cells_before_end != begin(description)) )
+        {
+          const string &previous = *(cells_before_end - 1);
+          const bool is_first = ((cells_before_end - 1) == begin(description)) || SpecUtils::contains( previous, "\n" );
+          if( is_first && last_line_is_yes_no( previous ) )
+            continue;
+        }//if( the new line could be in the name )
+        
+        several_detectors = (several_detectors
+                             || (!is_words && std::any_of( begin(description), cells_before_end, last_line_is_yes_no )));
+        description = cells;
+        break;
+      }//for( loop over lines, from the last one )
       
-      // Last element, upper energy
-      const string &up_energy_str = add_info[add_info.size()-1];
-      if( SpecUtils::parse_double(up_energy_str.c_str(), up_energy_str.size(), up_energy) )
-        results.m_upper_energy = up_energy * PhysicalUnits::keV;
+      if( several_detectors )
+      {
+        results = CoefToFormulaInfo();
+        results.m_several_detectors = true;
+        return results;
+      }
       
-      if( low_energy >= up_energy )
-        results.m_lower_energy = results.m_upper_energy = 0.0;
-    }//if( add_info_fields.size() == 12 )
+      // The first cell could be Yes/No, to indicate if DRF is visible or not; the name is after it
+      size_t name_pos = 0;
+      while( (name_pos < description.size())
+             && (description[name_pos].empty() || ((name_pos == 0) && is_yes_no(description[name_pos]))) )
+        ++name_pos;
+      if( name_pos < description.size() )
+        results.m_det_name = description[name_pos];
+      
+      // Gives the value of a cell, which is zero if it is empty
+      const auto get_number = [&dims, &results, &dim_value]( const size_t pos ) -> double {
+        double value = 0.0;
+        if( !dims[pos].empty() && (!dim_value( dims[pos], value ) || (value < 0.0)) && results.m_invalid_cell.empty() )
+          results.m_invalid_cell = dims[pos];
+        return value;
+      };//get_number
+      
+      const auto cm_str = []( const double value ) -> string {
+        return SpecUtils::printCompact( value, 6 ) + " cm";
+      };
+      
+      if( is_fixed_geom )
+      {
+        // The kind of fixed geometry, from the name or comment, as DetectorPeakResponse::parseGammaQuantRelEffDrfCsv does
+        const auto described_as = [&description]( const char * const txt ) -> bool {
+          return std::any_of( begin(description), end(description), [txt]( const string &cell ){
+            return SpecUtils::icontains( cell, txt );
+          } );
+        };
+        
+        results.m_geom_type = DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2;
+        if( !described_as( "Bq-cm2" ) && described_as( "OnContact" ) )
+          results.m_geom_type = DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct;
+        else if( !described_as( "Bq-cm2" ) && described_as( "Bq-g" ) )
+          results.m_geom_type = DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram;
+      }else
+      {
+        const double det_radius = get_number( 0 ), src_to_det_face = get_number( 1 );
+        const double det_setback = get_number( 3 ), src_to_crystal = get_number( 5 );
+        
+        if( det_radius > 0.0 )
+          results.m_det_diam = cm_str( 2.0*det_radius );
+        else if( results.m_invalid_cell.empty() )
+          results.m_invalid_cell = dims[0];
+        
+        if( det_setback > 0.0 )
+          results.m_detector_setback = cm_str( det_setback );
+        
+        // The Distance field is measured from the detector FACE, as every InterSpec distance is (the
+        //  setback goes in its own field), so use the "Source to Detector Face" column; the "Source to
+        //  Crystal Face" one is that plus the setback.  (Same as DetectorPeakResponse's relative
+        //  efficiency CSV parser.)
+        if( src_to_det_face > 0.0 )
+          results.m_source_to_face_distance = cm_str( src_to_det_face );
+        else if( src_to_crystal > det_setback )
+          results.m_source_to_face_distance = cm_str( src_to_crystal - det_setback );
+        
+        // If the row does not have a distance, the user will be told that it is needed
+        results.m_geom_type = DetectorPeakResponse::EffGeometryType::FarFieldAbsolute;
+      }//if( a fixed geometry ) / else
+      
+      if( have_energies )
+      {
+        results.m_lower_energy = static_cast<float>( get_number( dims.size() - 2 ) * PhysicalUnits::keV );
+        results.m_upper_energy = static_cast<float>( get_number( dims.size() - 1 ) * PhysicalUnits::keV );
+      }
+    }//if( have_dims )
     
     size_t last_non_zero_coef = 0;
     vector<double> potential_coef_values;
     try
     {
-      for( auto iter = begin(potential_coefs); iter != end(potential_coefs); ++iter )
-      {
-        const bool is_keV = SpecUtils::iequals_ascii(*iter, "keV");
-        const bool is_MeV = SpecUtils::iequals_ascii(*iter, "MeV");
-        if( is_keV || is_MeV )
-        {
-          results.m_energy_units = is_keV ? PhysicalUnits::keV : PhysicalUnits::MeV;
-          potential_coefs.erase( iter );
-          break;
-        }
-      }//for( size_t i = 0; i < potential_coefs.size(); ++i )
-      
-      
       for( size_t i = 0; i < potential_coefs.size(); ++i )
       {
         const string &txt = potential_coefs[i];
@@ -329,7 +640,8 @@ namespace
     }//try catch to parse entered text as exactly a list of coefficecnts
     
     
-    if( (potential_coef_values.size() <= 1) || (last_non_zero_coef <= 1) )
+    const bool any_number_of_coefs = (have_dims || (is_coefs && split_cells( word_delims, true ).empty()));
+    if( potential_coef_values.empty() || (!any_number_of_coefs && (last_non_zero_coef <= 1)) )
     {
       results.m_valid_coefficients = false;
       return results;
@@ -348,7 +660,7 @@ namespace
     
     for( size_t i = 0; i < potential_coefs.size(); ++i )
     {
-      if( potential_coef_values[i] == 0.0 )
+      if( (potential_coef_values[i] == 0.0) && (last_non_zero_coef > 0) )
         continue;
         
       const string mfunc = (i > 0) ? "*log(x)" : "";
@@ -522,6 +834,47 @@ namespace
       }//for( const auto &p : drf_files )
     }//if( SpecUtils::is_directory(drfsdir) )
   }//potential_rel_eff_files(..)
+
+
+  /** Reads a table of relative efficiency detectors; `is_default` is whether the file comes with InterSpec.
+   Returns the valid detectors, which are none if the file can not be opened; if `notes` is not null, the reasons that others
+   were left out are appended to it.
+   */
+  vector<shared_ptr<DetectorPeakResponse>> read_rel_eff_detectors( const string &filename, const bool is_default,
+                                                                   vector<string> *notes = nullptr )
+  {
+#ifdef _WIN32
+    const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
+    std::ifstream input( wfilename.c_str() );
+#else
+    std::ifstream input( filename.c_str() );
+#endif
+    
+    vector<string> credits;
+    vector<shared_ptr<DetectorPeakResponse>> dets;
+    if( input.is_open() )
+      DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, dets, notes );
+    
+    dets.erase( std::remove_if( begin(dets), end(dets), []( const shared_ptr<DetectorPeakResponse> &det ){
+      return !det || !det->isValid();
+    } ), end(dets) );
+    
+    for( const shared_ptr<DetectorPeakResponse> &det : dets )
+      det->setDrfSource( is_default ? DetectorPeakResponse::DrfSource::DefaultRelativeEfficiencyDrf
+                                    : DetectorPeakResponse::DrfSource::UserAddedRelativeEfficiencyDrf );
+    
+    return dets;
+  }//read_rel_eff_detectors(...)
+
+
+  /** Leaves only the letters and numbers (of ASCII), in lower case, to compare the names of detectors. */
+  void to_lower_alphanumeric( string &str )
+  {
+    str.erase( std::remove_if( begin(str), end(str), []( char a ){
+      return !isalnum( static_cast<unsigned char>(a) );
+    } ), end(str) );
+    SpecUtils::to_lower_ascii( str );
+  }//to_lower_alphanumeric(...)
 
 /*
 #if( PERFORM_DEVELOPER_CHECKS )
@@ -735,7 +1088,7 @@ void DrfSelect::createChooseDrfDialog( vector<shared_ptr<DetectorPeakResponse>> 
     
     // Remove all non-alphanumeric
     auto removeNonAlpha = []( string &str ){
-      str.erase( std::remove_if(begin(str), end(str), [](char a){return !isalnum(a);}), end(str) );
+      str.erase( std::remove_if(begin(str), end(str), [](char a){return !isalnum(static_cast<unsigned char>(a));}), end(str) );
     };
     
     removeNonAlpha( model );
@@ -762,8 +1115,6 @@ void DrfSelect::createChooseDrfDialog( vector<shared_ptr<DetectorPeakResponse>> 
   if( drfs.size() > 1 )
   {
     // TODO: try to guess which DRF is closest, and select that one
-    initialDrf = 1;
-    
     const auto bestDrf = bestGuessDrf( meas, drfs );
     if( bestDrf.first && (bestDrf.second >= 0) )
       initialDrf = bestDrf.second;
@@ -779,7 +1130,7 @@ void DrfSelect::createChooseDrfDialog( vector<shared_ptr<DetectorPeakResponse>> 
 
     for( auto drf : drfs )
       combo->addItem( drf->name() );
-    combo->setCurrentIndex( 0 );
+    combo->setCurrentIndex( initialDrf );
     combo->activated().connect( combo, [showDrf]( int arg ){ showDrf( arg ); } );
   }//if( drfs.size() > 1 )
 
@@ -967,16 +1318,17 @@ bool url_modeling_needs_mc( const UrlDrfModeling choice )
 
 void DrfSelect::handle_app_url_drf( const std::string &url_query )
 {
+  InterSpec *interspec = InterSpec::instance();
+  if( interspec )
+    interspec->useMessageResourceBundle( "DrfSelect" );
+  
   try
   {
     auto drf = make_shared<DetectorPeakResponse>();
-    drf->fromAppUrl( url_query );
+    vector<string> notes;
+    drf->fromAppUrl( url_query, &notes );
     
     assert( drf->isValid() );
-    
-    InterSpec *interspec = InterSpec::instance();
-    if( interspec )
-      interspec->useMessageResourceBundle( "DrfSelect" );
     
     // A URL never carries a Monte-Carlo response, so a DRF that arrives knowing its shape has a
     //  choice to make about what that shape is used for.  Ask it here, where the user already is,
@@ -1116,11 +1468,17 @@ void DrfSelect::handle_app_url_drf( const std::string &url_query )
       };//hooks.afterAccept
     }//if( geom_only )
     
-    DrfSelect::createChooseDrfDialog( {drf}, msg, "", nullptr, hooks );
+    string notesHtml;
+    for( const string &note : notes )
+      notesHtml += "<div class=\"WarnTxt\"><b>Warning</b>: " + Wt::Utils::htmlEncode(note) + "</div>";
+    
+    DrfSelect::createChooseDrfDialog( {drf}, msg, notesHtml, nullptr, hooks );
   }catch( std::exception &e )
   {
     wApp->log( "error" ) << "App URL was invalid DRF: " << e.what();
-    throw runtime_error( WString::tr("ds-err-drf-uri-invalid").toUTF8() );
+    string reason = e.what();
+    SpecUtils::ireplace_all( reason, "fromAppUrl: ", "" );
+    throw runtime_error( WString::tr("ds-err-drf-uri-invalid").toUTF8() + " (" + reason + ")" );
   }
 }//void DrfSelect::handle_app_url_drf( const std::string &url_query )
 
@@ -1338,7 +1696,8 @@ std::vector<std::string> DrfSelect::potential_gadras_det_dirs( InterSpec *inters
 
 
 
-std::shared_ptr<DetectorPeakResponse> DrfSelect::parseInterSpecRelEffCsvFile( const std::string filename )
+std::shared_ptr<DetectorPeakResponse> DrfSelect::parseInterSpecRelEffCsvFile( const std::string filename,
+                                                                             std::vector<std::string> *notes )
 {
 #ifdef _WIN32
   const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
@@ -1350,7 +1709,7 @@ std::shared_ptr<DetectorPeakResponse> DrfSelect::parseInterSpecRelEffCsvFile( co
   if( !csvfile.is_open() )
     return nullptr;
   
-  return DetectorPeakResponse::parseInterSpecRelEffCsv( csvfile );
+  return DetectorPeakResponse::parseInterSpecRelEffCsv( csvfile, notes );
 }//parseInterSpecRelEffCsvFile(...)
 
 
@@ -1781,23 +2140,16 @@ shared_ptr<DetectorPeakResponse> DrfSelect::initARelEffDetector( const SpecUtils
     return {};
   };//potentialDetModelNames lambda
   
-  // Remove all non-alphanumeric
-  auto removeNonAlphaNumAndLower = []( string &str ){
-    str.erase( std::remove_if(begin(str), end(str), [](char a){return !isalnum(a);}), end(str) );
-    SpecUtils::to_lower_ascii( str );
-  };
-  
-  
   vector<string> potential_names;
   
   for( string &s : potentialDetModelNames(type) )
   {
-    removeNonAlphaNumAndLower( s );
+    to_lower_alphanumeric( s );
     if( s.size() > 2 )
       potential_names.push_back( s );
   }//for( string &s : potentialDetModelNames(type) )
   
-  removeNonAlphaNumAndLower( model );
+  to_lower_alphanumeric( model );
   
   // If we have DetectorType, we will trust that more than the string model number, because, for
   //  example some IndentiFINDER-NG will list the model as "IndentiFINDER" in the N42 file, while
@@ -1805,7 +2157,7 @@ shared_ptr<DetectorPeakResponse> DrfSelect::initARelEffDetector( const SpecUtils
   if( (type == SpecUtils::DetectorType::Unknown) && (model.size() > 2) )
     potential_names.push_back( model );
   
-  removeNonAlphaNumAndLower( manufacturer );
+  to_lower_alphanumeric( manufacturer );
   
   if( potential_names.empty() )
     throw std::runtime_error( "Could not find Rel. Eff. detector response functions" );
@@ -1840,29 +2192,15 @@ shared_ptr<DetectorPeakResponse> DrfSelect::initARelEffDetector( const SpecUtils
   
   for( const string &filename : paths )
   {
-#ifdef _WIN32
-    const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
-    std::ifstream input( wfilename.c_str() );
-#else
-    std::ifstream input( filename.c_str() );
-#endif
-    
-    if( !input.is_open() )
-      continue;
-  
-    string line;
-    while( SpecUtils::safe_get_line( input, line, 2048 ) )
-    {
-      SpecUtils::trim( line );
-      if( line.empty() || line[0]=='#' )
-        continue;
-      
-      auto det = DetectorPeakResponse::parseSingleCsvLineRelEffDrf( line );
-      string det_name = det ? det->name() : string();
+    const bool is_default = (std::find(begin(default_paths), end(default_paths), filename ) != end(default_paths));
+    const vector<shared_ptr<DetectorPeakResponse>> dets = read_rel_eff_detectors( filename, is_default );
 
-      removeNonAlphaNumAndLower( det_name );
+    for( const shared_ptr<DetectorPeakResponse> &det : dets )
+    {
+      string det_name = det->name();
+      to_lower_alphanumeric( det_name );
       
-      if( !det || !det->isValid() || det_name.empty() )
+      if( det_name.empty() )
         continue;
       
       bool isMatch = false;
@@ -1896,23 +2234,131 @@ shared_ptr<DetectorPeakResponse> DrfSelect::initARelEffDetector( const SpecUtils
       
       
       if( isMatch )
-      {
-        const auto filenampos = std::find(begin(default_paths), end(default_paths), filename );
-        
-        if( filenampos == end(default_paths) )
-          det->setDrfSource( DetectorPeakResponse::DrfSource::UserAddedRelativeEfficiencyDrf );
-        else
-          det->setDrfSource( DetectorPeakResponse::DrfSource::DefaultRelativeEfficiencyDrf );
-        
         return det;
-      }
-    }//while( SpecUtils::safe_get_line( input, line ) )
+    }//for( const shared_ptr<DetectorPeakResponse> &det : dets )
   }//for( const string &filename : paths )
   
   throw runtime_error( "Coudlnt find detector in relative efficiency files" );
   
   return std::shared_ptr<DetectorPeakResponse>();
 }//initARelEffDetector( int type )
+
+
+std::shared_ptr<DetectorPeakResponse> DrfSelect::detectorByName( const std::string &name )
+{
+  string wanted = name;
+  to_lower_alphanumeric( wanted );
+  
+  vector<string> default_paths;
+  potential_rel_eff_files( InterSpec::staticDataDirectory(), default_paths );
+  
+  // The detectors that match: exactly; other than punctuation and capitals, with or without the " (40%)" many names end
+  //  with; and in part.
+  vector<shared_ptr<DetectorPeakResponse>> exact, same, partial;
+  
+  // Where to put a detector with this name; null if it does not match, or there already is one with the same name.
+  const auto matches_for = [&]( const string &det_name ) -> vector<shared_ptr<DetectorPeakResponse>> * {
+    string full = det_name, base = det_name;
+    const size_t paren = base.rfind( " (" );
+    if( (paren != string::npos) && SpecUtils::iends_with( base, "%)" ) )
+      base.resize( paren );
+    to_lower_alphanumeric( full );
+    to_lower_alphanumeric( base );
+    
+    vector<shared_ptr<DetectorPeakResponse>> *matches = nullptr;
+    if( det_name == name )
+      matches = &exact;
+    else if( !wanted.empty() && ((full == wanted) || (base == wanted)) )
+      matches = &same;
+    else if( (wanted.size() > 2) && SpecUtils::contains( full, wanted.c_str() ) )
+      matches = &partial;
+    else
+      return nullptr;
+    
+    const bool have = std::any_of( begin(*matches), end(*matches), [&det_name]( const shared_ptr<DetectorPeakResponse> &d ){
+      return (d->name() == det_name);
+    } );
+    return have ? nullptr : matches;
+  };//matches_for
+  
+  // If a detector with this name was left out, since its row in a table is not valid, this is the reason
+  string left_out;
+  const string quoted_name = "'" + name.substr( 0, name.rfind( " (" ) ) + "'";
+  const auto check_notes = [&left_out,&quoted_name]( const vector<string> &notes ){
+    for( const string &note : notes )
+    {
+      if( left_out.empty() && SpecUtils::icontains( note, quoted_name ) )
+        left_out = note;
+    }
+  };//check_notes
+  
+  // If files have detectors with the same name, the first is used; the user's files are first.
+  for( const bool built_in : { false, true } )
+  {
+    for( const string &filename : potential_rel_eff_det_files() )
+    {
+      const bool is_default = (std::find(begin(default_paths), end(default_paths), filename ) != end(default_paths));
+      if( is_default != built_in )
+        continue;
+      
+      vector<string> notes;
+      for( const shared_ptr<DetectorPeakResponse> &det : read_rel_eff_detectors( filename, is_default, &notes ) )
+      {
+        vector<shared_ptr<DetectorPeakResponse>> * const matches = matches_for( det->name() );
+        if( matches )
+          matches->push_back( det );
+      }
+      
+      check_notes( notes );
+    }//for( const string &filename : potential_rel_eff_det_files() )
+    
+    // Then the detectors that are not in these tables: the ones in the user's data folder, or the generic GADRAS ones.
+    DrfLibrary::ScanRequest request;
+    for( const DrfLibrary::Location &loc : DrfLibrary::standardLocations() )
+    {
+      const bool other_program = (loc.role == DrfLibrary::LocationRole::GadrasInstall)
+                                 || (loc.role == DrfLibrary::LocationRole::IsocsInstall)
+                                 || (loc.role == DrfLibrary::LocationRole::AngleInstall);
+      if( (loc.builtIn == built_in) && !other_program && (loc.role != DrfLibrary::LocationRole::BuiltInTable) )
+        request.locations.push_back( loc );
+    }
+    
+    const DrfLibrary::Snapshot library = DrfLibrary::scan( request );
+    for( const DrfLibrary::UnreadableItem &item : library.unreadable )
+      check_notes( { item.error } );
+    
+    for( const DrfLibrary::Entry &entry : library.entries )
+    {
+      if( entry.hidden || !entry.summary || !entry.summary->hasEfficiency )
+        continue;
+      
+      check_notes( entry.notes );
+      
+      vector<shared_ptr<DetectorPeakResponse>> * const matches = matches_for( entry.summary->name );
+      if( matches )
+        matches->push_back( make_shared<DetectorPeakResponse>( *DrfLibrary::loadDrf( entry, nullptr ) ) );
+    }//for( const DrfLibrary::Entry &entry : library.entries )
+  }//for( const bool built_in : { false, true } )
+  
+  if( !left_out.empty() )
+    cerr << "Warning: " << left_out << endl;
+  
+  for( const vector<shared_ptr<DetectorPeakResponse>> *matches : { &exact, &same, &partial } )
+  {
+    if( matches->size() == 1 )
+      return matches->front();
+    
+    if( matches->empty() )
+      continue;
+    
+    string names;
+    for( const shared_ptr<DetectorPeakResponse> &det : *matches )
+      names += (names.empty() ? "'" : ", '") + det->name() + "'";
+    throw runtime_error( "The detector name '" + name + "' could be for any of: " + names + "." );
+  }//for( loop over how good the match is )
+  
+  throw runtime_error( "Could not find a detector named '" + name + "'." + (left_out.empty() ? "" : "  ") + left_out );
+}//detectorByName(...)
 
 
 #if( BUILD_AS_OSX_APP )
@@ -2121,10 +2567,10 @@ std::shared_ptr<DetectorPeakResponse> DrfSelect::initAGadrasDetector( const std:
     const vector<string> files = SpecUtils::ls_files_in_directory( path );
     for( size_t i = 0; (thiscsv.empty() || thisdat.empty()) && i < files.size(); ++i )
     {
-      //We will be loose with upper/lower case
-      if( SpecUtils::iends_with(files[i], "Efficiency.csv") )
+      //We will be loose with upper/lower case (but not take, e.g., macOS's "._Detector.dat")
+      if( SpecUtils::iequals_ascii(SpecUtils::filename(files[i]), "Efficiency.csv") )
         thiscsv = files[i];
-      else if( SpecUtils::iends_with(files[i], "Detector.dat") )
+      else if( SpecUtils::iequals_ascii(SpecUtils::filename(files[i]), "Detector.dat") )
         thisdat = files[i];
     }//for( size_t i = 0; i < files.size(); ++i )
     
@@ -2161,10 +2607,10 @@ std::shared_ptr<DetectorPeakResponse> DrfSelect::initAGadrasDetectorFromDirector
   const vector<string> files = SpecUtils::ls_files_in_directory( path );
   for( size_t i = 0; (thiscsv.empty() || thisdat.empty()) && i < files.size(); ++i )
   {
-    //We will be loose with upper/lower case
-    if( SpecUtils::iends_with(files[i], "Efficiency.csv") )
+    //We will be loose with upper/lower case (but not take, e.g., macOS's "._Detector.dat")
+    if( SpecUtils::iequals_ascii(SpecUtils::filename(files[i]), "Efficiency.csv") )
       thiscsv = files[i];
-    else if( SpecUtils::iends_with(files[i], "Detector.dat") )
+    else if( SpecUtils::iequals_ascii(SpecUtils::filename(files[i]), "Detector.dat") )
       thisdat = files[i];
   }//for( size_t i = 0; i < files.size(); ++i )
   
@@ -2235,7 +2681,11 @@ public:
 
 protected:
   void setCoefficientMode( const bool coefs );
+  void setMoreShown( const bool show );
   void update();
+
+  /** Puts what pasted text says about the detector, besides the coefficients, into the fields the user has not changed. */
+  void fillFieldsFromText();
 
   /** Builds the detector; throws with a message for the user if the inputs do not define one. */
   std::shared_ptr<DetectorPeakResponse> build() const;
@@ -2253,6 +2703,11 @@ protected:
   WComboBox *m_type;
   WContainerWidget *m_distanceRow;
   WLineEdit *m_distance, *m_minEnergy, *m_maxEnergy;
+
+  /** For the fields #fillFieldsFromText can change: the default text, and the text it would last have put there. */
+  std::map<WLineEdit *,std::pair<std::string,std::string>> m_autoText;
+  int m_autoType;
+  int m_userUnits;  ///< the units button to go back to, if the text now gives the units; else -1
 
   std::shared_ptr<DetectorPeakResponse> m_candidate;
   Wt::Signal<> m_changed;
@@ -2285,10 +2740,10 @@ namespace
     const string txt = SpecUtils::trim_copy( edit->text().toUTF8() );
     if( txt.empty() )
       return 0.0f;
-    float value = 0.0f;
-    if( !SpecUtils::parse_float( txt.c_str(), txt.size(), value ) || (value < 0.0f) )
+    double value = 0.0;
+    if( !XmlUtils::parse_number( txt, value ) || (value < 0.0) || (value > std::numeric_limits<float>::max()) )
       throw runtime_error( WString::tr("dsl-f-err-energy").toUTF8() );
-    return value;
+    return static_cast<float>( value );
   }
 }//namespace
 
@@ -2300,7 +2755,8 @@ DrfFormulaForm::DrfFormulaForm()
     m_hint( nullptr ), m_check( nullptr ), m_kev( nullptr ), m_mev( nullptr ), m_units(),
     m_diameter( nullptr ), m_setback( nullptr ), m_description( nullptr ), m_moreBtn( nullptr ),
     m_more( nullptr ), m_type( nullptr ), m_distanceRow( nullptr ), m_distance( nullptr ),
-    m_minEnergy( nullptr ), m_maxEnergy( nullptr ), m_candidate(), m_changed()
+    m_minEnergy( nullptr ), m_maxEnergy( nullptr ), m_autoText(), m_autoType( 0 ), m_userUnits( -1 ),
+    m_candidate(), m_changed()
 {
   addStyleClass( "DrfFormulaForm" );
 
@@ -2335,7 +2791,7 @@ DrfFormulaForm::DrfFormulaForm()
   m_hint = eff->addNew<WText>( "", TextFormat::Plain );
   m_hint->addStyleClass( "DrfFormHint" );
   m_hint->setInline( false );
-  m_check = eff->addNew<WText>( "", TextFormat::Plain );
+  m_check = eff->addNew<WText>( "", TextFormat::XHTML );  //the message for an invalid formula is HTML
   m_check->addStyleClass( "DrfFormCheck" );
   m_check->setInline( false );
 
@@ -2380,12 +2836,8 @@ DrfFormulaForm::DrfFormulaForm()
   m_moreBtn->addStyleClass( "DrfLinkBtn DrfFormMore" );
   m_more = addNew<WContainerWidget>();
   m_more->addStyleClass( "DrfFormMoreBody" );
-  m_more->hide();
-  m_moreBtn->clicked().connect( [this](){
-    m_more->setHidden( !m_more->isHidden() );
-    m_moreBtn->setAttributeValue( "aria-expanded", m_more->isHidden() ? "false" : "true" );
-  } );
-  m_moreBtn->setAttributeValue( "aria-expanded", "false" );
+  m_moreBtn->clicked().connect( [this](){ setMoreShown( m_more->isHidden() ); } );
+  setMoreShown( false );
 
   m_type = new WComboBox();
   {
@@ -2421,6 +2873,11 @@ DrfFormulaForm::DrfFormulaForm()
   m_maxEnergy->setAttributeValue( "aria-label", WString::tr("dsl-f-range-high") );
   range->addNew<WText>( "keV", TextFormat::Plain );
 
+  for( WLineEdit *edit : { m_diameter, m_setback, m_distance, m_minEnergy, m_maxEnergy } )
+    WidgetUtils::acceptThousandsCommas( edit );
+  for( WLineEdit *edit : { m_diameter, m_setback, m_distance } )
+    WidgetUtils::addMissingDistanceUnit( edit );
+
   // Every edit re-checks the detector
   for( WLineEdit *edit : { m_name, m_diameter, m_setback, m_description, m_distance, m_minEnergy, m_maxEnergy } )
     edit->textInput().connect( this, &DrfFormulaForm::update );
@@ -2428,8 +2885,18 @@ DrfFormulaForm::DrfFormulaForm()
   m_units->checkedChanged().connect( this, &DrfFormulaForm::update );
   m_type->activated().connect( this, &DrfFormulaForm::update );
 
+  for( WLineEdit *edit : { m_name, m_diameter, m_setback, m_distance, m_minEnergy, m_maxEnergy } )
+    m_autoText[edit] = { edit->text().toUTF8(), edit->text().toUTF8() };
+
   setCoefficientMode( false );
 }//DrfFormulaForm constructor
+
+
+void DrfFormulaForm::setMoreShown( const bool show )
+{
+  m_more->setHidden( !show );
+  m_moreBtn->setAttributeValue( "aria-expanded", show ? "true" : "false" );
+}//setMoreShown(...)
 
 
 void DrfFormulaForm::setCoefficientMode( const bool coefs )
@@ -2445,6 +2912,66 @@ void DrfFormulaForm::setCoefficientMode( const bool coefs )
 }//setCoefficientMode(...)
 
 
+void DrfFormulaForm::fillFieldsFromText()
+{
+  using GeomType = DetectorPeakResponse::EffGeometryType;
+
+  CoefToFormulaInfo info = check_if_coef_for_formula( SpecUtils::trim_copy( m_text->text().toUTF8() ), m_coefMode );
+  if( !info.m_valid_coefficients )
+    info = CoefToFormulaInfo();
+
+  // The default is put back when the text no longer gives a value.
+  const auto fill = [this]( WLineEdit *edit, const string &value, const bool use_default = true ){
+    pair<string,string> &default_and_last = m_autoText[edit];
+    const bool user_changed = (edit->text().toUTF8() != default_and_last.second);
+    default_and_last.second = (value.empty() && use_default) ? default_and_last.first : value;
+    if( !user_changed )
+      edit->setText( WString::fromUTF8( default_and_last.second ) );
+  };//fill
+
+  // An energy that is missing, or is not valid, is left for #build to tell the user about
+  const bool have_range = ((info.m_lower_energy != 0.0f) || (info.m_upper_energy != 0.0f));
+  fill( m_name, info.m_det_name );
+  fill( m_diameter, info.m_det_diam, (info.m_geom_type != GeomType::FarFieldAbsolute) );  //a row without the size needs it from the user
+  fill( m_setback, info.m_detector_setback );
+  fill( m_distance, info.m_source_to_face_distance );
+  fill( m_minEnergy, have_range ? SpecUtils::printCompact( info.m_lower_energy, 6 ) : string() );
+  fill( m_maxEnergy, (info.m_upper_energy != 0.0f) ? SpecUtils::printCompact( info.m_upper_energy, 6 ) : string() );
+
+  int type = 0;
+  switch( info.m_geom_type )
+  {
+    case GeomType::FarFieldIntrinsic:   type = 0; break;
+    case GeomType::FarFieldAbsolute:    type = 1; break;
+    case GeomType::FixedGeomTotalAct:   type = 2; break;
+    case GeomType::FixedGeomActPerCm2:  type = 3; break;
+    case GeomType::FixedGeomActPerM2:   type = 4; break;
+    case GeomType::FixedGeomActPerGram: type = 5; break;
+  }//switch( info.m_geom_type )
+
+  const bool user_changed_type = (m_type->currentIndex() != m_autoType);
+  if( !user_changed_type && (type != m_autoType) )
+  {
+    m_type->setCurrentIndex( type );
+    if( type != 0 )
+      setMoreShown( true );  //so the user sees it
+  }
+  m_autoType = type;
+
+  // Units in the text are always used
+  if( info.m_energy_units > 0.0 )
+  {
+    if( m_userUnits < 0 )
+      m_userUnits = m_units->selectedButtonIndex();
+    m_units->setSelectedButtonIndex( (info.m_energy_units == PhysicalUnits::MeV) ? 1 : 0 );
+  }else if( m_userUnits >= 0 )
+  {
+    m_units->setSelectedButtonIndex( m_userUnits );
+    m_userUnits = -1;
+  }
+}//fillFieldsFromText()
+
+
 std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
 {
   string fcn = SpecUtils::trim_copy( m_text->text().toUTF8() );
@@ -2452,13 +2979,20 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
     throw runtime_error( "" );  //nothing entered yet; not an error to show
 
   // Coefficients (typed, or pasted from a spreadsheet, possibly with units and dimensions)
-  const CoefToFormulaInfo coefs = check_if_coef_for_formula( fcn );
-  float energy_units = static_cast<float>( (m_units->checkedId() == 1) ? PhysicalUnits::MeV : PhysicalUnits::keV );
+  //  See #fillFieldsFromText for the units and dimensions.
+  const CoefToFormulaInfo coefs = check_if_coef_for_formula( fcn, m_coefMode );
+  const float energy_units = static_cast<float>( (m_units->checkedId() == 1) ? PhysicalUnits::MeV : PhysicalUnits::keV );
+  if( coefs.m_several_detectors )
+    throw runtime_error( WString::tr("dsl-f-err-several").toUTF8() );
   if( coefs.m_valid_coefficients )
   {
     fcn = coefs.m_fcn;
-    if( coefs.m_energy_units > 0.0 )
-      energy_units = static_cast<float>( coefs.m_energy_units );
+    if( coefs.m_unused_numbers )
+      throw runtime_error( WString::tr("dsl-f-err-row").toUTF8() );
+    if( coefs.m_blank_coefficient )
+      throw runtime_error( WString::tr("dsl-f-err-blank-coef").toUTF8() );
+    if( !coefs.m_invalid_cell.empty() )
+      throw runtime_error( WString::tr("dsl-f-err-cell").arg( Wt::Utils::htmlEncode( coefs.m_invalid_cell ) ).toUTF8() );
   }else if( m_coefMode )
   {
     throw runtime_error( WString::tr("dsl-f-err-coefs").toUTF8() );
@@ -2478,12 +3012,17 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
     default: break;
   }
 
+  // A number without a unit is in cm; the unit is only added to the text once the field is left
+  const auto to_distance = []( const string &text ) -> double {
+    return PhysicalUnits::stringToDistance( WidgetUtils::distanceWithUnit( text ) );
+  };//to_distance
+
   double diameter = 0.0;
   if( !is_fixed_geom )
   {
     try
     {
-      diameter = PhysicalUnits::stringToDistance( m_diameter->text().toUTF8() );
+      diameter = to_distance( m_diameter->text().toUTF8() );
     }catch( std::exception & )
     {
       throw runtime_error( WString::tr("ds-err-det-diam-pos").toUTF8() );
@@ -2498,7 +3037,7 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
   {
     try
     {
-      setback = std::max( 0.0, PhysicalUnits::stringToDistance( setback_txt ) );
+      setback = std::max( 0.0, to_distance( setback_txt ) );
     }catch( std::exception & )
     {
       throw runtime_error( WString::tr("dsl-f-err-setback").toUTF8() );
@@ -2511,7 +3050,7 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
     double distance = 0.0;
     try
     {
-      distance = PhysicalUnits::stringToDistance( m_distance->text().toUTF8() );
+      distance = to_distance( m_distance->text().toUTF8() );
     }catch( std::exception & )
     {
     }
@@ -2521,15 +3060,9 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
     fcn = std::to_string( 1.0/gfactor ) + "*(" + fcn + ")";
   }//if( is_absolute )
 
-  float min_energy = optional_energy( m_minEnergy ), max_energy = optional_energy( m_maxEnergy );
-  if( (min_energy == 0.0f) && (max_energy == 0.0f) && coefs.m_valid_coefficients
-      && (coefs.m_upper_energy > coefs.m_lower_energy) )
-  {
-    min_energy = coefs.m_lower_energy;
-    max_energy = coefs.m_upper_energy;
-  }
-  if( max_energy <= min_energy )
-    min_energy = max_energy = 0.0f;
+  const float min_energy = optional_energy( m_minEnergy ), max_energy = optional_energy( m_maxEnergy );
+  if( ((min_energy != 0.0f) || (max_energy != 0.0f)) && (max_energy <= min_energy) )
+    throw runtime_error( WString::tr("dsl-f-err-range").toUTF8() );
 
   string name = SpecUtils::trim_copy( m_name->text().toUTF8() );
   if( name.empty() )
@@ -2560,6 +3093,7 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
 
 void DrfFormulaForm::update()
 {
+  fillFieldsFromText();
   m_distanceRow->setHidden( m_type->currentIndex() != 1 );
 
   m_candidate.reset();
@@ -4249,6 +4783,21 @@ void DrfSelect::updatePreview()
   }
 #endif
 
+  // Such as an FWHM that can not be read, or another detector of the same table
+  if( !entry->notes.empty() )
+  {
+    const size_t num_shown = std::min( entry->notes.size(), size_t(3) );
+    string notes;
+    for( size_t i = 0; i < num_shown; ++i )
+      notes += (i ? " " : "") + entry->notes[i];
+    if( num_shown < entry->notes.size() )
+      notes += " ...";
+
+    if( !details.warning.empty() )
+      details.warning += " ";
+    details.warning += WString::tr( "dsl-pv-file-notes" ).arg( WString::fromUTF8( notes ) );
+  }//if( !entry->notes.empty() )
+
   m_preview->showSummary( entry->summary, details );
   m_preview->setDetector( m_pickedDrf );
   if( !m_pickedError.empty() )
@@ -4932,25 +5481,35 @@ void DrfSelect::confirmDeletePicked()
 
 void DrfSelect::deleteEntry( const long long dbId, const std::string &name )
 {
+  vector<Dbo::ptr<DetectorPeakResponse>> rows;
+  vector<Dbo::ptr<UseDrfPref>> prefs;
   try
   {
     DataBaseUtils::DbTransaction transaction( *m_sql );
     const long long user_id = m_interspec->user().id();
 
-    const auto rows = m_sql->session()->find<DetectorPeakResponse>()
+    const auto row_list = m_sql->session()->find<DetectorPeakResponse>()
                         .where( "InterSpecUser_id = ? AND id = ?" ).bind( user_id ).bind( dbId ).resultList();
-    for( Dbo::ptr<DetectorPeakResponse> row : rows )
+    rows.assign( row_list.begin(), row_list.end() );
+    for( Dbo::ptr<DetectorPeakResponse> &row : rows )
       row.remove();
 
     // Nor pick it automatically for any spectrum any more.
-    const auto prefs = m_sql->session()->find<UseDrfPref>()
+    const auto pref_list = m_sql->session()->find<UseDrfPref>()
                          .where( "InterSpecUser_id = ? AND DrfIndex = ?" ).bind( user_id ).bind( dbId ).resultList();
-    for( Dbo::ptr<UseDrfPref> pref : prefs )
+    prefs.assign( pref_list.begin(), pref_list.end() );
+    for( Dbo::ptr<UseDrfPref> &pref : prefs )
       pref.remove();
 
     transaction.commit();
   }catch( std::exception &e )
   {
+    // The user is told it was not deleted, so do not delete it with whatever is stored next
+    for( const Dbo::ptr<DetectorPeakResponse> &row : rows )
+      DataBaseUtils::forgetChanges( row );
+    for( const Dbo::ptr<UseDrfPref> &pref : prefs )
+      DataBaseUtils::forgetChanges( pref );
+    
     passMessage( WString::tr("dsl-delete-error").arg( Wt::Utils::htmlEncode( name ) ).arg( Wt::Utils::htmlEncode( string(e.what()) ) ), WarningWidget::WarningMsgHigh );
     return;
   }//try / catch

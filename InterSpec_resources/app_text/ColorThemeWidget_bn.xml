@@ -76,7 +76,7 @@
   <message id="ctwidget-time-background">টাইম চার্ট ব্যাকগ্রাউন্ড</message>
   <message id="ctwidget-time-background-desc">টাইম চার্টের জন্য ব্যাকগ্রাউন্ড রং</message>
   <message id="ctwidget-time-margins">টাইম চার্ট মার্জিন</message>
-  <message id="ctwidget-time-margins-desc">স্পেকট্রাম চার্ট মার্জিনের জন্য রং</message>
+  <message id="ctwidget-time-margins-desc">টাইম চার্ট মার্জিনের জন্য রং</message>
   <message id="ctwidget-same-as-background">ব্যাকগ্রাউন্ডের মতো একই</message>
   <message id="ctwidget-time-text">টাইম চার্ট টেক্সট</message>
   <message id="ctwidget-time-text-desc">টাইম চার্টের জন্য টেক্সট রং (x এবং y-অক্ষ লেবেল)</message>

@@ -24,9 +24,13 @@
 #include "InterSpec_config.h"
 
 #include <set>
+#include <cmath>
+#include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 #include <iostream>
+#include <functional>
 
 #include <Wt/Utils.h>
 #include <Wt/WApplication.h>
@@ -40,14 +44,18 @@
 #define BOOST_TEST_MODULE LlmTimeHistoryTools_suite
 #include <boost/test/included/unit_test.hpp>
 
+#include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/EnergyCalibration.h"
 
 #include "SandiaDecay/SandiaDecay.h"
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/LlmToolGui.h"
+#include "InterSpec/D3TimeChart.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmInterface.h"
 #include "InterSpec/LlmToolRegistry.h"
@@ -231,6 +239,51 @@ public:
     BOOST_REQUIRE( loadedMeas );
     BOOST_REQUIRE( loadedMeas->passthrough() );
   }//loadPassthroughFile(...)
+
+
+  /** Displays a made up search-mode measurement: a background sample of 10 s, then `num_fore` foreground samples of `real_time`
+   seconds (and 80% of that live) with 10 keV wide channels.  Each has 80 counts from 100 to 200 keV, 20 counts from 200 to 300 keV, and
+   100 counts from 400 to 500 keV; `change` can alter a foreground sample (given its index) before it is added.
+   */
+  void loadMadeUpMeasurement( const size_t num_fore, const float real_time,
+                              const std::function<void(size_t, SpecUtils::Measurement &, vector<float> &)> &change = nullptr )
+  {
+    const auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( 100, {0.0f, 10.0f}, {} );
+
+    const auto meas = make_shared<SpecMeas>();
+    const SpecUtils::time_point_t start = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
+
+    for( size_t sample = 0; sample <= num_fore; ++sample )
+    {
+      const float rt = (sample ? real_time : 10.0f);
+
+      const auto m = make_shared<SpecUtils::Measurement>();
+      m->set_sample_number( static_cast<int>(sample) + 1 );
+      m->set_detector_name( "Det" );
+      m->set_source_type( sample ? SpecUtils::SourceType::Foreground : SpecUtils::SourceType::Background );
+      m->set_start_time( start + chrono::milliseconds( sample ? (10000 + llround(1000.0*real_time*(sample - 1))) : 0ll ) );
+
+      vector<float> counts( 100, 0.0f );
+      for( size_t i = 0; i < 10; ++i )
+      {
+        counts[10 + i] = 8.0f;
+        counts[20 + i] = 2.0f;
+        counts[40 + i] = 10.0f;
+      }
+
+      if( sample && change )
+        change( sample - 1, *m, counts );
+
+      m->set_gamma_counts( make_shared<vector<float>>( counts ), 0.8f*rt, rt );
+      m->set_energy_calibration( cal );
+      meas->add_measurement( m, false );
+    }//for( loop over samples )
+
+    meas->cleanup_after_load();
+    BOOST_REQUIRE( meas->passthrough() );
+    m_interspec->setSpectrum( meas, meas->sample_numbers(), SpecUtils::SpectrumType::Foreground, {} );
+  }//loadMadeUpMeasurement(...)
 
 
   // Load a non-passthrough spectrum file
@@ -667,6 +720,188 @@ BOOST_AUTO_TEST_CASE( test_time_range_roundtrip )
 }//test_time_range_roundtrip
 
 
+// An energy range with only one end, a normalization without an energy range, and times before zero are all used, rather than the
+//  gross counts of the whole measurement being given without a word.
+BOOST_AUTO_TEST_CASE( test_time_history_partial_filters )
+{
+  TimeHistoryTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  fixture.loadMadeUpMeasurement( 8, 0.5f );
+
+  const auto rates = [&]( const json &params ) -> vector<double> {
+    json result;
+    BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "get_time_history_count_rates", params, fixture.m_interspec ) );
+    vector<double> answer;
+    for( const json &slice : time_slices_as_objects( result ) )
+      answer.push_back( slice["gammaCps"].is_number() ? slice["gammaCps"].get<double>() : -999.0 );
+    return answer;
+  };
+
+  // The 200 counts are in 0.4 s live time for the foreground samples, and 8 s for the background
+  vector<double> expected( 9, 500.0 );
+  expected[0] = 25.0;
+  BOOST_CHECK( rates( json::object() ) == expected );
+
+  fill( begin(expected) + 1, end(expected), 300.0 );
+  expected[0] = 15.0;
+  BOOST_CHECK( rates( {{"energyMin", 200}} ) == rates( {{"energyMin", 200}, {"energyMax", 1000}} ) );
+  BOOST_CHECK( rates( {{"energyMin", 200}} ) == expected );
+
+  fill( begin(expected) + 1, end(expected), 200.0 );
+  expected[0] = 10.0;
+  BOOST_CHECK( rates( {{"energyMax", 200}} ) == expected );
+  BOOST_CHECK( rates( {{"energyMin", 0}, {"energyMax", 200}} ) == expected );
+
+  // All of the counts, over those from 400 to 500 keV
+  BOOST_CHECK( rates( {{"normEnergyMin", 400}, {"normEnergyMax", 500}} ) == vector<double>( 9, 2.0 ) );
+
+  for( const json &params : { json{{"energyMin", 200}, {"energyMax", 100}}, json{{"energyMin", 200}, {"energyMax", 200}},
+                              json{{"energyMin", 100}, {"energyMax", 200}, {"normEnergyMin", 500}, {"normEnergyMax", 400}},
+                              json{{"startTime", 3}, {"endTime", 2}} } )
+    BOOST_CHECK_THROW( registry.executeTool( "get_time_history_count_rates", params, fixture.m_interspec ), std::exception );
+
+  // The background sample is before time zero, like on the time chart, although it is longer than the time shown for it
+  BOOST_CHECK( rates( {{"startTime", -0.4}, {"endTime", -0.1}} ) == vector<double>{ 25.0 } );
+  BOOST_CHECK( rates( {{"startTime", -20}, {"endTime", 0}} ) == vector<double>{ 25.0 } );
+  BOOST_CHECK( rates( {{"endTime", 0}} ) == vector<double>{ 25.0 } );
+  BOOST_CHECK_EQUAL( rates( {{"startTime", 0}} ).size(), 8 );
+  BOOST_CHECK_EQUAL( rates( {{"startTime", 1.0}, {"endTime", 2.0}} ).size(), 2 );
+}//test_time_history_partial_filters
+
+
+// A normalized rate is the ratio of two rates, so does not depend on how long the samples are, or on how many are combined.
+BOOST_AUTO_TEST_CASE( test_time_history_normalized_ratio )
+{
+  TimeHistoryTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  // The last sample has nothing in the normalization range
+  fixture.loadMadeUpMeasurement( 8, 0.1f, []( size_t index, SpecUtils::Measurement &, vector<float> &counts ){
+    if( index == 7 )
+      fill( begin(counts) + 20, begin(counts) + 30, 0.0f );
+  } );
+
+  json params = { {"energyMin", 100}, {"energyMax", 200}, {"normEnergyMin", 200}, {"normEnergyMax", 300} };
+
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "get_time_history_count_rates", params, fixture.m_interspec ) );
+  json slices = time_slices_as_objects( result );
+  BOOST_REQUIRE_EQUAL( slices.size(), 9 );
+  for( size_t i = 0; i < 8; ++i )
+    BOOST_CHECK_EQUAL( slices[i]["gammaCps"], json(4) );
+  BOOST_CHECK( slices[8]["gammaCps"].is_null() );
+
+  params["startTime"] = 0;
+  params["maxEntries"] = 2;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "get_time_history_count_rates", params, fixture.m_interspec ) );
+  slices = time_slices_as_objects( result );
+  BOOST_REQUIRE_EQUAL( slices.size(), 2 );
+  BOOST_CHECK_EQUAL( slices[0]["gammaCps"], json(4) );
+  BOOST_REQUIRE( slices[1]["gammaCps"].is_number() );
+  BOOST_CHECK_CLOSE( slices[1]["gammaCps"].get<double>(), 320.0/60.0, 2.0 );
+}//test_time_history_normalized_ratio
+
+
+// Rows for a few samples are described as the tool's description says.
+BOOST_AUTO_TEST_CASE( test_time_history_combined_rows )
+{
+  TimeHistoryTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  // The position moves by 0.01 degrees each sample, passing 180 degrees of longitude, and one sample does not have a position
+  fixture.loadMadeUpMeasurement( 9, 0.5f, []( size_t index, SpecUtils::Measurement &m, vector<float> & ){
+    if( index != 1 )
+      m.set_position( (index < 7) ? (179.93 + 0.01*index) : (-180.0 + 0.01*(index - 7)), 35.0 + 0.01*index, m.start_time() );
+  } );
+
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "get_time_history_count_rates", {{"maxEntries", 2}}, fixture.m_interspec ) );
+  BOOST_CHECK_EQUAL( result["numEntries"].get<int>(), 2 );
+  BOOST_CHECK_MESSAGE( !result.contains("backgroundRowIndexes"), "Rows that are mostly foreground are given as background: " << result.dump() );
+
+  // The background sample and foreground samples 0 to 3, then samples 4 to 8
+  BOOST_REQUIRE( result.contains("gpsByRow") && (result["gpsByRow"].size() == 2) );
+  BOOST_CHECK_SMALL( result["gpsByRow"][0]["lat"].get<double>() - (35.0 + 0.05/3), 1.0E-5 );
+  BOOST_CHECK_SMALL( result["gpsByRow"][0]["lon"].get<double>() - (179.93 + 0.05/3), 1.0E-5 );
+  BOOST_CHECK_SMALL( result["gpsByRow"][1]["lat"].get<double>() - 35.06, 1.0E-5 );
+  BOOST_CHECK_SMALL( result["gpsByRow"][1]["lon"].get<double>() - 179.99, 1.0E-5 );
+
+  // With a row for each sample, the background one is still marked
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "get_time_history_count_rates", json::object(), fixture.m_interspec ) );
+  BOOST_CHECK_EQUAL( result["backgroundRowIndexes"], json::array( {0} ) );
+}//test_time_history_combined_rows
+
+
+// The range the tool says it displays gives the same samples when it is given back, although sample edges are not at round times.
+BOOST_AUTO_TEST_CASE( test_time_range_given_back )
+{
+  TimeHistoryTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  const auto check = [&]( const string &given, const string &expected_range, const size_t expected_num ){
+    for( const string &range : { given, expected_range } )
+    {
+      json result;
+      BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "set_displayed_time_ranges", {{"foreground", range}}, fixture.m_interspec ) );
+      BOOST_CHECK_EQUAL( result["foreground"].get<string>(), expected_range );
+      BOOST_CHECK_EQUAL( result["foregroundNumSamples"].get<size_t>(), expected_num );
+      BOOST_CHECK_EQUAL( fixture.m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ).size(), expected_num );
+    }
+  };
+
+  // This file has samples of 0.99999 s
+  fixture.loadPassthroughFile( "Q345_Racetrack.n42" );
+  check( "20-22", "20.000-22.000", 2 );
+  check( "30-32", "30.000-32.000", 2 );
+  check( "30.5-32", "30.000-32.000", 2 );  // a partly included sample is still displayed
+  check( "30.5-30.6", "30.000-31.000", 1 );
+
+  fixture.loadMadeUpMeasurement( 100, 0.1f );
+  check( "4.0-4.5", "4.000-4.500", 5 );
+  check( "3.0-3.5,7-8", "3.000-3.500,7.000-8.000", 15 );
+  check( "3.04-3.05", "3.000-3.100", 1 );
+}//test_time_range_given_back
+
+
+// Everything asked for is understood before anything is changed, and it is an error if there is nothing to do.
+BOOST_AUTO_TEST_CASE( test_set_displayed_time_ranges_invalid )
+{
+  TimeHistoryTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  fixture.loadMadeUpMeasurement( 20, 1.0f );
+
+  const auto displayed = [&](){ return fixture.m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ); };
+  const set<int> initial = displayed();
+
+  for( const json &params : { json::object(), json{{"foreground", ""}}, json{{"foreground", json::array( {json::array( {1, 2} )} )}},
+                              json{{"foreground", 5}}, json{{"foreground", "0:30-1:00"}}, json{{"foreground", "5"}}, json{{"foreground", "5-"}},
+                              json{{"foreground", "7-5"}}, json{{"foreground", "1000-1010"}},
+                              json{{"foreground", "5-6"}, {"background", "xyz"}}, json{{"foreground", "5-6"}, {"background", 1}},
+                              json{{"foreground", "5-6"}, {"background", "1-2"}, {"secondary", "1000-1010"}} } )
+  {
+    BOOST_CHECK_THROW( registry.executeTool( "set_displayed_time_ranges", params, fixture.m_interspec ), std::exception );
+    BOOST_CHECK_MESSAGE( displayed() == initial, "The foreground changed for " << params.dump() );
+    BOOST_CHECK( !fixture.m_interspec->measurment( SpecUtils::SpectrumType::Background ) );
+  }
+
+  json result;
+  // The background sample is before time zero
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "set_displayed_time_ranges", {{"foreground", "-1--0.5"}}, fixture.m_interspec ) );
+  BOOST_CHECK( displayed() == set<int>{ 1 } );
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "set_displayed_time_ranges", {{"foreground", "-1-2"}}, fixture.m_interspec ) );
+  BOOST_CHECK( (displayed() == set<int>{ 1, 2, 3 }) );
+
+  // Forms that were understood before
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "set_displayed_time_ranges",
+                            {{"foreground", " 5 s - 7 s, 9 - 1e1"}, {"background", "1e-3-2"}, {"secondary", ""}}, fixture.m_interspec ) );
+  BOOST_CHECK( (displayed() == set<int>{ 7, 8, 11 }) );
+  BOOST_CHECK( (fixture.m_interspec->displayedSamples( SpecUtils::SpectrumType::Background ) == set<int>{ 2, 3 }) );
+  BOOST_CHECK_EQUAL( result["secondary"].get<string>(), "cleared" );
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "set_displayed_time_ranges", {{"background", ""}}, fixture.m_interspec ) );
+  BOOST_CHECK( !fixture.m_interspec->measurment( SpecUtils::SpectrumType::Background ) );
+}//test_set_displayed_time_ranges_invalid
+
+
 BOOST_AUTO_TEST_CASE( test_non_passthrough_error )
 {
   TimeHistoryTestFixture fixture;
@@ -697,6 +932,102 @@ BOOST_AUTO_TEST_CASE( test_non_passthrough_error )
     std::runtime_error
   );
 }//test_non_passthrough_error
+
+
+/** A time chart that keeps the JavaScript it would send to the browser. */
+class JsRecordingTimeChart : public D3TimeChart
+{
+public:
+  vector<string> m_js;
+
+  virtual void doJavaScript( const string &js ) override
+  {
+    m_js.push_back( js );
+  }
+
+  /** Returns the JavaScript that sets the highlighted regions. */
+  string highlightJs()
+  {
+    m_js.clear();
+    setHighlightRegionsToClient();
+    BOOST_REQUIRE_EQUAL( m_js.size(), 1 );
+    return m_js.front();
+  }
+};//class JsRecordingTimeChart
+
+
+// D3TimeChart.js draws highlighted regions with an opacity of its own, so the colours it is sent must
+//  not have an alpha as well, neither for the default theme, nor for a saved copy of it.
+BOOST_AUTO_TEST_CASE( test_time_chart_highlight_color )
+{
+  TimeHistoryTestFixture fixture;
+  fixture.loadPassthroughFile( "Q345_Racetrack.n42" );
+
+  const shared_ptr<const SpecMeas> meas = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( meas );
+  const vector<int> samples( begin(meas->sample_numbers()), end(meas->sample_numbers()) );
+  BOOST_REQUIRE( samples.size() > 20 );
+
+  const shared_ptr<const ColorTheme> original = make_shared<ColorTheme>();
+  const shared_ptr<ColorTheme> saved_copy = make_shared<ColorTheme>();
+  ColorTheme::fromJson( ColorTheme::toJson( *original ), *saved_copy );
+
+  for( const shared_ptr<const ColorTheme> &theme : { original, shared_ptr<const ColorTheme>(saved_copy) } )
+  {
+    BOOST_REQUIRE( theme->timeHistoryForegroundHighlight.alpha() < 200 );
+    BOOST_REQUIRE( theme->timeHistoryBackgroundHighlight.alpha() < 200 );
+    BOOST_REQUIRE( theme->timeHistorySecondaryHighlight.alpha() < 200 );
+
+    fixture.m_interspec->applyColorTheme( theme );
+
+    JsRecordingTimeChart chart;
+    chart.setData( meas, meas->detector_names() );
+    chart.setHighlightedIntervals( { samples[0], samples[1], samples[2] }, SpecUtils::SpectrumType::Foreground );
+    chart.setHighlightedIntervals( { samples[5], samples[6] }, SpecUtils::SpectrumType::Background );
+    chart.setHighlightedIntervals( { samples[10], samples[11] }, SpecUtils::SpectrumType::SecondForeground );
+
+    const string js = chart.highlightJs();
+    BOOST_CHECK_MESSAGE( js.find( "fillColor: \"rgb(255,255,0)\", type: \"FOREGROUND\"" ) != string::npos, js );
+    BOOST_CHECK_MESSAGE( js.find( "fillColor: \"rgb(0,255,255)\", type: \"BACKGROUND\"" ) != string::npos, js );
+    BOOST_CHECK_MESSAGE( js.find( "fillColor: \"rgb(0,128,0)\", type: \"SECONDARY\"" ) != string::npos, js );
+  }//for( loop over the original theme, and a saved copy of it )
+}//test_time_chart_highlight_color
+
+
+// Changing to another color theme also changes the colors of the regions that are already highlighted.
+BOOST_AUTO_TEST_CASE( test_time_chart_highlight_color_follows_theme )
+{
+  TimeHistoryTestFixture fixture;
+  fixture.loadPassthroughFile( "Q345_Racetrack.n42" );
+
+  const shared_ptr<const SpecMeas> meas = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( meas );
+  const vector<int> samples( begin(meas->sample_numbers()), end(meas->sample_numbers()) );
+  BOOST_REQUIRE( samples.size() > 20 );
+
+  fixture.m_interspec->applyColorTheme( make_shared<ColorTheme>() );
+
+  JsRecordingTimeChart chart;
+  chart.setData( meas, meas->detector_names() );
+  chart.setHighlightedIntervals( { samples[0], samples[1], samples[2] }, SpecUtils::SpectrumType::Foreground );
+  chart.setHighlightedIntervals( { samples[5], samples[6] }, SpecUtils::SpectrumType::Background );
+  chart.setHighlightedIntervals( { samples[10], samples[11] }, SpecUtils::SpectrumType::SecondForeground );
+
+  // As InterSpec::applyColorTheme(...) does for the time chart of the app
+  const shared_ptr<const ColorTheme> dark = ColorTheme::predefinedTheme( ColorTheme::DarkColorTheme );
+  BOOST_REQUIRE( dark );
+  fixture.m_interspec->applyColorTheme( dark );
+  chart.applyColorTheme( dark );
+
+  const string js = chart.highlightJs();
+  for( const pair<string,Wt::WColor> &type_color : { make_pair( string("FOREGROUND"), dark->timeHistoryForegroundHighlight ),
+                                                     make_pair( string("BACKGROUND"), dark->timeHistoryBackgroundHighlight ),
+                                                     make_pair( string("SECONDARY"), dark->timeHistorySecondaryHighlight ) } )
+  {
+    const string expected = "fillColor: \"" + type_color.second.cssText(false) + "\", type: \"" + type_color.first + "\"";
+    BOOST_CHECK_MESSAGE( js.find( expected ) != string::npos, "No '" << expected << "' in " << js );
+  }
+}//test_time_chart_highlight_color_follows_theme
 
 
 BOOST_AUTO_TEST_SUITE_END()
