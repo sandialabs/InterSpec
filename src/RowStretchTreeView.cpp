@@ -103,6 +103,27 @@ WT_DECLARE_WT_MEMBER(TreeViewNoHiddenPin, Wt::JavaScriptFunction, "TreeViewNoHid
 );
 
 
+// Called when the server has worked out that the rows' width is about to become `w`, because a scroll bar
+//  will appear or disappear, and is already sending the matching column widths: holds off reporting the
+//  width until those changes have been applied, and then checks that the guess was right.
+//
+// Tree views showing the same model (e.g., the peaks) call this in the same server response, so, as for
+//  TreeViewNoHiddenPin, this must be its own function.
+WT_DECLARE_WT_MEMBER(TreeViewExpectWidth, Wt::JavaScriptFunction, "TreeViewExpectWidth",
+  function(el,w){
+    if( !el )
+      return;
+    el._isData = el._isData || {};
+    el._isData.RSTVW = w;
+    el._isData.noadj = true;
+    setTimeout( function(){
+      el._isData.noadj = false;
+      Wt.WT.TreeViewCheckWidth(el);
+    }, 0 );
+  }
+);
+
+
 RowStretchTreeView::RowStretchTreeView()
   : WTreeView(),
     m_rowWidthPx( -1 ),
@@ -128,6 +149,7 @@ RowStretchTreeView::RowStretchTreeView()
   
   LOAD_JAVASCRIPT(wApp, "src/RowStretchTreeView.cpp", "RowStretchTreeView", wtjsTreeViewCheckWidth);
   LOAD_JAVASCRIPT(wApp, "src/RowStretchTreeView.cpp", "RowStretchTreeView", wtjsTreeViewNoHiddenPin);
+  LOAD_JAVASCRIPT(wApp, "src/RowStretchTreeView.cpp", "RowStretchTreeView", wtjsTreeViewExpectWidth);
   
 
   //Add a little square in the upper right hand corner, that is the same color
@@ -168,16 +190,8 @@ void RowStretchTreeView::rowsAddedCallback( Wt::WModelIndex index, int first, in
   
   //If we made it here, we will add scroll bars
   const int newwidth = m_rowWidthPx - m_scrollBarWidth;
-  doJavaScript( "var _el=" + jsRef() + ";_el._isData=_el._isData||{};_el._isData.noadj=true;" );
-
+  doJavaScript( "Wt.WT.TreeViewExpectWidth(" + jsRef() + "," + std::to_string(newwidth) + ");" );
   widthChanged( newwidth, m_scrollBarWidth );
-
-  WStringStream js;
-  js << "var _el=" << jsRef() << ";_el._isData=_el._isData||{};"
-     << "_el._isData.RSTVW=" << newwidth << ";"
-     << "setTimeout(function(){_el._isData.noadj=false;"
-     << "Wt.WT.TreeViewCheckWidth(" << jsRef() << ");},0);";
-  doJavaScript( js.str() );
 }//void rowsAddedCallback( Wt::WModelIndex index, int first, int last )
 
 
@@ -192,13 +206,8 @@ void RowStretchTreeView::rowsRemovedCallback( Wt::WModelIndex index, int first, 
   if( model()->rowCount() <= nrowsfit )
   {
     const int newwidth = m_rowWidthPx + m_scrollBarWidth;
-    doJavaScript( "var _el=" + jsRef() + ";_el._isData=_el._isData||{};_el._isData.noadj=true;" );
+    doJavaScript( "Wt.WT.TreeViewExpectWidth(" + jsRef() + "," + std::to_string(newwidth) + ");" );
     widthChanged( newwidth, -1 );
-    WStringStream js;
-    js << "var _el=" << jsRef() << ";_el._isData=_el._isData||{};"
-       << "_el._isData.RSTVW=" << newwidth << ";"
-       << "setTimeout(function(){_el._isData.noadj=false;},0);";
-    doJavaScript( js.str() );
   }
 }//void rowsRemovedCallback( Wt::WModelIndex index, int first, int last )
 
